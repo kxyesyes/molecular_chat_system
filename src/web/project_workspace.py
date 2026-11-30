@@ -19,6 +19,7 @@ _NUMBER = r"(?:[0-9]+|[零〇一二两三四五六七八九十百]{1,8})"
 _PASSAGE_REFERENCE = re.compile(
     rf"第\s*(?P<first>{_NUMBER})\s*(?:(?:段\s*)?(?:到|至|[-–—])\s*(?:第\s*)?(?P<last>{_NUMBER})\s*)?段"
     r"|(?P<label>来源段|资料段|引用的?)?\s*\[(?P<citation>[0-9]+)\]"
+    r"(?:\s*(?:到|至|[-–—])\s*\[(?P<citation_end>[0-9]+)\])?"
 )
 
 
@@ -91,11 +92,12 @@ def document_prompt(name, body, question, recent=()):
     requested = set()
     for match in _PASSAGE_REFERENCE.finditer(question):
         citation = match["citation"]
-        if citation and not (match["label"] or citation in previous_citations):
-            continue  # An unqualified number in brackets can belong to the document's bibliography.
         if citation:
-            first = last = int(citation)
-            if not 1 <= first <= len(passages):
+            end = match["citation_end"] or citation
+            if not match["label"] and not {citation, end} <= previous_citations:
+                continue  # Unqualified brackets can belong to the document's bibliography.
+            first, last = int(citation), int(end)
+            if not 1 <= first <= last <= len(passages):
                 raise HTTPException(422, f"请核对引用段号，当前文档的来源段为 1 至 {len(passages)}。")
         else:
             first, last = (int(n) if n.isascii() else parse_chinese_integer(n)

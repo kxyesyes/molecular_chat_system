@@ -248,3 +248,17 @@ def test_task_bookmark_requires_same_owner(tmp_path, monkeypatch):
             assert a.post(f"{base}/{pa}/bookmarks",json=body).status_code == 200
         assert len(a.get(f"{base}/{pa}").json()["bookmarks"]) == 1
     manager.executor.shutdown(wait=True)
+
+
+def test_document_prompt_reads_explicit_citation_ranges_in_order():
+    import pytest
+    from fastapi import HTTPException
+    from src.web.project_workspace import document_prompt
+
+    body = ''.join(f'记录-{i}'.ljust(1500, '。') for i in range(1, 13))
+    answer = document_prompt('记录.txt', body, '请展开来源段 [9] 至 [12]。')
+    assert all(f'[{i}] 记录-{i}' in answer for i in range(9, 13))
+    for question in ('请展开来源段 [3] 至 [12]。', '请对照来源段 [12] 到 [9]。'):
+        with pytest.raises(HTTPException) as exc:
+            document_prompt('记录.txt', body, question)
+        assert exc.value.status_code == 422
