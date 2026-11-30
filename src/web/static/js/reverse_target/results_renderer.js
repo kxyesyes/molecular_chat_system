@@ -111,52 +111,6 @@ const RtResults = (() => {
       .join("");
   }
 
-  // ──────────────────────────────────────
-  //  构建单行得分列 HTML
-  // ──────────────────────────────────────
-  function _buildScoreCell(result, is3DMode) {
-    const isRefined3D = is3DMode && result.pharm_refinement_status === "refined"
-      && result.pharm_combined_3d != null && result.final_3d_score != null;
-    if (isRefined3D) {
-      return `<div style="display:flex;flex-direction:column;gap:4px;">
-        <div style="display:flex;align-items:center;gap:6px;">
-          <span style="font-size:11px;color:#6d28d9;">🔬 3D</span>
-          <div class="similarity-wrapper" style="flex:1;">
-            <div class="similarity-bar" style="width:${result.final_3d_score * 100}%;background:linear-gradient(90deg,#7c3aed,#c026d3);"></div>
-          </div>
-          <span style="font-size:12px;color:#6d28d9;font-weight:700;">${(result.final_3d_score * 100).toFixed(1)}%</span>
-        </div>
-        <div style="display:flex;gap:6px;font-size:11px;color:#94a3b8;flex-wrap:wrap;">
-          <span>药效团: ${(result.pharm_similarity * 100).toFixed(0)}%</span>
-          <span>|</span>
-          <span>3D叠合: ${((result.alignment_score ?? result.spatial_score) * 100).toFixed(0)}%</span>
-          ${
-            result.alignment_rmsd != null
-              ? `<span>|</span><span>RMSD: ${Number(result.alignment_rmsd).toFixed(2)} Å</span>`
-              : ""
-          }
-          ${
-            result.alignment_coverage != null
-              ? `<span>|</span><span>覆盖: ${(Number(result.alignment_coverage) * 100).toFixed(0)}%</span>`
-              : ""
-          }
-          <span>|</span>
-          <span>2D: ${(result.final_similarity * 100).toFixed(0)}%</span>
-        </div>
-      </div>`;
-    }
-    const fallbackLabel = is3DMode && result.pharm_refinement_status !== "refined"
-      ? "2D fallback"
-      : "综合";
-    return `<div class="similarity-wrapper">
-        <div class="similarity-bar" style="width:${result.final_similarity * 100}%"></div>
-      </div>
-      <div style="display:flex;justify-content:space-between;font-size:12px;color:#64748b;margin-top:4px;">
-        <span>${fallbackLabel}: ${(result.final_similarity * 100).toFixed(1)}%</span>
-        <span>(Morgan: ${(result.morgan_similarity * 100).toFixed(0)}%)</span>
-      </div>`;
-  }
-
   function _buildCompactScorePanel(result, is3DMode) {
     const isRefined3D = is3DMode && result.pharm_refinement_status === "refined"
       && result.final_3d_score != null;
