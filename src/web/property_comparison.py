@@ -94,7 +94,7 @@ def referenced_descriptor_row(query, context):
     batch = context.get('batch_property_evidence')
     if not batch:
         return None
-    numbers = descriptor_positions(query)
+    numbers = descriptor_positions(query, len(batch['rows']))
     if len(numbers) == 1:
         i = numbers[0]
         if 1 <= i <= len(batch['rows']):

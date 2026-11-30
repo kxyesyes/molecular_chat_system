@@ -157,6 +157,30 @@ def test_document_paragraphs_and_bibliography_are_not_generated_source_labels():
     assert body in document_prompt("记录", body, "请解释第 3 段提到的参考文献 [34]。")
 
 
+def test_bibliography_followup_is_not_validated_as_a_source_passage():
+    from src.web.project_workspace import document_prompt
+
+    body = "方法引用参考文献 [34]，作者是陈老师。"
+    history = [{"question": "该方法出自哪里？", "answer": "来源段 [1] 提到参考文献 [34]。"}]
+    assert body in document_prompt("记录", body, "请解释文中引用的 [34]。")
+    assert body in document_prompt("记录", body, "参考文献 [34] 是谁写的？", history)
+
+
+def test_source_label_applies_to_each_bracket_in_a_list():
+    from fastapi import HTTPException
+    import pytest
+    from src.web.project_workspace import document_prompt
+
+    body = "".join(("签收人：" + name).ljust(1500, "。") for name in "甲乙丙丁戊己庚辛壬癸子丑")
+    prompt = document_prompt("记录", body, "请对照来源段 [9] 和 [12]。")
+    assert "[9] 签收人：壬" in prompt and "[12] 签收人：丑" in prompt
+    recent = [{"question": "签收人呢？", "answer": "见来源段 [9] 至 [12]。"}]
+    assert "[12] 签收人：丑" in document_prompt("记录", body, "再展开 [12]。", recent)
+    with pytest.raises(HTTPException) as exc:
+        document_prompt("记录", body, "请对照来源段 [9]、[12] 和 [13]。")
+    assert exc.value.status_code == 422
+
+
 def test_document_followup_binds_the_requested_source_passages(tmp_path, monkeypatch):
     from src.web.routes.workspace_routes import setup_workspace_routes
 

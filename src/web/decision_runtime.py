@@ -123,6 +123,8 @@ def _resumable_scientific_clarification(plan):
 
 def terminal_message_for_reason(reason):
     """Return a user-facing terminal message without exposing internal codes."""
+    if reason == 'subject_identifier_ambiguous':
+        return '这个标识既符合 SMILES 也符合 UniProt 编号格式。请注明 SMILES 或 UniProt 后重试。'
     if reason == 'repeat_model_changed':
         return '模型配置已变更，已停止比较。请重新提交以使用当前配置。'
     if reason == 'cancelled':
@@ -1510,13 +1512,15 @@ class WebDecisionRuntime:
         from .default_tool_selection import chat_tool_catalog, eligible_default_question, propose_default_tool, selection_subjects
         from src.agent.scientific_session.web_requirements import PREDICTION_SKILLS
         from .goal_tools import GoalTools
-        from src.agent.contracts.displayed_row import bind_descriptor_ordinals, descriptor_positions
+        from src.agent.contracts.displayed_row import bind_descriptor_ordinals, descriptor_positions, prediction_operation_text
         from .property_comparison import descriptor_context, descriptor_difference, is_bare_structure_correction
         from .web_request import prepare_web_request
 
         query = envelope.query
         projection = turn.scientific_projection
         if projection.acknowledgement or SOCIAL_TURN.fullmatch(query) or not eligible_default_question(query):
+            if prediction_operation_text(query) is None:
+                raise DecisionAdmissionError('prediction_row_clarification_required')
             if only_prediction:
                 raise DecisionAdmissionError('request_clarification_required')
             return prepared
@@ -1532,17 +1536,21 @@ class WebDecisionRuntime:
         # the previous table because its ordinal also appears in this request.
         new_list = len(stated_smiles) > 1
         row_count = len(stated_smiles) if new_list else len(rows)
-        positions = descriptor_positions(query) if row_count else []
+        positions = descriptor_positions(query, row_count) if row_count else []
         if any(not 1 <= i <= row_count for i in positions):
             if not new_list:
                 projection.entry['descriptor_carry'] = prior
                 raise DecisionAdmissionError('descriptor_row_out_of_range')
             raise DecisionAdmissionError('request_clarification_required')
         if new_list:
+            if positions and prediction_operation_text(query) != query:
+                allowed_slots = {f'smiles:{i}' for i in positions}
+                explicit = {key: value for key, value in explicit.items()
+                            if not key.startswith('smiles:') or key in allowed_slots}
             positions = []
         row = rows[positions[0] - 1] if len(positions) == 1 else None
         row_smiles = {str(i): rows[i - 1]['smiles'] for i in positions}
-        subjects = selection_subjects(bind_descriptor_ordinals(query, row_smiles)) if positions else explicit
+        subjects = selection_subjects(bind_descriptor_ordinals(query, row_smiles, row_count)) if positions else explicit
         table = None
         row_by_smiles = {r['smiles']: i for i, r in enumerate(rows, 1)}
         if not only_prediction and batch and (not explicit or positions and set(explicit.values()) <= row_by_smiles.keys()):
@@ -1596,7 +1604,8 @@ class WebDecisionRuntime:
             return None
         if proposal.tool_name in PREDICTION_SKILLS:
             return prepare_web_request(turn.payload, prediction_tool=proposal.tool_name,
-                prediction_smiles=tuple(proposal.arguments['smiles']), prediction_rows=row_smiles, **options)
+                prediction_smiles=tuple(proposal.arguments['smiles']), prediction_rows=row_smiles,
+                prediction_row_count=row_count, **options)
         bound = GoalTools(self.registry).bind(proposal.tool_name, proposal.arguments, user_texts=tuple(subjects.values()))
         if bound.tool_name == 'target_database_search':
             prompt = f"查询 UniProt: {bound.arguments['uniprot_id']} 的蛋白功能和实验结构。"
@@ -2062,7 +2071,10 @@ class WebDecisionRuntime:
                         and envelope.selection is None):
                     from .property_comparison import descriptor_context, referenced_descriptor_row
                     prior = descriptor_context(projection.history, envelope.session_id)
-                    row = referenced_descriptor_row(envelope.query, prior)
+                    try:
+                        row = referenced_descriptor_row(envelope.query, prior)
+                    except ValueError:
+                        raise DecisionAdmissionError('prediction_row_clarification_required') from None
                     if row:
                         bound = compiler.compile(f"{compile_query}\nSMILES: {row['smiles']}")
                         if (bound.status == 'ready' and bound.canonical_smiles == row['smiles']
@@ -2076,16 +2088,13 @@ class WebDecisionRuntime:
                 and not projection.mixed_activity_discussion
                 and turn.scientific_plan is None else projection.execution_query())}
             # A flat workflow cannot bind a later check to the winner of an earlier comparison.
+            from .default_tool_selection import requests_ranked_rule_check, selection_subjects
             if (not turn.tool_free_consultation and envelope.enable_tools and envelope.reference is None
                     and envelope.selection is None
-                    and re.search(r'规则|类药|Lipinski|Veber|drug[- ]?likeness|rule', envelope.query, re.I)
-                    and re.search(r'(?:只|仅|再|接着|然后)(?:对|看|查|给)|如果|较.{1,5}(?:那个|那项|的那个)|'
-                                  r'\b(?:only|if|for the)\b', envelope.query, re.I)
-                    and re.search(r'最|较|更|\b(?:lightest|heaviest|lighter|heavier|highest|lowest)\b', envelope.query, re.I)
+                    and requests_ranked_rule_check(envelope.query)
                     and (turn.scientific_plan is None or turn.scientific_plan.missing_fields == ('smiles',)
                          or turn.scientific_plan.status == 'ready' and
                          set(turn.scientific_plan.required_tools) <= {'property_calculator', 'drug_likeness_assessment'})):
-                from .default_tool_selection import selection_subjects
                 conditional_selection = len(selection_subjects(envelope.query)) > 1
         await self.application._refresh_llm_config_from_env()
         self._credit(turn)

@@ -1336,12 +1336,13 @@ class ScientificObligationCompiler:
                 return self._plan(status='clarification', original_query=original_query,
                                   missing_fields=('smiles',),
                                   message='请为比较中的每个分子提供有效 SMILES，然后重新提交；本次未进行计算。')
-        if 'admet_predictor' in required_tools and len(parsed_values) > 1:
-            from src.agent.contracts.displayed_row import has_prediction_row, prediction_list_indices
-            if has_prediction_row(original_query):
+        if parsed_values:
+            from src.agent.contracts.displayed_row import has_prediction_row, prediction_list_indices, prediction_operation_text
+            if has_prediction_row(original_query) and (
+                    'admet_predictor' in required_tools or prediction_operation_text(original_query) != original_query):
                 try:
                     indexes = prediction_list_indices(original_query, [value.smiles for value in parsed_values])
-                    if required_tools != ('admet_predictor',):
+                    if len(required_tools) != 1:
                         raise ValueError('prediction_row_clarification_required')
                 except ValueError:
                     return self._plan(status='rejected', original_query=original_query,

@@ -39,7 +39,8 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
                         allow_molecular_clarification=False, prior_target_context=None,
                         prior_candidate_context=None, prior_activity_context=None, tool_free_consultation=False,
                         implicit_records=None,
-                        descriptor_repeat_of=None, prediction_tool=None, prediction_smiles=(), prediction_rows=None):
+                        descriptor_repeat_of=None, prediction_tool=None, prediction_smiles=(), prediction_rows=None,
+                        prediction_row_count=None):
     envelope = validate_request_envelope(payload, session_id=session_id, trace_id=trace_id,
                                         config_generation=config_generation)
     from src.agent.contracts.activity_training_request import requests_activity_training
@@ -108,6 +109,8 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
             context.metadata['selected_prediction'] = {'tool': prediction_tool, 'smiles': list(prediction_smiles)}
             if prediction_rows:
                 context.metadata['selected_prediction']['rows'] = dict(prediction_rows)
+                if prediction_row_count is not None:
+                    context.metadata['selected_prediction']['row_count'] = prediction_row_count
         if count_supplied:
             context.metadata['requested_count'] = requested_count
         # Server-only admission from the reviewed compiler, never a wire flag.

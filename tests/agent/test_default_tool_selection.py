@@ -23,6 +23,24 @@ def test_subjects_bind_only_whole_literal_or_verified_inputs():
         "smiles:1": "CCO", "smiles:2": "CCN", "smiles:3": "C"}
 
 
+@pytest.mark.parametrize("query, expected", [
+    ("CCO、C1CCC1，谁的块头更大？", {"smiles:1": "CCO", "smiles:2": "C1CCC1"}),
+    ("SMILES: C1COC1，这个分子能不能过血脑屏障？", {"smiles:1": "C1COC1"}),
+    ("分析 SMILES: C1CCC1，并查 UniProt: C1COC1 的功能。",
+     {"smiles:1": "C1CCC1", "uniprot:1": "C1COC1"}),
+    ("UniProt: C1CCC1 的功能是什么？", {"uniprot:1": "C1CCC1"}),
+])
+def test_cyclic_smiles_and_uniprot_keep_their_requested_roles(query, expected):
+    assert selection.selection_subjects(query) == expected
+
+
+def test_ambiguous_single_identifier_requires_its_role():
+    from src.web.decision_request import DecisionAdmissionError
+
+    with pytest.raises(DecisionAdmissionError, match="subject_identifier_ambiguous"):
+        selection.selection_subjects("看看 C1CCC1。", referenced_smiles=("CCO",))
+
+
 @pytest.mark.parametrize("query", ["不要计算 CCO，只解释概念。", "把 CCO 保存到库里。", "用 CCO 训练模型。",
                                     "把 CCO 与 6SAM 进行分子对接。", "CCO，请不要使用任何工具。",
                                     "先核对 CCO 的理化性质，接着训练并保存分类模型。"])
@@ -144,6 +162,14 @@ def test_rank_declaration_cannot_reverse_explicit_rule_subject(field, order):
     _, select = run_proposal(proposal("plan_goal", {"dependency": rule}), catalog=catalog,
         query="先看看 CCO 和 CCN 哪个重，再只对较轻那个检查类药规则。")
     assert isinstance(select, ClarifyDecision)
+
+
+def test_model_cannot_narrow_an_explicit_whole_batch_rules_check():
+    catalog = {name: {"description": "read only"} for name in ("property_calculator", "drug_likeness_assessment")}
+    rule = {"field": "molecular_weight", "order": "min", "subject_ids": ["smiles:1", "smiles:2"]}
+    _, decision = run_proposal(proposal("plan_goal", {"dependency": rule}), catalog=catalog,
+        query="CCO 和 CCN 哪个更轻，再对两者分别做 Lipinski 规则检查。")
+    assert isinstance(decision, ClarifyDecision)
 
 
 def test_web_target_description_covers_real_function_lookup():

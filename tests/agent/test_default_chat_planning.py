@@ -18,6 +18,7 @@ def test_goal_receives_only_the_single_row_bound_by_chat():
     'CCCO、CCO，先弄清谁更重，再只看较轻那个能不能通过类药规则。',
     '比较 CCCO、CCO，只对较轻的那个看类药性。',
     '先比较 CCCO 和 CCO 的分子量，再对较轻的那个进行 Lipinski 规则检查。',
+    '先比较 CCCO 和 CCO 的分子量，较轻的那个做 Lipinski 规则检查。',
 ])
 def test_default_chat_runs_only_the_conditional_readonly_steps(actual_app, question):
     async def scenario():
@@ -68,4 +69,20 @@ def test_conditional_chat_requires_a_bound_observation_before_planning(actual_ap
                 assert len(bundle.calls) == 1 and not any(f.get('from_chat') for f in frames)
                 result = result_of(frames)
                 assert result['status'] != 'completed' and not bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+    asyncio.run(scenario())
+
+
+def test_comparing_weight_then_checking_both_runs_rules_on_both_in_order(actual_app):
+    async def scenario():
+        async with actual_app(ordinary_policy=None) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as ws:
+                await ws.ready()
+                result = result_of(await ws.turn(dict(
+                    message='先比较 CCO 和 CCCO 的分子量，再对两者分别做 Lipinski 规则检查。')))
+                assert result['status'] == 'completed', result['final_answer']
+                assert [(step['tool_name'], [row['smiles'] for row in step['data']])
+                        for step in result['tool_result_sequence']] == [
+                    ('property_calculator', ['CCO', 'CCCO']),
+                    ('drug_likeness_assessment', ['CCO', 'CCCO']),
+                ]
     asyncio.run(scenario())

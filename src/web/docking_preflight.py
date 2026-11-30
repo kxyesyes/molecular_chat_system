@@ -1,6 +1,6 @@
 """Socket-local ligand checks. The model selects a policy, never scientific inputs."""
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import re
 import time
@@ -25,8 +25,8 @@ _TRAILING_RECEPTOR = re.compile(
     r"(?:\s*[,，]?\s*(?:与|和|针对)|\s+(?:for|against|with)\b)\s*"
     r"(?:PDB\s*[:：]?\s*)?[1-9][a-z0-9]{3}(?:\s*(?:进行)?(?:分子)?对接)?$", re.I)
 _RECEPTOR_CLAUSE = re.compile(
-    r"(?:与|针对)\s*[^、,，；;。!?！？\n]+?对接|和\s*(?:受体|靶点)"
-    r"|\s+(?:against|with)\s+", re.I)
+    r"\s*[,，]?\s*(?:(?:和|与|针对)\s*(?:受体|靶点)|(?:与|针对)\s*[^、,，；;。!?！？\n]+?对接"
+    r"|\b(?:against|with)\s+)", re.I)
 _SMILES = re.compile(r"(?:\[[^\[\]]+\]|Br|Cl|[BCNOPSFIHbcnops0-9@+\-()=#\\/%.*:$])+")
 _DOMAIN = re.compile(r"配体|受体|对接|预检|dock|ligand|preflight|receptor|PDB", re.I)
 _STAGES = {
@@ -82,6 +82,7 @@ def read_turn(query, owner, previous, max_ligands):
     if len(query) > 16384 or contains_secret_material(query):
         return None
     pdbs = receptor_ids(query)
+    batch_pdbs = pdbs
     label = LIGAND_LIST_LABEL.search(query)
     explicit = ""
     if label and not _QUESTION_AFTER_LABEL.match(query, label.end()):
@@ -96,10 +97,11 @@ def read_turn(query, owner, previous, max_ligands):
         receptor = _TRAILING_RECEPTOR.search(clause)
         if receptor:
             explicit = clause[:receptor.start()].strip()
-        elif _RECEPTOR_CLAUSE.search(clause):
-            # A receptor named in prose needs the docking input flow. Neither
-            # that receptor nor a previous batch supplies a ligand for this turn.
-            return None
+        elif receptor := _RECEPTOR_CLAUSE.search(clause):
+            explicit = clause[:receptor.start()].strip()
+            if not _JOIN.search(explicit):
+                return None  # A single ligand belongs to the ordinary docking input flow.
+            batch_pdbs = receptor_ids(clause[receptor.start():])
         else:
             explicit = clause
     tokens = [token for token in _TOKEN.finditer(query) if token[0].casefold() != "and"]
@@ -134,9 +136,10 @@ def read_turn(query, owner, previous, max_ligands):
         for ordinal, entry in enumerate(inputs, 1):
             if not _SMILES.fullmatch(entry):
                 raise ValueError(f"第 {ordinal} 项不是完整的 SMILES，请核对后重新提交清单。")
-        pdb = next(iter(pdbs), "")
+        pdb = next(iter(batch_pdbs), "")
         if previous and previous.owner == owner and (pdb, inputs) == (previous.pdb, previous.inputs):
-            return previous
+            # A freshly stated list owns its receptor, but can reuse identical checks.
+            return replace(previous)
         prior = previous.last_checked_report() if previous and previous.owner == owner else None
         return LigandPreflight(owner, pdb, inputs, previous_report=prior)
     if previous and previous.owner == owner:

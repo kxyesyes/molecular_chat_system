@@ -14,6 +14,7 @@ from src.agent.scientific_session.web_requirements import PREDICTION_SKILLS, ext
 from src.agent.tools.base_tool import BaseMolecularTool
 from src.agent.tools.molecular_input import MolecularInputMissing, _MARKER, parse_molecular_smiles
 from src.target_search.remote_clients import _is_uniprot_accession
+from .decision_request import DecisionAdmissionError
 from .goal_tools import GOAL_TOOL_NAMES, GoalTools, WEB_TARGET_FUNCTION
 
 
@@ -33,13 +34,31 @@ _RESERVED = re.compile(
     r"|\b(?:train(?:ing)?|save|persist|delete|upload|download)\b", re.I)
 _ONLY_BY_WEIGHT = re.compile(r"(?:只|仅)(?:对|看|给|查)?(?:较|更|最)(轻|重)"
                              r"|\bonly\s+(?:for\s+)?the\s+(light(?:er|est)|heav(?:ier|iest))\b", re.I)
+_RULE_NAME = r'(?:规则|类药|Lipinski|Veber|drug[- ]?likeness|rules?)'
+_RANK = r'(?:最|较|更)(?:轻|重|小|大|高|低|亲油|疏水)'
+_WHOLE_BATCH_RULES = re.compile(
+    rf'(?:两者|二者|两[个种]分子|全批|整批|全部候选|每个分子)\s*(?:分别|都|各自|逐个)?'
+    rf'\s*(?:做|进行|检查|评估|查|看)\s*(?:一下)?\s*{_RULE_NAME}'
+    rf'|{_RULE_NAME}[^,;.!?\n]{{0,24}}?\b(?:for|on)\s+(?:both|all)\b', re.I)
+_RANKED_RULE_SUBJECT = re.compile(
+    r'(?:(?:只|仅|再|接着|然后)(?:对|看|查|给)|如果|(?:检查|评估)其中)'
+    rf'[^，,；;。！？!?\n]*?{_RANK}'
+    rf'|{_RANK}(?:的)?(?:那个|那项|候选|分子)[^，,；;。！？!?\n]*?{_RULE_NAME}'
+    r'|\b(?:only|if|for|on)\b[^,;.!?\n]*?\b(?:lightest|heaviest|lighter|heavier|highest|lowest)\b', re.I)
+
+
+def requests_ranked_rule_check(query):
+    return bool(re.search(_RULE_NAME, query, re.I) and _RANKED_RULE_SUBJECT.search(query)
+                and not _WHOLE_BATCH_RULES.search(query))
 
 
 def eligible_default_question(query):
-    return bool(query.strip() and not _RESERVED.search(query) and not external_operation_requested(query)
+    from src.agent.contracts.displayed_row import prediction_operation_text
+    operation = prediction_operation_text(query)
+    return bool(operation and operation.strip() and not _RESERVED.search(operation) and not external_operation_requested(query)
                 and not explicit_docking_action(query)
                 and not is_concept_explanation(query) and not tool_free_consultation_requested(query)
-                and positive_intent_text(query) == query)
+                and positive_intent_text(operation) == operation)
 
 
 def selection_subjects(query, *, referenced_smiles=()):
@@ -47,26 +66,38 @@ def selection_subjects(query, *, referenced_smiles=()):
     if not eligible_default_question(query):
         return {}
     accessions = []
+    ambiguous = set()
+    markers = {marker.end() for marker in _MARKER.finditer(query)}
+    parser = BaseMolecularTool("chat_subjects", "")
 
     def remove_accession(match):
         identifier = match[1].upper()
         if not _is_uniprot_accession(identifier):
+            return match[0]
+        if match.start() in markers:
+            return match[0]
+        if match[0] == match[1] and parser.validate_smiles(match[1]):
+            # A bare ring such as C1CCC1 also matches the UniProt syntax. Let
+            # the molecular parser read the complete structure in list order.
+            ambiguous.add(match[1])
             return match[0]
         if identifier not in accessions:
             accessions.append(identifier)
         return " "
 
     text = _IDENTIFIER.sub(remove_accession, query)
-    if not _MARKER.search(query):
+    if not markers:
         text = text.rstrip().rstrip("?!")
-    parser = BaseMolecularTool("chat_subjects", "")
     try:
         smiles = parse_molecular_smiles(text, parser) if text.strip() else []
     except MolecularInputMissing:
         smiles = []
     except ValueError:
         return {}
-    if not _MARKER.search(query) and any(len(value) == 1 for value in smiles):
+    if len(smiles) == 1 and smiles[0] in ambiguous and not re.search(
+            r'分子|化合物|\b(?:SMILES|molecule|compound)\b', query, re.I):
+        raise DecisionAdmissionError('subject_identifier_ambiguous')
+    if not markers and any(len(value) == 1 for value in smiles):
         # Single letters in prose (e.g. vitamin C) are ambiguous. A complete
         # ordered list, including CCO、CCN、C, identifies all its members.
         separator = r"\s*(?:[、，,；;\n]|和|与|以及|\band\b)\s*"
@@ -117,6 +148,8 @@ def bind_rule_dependency(rule, subjects, query):
     restrictions = list(_ONLY_BY_WEIGHT.finditer(query))
     if rule is None and not restrictions:
         return None
+    if _WHOLE_BATCH_RULES.search(query):
+        raise ValueError("请对本次指定的全部候选检查类药规则。")
     ids = [key for key in subjects if key.startswith("smiles:")]
     if (type(rule) is not dict or set(rule) != {"field", "order", "subject_ids"}
             or rule["field"] not in ("molecular_weight", "logp") or rule["order"] not in ("min", "max")

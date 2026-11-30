@@ -289,20 +289,27 @@ def _prediction_plan(context, tool, selected=None):
 
     from src.agent.contracts.displayed_row import (
         bind_descriptor_ordinals, descriptor_positions, has_prediction_row, prediction_list_indices,
+        prediction_operation_text,
     )
 
     query = context.query
-    if positive_intent_text(query) != query or re.search(r'训练|保存|\b(?:retrain|train|save|persist)\b', query, re.I):
+    operation = prediction_operation_text(query)
+    if operation is None:
+        raise ValueError('prediction_row_clarification_required')
+    if positive_intent_text(operation) != operation or re.search(r'训练|保存|\b(?:retrain|train|save|persist)\b', query, re.I):
         raise ValueError('request_clarification_required')
     parser = BaseMolecularTool('web-input', '')
     reference = effective_molecule(context)
     molecular_query = query
     if selected and 'rows' in selected:
         rows = selected['rows']
-        if (reference or type(rows) is not dict or not rows or
-                set(rows) != {str(i) for i in descriptor_positions(query)}):
+        if reference or type(rows) is not dict or not rows:
             raise ValueError('molecular_input_required')
-        molecular_query = bind_descriptor_ordinals(query, rows)
+        # Older sealed requests stored only absolute selected rows.
+        count = selected['row_count'] if 'row_count' in selected else max(map(int, rows))
+        if type(count) is not int or not 1 <= count <= 100 or set(rows) != {str(i) for i in descriptor_positions(query, count)}:
+            raise ValueError('molecular_input_required')
+        molecular_query = bind_descriptor_ordinals(query, rows, count)
     if tool == 'activity_predictor':
         from src.agent.tools.activity_input import parse_activity_input, requested_activity_endpoint
         source = {'query': query, 'smiles': [reference.canonical_smiles]} if reference else molecular_query
@@ -352,7 +359,8 @@ def compile_web_requirements(context, *, allowed_tools):
     explanation = not context.active_skill and (consultation or _concept_explanation(context.query))
     selected = context.metadata.get('selected_prediction')
     if selected is not None:
-        if (type(selected) is not dict or set(selected) not in ({'tool', 'smiles'}, {'tool', 'smiles', 'rows'})
+        if (type(selected) is not dict or set(selected) not in (
+                {'tool', 'smiles'}, {'tool', 'smiles', 'rows'}, {'tool', 'smiles', 'rows', 'row_count'})
                 or selected['tool'] not in PREDICTION_SKILLS or selected['tool'] not in allowed
                 or explanation or context.active_skill):
             raise ValueError('task_requirements_not_authorized')

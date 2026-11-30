@@ -120,6 +120,7 @@ def test_prediction_selects_only_requested_rows_of_current_list(query, tool, exp
     'CCO、CCN，第三个能否进脑？',
     'CCO、CCN，第二个和其他分子能否进脑？',
     'CCO、CCN、CCC，第三个到第一个能否进脑？',
+    'CCO、CCN，第一个到第二个除外，预测 ADMET。',
 ])
 def test_unclear_or_invalid_current_rows_never_authorize_a_partial_prediction(query):
     from src.web.decision_request import DecisionAdmissionError
@@ -146,6 +147,114 @@ def test_explicit_prediction_routes_respect_current_row_subset():
         assert step.tool_name == name
         assert (list(step.input_data['smiles']) if name == 'activity_predictor'
                 else step.input_data.splitlines()) == ['CCN']
+
+
+@pytest.mark.parametrize('query', [
+    'CCO、CCN、CCC，第二个除外，都预测 ADMET。',
+    'CCO、CCN、CCC，第二个先跳过，只预测其它分子的 ADMET。',
+])
+def test_excluded_candidate_is_never_sent_to_prediction(query):
+    from src.web.scientific_obligations import ScientificObligationCompiler
+    from src.web.web_request import prepare_web_request
+
+    plan = ScientificObligationCompiler().compile(query)
+    assert plan.status == 'ready' and plan.smiles.splitlines() == ['CCO', 'CCC']
+    step, = prepare_web_request({'message': query}, session_id='s', trace_id='t').requirements.steps
+    assert step.input_data.splitlines() == ['CCO', 'CCC']
+
+
+def test_lipinski_followup_counts_backwards_from_the_current_display():
+    from src.web.property_comparison import referenced_descriptor_row
+    from src.web.scientific_obligations import ScientificObligationCompiler
+
+    rows = [{'smiles': s} for s in ('CCO', 'CCN', 'CCC', 'CCCC')]
+    query = '检查倒数第二个分子的 Lipinski 规则。'
+    row = referenced_descriptor_row(query, {'batch_property_evidence': {'rows': rows}})
+    plan = ScientificObligationCompiler().compile(f"{query}\nSMILES: {row['smiles']}")
+    assert plan.status == 'ready' and plan.smiles == 'CCC'
+
+
+def test_history_prediction_range_cannot_omit_middle_rows():
+    from src.web.decision_request import DecisionAdmissionError
+    from src.web.web_request import prepare_web_request
+
+    query = '第一个到第三个能不能穿过血脑屏障？'
+    def prepare(smiles, rows):
+        return prepare_web_request({'message': query}, session_id='s', trace_id='t',
+                                   prediction_tool='admet_predictor', prediction_smiles=smiles, prediction_rows=rows)
+    selected = ['CCO', 'CCN', 'CCC']
+    step, = prepare(selected, dict(zip(('1', '2', '3'), selected))).requirements.steps
+    assert step.input_data.splitlines() == selected
+    with pytest.raises(DecisionAdmissionError):
+        prepare(['CCO', 'CCC'], {'1': 'CCO', '3': 'CCC'})
+
+
+@pytest.mark.parametrize('query,positions', [
+    ('倒数第二个能不能穿过血脑屏障？', [3]),
+    ('第二个除外，都预测一下能否进脑？', [1, 3, 4]),
+])
+def test_history_prediction_uses_complete_display_size(query, positions):
+    from src.web.web_request import prepare_web_request
+
+    display = ['CCO', 'CCN', 'CCC', 'CCCC']
+    rows = {str(i): display[i - 1] for i in positions}
+    step, = prepare_web_request({'message': query}, session_id='s', trace_id='t',
+                                prediction_tool='admet_predictor', prediction_smiles=list(rows.values()),
+                                prediction_rows=rows, prediction_row_count=len(display)).requirements.steps
+    assert step.input_data.splitlines() == list(rows.values())
+
+
+def test_row_bounds_do_not_turn_an_invalid_selection_into_a_single_molecule():
+    from src.web.scientific_obligations import ScientificObligationCompiler
+    from src.agent.contracts.displayed_row import displayed_row_position, descriptor_positions
+
+    assert descriptor_positions('第一到第三个分子', 4) == [1, 2, 3]
+    assert displayed_row_position('倒数第二个', count=4) == 3
+    assert ScientificObligationCompiler().compile('CCO，第一个除外，预测 ADMET。').status != 'ready'
+
+
+def test_scoped_prohibition_predicts_only_the_remaining_molecule():
+    from src.web.scientific_obligations import ScientificObligationCompiler
+    from src.web.default_tool_selection import eligible_default_question
+    from src.web.web_request import prepare_web_request
+
+    followup = '第二个到第三个不要预测，预测剩下的 ADMET。'
+    current = 'CCO、CCN、CCC，' + followup
+    assert ScientificObligationCompiler().compile(current).smiles == 'CCO'
+    assert eligible_default_question(followup)
+    for q, binding in [(current, {}), (followup, dict(
+            prediction_tool='admet_predictor', prediction_smiles=['CCO'],
+            prediction_rows={'1': 'CCO'}, prediction_row_count=3))]:
+        step, = prepare_web_request({'message': q}, session_id='s', trace_id='t', **binding).requirements.steps
+        assert step.input_data == 'CCO'
+
+
+@pytest.mark.parametrize('followup', [
+    '第二个不要跳过，都预测 ADMET。',
+    '跳过第二个以外的，预测 ADMET。',
+    '第一个除外，第三个也除外，预测 ADMET。',
+    '第二个不要预测 ADMET。',
+])
+def test_ambiguous_or_prohibited_rows_cannot_authorize_a_prediction(followup):
+    from src.agent.contracts.displayed_row import descriptor_positions
+    from src.web.decision_request import DecisionAdmissionError
+    from src.web.default_tool_selection import eligible_default_question
+    from src.web.scientific_obligations import ScientificObligationCompiler
+    from src.web.web_request import prepare_web_request
+
+    assert ScientificObligationCompiler().compile('CCO、CCN、CCC，' + followup).status != 'ready'
+    assert not eligible_default_question(followup)
+    with pytest.raises(ValueError, match='prediction_row_clarification_required'):
+        descriptor_positions(followup, 3)
+    with pytest.raises(DecisionAdmissionError):
+        prepare_web_request({'message': followup}, session_id='s', trace_id='t', prediction_tool='admet_predictor',
+                            prediction_smiles=['CCN'], prediction_rows={'2': 'CCN'}, prediction_row_count=3)
+
+
+def test_descriptor_plan_does_not_compute_an_excluded_molecule():
+    from src.web.scientific_obligations import ScientificObligationCompiler
+    plan = ScientificObligationCompiler().compile('CCO、CCN、CCC，第二个除外，都计算分子量。')
+    assert plan.status == 'ready' and plan.smiles.splitlines() == ['CCO', 'CCC']
 
 
 def test_new_prediction_list_takes_precedence_over_previous_display(actual_app, monkeypatch):
