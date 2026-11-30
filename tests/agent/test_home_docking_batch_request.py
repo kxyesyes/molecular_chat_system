@@ -30,6 +30,16 @@ def test_conjunction_before_named_receptor_and_english_request():
     assert parse("Please dock CCO and CCN against PDB 6sam.") == wanted
 
 
+@pytest.mark.parametrize('query', [
+    '请把配体清单：CCO、CCN 与 PDB 6SAM 对接。',
+    'Dock ligands: CCO and CCN against PDB 6SAM.',
+])
+def test_ligand_list_label_does_not_become_part_of_first_structure(query):
+    assert parse(query) == ('6SAM', [{'ordinal': 1, 'smiles': 'CCO'}, {'ordinal': 2, 'smiles': 'CCN'}])
+    with pytest.raises(ValueError, match='第 2'):
+        parse(query.replace('CCN', 'check.smi'))
+
+
 @pytest.mark.parametrize("rows", ["CCO 和 C1CC", "CCO 和 CCN garbage", "CCO 和 CCN?oops",
                                   "CCO、、CCN", "CCO 和 "])
 def test_invalid_or_empty_whole_row_blocks_list(rows):

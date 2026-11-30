@@ -2,6 +2,7 @@
 import re
 
 
+LIGAND_LIST_LABEL = re.compile(r'(?:配体(?:清单|列表)?|\bligands?\b)\s*[:：]?\s*', re.I)
 _CLAUSES = re.compile(r'[，,。；;!?！？\n]|然后|随后|并且|接着|(?:并|后)(?=(?:对接|执行|运行|进行|把|将|用))|'
                       r'\band\s+(?=(?:then\s+)?dock\b)', re.I)
 _SUITABILITY = re.compile(

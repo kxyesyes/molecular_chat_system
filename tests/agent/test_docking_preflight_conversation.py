@@ -59,6 +59,21 @@ def test_preflight_accepts_receptor_after_complete_list(text):
     assert (batch.inputs, batch.pdb) == (("CCO", "CCN"), "6SAM")
 
 
+@pytest.mark.parametrize('text', [
+    '请将配体 CCO 与 BuChE 进行分子对接，给我结合能。',
+    '请将配体 CCN 和受体白蛋白进行对接，给我结合能。',
+    '用配体 CCN 与白蛋白对接，给我报告。',
+    'Dock ligand CCO against albumin, report the binding energy.',
+    'Dock ligand CCN with albumin and report the result.',
+])
+def test_single_ligand_and_named_receptor_do_not_claim_a_preflight_batch(text):
+    from src.web.docking_preflight import read_turn
+
+    previous = read_turn('PDB 6SAM，配体 CO、CCC，先预检。', 'owner', None, 100)
+    assert read_turn(text, 'owner', None, 100) is None
+    assert read_turn(text, 'owner', previous, 100) is None
+
+
 def test_preflight_separates_trailing_instructions_from_ligands():
     from src.web.docking_preflight import read_turn
 
