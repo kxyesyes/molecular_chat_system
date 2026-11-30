@@ -9,6 +9,7 @@ import re
 _METRIC = re.compile(r"(?<![A-Za-z0-9_])(?:molecular\s+weight|MW|分子量|logP|TPSA|QED|HBA|HBD)(?![A-Za-z0-9_])", re.I)
 _UNITS = {"molecular_weight": "Da", "logp": "dimensionless", "tpsa": "Å²",
           "qed": "dimensionless", "hba": "count", "hbd": "count"}
+_DISPLAY_DIGITS = {'molecular_weight': 2, 'logp': 3, 'tpsa': 2, 'qed': 3}
 _EXPLICIT_UNITS = {
     "molecular_weight": re.compile(r"\s*(?:Da|g/mol|g·mol-1)(?![A-Za-z0-9_/])", re.I),
     "tpsa": re.compile(r"\s*(?:Å²|A²|A2)(?![A-Za-z0-9_/])", re.I),
@@ -88,6 +89,12 @@ def requested_property_bounds(query):
         bounds.append({"metric": metric, "operator": _OPS.get(op[1], op[1]),
                        "threshold": value, "unit": _UNITS[metric]})
     return bounds, list(dict.fromkeys(unknown))
+
+
+def display_descriptor(metric, value):
+    """Round a reported descriptor only when preparing its visible value."""
+    digits = _DISPLAY_DIGITS.get(metric)
+    return round(value, digits) if digits is not None and value is not None else value
 
 
 def check_reported_property_bounds(bounds, row):

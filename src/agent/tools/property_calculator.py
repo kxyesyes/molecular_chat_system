@@ -16,6 +16,7 @@ except ImportError:
 
 from .base_tool import BaseMolecularTool
 from .molecular_input import parse_molecular_smiles
+from src.agent.property_constraints import display_descriptor
 
 logger = logging.getLogger(__name__)
 
@@ -151,13 +152,13 @@ class PropertyCalculator(BaseMolecularTool):
                 raw_values.update(descriptors)
             return {
                 'molecular_formula': canonical["molecular_formula"],
-                'molecular_weight': round(descriptors['molecular_weight'], 2),
-                'logp': round(descriptors['logp'], 3),
+                'molecular_weight': display_descriptor('molecular_weight', descriptors['molecular_weight']),
+                'logp': display_descriptor('logp', descriptors['logp']),
                 'hba': canonical["hba"],
                 'hbd': canonical["hbd"],
-                'tpsa': round(descriptors['tpsa'], 2),
+                'tpsa': display_descriptor('tpsa', descriptors['tpsa']),
                 'rotatable_bonds': canonical["rotbonds"],
-                'qed': round(descriptors['qed'], 3),
+                'qed': display_descriptor('qed', descriptors['qed']),
             }
 
         except Exception as e:

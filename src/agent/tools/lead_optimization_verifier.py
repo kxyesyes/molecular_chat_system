@@ -5,14 +5,14 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from src.agent.property_constraints import requested_property_bounds, check_reported_property_bounds
+from src.agent.property_constraints import requested_property_bounds, check_reported_property_bounds, display_descriptor
 
 
-def _warning_value(value: Any) -> str:
+def _warning_value(metric, value: Any) -> str:
     if isinstance(value, bool):
         return str(value)
     if isinstance(value, (int, float)) and math.isfinite(float(value)):
-        return format(float(value), ".4g")
+        return format(display_descriptor(metric, float(value)), ".4g")
     return "不可用" if value is None else str(value)
 
 
@@ -120,12 +120,15 @@ class LeadOptimizationVerifier:
                     satisfied = candidate_value > baseline_value
                 else:
                     satisfied = candidate_value >= baseline_value
+                delta = candidate_value - baseline_value
+                if metric not in {"logp", "qed"}:
+                    baseline_value, candidate_value, delta = (round(v, 8) for v in (baseline_value, candidate_value, delta))
                 comparisons.append({
                     "metric": metric,
                     "direction": direction,
-                    "baseline_value": round(baseline_value, 8),
-                    "candidate_value": round(candidate_value, 8),
-                    "delta": round(candidate_value - baseline_value, 8),
+                    "baseline_value": baseline_value,
+                    "candidate_value": candidate_value,
+                    "delta": delta,
                     "satisfied": satisfied,
                 })
                 if metric in {"activity", "potency"}:
@@ -172,14 +175,14 @@ class LeadOptimizationVerifier:
                 if comparison.get("satisfied") is False:
                     failed_checks.append(
                         f"{candidate_id} 的 {comparison.get('metric', '指标')} 未满足"
-                        f"（基线 {_warning_value(comparison.get('baseline_value'))}"
-                        f" → 候选 {_warning_value(comparison.get('candidate_value'))}）"
+                        f"（基线 {_warning_value(comparison['metric'], comparison['baseline_value'])}"
+                        f" → 候选 {_warning_value(comparison['metric'], comparison['candidate_value'])}）"
                     )
             for check in candidate.get("constraint_checks", []):
                 if check.get("satisfied") is False:
                     failed_checks.append(
                         f"{candidate_id} 的 {check.get('metric', '约束')} 约束未满足"
-                        f"（值 {_warning_value(check.get('value'))}"
+                        f"（值 {_warning_value(check['metric'], check['value'])}"
                         f"，要求 {check.get('operator', '')} {check.get('threshold', '')}）"
                     )
         if failed_checks:
@@ -481,8 +484,10 @@ class LeadOptimizationVerifier:
                   "|---|---|---|---|---|---|"]
         for candidate in data["candidates"]:
             for item in candidate["comparisons"]:
-                lines.append(f"| {candidate['candidate_id']} | {item['metric']} | {item['baseline_value']} | "
-                             f"{item['candidate_value']} | {item['delta']} | {item['satisfied']} |")
+                base, value, delta = (display_descriptor(item['metric'], item[key])
+                                      for key in ('baseline_value', 'candidate_value', 'delta'))
+                lines.append(f"| {candidate['candidate_id']} | {item['metric']} | {base} | "
+                             f"{value} | {delta} | {item['satisfied']} |")
         checks = [(candidate, check) for candidate in data["candidates"]
                   for check in candidate.get("constraint_checks", [])]
         if checks:
@@ -491,7 +496,7 @@ class LeadOptimizationVerifier:
             for candidate, check in checks:
                 state = "未验证" if check["satisfied"] is None else "满足" if check["satisfied"] else "不满足"
                 lines.append(f"| {candidate['candidate_id']} | {check['metric']} {check['operator']} "
-                             f"{check['threshold']} {check['unit']} | {check['value']} | {state} |")
+                             f"{check['threshold']} {check['unit']} | {display_descriptor(check['metric'], check['value'])} | {state} |")
         return "\n".join(lines)
 
     @staticmethod

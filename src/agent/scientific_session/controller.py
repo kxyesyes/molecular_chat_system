@@ -1540,7 +1540,7 @@ class ScientificSession:
                 session.fail_runtime('action_journal_incomplete')
             state.outcome = RunOutcome.FAILED
         if not state.answer:
-            state.answer = '本次任务未完成，未生成未经验证的科研结论。'
+            state.answer = DECISION_FAILURE_MESSAGES.get(state.stop_reason, '本次任务未完成，未生成未经验证的科研结论。')
         if state.waiting_for_input and context.user_id and context.session_id:
             try:
                 checkpoint_created_at = clock()

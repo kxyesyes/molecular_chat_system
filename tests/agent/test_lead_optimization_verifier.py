@@ -89,6 +89,27 @@ def test_verifier_warning_names_failed_metric_and_values():
     )
 
 
+def test_verifier_keeps_raw_comparisons_but_formats_descriptors_once():
+    from src.agent.tools.property_calculator import PropertyCalculator
+
+    calculator = PropertyCalculator()
+    payload = _payload("降低 LogP，要求 logP < -1")
+    outputs = payload['outputs']
+    baseline, candidate = [calculator.execute('SMILES: ' + smiles)['data'][0]
+                           for smiles in ('CC(O)CO', 'CCO')]
+    outputs['baseline'] = [baseline]
+    outputs['candidates']['candidates'][0]['smiles'] = candidate['smiles']
+    outputs['candidate_properties'] = [candidate]
+    result = LeadOptimizationVerifier().execute(payload)
+    check = result['data']['candidates'][0]['comparisons'][0]
+    assert check['baseline_value'] == baseline['raw_properties']['logp']
+    assert check['candidate_value'] == candidate['raw_properties']['logp']
+    assert not check['satisfied']
+    assert '| logp | -0.641 | -0.001 |' in result['formatted']
+    assert 'dimensionless | -0.001 | 不满足' in result['formatted']
+    assert any('基线 -0.641 → 候选 -0.001' in warning for warning in result['warnings'])
+
+
 def test_verifier_does_not_invent_goal_when_request_has_no_explicit_metric():
     result = LeadOptimizationVerifier().execute(_payload("优化这个分子"))
 

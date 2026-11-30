@@ -595,6 +595,8 @@ def test_invalid_inputs_are_not_model_unavailability(synthetic_snapshot, tmp_pat
             else:
                 result = invoke_decision(session)
             check_rejected_decision(session, result, frames if transport else None)
+            if bad_input == "target":
+                assert "靶点" in result.final_answer and "物种" in result.final_answer
 
 
 @pytest.mark.parametrize("damage", ["missing_weights", "bad_card", "bad_hash", "missing_stage"])

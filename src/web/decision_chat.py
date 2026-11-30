@@ -15,6 +15,7 @@ from src.agent.persistence.redaction import redact_sensitive, sanitize_bounded
 from src.agent.runtime.event_bus import AgentEventBus
 from src.agent.runtime.worker_ownership import WorkerCleanupError
 from .model_lifecycle import finish_on_cancel
+from src.agent.property_constraints import display_descriptor
 from src.agent.tools.target_observation import resolution_preview, target_resolution_limit
 
 
@@ -718,6 +719,7 @@ def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(
             section = ['## 优化目标检查', '',
                        f"基线结构：`{_display_cell(data.get('baseline_smiles'))}`", '',
                        '| 候选 SMILES | 指标 | 基线 | 候选 | 检查结果 |', '|---|---|---:|---:|---|']
+            rounded_tie = False
             for candidate in candidates:
                 if not isinstance(candidate, dict):
                     continue
@@ -732,11 +734,17 @@ def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(
                     status = '满足比较目标' if comparison['satisfied'] else '未满足比较目标'
                     if candidate.get('status') == 'unverified':
                         status += '；其他要求未验证'
+                    baseline_shown = display_descriptor(metric, baseline)
+                    value_shown = display_descriptor(metric, value)
+                    if baseline_shown == value_shown and baseline != value:
+                        rounded_tie = True
                     section.append('| ' + ' | '.join(_display_cell(item) for item in (
                         candidate.get('smiles'), 'logP' if metric == 'logp' else metric,
-                        baseline, value, status)) + ' |')
+                        baseline_shown, value_shown, status)) + ' |')
                 if not comparisons:
                     section.append(f"| {_display_cell(candidate.get('smiles'))} | 未验证 | — | — | 缺少可比较的证据 |")
+            if rounded_tie:
+                section.append('基线与候选的显示值舍入后相同，比较采用未舍入的计算值。')
             section.append('比较基于计算或预测结果，不代表实验验证。')
             lines.append('\n'.join(section))
         elif name == 'candidate_ranker' and any(reason in block.get('reason_codes', []) for reason in
