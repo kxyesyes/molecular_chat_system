@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -147,6 +148,66 @@ def test_rejected_replacement_keeps_previous_report_read_only(tmp_path, monkeypa
             new = await turn("哪些通过了预检？")
             assert "候选 2 · CC · 通过" in new and "CCC" not in new
             assert calls == [("CO", "CCC"), ("C", "CC")]
+    asyncio.run(run())
+
+
+def test_new_batch_is_admitted_when_preflight_complete_is_sent(tmp_path, monkeypatch):
+    from src.web import docking_preflight
+
+    async def run():
+        rig = Rig(tmp_path)
+        runtime, sender = runtime_sender(socket_for())
+        runtime.application.model = object()
+        delivered = {kind: asyncio.Event() for kind in ("agent_result", "complete")}
+        release = {kind: asyncio.Event() for kind in delivered}
+        send = sender.send_text
+
+        async def hold_after_send(*args, **kwargs):
+            await send(*args, **kwargs)
+            kind = frames(sender.websocket)[-1]["type"]
+            if kind in delivered:
+                delivered[kind].set()
+                await release[kind].wait()
+
+        async def explain(*_):
+            return "explain"
+
+        monkeypatch.setattr(sender, "send_text", hold_after_send)
+        monkeypatch.setattr(docking_preflight, "choose_policy", explain)
+        async with rig.client() as client:
+            c = controller(runtime, rig.coordinator(client), enabled=True)
+            socket_send = sender.websocket.send_text
+
+            async def check_physical_send(text):
+                if json.loads(text)["type"] == "complete":
+                    assert c.busy(sender)
+                await socket_send(text)
+
+            monkeypatch.setattr(sender.websocket, "send_text", check_physical_send)
+            replacement = {"message": "换一批。PDB 6SAM，配体 C、bad_smiles，先预检。"}
+            try:
+                assert await c.handle(sender, {"message": "哪些通过了预检？PDB 1CRN，配体 CO、CCC。"})
+                await asyncio.wait_for(delivered["agent_result"].wait(), 2)
+                report_task = sender._chat_docking.work
+                assert c.busy(sender)
+                assert await c.handle(sender, replacement)
+                assert frames(sender.websocket)[-1]["code"] == "docking_in_progress"
+
+                release["agent_result"].set()
+                await asyncio.wait_for(delivered["complete"].wait(), 2)
+                assert await c.handle(sender, replacement)
+                error = frames(sender.websocket)[-1]
+                assert error["code"] == "docking_unavailable"
+                assert error["docking_batch_clarification"] and "第 2 项" in error["message"]
+                assert sender._ligand_preflight.input_error == error["message"]
+                assert not c.busy(sender)
+                assert report_task in runtime.tasks and not report_task.done()
+                assert not rig.calls and not c.coordinator._roots
+            finally:
+                for gate in release.values():
+                    gate.set()
+                await settle(runtime)
+
     asyncio.run(run())
 
 

@@ -396,10 +396,17 @@ class DockingChatController:
             elif policy == 'require_all' and len(passed) < len(preflight.rows):
                 text += '\n整批已暂停。'
             text += '\n尚未提交对接任务。'
+
+        def finish_report():
+            # The next chat may arrive before this task returns from send_text.
+            # The runtime retains the task until it exits.
+            attachment.work = None
+
         for frame in (dict(type='agent_result', display_answer=text), dict(type='complete', content=text)):
             frame.update(status='failed' if policy == 'unavailable' else 'completed',
                          trace_id=attachment.root_id, turn_id=attachment.origin)
-            await sender.send_text(None, capture=lambda: json.dumps(frame, ensure_ascii=False) if live() else None)
+            await sender.send_text(None, capture=lambda: json.dumps(frame, ensure_ascii=False) if live() else None,
+                                   on_sent=finish_report if frame['type'] == 'complete' else None)
         return True
 
     async def _begin(self, sender, attachment, query, history, structure, *, batch=None, prepared=None, skipped=None):
