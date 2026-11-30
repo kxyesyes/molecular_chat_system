@@ -69,6 +69,26 @@ def test_threshold_uses_same_unrounded_rdkit_descriptor_across_tools(calculator)
     assert incomplete and '舍入精度不足' in text
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_batch_logp_followup_distinguishes_raw_values_from_rounded_ties(legacy):
+    from src.web.property_comparison import batch_logp_followup
+    rows = []
+    for smiles in ('Cc1cc(O)cc(F)c1', 'CCc1cc(N)cc(OC)c1'):
+        logp = Crippen.MolLogP(Chem.MolFromSmiles(smiles))
+        row = {'smiles': smiles, 'logp': round(logp, 3)}
+        if not legacy:
+            row['raw_properties'] = {'logp': logp}
+        rows.append(row)
+    record = dict(session_id='test', trace_id='trace', evidence_id='property', rows=rows)
+    answer = batch_logp_followup('这批分子哪个 logP 更高？',
+        [dict(agent_used=True, batch_property_evidence=record)], 'test')
+    if legacy:
+        assert answer['status'] == 'partial' and '无法根据当前精度确定高低' in answer['content']
+    else:
+        assert answer['status'] == 'completed' and 'CCc1cc(N)cc(OC)c1` 的 LogP 更高' in answer['content']
+        assert '8e-05' in answer['content']
+
+
 @pytest.mark.parametrize("smiles", SMILES)
 def test_real_descriptor_values_and_legacy_schema_are_unchanged(calculator, smiles):
     mol = Chem.MolFromSmiles(smiles)

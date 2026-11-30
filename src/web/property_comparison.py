@@ -526,6 +526,7 @@ def batch_logp_followup(query, history, session_id):
     delta = f'{difference:.3f}'
     if raw and difference == 0 and max(raw) != min(raw):
         delta = f'{max(raw) - min(raw):.4g}（按原始值）'
+    status = 'completed'
     if compare_all:
         conclusion = f'最高与最低的 LogP 差值为 {delta}。'
     else:
@@ -535,12 +536,14 @@ def batch_logp_followup(query, history, session_id):
                       if value == extreme or (not raw and abs(value - extreme) < 0.001)]
         if len(contenders) > 1:
             conclusion = '、'.join(contenders) + (' 的计算值并列。' if raw else ' 的显示值相近，无法根据当前精度确定高低。')
+            if not raw:
+                status = 'partial'
         elif len(rows) == 2:
             conclusion = f"`{contenders[0]}` 的 LogP 更{direction}，差值为 {delta}。"
         else:
             conclusion = f"`{contenders[0]}` 的 LogP 最{direction}，最高与最低的差值为 {delta}。"
     return {'content': f"{listings}。\n\n{conclusion}",
-            'status': 'completed', 'reused_evidence': evidence}
+            'status': status, 'reused_evidence': evidence}
 
 
 def descriptor_answer(query, current, history, session_id):
