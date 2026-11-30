@@ -1,6 +1,8 @@
 """Complete educational requests, never permission to execute named science."""
 import re
 
+from .activity_training_request import ACTIVITY_TRAINING_QUESTION
+
 
 _TOPIC = (
     r'(?:ADMET|ADME|(?:药物)?分子设计|药物设计|分子对接|反向寻靶|'
@@ -17,14 +19,6 @@ _EXPLANATION = re.compile(
     rf'在药物设计中(?:是)?(?:什么意思|什么|有何意义)|(?:在药物(?:设计|研发)中)?的(?:作用|用途))?|'
     rf'{_TOPIC}\s*(?:是什么|是什么意思)|'
     rf'what\s+does\s+(?:the\s+)?{_TOPIC}\s+mean)', re.I,
-)
-ACTIVITY_TRAINING_DATA_QUESTION = re.compile(
-    r'(?:请问\s*)?训练\s*(?:一个|新的|这个)?\s*(?:分子)?活性(?:预测|分类|回归)?模型'
-    r'\s*(?:通常|一般|至少)?需要多少(?:训练)?(?:数据|样本)|'
-    r'how\s+(?:much\s+(?:training\s+)?data|many\s+(?:training\s+)?samples)\s+'
-    r'(?:(?:do\s+(?:I|we)\s+need)|(?:(?:is|are)\s+(?:needed|required)))\s+'
-    r'to\s+train\s+(?:an?|the)\s+activity(?:\s+(?:prediction|classification|regression))?\s+model',
-    re.I,
 )
 _READ_ONLY = re.compile(
     r'(?:请\s*)?(?:不要|不用|无需|不必)举(?:具体(?:分子)?)?的?例子|'
@@ -319,7 +313,7 @@ def is_concept_explanation(query):
     for clause in clauses:
         if clause == '在先导化合物优化中':
             continue
-        if (_EXPLANATION.fullmatch(clause) or ACTIVITY_TRAINING_DATA_QUESTION.fullmatch(clause)
+        if (_EXPLANATION.fullmatch(clause) or ACTIVITY_TRAINING_QUESTION.fullmatch(clause)
                 or _THRESHOLD_QUESTION.fullmatch(clause) or _LOG_ABSORPTION.fullmatch(clause)):
             explained = True
         elif _READ_ONLY.fullmatch(clause):

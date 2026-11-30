@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from src.agent.planning.request_parsing import positive_intent_text, restricted_properties
 from src.agent.utils.validators import InputValidator
-from src.agent.contracts.displayed_row import ORDINAL, displayed_row_position, ordinal_number
+from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, displayed_row_position
 
 
 def _pure_property_operation(query, smiles):
@@ -87,19 +87,6 @@ def descriptor_context(history, session_id):
                 context.get('agent_used') is True or context.get('batch_property_evidence_reused') is True):
             records['batch_property_evidence_reused'] = True
     return records
-
-
-_DESCRIPTOR_ROWS = re.compile(rf'第\s*({ORDINAL}(?:\s*[、,，和与及]\s*{ORDINAL})*)\s*(?:个|项|行)')
-
-
-def descriptor_positions(query):
-    return [ordinal_number(n) for group in _DESCRIPTOR_ROWS.findall(query) for n in re.findall(ORDINAL, group)]
-
-
-def bind_descriptor_ordinals(query, rows):
-    """Render the referenced structures in place, after callers validate every position."""
-    return _DESCRIPTOR_ROWS.sub(lambda m: ' ' + '、'.join(
-        rows[ordinal_number(n) - 1]['smiles'] for n in re.findall(ORDINAL, m[1])) + ' ', query)
 
 
 def referenced_descriptor_row(query, context):

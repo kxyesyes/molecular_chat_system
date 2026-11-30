@@ -104,7 +104,7 @@ def scientific_display_answer(results, *, concise=False, metrics=None):
 
 def _requested_admet_endpoints(query):
     from src.agent.planning.request_parsing import positive_intent_text
-    from .scientific_obligations import (_BBB_REQUEST, _CYP3A4_INHIBITION,
+    from .scientific_obligations import (_BBB_REQUEST, _COLLOQUIAL_BBB, _CYP3A4_INHIBITION,
                                          _CYP3A4_SUBSTRATE, _FOCUSED_ADMET_ENDPOINTS,
                                          _ADMET_ENDPOINT_PREDICTION, solubility_prediction_requested)
     if not isinstance(query, str):
@@ -150,7 +150,7 @@ def _requested_admet_endpoints(query):
     names.extend(name for match in comparisons
                  for name in re.findall(r'[A-Za-z][A-Za-z0-9_-]{0,63}', match.group(1))
                  if name.casefold() not in {'adme', 'admet', 'and'})
-    if _BBB_REQUEST.search(positive):
+    if _BBB_REQUEST.search(positive) or _COLLOQUIAL_BBB.search(positive):
         names.append('BBB_Martins')
     if _CYP3A4_INHIBITION.search(positive):
         names.append('CYP3A4_Veith')

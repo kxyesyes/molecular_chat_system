@@ -23,6 +23,10 @@ def api():
 @pytest.mark.parametrize('query', [
     '请训练一个活性分类模型。',
     '请用我上传的 CSV 训练一个活性分类模型。',
+    '我想训练一个活性分类模型。',
+    '请用这份 CSV 训练一个活性分类器。',
+    '请重新训练我的活性预测模型。',
+    'Please train an activity classifier using my CSV.',
     'Train an activity classification model using my CSV.',
     '训练一个活性分类模型需要多少数据？请训练一个活性分类模型。',
 ])
@@ -55,6 +59,10 @@ def test_referring_to_a_trained_model_does_not_start_training():
     '训练一个活性分类模型需要多少数据？',
     'How much data do I need to train an activity classification model?',
     'How many samples are needed to train an activity regression model?',
+    '训练一个活性分类模型需要哪些列？',
+    'CCO 的活性模型怎么训练？',
+    '如何训练一个活性分类器？',
+    'Which columns do I need to train an activity classifier?',
 ])
 def test_activity_training_data_questions_are_tool_free(query):
     from src.web.web_request import prepare_web_request

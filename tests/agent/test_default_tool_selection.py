@@ -75,6 +75,22 @@ def test_invalid_or_unoffered_proposals_cannot_dispatch(decision):
     assert model.calls == 1 and isinstance(result, ClarifyDecision)
 
 
+@pytest.mark.parametrize("name,query", [
+    ("admet_predictor", "CCO 能不能穿过血脑屏障？"),
+    ("activity_predictor", "CCO 会对 BuChE 起作用吗？"),
+    ("reverse_target_predictor", "CCO 可能和哪些蛋白打交道？"),
+])
+def test_colloquial_prediction_uses_only_an_offered_structure(name, query):
+    catalog = {name: {"description": "Existing registered prediction"}}
+    subjects = {"smiles:1": "CCO"}
+    _, decision = run_proposal(proposal(name, {"subject_ids": ["smiles:1"]}),
+        catalog=catalog, query=query, subjects=subjects)
+    assert isinstance(decision, ToolDecision) and decision.arguments == {"smiles": ["CCO"]}
+    for bad in (proposal(name, {"subject_ids": ["CCN"]}), proposal("plan_goal", {})):
+        _, decision = run_proposal(bad, catalog=catalog, query=query, subjects=subjects)
+        assert isinstance(decision, ClarifyDecision)
+
+
 def test_expired_budget_makes_no_request():
     model, result = run_proposal(proposal("drug_likeness_assessment", {"subject_ids": ["smiles:1"]}), timeout=0)
     assert not model.calls and isinstance(result, ClarifyDecision)

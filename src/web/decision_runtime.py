@@ -138,6 +138,13 @@ def terminal_message_for_reason(reason):
         return '请提供有效 SMILES，并将完整请求和 SMILES 一起重新提交。当前未调用模型或科学工具。'
     if reason == 'target_clarification_required':
         return '请明确本次使用的单一靶点标识后重试。'
+    if reason == 'descriptor_row_out_of_range':
+        return '所选序号超出了当前分子表的范围。请按表中的编号重新选择。'
+    if reason == 'prediction_row_clarification_required':
+        return '请明确要预测的分子序号，或直接提交所选分子的 SMILES。'
+    if reason == 'prediction_options_clarification_required':
+        return ('当前预测无法按这条消息中的全部要求执行。'
+                '请核对模型、物种和筛选条件，将附加操作拆开后重新提交。')
     if reason == 'activity_training_page_required':
         from .agent_result_presentation import ACTIVITY_TRAINING_PAGE_MESSAGE
         return ACTIVITY_TRAINING_PAGE_MESSAGE
@@ -1130,6 +1137,8 @@ class WebDecisionRuntime:
             if reason in {'input_budget_exceeded', 'molecular_input_required'}:
                 result.error = AgentExecutionError(AgentErrorCode.INVALID_INPUT, message, {'reason': reason})
             turn.scientific_update = [{'user': turn.payload.get('message', ''), 'agent_used': False}]
+            if reason == 'descriptor_row_out_of_range':
+                turn.scientific_update = [turn.scientific_projection.entry]
         if self.semantic:
             record = (turn.intent_journal.snapshot() if turn.intent_journal is not None else
                       turn.admission_carry.intent_record() if turn.admission_carry is not None else None)
@@ -1492,17 +1501,21 @@ class WebDecisionRuntime:
         if not turn.allocation_timed_out:
             self._finish_compiled_turn(sender, turn, context, result)
 
-    async def _apply_default_selection(self, handler, sender, turn, destination, envelope, prepared, options, *, conditional):
+    async def _apply_default_selection(self, handler, sender, turn, destination, envelope, prepared, options,
+                                       *, conditional, only_prediction=None):
         """Return the admitted Pi request, or deliver the explicitly selected read here."""
         from src.agent.contracts.decision import ToolDecision, ClarifyDecision
-        from .default_tool_selection import eligible_default_question, propose_default_tool, selection_subjects
+        from .default_tool_selection import chat_tool_catalog, eligible_default_question, propose_default_tool, selection_subjects
+        from src.agent.scientific_session.web_requirements import PREDICTION_SKILLS
         from .goal_tools import GoalTools
-        from .property_comparison import (bind_descriptor_ordinals, descriptor_context,
-                                          descriptor_difference, descriptor_positions)
+        from src.agent.contracts.displayed_row import bind_descriptor_ordinals, descriptor_positions
+        from .property_comparison import descriptor_context, descriptor_difference
         from .web_request import prepare_web_request
 
         query = envelope.query
         if not eligible_default_question(query):
+            if only_prediction:
+                raise DecisionAdmissionError('request_clarification_required')
             return prepared
         projection = turn.scientific_projection
         prior = descriptor_context(projection.history, envelope.session_id)
@@ -1516,20 +1529,25 @@ class WebDecisionRuntime:
         row_count = len(stated_smiles) if new_list else len(rows)
         positions = descriptor_positions(query) if row_count else []
         if any(not 1 <= i <= row_count for i in positions):
+            if not new_list:
+                projection.entry['descriptor_carry'] = prior
+                raise DecisionAdmissionError('descriptor_row_out_of_range')
             raise DecisionAdmissionError('request_clarification_required')
         if new_list:
             positions = []
         row = rows[positions[0] - 1] if len(positions) == 1 else None
-        subjects = selection_subjects(bind_descriptor_ordinals(query, rows)) if positions else explicit
+        row_smiles = {str(i): rows[i - 1]['smiles'] for i in positions}
+        subjects = selection_subjects(bind_descriptor_ordinals(query, row_smiles)) if positions else explicit
         table = None
         row_by_smiles = {r['smiles']: i for i, r in enumerate(rows, 1)}
-        if batch and (not explicit or positions and set(explicit.values()) <= row_by_smiles.keys()):
+        if not only_prediction and batch and (not explicit or positions and set(explicit.values()) <= row_by_smiles.keys()):
             table = {'rows': [{k: r[k] for k in ('smiles', 'molecular_weight', 'logp')} for r in batch['rows']],
                      'selected_smiles': row['smiles'] if row else prior.get('property_evidence', {}).get('canonical_smiles')}
-        tools = GoalTools(self.registry)
-        catalog = tools.catalog if subjects else {}
+        catalog = chat_tool_catalog(self.registry) if subjects else {}
+        if only_prediction:
+            catalog = {name: entry for name, entry in catalog.items() if name == only_prediction}
         if not catalog and not table:
-            if conditional:
+            if conditional or only_prediction:
                 raise DecisionAdmissionError('request_clarification_required')
             return prepared
         turn.default_selection_requested = True
@@ -1538,11 +1556,16 @@ class WebDecisionRuntime:
             max_tokens=handler._model_max_tokens(self.application.model), rank_then_check=conditional)
         if turn.cancel_event.is_set():
             raise asyncio.CancelledError()
-        if isinstance(proposal, ClarifyDecision) or (conditional and (not isinstance(proposal, ToolDecision)
-                or proposal.tool_name != 'plan_goal' or not proposal.arguments.get('dependency'))):
+        if isinstance(proposal, ClarifyDecision):
             raise DecisionAdmissionError('request_clarification_required')
         if not isinstance(proposal, ToolDecision):
+            if only_prediction or conditional:
+                raise DecisionAdmissionError('request_clarification_required')
             return prepared
+        if only_prediction and proposal.tool_name != only_prediction:
+            raise DecisionAdmissionError('request_clarification_required')
+        if conditional and (proposal.tool_name != 'plan_goal' or not proposal.arguments.get('dependency')):
+            raise DecisionAdmissionError('request_clarification_required')
         if proposal.tool_name == 'plan_goal':
             from .goal_delivery import execute_chat_goal
             bound_row = (row['smiles'],) if row and list(subjects.values()) == [row['smiles']] else ()
@@ -1566,7 +1589,10 @@ class WebDecisionRuntime:
             for frame in await _prepare_result_frames(handler, result, False, websocket=destination, store=self.store):
                 await destination.send_text(frame)
             return None
-        bound = tools.bind(proposal.tool_name, proposal.arguments, user_texts=tuple(subjects.values()))
+        if proposal.tool_name in PREDICTION_SKILLS:
+            return prepare_web_request(turn.payload, prediction_tool=proposal.tool_name,
+                prediction_smiles=tuple(proposal.arguments['smiles']), prediction_rows=row_smiles, **options)
+        bound = GoalTools(self.registry).bind(proposal.tool_name, proposal.arguments, user_texts=tuple(subjects.values()))
         if bound.tool_name == 'target_database_search':
             prompt = f"查询 UniProt: {bound.arguments['uniprot_id']} 的蛋白功能和实验结构。"
             request = prepare_web_request({**turn.payload, 'message': prompt}, **options)
@@ -2149,6 +2175,8 @@ class WebDecisionRuntime:
                                     handler.config, bool(getattr(handler.model, 'provider_name', None))),
                                 'history_max_chars': character_limit(handler.config, section='history')}
                                if self.full_web else {}))
+                        from src.agent.scientific_session.web_requirements import UnroutedPrediction
+                        only_prediction = None
                         try:
                             prepared = prepare(execution_payload, **options)
                         except DecisionAdmissionError as exc:
@@ -2160,24 +2188,29 @@ class WebDecisionRuntime:
                                     envelope.query, prior_candidate_context=projection.readback_contexts.get('prior_candidate_context'))
                                 or exc.code == 'molecular_input_required' and projection.readback_contexts.get(
                                     'prior_candidate_context', {}).get('scope') == 'selected_descriptor')
-                            if not (reviewable
-                                    and turn.scientific_plan is None and not turn.tool_free_consultation
-                                    and envelope.reference is None and envelope.selection is None
-                                    and execution_payload['message'] == envelope.query):
+                            if (turn.scientific_plan is not None or turn.tool_free_consultation
+                                    or envelope.reference is not None or envelope.selection is not None
+                                    or execution_payload['message'] != envelope.query):
                                 raise
-                            turn.tool_free_consultation = True
-                            await self._classify_tool_free_consultation(sender, turn, model, generation,
-                                handler._input_limit(), rejection=exc.code)
-                            options['tool_free_consultation'] = True
-                            prepared = prepare(execution_payload, **options)
-                        if (self.full_web and (prepared.request_kind == 'chat' and turn.scientific_plan is None
+                            if self.full_web and envelope.enable_tools and isinstance(exc.__cause__, UnroutedPrediction):
+                                only_prediction = exc.__cause__.tool_name
+                                prepared = None
+                            elif reviewable:
+                                turn.tool_free_consultation = True
+                                await self._classify_tool_free_consultation(sender, turn, model, generation,
+                                    handler._input_limit(), rejection=exc.code)
+                                options['tool_free_consultation'] = True
+                                prepared = prepare(execution_payload, **options)
+                            else:
+                                raise
+                        if (self.full_web and (only_prediction or prepared.request_kind == 'chat' and turn.scientific_plan is None
                                 or conditional_selection and prepared.required_tools <= {'property_calculator', 'drug_likeness_assessment'})
                                 and envelope.enable_tools and not turn.tool_free_consultation
                                 and envelope.reference is None and envelope.selection is None
                                 and envelope.query == execution_payload['message']):
                             prepared = await self._apply_default_selection(handler, sender, turn,
                                 allocation_sender or _TurnSender(sender, turn), envelope, prepared, options,
-                                conditional=conditional_selection)
+                                conditional=conditional_selection, only_prediction=only_prediction)
                             if prepared is None:
                                 return
                         context = prepared.context

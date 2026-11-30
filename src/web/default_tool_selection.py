@@ -10,10 +10,20 @@ from src.agent.contracts.docking_intent import explicit_docking_action
 from src.agent.evidence_followup import MAX_CANDIDATES
 from src.agent.pi_runtime.provider import ModelProviderAdapter
 from src.agent.planning.request_parsing import positive_intent_text
+from src.agent.scientific_session.web_requirements import PREDICTION_SKILLS, external_operation_requested
 from src.agent.tools.base_tool import BaseMolecularTool
 from src.agent.tools.molecular_input import MolecularInputMissing, _MARKER, parse_molecular_smiles
 from src.target_search.remote_clients import _is_uniprot_accession
-from .goal_tools import GOAL_TOOL_NAMES, WEB_TARGET_FUNCTION
+from .goal_tools import GOAL_TOOL_NAMES, GoalTools, WEB_TARGET_FUNCTION
+
+
+def chat_tool_catalog(registry):
+    """Include registered Web predictors alongside tools supported by goal analysis."""
+    catalog = GoalTools(registry).catalog
+    for name, adapter in registry.as_mapping().items():
+        if name in PREDICTION_SKILLS and adapter.health()['available'] is not False:
+            catalog[name] = {'description': adapter.spec.description}
+    return catalog
 
 
 _IDENTIFIER = re.compile(r"(?<![A-Za-z0-9_./-])(?:UniProt(?:\s+ID)?\s*[:：=]?\s*)?"
@@ -26,7 +36,8 @@ _ONLY_BY_WEIGHT = re.compile(r"(?:只|仅)(?:对|看|给|查)?(?:较|更|最)(�
 
 
 def eligible_default_question(query):
-    return bool(query.strip() and not _RESERVED.search(query) and not explicit_docking_action(query)
+    return bool(query.strip() and not _RESERVED.search(query) and not external_operation_requested(query)
+                and not explicit_docking_action(query)
                 and not is_concept_explanation(query) and not tool_free_consultation_requested(query)
                 and positive_intent_text(query) == query)
 
@@ -74,7 +85,11 @@ The catalog lists the only available read-only tools. The server supplies verifi
 For a request fully answered by ONE catalog capability, choose action "tool", that tool_name,
 and arguments {"subject_ids":["<supplied ID>", ...]} in the requested order. For target_database_search
 choose one supplied slot, e.g. {"subject_ids":["uniprot:1"]}. For a molecular computation choose the requested SMILES IDs. Do not supply literal
-structures or a new accession. If it needs multiple offered capabilities, propose tool_name "plan_goal".
+structures or a new accession. For absorption, distribution, metabolism, excretion or toxicity questions
+about a supplied structure, use admet_predictor. For activity against an explicitly named target use
+activity_predictor. For discovering possible targets of ONE molecule use reverse_target_predictor.
+Keep the requested species, endpoints and other constraints in the original question, never invent them.
+Use "plan_goal" for a combination of descriptors, drug-likeness and UniProt lookups only.
 When the rules check is limited to the molecule chosen by comparing a descriptor, declare its dependency:
 {"dependency":{"field":"molecular_weight" or "logp","order":"min" or "max","subject_ids":["smiles:1",...]}}.
 Specify the direction selecting the molecule for the RULES check, and ALL the original molecule IDs in
@@ -121,7 +136,7 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
     unavailable = ClarifyDecision(version="1", action="clarify",
         question="未能确定本次要执行的分析。请说明要检查的分子或蛋白及所需结果。", missing_fields=["analysis"])
     available = {name: {"description": entry["description"]} for name, entry in catalog.items()
-                 if name in GOAL_TOOL_NAMES and any(key.startswith(
+        if (name in GOAL_TOOL_NAMES or name in PREDICTION_SKILLS) and any(key.startswith(
                      "uniprot:" if name == "target_database_search" else "smiles:") for key in subjects)}
     if "target_database_search" in available:
         available["target_database_search"]["description"] += " " + WEB_TARGET_FUNCTION
@@ -166,7 +181,7 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
         return decision
     if decision.tool_name == "plan_goal":
         if not decision.arguments:
-            return decision if available else unavailable
+            return decision if available.keys() & GOAL_TOOL_NAMES else unavailable
         rule = decision.arguments.get("dependency")
         if (set(decision.arguments) != {"dependency"} or rule is None
                 or not {"property_calculator", "drug_likeness_assessment"} <= available.keys()):

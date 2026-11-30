@@ -4,10 +4,10 @@ from collections.abc import Mapping
 
 from src.activity.family_contract import resolve_activity_family
 from src.agent.contracts.comparison_presentation import without_comparison_presentation
-from src.agent.contracts.concept_request import ACTIVITY_TRAINING_DATA_QUESTION
-from src.agent.contracts.target_request import _TARGET_ROLE, analyze_target_request
+from src.agent.contracts.activity_training_request import requests_activity_training
+from src.agent.contracts.target_request import _TARGET_ROLE, UNSUPPORTED_TARGET_SPECIES, analyze_target_request
 from src.system.molecular_input_parser import LABELED_ACTIVITY_COMPARISON
-from src.target_identifiers import TARGET_PATTERN
+from src.target_identifiers import TARGET_PATTERN, canonical_target_identifier, target_mentions
 from .molecular_input import (
     _FIELD_END, _MARKER, _looks_like_structure, _unquote, parse_molecular_smiles,
 )
@@ -59,22 +59,6 @@ _INVALID = "SMILES 无效或缺失；请提供完整结构，并用换行或分�
 _SPECIES_DECLARATION = re.compile(
     r'(?:靶点)?物种\s*(?:为|是|[:：=])\s*([^，,。；;!?！？\n]+)', re.I,
 )
-
-
-def requests_activity_training(text):
-    """Distinguish starting a training job from predicting with a trained model."""
-    from src.agent.planning.request_parsing import positive_intent_text
-    command = re.compile(
-        r"(?:请|帮我|请帮我|先)?(?:用.{0,96}(?:CSV|文件|数据|样本|训练集)\s*)?"
-        r"(?:重新)?训练\s*(?:一个|新的|这个)?\s*(?:分子)?活性(?:预测|分类|回归)*模型"
-        r"|(?:please\s+|can you\s+)?(?:re)?train\s+(?:an?\s+|the\s+)?"
-        r"(?:new\s+)?activity(?:\s+(?:prediction|classification|regression))*\s+model\b",
-        re.I)
-    for clause in re.split(r'[，,；;。!?！？\n]|\.(?=\s|$)', positive_intent_text(text)):
-        clause = clause.strip()
-        if command.match(clause) and not ACTIVITY_TRAINING_DATA_QUESTION.fullmatch(clause):
-            return True
-    return False
 
 
 def activity_intent_requested(text):
@@ -138,10 +122,17 @@ def requested_activity_species(payload):
     patterns = {
         'human': r'人源|人类|人(?:的)?(?:BuChE|丁酰胆碱酯酶)|\bhuman\b|\bHomo\s+sapiens\b',
         'mouse': r'小鼠|\bmouse\b|\bMus\s+musculus\b',
-        'rat': r'大鼠|\brat\b|\bRattus\s+norvegicus\b',
+        'rat': r'大鼠源?|\brat\b|\bRattus\s+norvegicus\b',
         'dog': r'犬源|狗源|\bdog\b|\bcanine\b|\bCanis\s+lupus\s+familiaris\b',
         'pig': r'猪源|\bpig\b|\bporcine\b|\bSus\s+scrofa\b',
     }
+    # The target vocabulary also names species without an activity model.
+    # A recognized unsupported organism must not become an unscoped request.
+    for mention in re.finditer(rf'(?<![A-Za-z])(?:{UNSUPPORTED_TARGET_SPECIES})(?![A-Za-z])', text, re.I):
+        if len(mention[0]) == 1 and not re.match(r'中|的|模型|\s*[A-Za-z]', text[mention.end():]):
+            continue
+        if not any(re.fullmatch(pattern, mention[0], re.I) for pattern in patterns.values()):
+            raise ValueError('暂不支持识别该物种名称，未进行预测。')
     found = {species for species, pattern in patterns.items() if re.search(pattern, text, re.I)}
     aliases = {'人': 'human', '人类': 'human', '人源': 'human',
                '小鼠': 'mouse', '大鼠': 'rat', '犬': 'dog', '狗': 'dog', '猪': 'pig'}
@@ -215,6 +206,11 @@ def _context_clauses(text):
                 continue
             context = context[start:]
         yield context
+
+
+def requested_activity_targets(text):
+    """Return distinct target identities in the same scope as the predictor."""
+    return target_mentions('；'.join(_context_clauses(text)))
 
 
 def activity_target(text, validate_smiles):
@@ -319,6 +315,8 @@ def activity_target(text, validate_smiles):
         try:
             _strict_family(token)
         except ValueError:
+            if canonical_target_identifier(token) is not None:
+                raise
             continue
         matches.append(token)
     if matches:

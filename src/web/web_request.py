@@ -39,10 +39,10 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
                         allow_molecular_clarification=False, prior_target_context=None,
                         prior_candidate_context=None, prior_activity_context=None, tool_free_consultation=False,
                         implicit_records=None,
-                        descriptor_repeat_of=None):
+                        descriptor_repeat_of=None, prediction_tool=None, prediction_smiles=(), prediction_rows=None):
     envelope = validate_request_envelope(payload, session_id=session_id, trace_id=trace_id,
                                         config_generation=config_generation)
-    from src.agent.tools.activity_input import requests_activity_training
+    from src.agent.contracts.activity_training_request import requests_activity_training
     if requests_activity_training(envelope.query):
         raise DecisionAdmissionError('activity_training_page_required')
     try:
@@ -102,6 +102,12 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
             context.metadata['descriptor_repeat_of'] = descriptor_repeat_of
         if tool_free_consultation:
             context.metadata['tool_free_consultation'] = True
+        if prediction_tool is not None:
+            # Model-proposed structures have already been resolved to server-issued slots.
+            # The immutable compiler checks them against the original input and permissions.
+            context.metadata['selected_prediction'] = {'tool': prediction_tool, 'smiles': list(prediction_smiles)}
+            if prediction_rows:
+                context.metadata['selected_prediction']['rows'] = dict(prediction_rows)
         if count_supplied:
             context.metadata['requested_count'] = requested_count
         # Server-only admission from the reviewed compiler, never a wire flag.
@@ -168,12 +174,16 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
     except DecisionAdmissionError:
         raise
     except (ValueError, TypeError) as exc:
+        from src.agent.scientific_session.web_requirements import UnroutedPrediction
+        if isinstance(exc, UnroutedPrediction):
+            # Only the closed tool name is available to the server-side selector.
+            raise DecisionAdmissionError('request_clarification_required') from exc
         if exc.args == ('decision_input_budget_exceeded',):
             raise DecisionAdmissionError('decision_input_budget_exceeded') from None
         # Forward only this closed admission reason, never exception text or
         # diagnostics from validators, generation preflight or dependencies.
         if type(exc) is ValueError and exc.args in (
                 ('molecular_input_required',), ('target_clarification_required',),
-                ('rag_disabled',)):
+                ('prediction_options_clarification_required',), ('prediction_row_clarification_required',), ('rag_disabled',)):
             raise DecisionAdmissionError(exc.args[0]) from None
         raise DecisionAdmissionError('request_clarification_required') from None
