@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from src.agent.planning.request_parsing import positive_intent_text, restricted_properties
 from src.agent.utils.validators import InputValidator
-from src.agent.contracts.displayed_row import ORDINAL, displayed_row_position
+from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, displayed_row_position
 
 
 def _pure_property_operation(query, smiles):
@@ -36,7 +36,10 @@ def _pure_property_operation(query, smiles):
 
 def _adjacent_molecule_label(query, smiles):
     """Bind a single name directly preceding the structure in a positive clause."""
-    prefix = query.split(smiles, 1)[0]
+    return _preceding_molecule_label(query.split(smiles, 1)[0])
+
+
+def _preceding_molecule_label(prefix):
     prefix = re.sub(r'\s*[（(]\s*SMILES\s*[:：=]\s*$', '', prefix, flags=re.I)
     clause = re.split(r"[,，;；。.!！?？\n]", prefix)[-1].strip()
     if positive_intent_text(clause) != clause:
@@ -84,6 +87,34 @@ def descriptor_context(history, session_id):
                 context.get('agent_used') is True or context.get('batch_property_evidence_reused') is True):
             records['batch_property_evidence_reused'] = True
     return records
+
+
+def referenced_descriptor_row(query, context):
+    """Resolve a single ordinal in the original displayed order."""
+    batch = context.get('batch_property_evidence')
+    if not batch:
+        return None
+    numbers = descriptor_positions(query, len(batch['rows']))
+    if len(numbers) == 1:
+        i = numbers[0]
+        if 1 <= i <= len(batch['rows']):
+            return batch['rows'][i - 1]
+    return None
+
+
+def descriptor_difference(table, choice, query):
+    """Render only the two bound rows and the requested unit from verified measurements."""
+    from decimal import Decimal
+
+    field = choice['field']
+    first, second = (table['rows'][index - 1] for index in choice['rows'])
+    left, right = (Decimal(str(row[field])) for row in (first, second))
+    molar = field == 'molecular_weight' and (choice['unit'] == 'g/mol' or
+        re.search(r'g\s*/\s*mol|每摩尔|摩尔质量', query, re.I))
+    unit = (' g/mol' if molar else ' Da') if field == 'molecular_weight' else ''
+    label = '摩尔质量' if molar else '分子量' if field == 'molecular_weight' else 'logP'
+    return (f"{first['smiles']}（{left}{unit}）与 {second['smiles']}（{right}{unit}）"
+            f"的计算{label}相差 {abs(left-right)}{unit}。")
 
 
 @dataclass(frozen=True)
@@ -169,6 +200,14 @@ def recorded_descriptor(query, history, session_id, *, selected_smiles=None):
             'history_update': {**context, 'property_evidence': single, 'descriptor_metric': key}}
 
 
+def is_bare_structure_correction(query, smiles):
+    """A replacement structure, optionally followed by a request to continue."""
+    correction = (r"\s*(?:更正为|纠正为|correct(?:ed)?\s+to)\s*"
+                  + re.escape(smiles)
+                  + r"\s*(?:[,，]\s*)?(?:(?:请)?继续(?:(?:原来|之前|原先)的计算)?|(?:please\s+)?continue)?[。.]?\s*")
+    return re.fullmatch(correction, query, re.I) is not None
+
+
 def corrected_property_query(query, history):
     """Resume a narrowly specified, immediately rejected property request."""
     batch = re.fullmatch(r'\s*第(?P<ordinal>一|二|1|2)个(?:改成|改为|更正为|写错了[，,]\s*(?:应该是|应为))\s*'
@@ -203,10 +242,7 @@ def corrected_property_query(query, history):
         return query
     # Explicit new instructions always win. Only an otherwise bare correction
     # (optionally "please continue") may inherit the rejected operation.
-    correction = (r"\s*(?:更正为|纠正为|correct(?:ed)?\s+to)\s*"
-                  + re.escape(current.valid_smiles[0])
-                  + r"\s*(?:[,，]\s*)?(?:(?:请)?继续(?:(?:原来|之前|原先)的计算)?|(?:please\s+)?continue)?[。.]?\s*")
-    if not re.fullmatch(correction, query, re.I):
+    if not is_bare_structure_correction(query, current.valid_smiles[0]):
         return query
     previous = history[-1]
     old_query = previous.get("user", "")

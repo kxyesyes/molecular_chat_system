@@ -316,7 +316,10 @@ class DockingChatController:
                 return False
             if not self._live(sender) or sender.websocket.scope['agent_session_id'] != owner:
                 return True
-            if policy != 'previous_report' and not preflight.input_error:
+            # Only a follow-up can supply a missing PDB to the installed batch.
+            # A new list has already bound its own receptor phrase.
+            if (policy != 'previous_report' and not preflight.input_error
+                    and preflight is getattr(sender, '_ligand_preflight', None)):
                 pdbs = receptor_ids(query)
                 if pdbs and pdbs != {preflight.pdb}:
                     if preflight.pdb or len(pdbs) != 1:

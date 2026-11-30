@@ -68,11 +68,13 @@ def _execute_admet_request(smiles: str, molecule_id: str) -> Any:
     predictor = None
     try:
         try:
-            parse_molecular_smiles(smiles, _STRUCTURE_VALIDATOR)
+            structures = parse_molecular_smiles(smiles, _STRUCTURE_VALIDATOR)
         except MolecularInputUnavailable:
             return _validation_unavailable()
         except ValueError as exc:
             raise _InvalidSmiles from exc
+        if structures != [smiles]:
+            raise _InvalidSmiles
 
         predictor = build_admet_predictor()
         return predictor.execute(

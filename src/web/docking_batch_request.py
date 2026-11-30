@@ -3,6 +3,7 @@
 import re
 import sqlite3
 
+from src.agent.contracts.docking_intent import LIGAND_LIST_LABEL
 from src.molecular_design.chemistry import canonicalize_smiles
 from src.web.docking_request import OwnedDockingStructureEvidence, assess_docking_request_text
 from src.web.scientific_references import view_reference
@@ -110,8 +111,8 @@ def parse_batch_request(query, *, reference, references, session_id, structure_c
             if any(row["ordinal"] == ordinal for row in rows):
                 raise ValueError(f"第 {index} 项的候选 {ordinal} 重复，请核对清单。")
             item = candidates[ordinal - 1]["candidate"]["canonical_smiles"]
-        else:
-            item = item.removeprefix("配体").strip()
+        elif label := LIGAND_LIST_LABEL.match(item):
+            item = item[label.end():]
         if not _SMILES.fullmatch(item):
             raise ValueError(f"第 {index} 项不是完整的 SMILES，请核对后重新提交清单。")
         try:

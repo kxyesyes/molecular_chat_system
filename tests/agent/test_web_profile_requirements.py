@@ -1,4 +1,5 @@
 """Closed Web plans preserve existing domain semantics without executing tools."""
+import asyncio
 import importlib
 import importlib.util
 import json
@@ -10,12 +11,106 @@ from src.agent.contracts import AgentContext
 from src.agent.planning.compiler import PlanCompiler
 from src.agent.planning.task_planner import TaskPlanner
 from src.agent.workflows import WorkflowCatalog
+from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, cookie_for, result_of
 
 
 def api():
     name = 'src.agent.contracts.web_requirements'
     assert importlib.util.find_spec(name) is not None, 'Web requirements contract is not implemented'
     return importlib.import_module(name), importlib.import_module('src.agent.scientific_session.web_requirements')
+
+
+@pytest.mark.parametrize('query', [
+    '请训练一个活性分类模型。',
+    '请用我上传的 CSV 训练一个活性分类模型。',
+    '我想训练一个活性分类模型。',
+    '请用这份 CSV 训练一个活性分类器。',
+    '请重新训练我的活性预测模型。',
+    'Please train an activity classifier using my CSV.',
+    'Train an activity classification model using my CSV.',
+    '训练一个活性分类模型需要多少数据？请训练一个活性分类模型。',
+])
+def test_model_training_routes_to_the_training_page_without_prediction(query):
+    from src.web.decision_request import DecisionAdmissionError
+    from src.web.decision_runtime import terminal_message_for_reason
+    from src.web.web_request import prepare_web_request
+
+    with pytest.raises(DecisionAdmissionError) as error:
+        prepare_web_request({'message': query}, session_id='owner', trace_id='training')
+    assert error.value.code == 'activity_training_page_required'
+    assert '活性预测' in terminal_message_for_reason(error.value.code)
+
+
+def test_excluding_training_still_allows_requested_prediction():
+    from src.web.web_request import prepare_web_request
+
+    prepared = prepare_web_request({'message': '只预测 CCO 的活性，不要训练模型。'},
+                                   session_id='owner', trace_id='predict')
+    assert prepared.required_tools == {'activity_predictor'}
+
+
+def test_referring_to_a_trained_model_does_not_start_training():
+    from src.agent.tools.activity_input import requests_activity_training
+
+    assert not requests_activity_training('请用之前用来训练活性分类模型的参数来解释这个概率。')
+
+
+@pytest.mark.parametrize('query', [
+    '训练一个活性分类模型需要多少数据？',
+    'How much data do I need to train an activity classification model?',
+    'How many samples are needed to train an activity regression model?',
+    '训练一个活性分类模型需要哪些列？',
+    'CCO 的活性模型怎么训练？',
+    '如何训练一个活性分类器？',
+    'Which columns do I need to train an activity classifier?',
+])
+def test_activity_training_data_questions_are_tool_free(query):
+    from src.web.web_request import prepare_web_request
+
+    prepared = prepare_web_request({'message': query}, session_id='owner', trace_id='training-data')
+    assert prepared.request_kind == 'chat'
+    assert not prepared.allowed_tools
+
+
+def test_training_data_question_preserves_separate_activity_request():
+    from src.web.web_request import prepare_web_request
+
+    query = '训练一个活性分类模型需要多少数据？再预测 CCO 对人 BuChE 的活性。'
+    prepared = prepare_web_request({'message': query}, session_id='owner', trace_id='predict')
+    assert prepared.required_tools == {'activity_predictor'}
+
+
+def test_home_summary_delivers_training_page_directions(actual_app):
+    async def run():
+        async with actual_app(ordinary_policy=None) as browser:
+            async with ActualSocket(browser.app, await cookie_for(browser.app)) as socket:
+                await socket.ready()
+                frames = await socket.turn({'type': 'chat', 'message': '请训练一个活性分类模型。',
+                                            'result_format': 'summary_details_v1'})
+            result = result_of(frames)
+            assert result['result_format'] == 'summary_details_v1'
+            assert result['status'] == 'rejected'
+            assert not browser.calls
+            for answer in (result['display_answer'], frames[-1]['content']):
+                assert '“活性预测”页的“模型训练”' in answer
+                assert '上传训练文件' in answer
+    asyncio.run(run())
+
+
+def test_training_data_questions_complete_as_home_chat(actual_app):
+    async def run():
+        async with actual_app(ordinary_policy=None) as browser:
+            async with ActualSocket(browser.app, await cookie_for(browser.app)) as socket:
+                await socket.ready()
+                for question in ('训练一个活性分类模型需要多少数据？',
+                                 'How much data do I need to train an activity classification model?'):
+                    frames = await socket.turn({'type': 'chat', 'message': question,
+                                                'enable_rag': False, 'result_format': 'summary_details_v1'})
+                    result = result_of(frames)
+                    assert result['status'] == 'completed'
+                    assert result['display_answer'] == 'Protocol-only explanation'
+                    assert not browser.app.agent_state_store.get_tool_executions(result['trace_id'])
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize('query', [

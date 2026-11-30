@@ -436,19 +436,19 @@ def test_actual_projection_disconnect_retains_owner_lease_and_shutdown_until_thr
                 turn, = runtime.active_owners
                 assert gate._readers == 1 and turn.worker_owner.status == 'settled'
                 await socket.incoming.put({'type': 'websocket.disconnect', 'code': 1000})
-                # FIFO scheduler boundary: the receiver handles disconnect and
-                # schedules owner cancellation before this observer resumes.
-                checkpoint = asyncio.Event()
-                loop.call_soon(checkpoint.set)
-                await checkpoint.wait()
+                await asyncio.wait_for(turn.cancel_event.wait(), 3)
                 assert turn in runtime.active_owners and gate._readers == 1
                 assert not turn.task.done() and not exited.is_set() and not closed
                 turn.task.cancel()
                 turn.task.cancel()
+                shutdown_cancelling_owner = asyncio.Event()
+                original_cancel = turn.cancel
+                def observe_cancel():
+                    original_cancel()
+                    shutdown_cancelling_owner.set()
+                monkeypatch.setattr(turn, 'cancel', observe_cancel)
                 shutdown = asyncio.create_task(b.app.shutdown())
-                checkpoint = asyncio.Event()
-                loop.call_soon(checkpoint.set)
-                await checkpoint.wait()
+                await asyncio.wait_for(shutdown_cancelling_owner.wait(), 3)
                 assert runtime.closing and not shutdown.done()
                 assert turn in runtime.active_owners and gate._readers == 1 and not closed
                 assert not any(json.loads(f['text'])['type'] == 'complete'

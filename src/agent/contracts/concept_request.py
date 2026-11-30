@@ -1,6 +1,8 @@
 """Complete educational requests, never permission to execute named science."""
 import re
 
+from .activity_training_request import ACTIVITY_TRAINING_QUESTION
+
 
 _TOPIC = (
     r'(?:ADMET|ADME|(?:药物)?分子设计|药物设计|分子对接|反向寻靶|'
@@ -311,7 +313,8 @@ def is_concept_explanation(query):
     for clause in clauses:
         if clause == '在先导化合物优化中':
             continue
-        if _EXPLANATION.fullmatch(clause) or _THRESHOLD_QUESTION.fullmatch(clause) or _LOG_ABSORPTION.fullmatch(clause):
+        if (_EXPLANATION.fullmatch(clause) or ACTIVITY_TRAINING_QUESTION.fullmatch(clause)
+                or _THRESHOLD_QUESTION.fullmatch(clause) or _LOG_ABSORPTION.fullmatch(clause)):
             explained = True
         elif _READ_ONLY.fullmatch(clause):
             continue

@@ -22,6 +22,11 @@ from src.agent.utils.validators import InputValidator
 from .decision_bounds import context_value
 
 _ERROR = 'invalid_web_requirements'
+PREDICTION_SKILLS = {
+    'admet_predictor': 'admet_assessment',
+    'activity_predictor': 'activity_prediction',
+    'reverse_target_predictor': 'reverse_target_prediction',
+}
 _PATTERNS = {
     'property_calculator': r'性质|属性|理化|描述符|分子量|\b(?:propert(?:y|ies)|descriptors?|MW|logP|TPSA|QED|HBA|HBD)\b',
     'drug_likeness_assessment': r'类药性|成药性|lipinski|drug[ -]?likeness',
@@ -144,6 +149,67 @@ def _reverse_display_ranking_covered(query, tools, workflow):
         _PATTERNS['candidate_ranker'] + r'|\bcandidate_ranker\b', remaining, re.I)
 
 
+class UnroutedPrediction(ValueError):
+    """One recognized prediction obligation, with no compiled step to execute it."""
+    def __init__(self, tool_name):
+        self.tool_name = tool_name
+        super().__init__('uncovered_web_obligation')
+
+
+def _validate_prediction_controls(query, workflow):
+    """Reject explicit settings the registered prediction cannot bind."""
+    from src.agent.tools.activity_input import (
+        activity_prediction_query, requested_activity_species, requested_activity_targets,
+    )
+
+    if workflow == 'activity_prediction':
+        query = activity_prediction_query(query)
+    query = positive_intent_text(query)
+    reason = 'prediction_options_clarification_required'
+    if external_operation_requested(query) or re.search(
+            r'(?:我的|自己的|自定义|专用)(?:的)?\s*(?:模型|分类器|回归器)|'
+            r'(?:指定|切换|选择)(?:的)?\s*(?:模型|分类器|回归器)|'
+            r'(?:使用|采用|用|\buse(?: the)?|\busing(?: the)?)\s*(?!default\b)[A-Za-z][\w.-]*\s*(?:模型|分类器|回归器|model\b)|'
+            r'\b(?:model[_ -]?id|(?:my|custom|specific)\s+(?:(?:activity|prediction)\s+)?(?:model|classifier|regressor))\b|'
+            r'(?:阈值|threshold|cut[ -]?off)\s*(?:为|是|设为|of|to|at|[=:：])?\s*\d|'
+            r'\d+(?:\.\d+)?\s*(?:作为|为|as)\s*[\w -]{0,16}(?:阈值|threshold|cut[ -]?off)|'
+            r'(?:大于|小于|高于|低于|[<>]=?|[≥≤]|\b(?:above|below)\b)\s*\d',
+            query, re.I):
+        raise ValueError(reason)
+    if workflow == 'reverse_target_prediction' and re.search(
+            r'三维|3\s*D|药效团|pharmacophore|(?:只|仅)(?:用|使用)|'
+            r'(?:使用|采用|用|\buse|\busing)\s*(?:the\s+)?[A-Za-z0-9_-]+\s*(?:指纹|fingerprint)|'
+            r'(?:物种|organism|species)\s*(?:为|是|[:=：])|排在(?:前|后)|'
+            r'升序|降序|从低到高|从高到低|\b(?:ascending|descending)\b', query, re.I):
+        raise ValueError(reason)
+    # Only activity prediction binds a species. Asking to show the species
+    # column of a reverse result is distinct from selecting an organism.
+    try:
+        species = requested_activity_species(query)
+    except ValueError:
+        raise ValueError(reason) from None
+    if species and workflow != 'activity_prediction':
+        raise ValueError(reason)
+    if workflow == 'activity_prediction' and len(requested_activity_targets(query)) > 1:
+        raise ValueError('target_clarification_required')
+
+
+def external_operation_requested(query):
+    """Return whether the affirmative request includes a file, send or shell operation."""
+    # A speaker's planned report wording followed by a request to check it is
+    # consultation, not a command to write a file. Remove only that write verb
+    # from this operation scan; independent actions and the original stay intact.
+    external_operations = re.sub(
+        r'((?:^|[。？！!?；;，,\n])\s*我(?:们)?(?:想|准备|计划|打算)(?:把|将)'
+        r'[^。？！!?；;，,\n]{1,120})写入报告'
+        r'(?=\s*[，,]\s*请(?:只|先)?(?:(?:依据|根据)[^。？！!?；;，,\n]{1,40})?'
+        r'(?:核对|核实|确认|判断))', r'\1报告', positive_intent_text(query))
+    return bool(re.search(
+        r'发送|邮件|写入|删除|下载|上传|导出|运行命令|执行命令|(?:记录|存)(?:到|入)|'
+        r'发给|给[^，。！？;?!\n]{1,20}发(?:送|一份)|'
+        r'\b(?:email|send|delete|download|upload|export|shell|execute\s+code)\b', external_operations, re.I))
+
+
 def _coverage(query, steps, workflow):
     """Check all explicit operation families; no ignored trailing demands.
 
@@ -158,15 +224,7 @@ def _coverage(query, steps, workflow):
         raise ValueError('uncovered_comparison_obligation')
     positive = positive_intent_text(query)
     tools = {s.tool_name for s in steps}
-    # A speaker's planned report wording followed by a request to check it is
-    # consultation, not a command to write a file. Remove only that write verb
-    # from this operation scan; independent actions and the original stay intact.
-    external_operations = re.sub(
-        r'((?:^|[。？！!?；;，,\n])\s*我(?:们)?(?:想|准备|计划|打算)(?:把|将)'
-        r'[^。？！!?；;，,\n]{1,120})写入报告'
-        r'(?=\s*[，,]\s*请(?:只|先)?(?:(?:依据|根据)[^。？！!?；;，,\n]{1,40})?'
-        r'(?:核对|核实|确认|判断))', r'\1报告', positive)
-    if re.search(r'发送|邮件|写入|删除|下载|上传|运行命令|执行命令|\b(?:email|send|delete|download|upload|shell|execute\s+code)\b', external_operations, re.I):
+    if external_operation_requested(query):
         raise ValueError('unsupported_scientific_request')
     from src.agent.contracts.docking_intent import explicit_docking_action
     if explicit_docking_action(positive):
@@ -182,6 +240,7 @@ def _coverage(query, steps, workflow):
     )
     if generation_requested and 'llm_molecular_generator' not in tools:
         raise ValueError('uncovered_web_obligation')
+    unrouted_prediction = None
     for name, pattern in _PATTERNS.items():
         intent = _property_intent_text(positive) if name == 'property_calculator' else positive
         if name == 'rag_search':
@@ -196,6 +255,9 @@ def _coverage(query, steps, workflow):
         if 'llm_molecular_generator' in tools and name in {'drug_likeness_assessment', 'property_calculator'}:
             if not re.search(r'(?:计算|评估|calculate|assess)\s*[^;；。]{0,30}(?:' + pattern + ')', positive, re.I):
                 continue
+        if not tools and name in PREDICTION_SKILLS and unrouted_prediction is None:
+            unrouted_prediction = name
+            continue
         raise ValueError('uncovered_web_obligation')
     # Detect later independent imperatives outside the bounded domain catalog.
     action = (r'(?:计算|预测|评估|执行|运行|查询|查找|检索|搜索|处理|制作|生成|设计|优化|筛选|排序|'
@@ -215,6 +277,64 @@ def _coverage(query, steps, workflow):
             continue
         if re.match(r'(?:请)?(?:再|并|然后)?(?:计算|预测|评估|执行|运行|查询|查找|检索|搜索|处理|制作)|(?:please\s+)?(?:calculate|predict|assess|execute|run|find|search|make|process)\b', clause, re.I):
             raise ValueError('uncovered_web_obligation')
+    if unrouted_prediction:
+        raise UnroutedPrediction(unrouted_prediction)
+
+
+def _prediction_plan(context, tool, selected=None):
+    """Bind an atomic prediction to the requested, validated molecules in order."""
+    from src.agent.tools.base_tool import BaseMolecularTool
+    from src.agent.tools.molecular_input import parse_molecular_smiles
+    from .decision_inputs import effective_molecule
+
+    from src.agent.contracts.displayed_row import (
+        bind_descriptor_ordinals, descriptor_positions, has_prediction_row, prediction_list_indices,
+        prediction_operation_text,
+    )
+
+    query = context.query
+    operation = prediction_operation_text(query)
+    if operation is None:
+        raise ValueError('prediction_row_clarification_required')
+    if positive_intent_text(operation) != operation or re.search(r'训练|保存|\b(?:retrain|train|save|persist)\b', query, re.I):
+        raise ValueError('request_clarification_required')
+    parser = BaseMolecularTool('web-input', '')
+    reference = effective_molecule(context)
+    molecular_query = query
+    if selected and 'rows' in selected:
+        rows = selected['rows']
+        if reference or type(rows) is not dict or not rows:
+            raise ValueError('molecular_input_required')
+        # Older sealed requests stored only absolute selected rows.
+        count = selected['row_count'] if 'row_count' in selected else max(map(int, rows))
+        if type(count) is not int or not 1 <= count <= 100 or set(rows) != {str(i) for i in descriptor_positions(query, count)}:
+            raise ValueError('molecular_input_required')
+        molecular_query = bind_descriptor_ordinals(query, rows, count)
+    if tool == 'activity_predictor':
+        from src.agent.tools.activity_input import parse_activity_input, requested_activity_endpoint
+        source = {'query': query, 'smiles': [reference.canonical_smiles]} if reference else molecular_query
+        _, smiles, target = parse_activity_input(source, parser)
+        if not target:
+            raise ValueError('target_clarification_required')
+        requested_activity_endpoint(query)
+    else:
+        if tool == 'reverse_target_predictor':
+            from src.agent.routing.reverse_request import reverse_molecular_input_query
+            molecular_query = reverse_molecular_input_query(molecular_query)
+        smiles = [reference.canonical_smiles] if reference else parse_molecular_smiles(molecular_query, parser)
+    if not (selected and 'rows' in selected):
+        smiles = [smiles[i] for i in prediction_list_indices(query, smiles)]
+    if tool == 'reverse_target_predictor' and len(smiles) != 1:
+        raise ValueError('request_clarification_required')
+    payload = {'query': query, 'smiles': smiles} if tool == 'activity_predictor' else '\n'.join(smiles)
+    if selected and selected['smiles'] != smiles:
+        if has_prediction_row(query):
+            raise ValueError('prediction_row_clarification_required')
+        raise ValueError('molecular_input_required')
+    workflow = PREDICTION_SKILLS[tool]
+    step_name, output_key = ('admet', 'admet') if tool == 'admet_predictor' else (workflow, 'result')
+    return WorkflowPlan(workflow, [WorkflowStep(step_name, tool, payload, output_key=output_key)],
+                        {'input_type': 'molecule', 'atomic': True})
 
 
 def compile_web_requirements(context, *, allowed_tools):
@@ -237,6 +357,14 @@ def compile_web_requirements(context, *, allowed_tools):
     catalog = WorkflowCatalog()
     policy = catalog.get(context.active_skill) if context.active_skill else None
     explanation = not context.active_skill and (consultation or _concept_explanation(context.query))
+    selected = context.metadata.get('selected_prediction')
+    if selected is not None:
+        if (type(selected) is not dict or set(selected) not in (
+                {'tool', 'smiles'}, {'tool', 'smiles', 'rows'}, {'tool', 'smiles', 'rows', 'row_count'})
+                or selected['tool'] not in PREDICTION_SKILLS or selected['tool'] not in allowed
+                or explanation or context.active_skill):
+            raise ValueError('task_requirements_not_authorized')
+        policy = catalog.require(PREDICTION_SKILLS[selected['tool']])
     if context.active_skill and policy is None:
         raise ValueError('unsupported_scientific_request')
     from src.agent.planning.composite_request import (
@@ -292,11 +420,22 @@ def compile_web_requirements(context, *, allowed_tools):
     else:
         if policy.name == 'docking_simulation':
             raise ValueError('docking_consent_required')
+        if policy.name in PREDICTION_SKILLS.values():
+            _validate_prediction_controls(context.query, policy.name)
         from src.agent.contracts.generation_request import preflight_generation_request
         preflight_generation_request(context.query, context.metadata.get('requested_count'),
             count_supplied='requested_count' in context.metadata,
             active_molecular_skill='llm_molecular_generator' in policy.allowed_tools)
-        plan = TaskPlanner().plan(replace(context, active_skill=policy.name))
+        from src.agent.contracts.displayed_row import has_prediction_row
+        if selected:
+            plan = _prediction_plan(context, selected['tool'], selected)
+        elif (not context.active_skill and policy.name in PREDICTION_SKILLS.values()
+              and has_prediction_row(context.query)
+              and len(InputValidator().analyze_molecular_input(context.query).valid_smiles) > 1):
+            tool = next(name for name, skill in PREDICTION_SKILLS.items() if skill == policy.name)
+            plan = _prediction_plan(context, tool)
+        else:
+            plan = TaskPlanner().plan(replace(context, active_skill=policy.name))
         if not plan.steps:
             raise ValueError(plan.metadata.get('reason', 'request_clarification_required'))
         positive = positive_intent_text(context.query)

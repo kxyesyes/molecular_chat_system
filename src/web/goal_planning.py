@@ -19,11 +19,13 @@ from .result_summary import TOOL_LABELS
 
 class GoalState:
     """One active turn. Revisions are applied on its WebSocket's event loop."""
-    def __init__(self, goal, previous=None, pending_candidate=None):
+    def __init__(self, goal, previous=None, pending_candidate=None, *, referenced_smiles=()):
         self._texts = [goal]
+        self.referenced_smiles = referenced_smiles
         self._dispatch_lock = Lock()
         self.sealed = False
         self.receipts = []
+        self.rule_dependency = None
         self.model_requests = 0
         self.previous = previous or {}
         self.completed_observations = {}
@@ -67,6 +69,14 @@ Submit one MedChat decision per round, version "1". At the start of each revisio
 {"version":"1","action":"tool","tool_name":"plan_goal","arguments":{"steps":[{"tool_name":"<catalog name>",
 "arguments":{}}]},"purpose":"a short explanation"}. Supply actual arguments following each tool schema.
 For a condition, first plan only the checks justified now; reconsider the condition when their facts arrive.
+If rule_dependency is present, include property_calculator for its complete ordered SMILES batch. After its
+verified observation arrives, retain that step and include drug_likeness_assessment for the single row
+selected by its field and min/max order. If the values tie, ask which molecule to use. Send just steps
+while this dependency remains bound. If you repeat dependency, keep its field, order and ordered subjects unchanged.
+If review_rule_subjects is present, the user revised a previously ranked goal. In the same plan_goal
+arguments as steps include dependency: {"field":"molecular_weight" or "logp","order":"min" or "max",
+"subject_ids":[all offered smiles IDs in supplied order]}, or null for an independent new goal.
+Use only these subjects. After the revision is accepted, submit ordinary steps again.
 The server executes just the first missing step per proposal. Each time an observation arrives, reconsider
 the entire plan. Keep needed already-checked steps in the list in the desired report order. Keep every
 still-relevant outstanding step. Drop steps no longer justified, e.g. when the user changes the goal.
@@ -184,6 +194,10 @@ class _GoalRun:
         self.deadline = deadline
         self.steps = []
         self.plan_revision = 0
+        self.rejected_plan_revision = 0
+        self.rule_goal = state.user_texts[0].strip()
+        self.rule_dependency = state.rule_dependency
+        self.rule_subjects = None
         self.difference = None
         self.previous_inputs = []
         self.observations = {}
@@ -276,7 +290,9 @@ class _GoalRun:
 
     @property
     def binding_inputs(self):
-        return (*self.state.user_texts, *self.previous_inputs)
+        if self.rule_subjects is not None:
+            return tuple(self.rule_subjects.values())
+        return (*self.state.user_texts, *self.state.referenced_smiles, *self.previous_inputs)
 
     def _current_steps(self):
         if self.plan_revision != self.state.revision:
@@ -290,6 +306,42 @@ class _GoalRun:
             if step.key == matched.key:
                 valid.append(step)
         return valid
+
+    def _bind_ranked_rules(self, steps, *, finishing=False):
+        """Authorize the conditional rules call only from the original verified batch."""
+        if self.state.rule_dependency and self.rule_goal != self.state.goal.strip():
+            raise ValueError('请明确新目标的比较条件及要检查的候选。')
+        dependency = self.rule_dependency
+        rules = [s for s in steps if s.tool_name == 'drug_likeness_assessment']
+        if not dependency:
+            if rules and self.rule_subjects is not None:
+                rows = [value for key, value in self.rule_subjects.items() if key.startswith('smiles:')]
+                if [value for step in rules for value in step.arguments['smiles']] != rows:
+                    raise ValueError('请明确新目标要检查整批候选，还是按某个性质选择其中一项。')
+            return steps
+        properties = [s for s in steps if s.tool_name == 'property_calculator']
+        if len(properties) != 1 or properties[0].arguments['smiles'] != dependency['smiles']:
+            raise ValueError('需要先按原顺序比较整批分子。请核对要比较的候选。')
+        if len(rules) > 1 or (finishing and not rules):
+            raise ValueError('尚未完成对指定候选的类药规则检查。请确认是否继续。')
+        if not rules:
+            return steps
+        observation = self.observations.get(properties[0].key)
+        if observation is None:
+            # The next model round sees the real table before it can choose a row.
+            return [step for step in steps if step is not rules[0]]
+        if not observation['ok']:
+            raise ValueError('本批性质计算未完成，无法确定应检查哪个候选。')
+        rows = observation['facts']
+        field = dependency['field']
+        values = [row[field] for row in rows]
+        extreme = min(values) if dependency['order'] == 'min' else max(values)
+        winners = [row['smiles'] for row in rows if row[field] == extreme]
+        if len(winners) != 1:
+            raise ValueError('候选的比较值并列，请指定要做类药规则检查的分子。')
+        if rules[0].arguments['smiles'] != winners:
+            raise ValueError('拟检查的候选与本批性质结果不一致，请核对要使用的分子。')
+        return steps
 
     def _stop(self, notice='', *, completed=False):
         steps = self._current_steps()
@@ -337,6 +389,18 @@ class _GoalRun:
             catalog=self.tools.catalog, plan_revision=self.plan_revision,
             plan=[dict(tool_name=s.tool_name, arguments=s.arguments) for s in self.steps],
             observations=list(self.observations.values()), feedback=self.feedback)
+        if self.state.rule_dependency and self.rule_goal != self.state.goal.strip():
+            from src.agent.planning.request_parsing import positive_intent_text
+            from .default_tool_selection import selection_subjects
+            previous_rows = (self.rule_dependency['smiles'] if self.rule_dependency else
+                             [v for k, v in self.rule_subjects.items() if k.startswith('smiles:')])
+            self.review_query = positive_intent_text(self.state.goal).strip(' \t\n，,。.!！?？；;')
+            self.review_subjects = selection_subjects(self.review_query, referenced_smiles=previous_rows)
+            request['review_rule_subjects'] = self.review_subjects
+        elif self.rule_dependency:
+            request['rule_dependency'] = self.rule_dependency
+        if self.state.referenced_smiles:
+            request['referenced_smiles'] = self.state.referenced_smiles
         if self.selection and self.proposal_revision == 1:
             request['candidate_selection'] = self.selection
         if self.candidate_records and self.proposal_revision == 1:
@@ -408,11 +472,37 @@ class _GoalRun:
             return self._stop(notice)
         elif isinstance(decision, FinishDecision):
             steps = self._current_steps()
+            try:
+                self._bind_ranked_rules(steps, finishing=True)
+            except ValueError as exc:
+                return self._stop(str(exc))
             ids = [self.observations[s.key]['id'] for s in steps if self.observations.get(s.key, {}).get('ok')]
             if steps and len(ids) == len(self.steps) and set(ids) == set(decision.evidence_ids):
                 return self._stop(completed=True)
             self.feedback = 'Finish rejected: replan missing checks; cite exactly the current matching receipts.'
         elif isinstance(decision, ToolDecision):
+            if self.state.rule_dependency and self.rule_goal != self.state.goal.strip():
+                from .default_tool_selection import bind_rule_dependency
+                args = dict(decision.arguments)
+                if decision.tool_name != 'plan_goal' or 'dependency' not in args:
+                    return self._stop('请明确新目标的比较条件及要检查的候选。')
+                try:
+                    self.rule_dependency = bind_rule_dependency(args.pop('dependency'), self.review_subjects,
+                                                                self.review_query)
+                except ValueError as exc:
+                    return self._stop(str(exc))
+                self.rule_goal = self.state.goal.strip()
+                self.rule_subjects = self.review_subjects
+                decision = decision.model_copy(update={'arguments': args})
+            elif decision.tool_name == 'plan_goal' and self.rule_dependency and 'dependency' in decision.arguments:
+                args = dict(decision.arguments)
+                echoed = args.pop('dependency')
+                rule = self.rule_dependency
+                rank = {'field': rule['field'], 'order': rule['order']}
+                slots = [f'smiles:{i}' for i in range(1, len(rule['smiles']) + 1)]
+                if echoed not in (rule, {**rank, 'subject_ids': slots}, {**rank, 'subject_ids': rule['smiles']}):
+                    return self._stop('计划中的比较条件或候选顺序与当前目标不一致，请确认要比较的性质和候选。')
+                decision = decision.model_copy(update={'arguments': args})
             try:
                 if self.candidate_records and revision == 1 and decision.tool_name == 'plan_goal':
                     match decision.arguments:
@@ -442,11 +532,20 @@ class _GoalRun:
                         for s in steps):
                     raise ValueError
             except ValueError:
+                if self.rule_dependency:
+                    if self.rejected_plan_revision == revision:
+                        return self._stop('连续两次未能生成可执行的比较步骤，请确认要比较的候选和后续规则检查。')
+                    self.rejected_plan_revision = revision
                 self.feedback = 'Plan rejected: use plan_goal, catalog arguments and explicit user inputs.'
                 if self.candidate_records and revision == 1:
                     self.feedback += (' To inspect waiting rows use one candidate_view step. For an explicit new batch '
                                       'set replace_candidate_batch:true alongside steps using the new user inputs.')
             else:
+                self.rejected_plan_revision = 0
+                try:
+                    steps = self._bind_ranked_rules(steps)
+                except ValueError as exc:
+                    return self._stop(str(exc))
                 self.candidate_records = {}
                 self.difference = difference
                 await self._advance(revision, steps)

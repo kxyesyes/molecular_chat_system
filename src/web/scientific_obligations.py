@@ -554,6 +554,10 @@ OPTIMIZATION_INTERPRETATION = re.compile(
     r'[，,]\s*并(?:指出|解释)结果对后续优化的意义(?=[。.!！?？]\s*$|\s*$)'
 )
 _BBB_REQUEST = re.compile(r'(?:血脑屏障|(?<![A-Za-z0-9_])BBB(?![A-Za-z0-9_]))\s*(?:通透性|渗透性|透过性|permeability|penetration)', re.I)
+_COLLOQUIAL_BBB = re.compile(
+    r'(?:'
+    r'(?:穿过|穿越|跨越|透过|通过)\s*(?:血脑屏障|BBB\b)|(?:能否|能|可以|会不会)\s*(?:进脑|入脑)|'
+    r'\b(?:cross|penetrate)\s+(?:the\s+)?(?:blood[ -]brain barrier|BBB)\b)', re.I)
 _CYP3A4_INHIBITION = re.compile(r'(?<![A-Za-z0-9_])CYP3A4\s*(?:抑制(?:风险|端点|预测)?|inhibition)(?![A-Za-z0-9_])', re.I)
 _CYP3A4_SUBSTRATE = re.compile(r'(?<![A-Za-z0-9_])CYP3A4\s*(?:的\s*)?(?:底物|substrate)(?![A-Za-z0-9_])', re.I)
 _SOLUBILITY_ENDPOINT = re.compile(r'水?溶解度|\baqueous\s+solubility\b|\bsolubility\b', re.I)
@@ -663,6 +667,13 @@ def _unreviewed_metric_capabilities(query: str) -> tuple[str, ...]:
         query = re.sub(r'给出预测结果', ' ', query)
     query = re.sub(r'(?:并\s*(?:预测|评估)\s*)?(?:其\s*)?' + _BBB_REQUEST.pattern,
                    ' ', query, flags=re.I)
+    if _COLLOQUIAL_BBB.search(query):
+        from src.agent.contracts.displayed_row import _PREDICTION_ROW
+        # This question can reach the default selector. Its ordinal and BBB
+        # phrasing do not request an unsupported descriptor named “第二个”.
+        query = _PREDICTION_ROW.sub(' ', query)
+        query = re.sub(r'(?:(?:预测|评估)\s*)?' + _COLLOQUIAL_BBB.pattern,
+                       ' ', query, flags=re.I)
     # A focused ADMET list is interpreted by the ADMET endpoint renderer,
     # not as a request for an unimplemented RDKit property. Only remove a
     # complete list of known endpoints; other clauses remain subject to review.
@@ -1325,6 +1336,18 @@ class ScientificObligationCompiler:
                 return self._plan(status='clarification', original_query=original_query,
                                   missing_fields=('smiles',),
                                   message='请为比较中的每个分子提供有效 SMILES，然后重新提交；本次未进行计算。')
+        if parsed_values:
+            from src.agent.contracts.displayed_row import has_prediction_row, prediction_list_indices, prediction_operation_text
+            if has_prediction_row(original_query) and (
+                    'admet_predictor' in required_tools or prediction_operation_text(original_query) != original_query):
+                try:
+                    indexes = prediction_list_indices(original_query, [value.smiles for value in parsed_values])
+                    if len(required_tools) != 1:
+                        raise ValueError('prediction_row_clarification_required')
+                except ValueError:
+                    return self._plan(status='rejected', original_query=original_query,
+                                      message='请明确要预测的分子序号，或直接提交所选分子的 SMILES。')
+                parsed_values = tuple(parsed_values[i] for i in indexes)
         batch = len(parsed_values) > 1
         if batch and (len(parsed_values) > 16 or required_tools not in (('property_calculator',), ('drug_likeness_assessment',), ('property_calculator', 'drug_likeness_assessment'), ('admet_predictor',), ('property_calculator', 'admet_predictor'))):
             return self._plan(status="rejected", original_query=original_query,

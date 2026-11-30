@@ -218,6 +218,11 @@ def test_bbb_request_selects_the_model_endpoint():
     from src.web.decision_chat import _requested_admet_endpoints
     assert _requested_admet_endpoints('请预测 CCO 的血脑屏障通透性。') == ('BBB_Martins',)
     assert _requested_admet_endpoints('请预测 CCO 的 BBB 通透性。') == ('BBB_Martins',)
+    assert _requested_admet_endpoints('CCO 能不能穿过血脑屏障？') == ('BBB_Martins',)
+    assert _requested_admet_endpoints('CCO 和 CCN 哪个能进脑？') == ('BBB_Martins',)
+    assert _requested_admet_endpoints('Can CCO cross the blood-brain barrier?') == ('BBB_Martins',)
+    assert _requested_admet_endpoints('比较 ADMET，不要分析它能不能穿过血脑屏障。') == ()
+    assert _requested_admet_endpoints('CCO 会不会破坏血脑屏障？') == ()
     assert _requested_admet_endpoints('预测 ADMET，不要预测血脑屏障通透性。') == ()
 
 

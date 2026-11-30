@@ -150,6 +150,71 @@ def test_long_document_prioritizes_current_topic_and_uses_history_for_ties():
     assert "[9] 签字人为林老师。" in follow_up
 
 
+def test_document_paragraphs_and_bibliography_are_not_generated_source_labels():
+    from src.web.project_workspace import document_prompt
+
+    body = "处理条件\n样本名称\n原文第三段，详见参考文献 [34]。"
+    assert body in document_prompt("记录", body, "请解释第 3 段提到的参考文献 [34]。")
+
+
+def test_bibliography_followup_is_not_validated_as_a_source_passage():
+    from src.web.project_workspace import document_prompt
+
+    body = "方法引用参考文献 [34]，作者是陈老师。"
+    history = [{"question": "该方法出自哪里？", "answer": "来源段 [1] 提到参考文献 [34]。"}]
+    assert body in document_prompt("记录", body, "请解释文中引用的 [34]。")
+    assert body in document_prompt("记录", body, "参考文献 [34] 是谁写的？", history)
+
+
+def test_source_label_applies_to_each_bracket_in_a_list():
+    from fastapi import HTTPException
+    import pytest
+    from src.web.project_workspace import document_prompt
+
+    body = "".join(("签收人：" + name).ljust(1500, "。") for name in "甲乙丙丁戊己庚辛壬癸子丑")
+    prompt = document_prompt("记录", body, "请对照来源段 [9] 和 [12]。")
+    assert "[9] 签收人：壬" in prompt and "[12] 签收人：丑" in prompt
+    recent = [{"question": "签收人呢？", "answer": "见来源段 [9] 至 [12]。"}]
+    assert "[12] 签收人：丑" in document_prompt("记录", body, "再展开 [12]。", recent)
+    with pytest.raises(HTTPException) as exc:
+        document_prompt("记录", body, "请对照来源段 [9]、[12] 和 [13]。")
+    assert exc.value.status_code == 422
+
+
+def test_document_followup_binds_the_requested_source_passages(tmp_path, monkeypatch):
+    from src.web.routes.workspace_routes import setup_workspace_routes
+
+    monkeypatch.setenv("MEDCHAT_AGENT_SESSION_DB", str(tmp_path / "sessions.sqlite"))
+    prompts = []
+
+    async def answer(prompt):
+        prompts.append(prompt)
+        return "记录见 [12]。"
+
+    app = FastAPI()
+    setup_agent_sessions(app)
+    setup_workspace_routes(app, tmp_path / "projects", answer)
+    body = "".join(f"记录标记-{n:02d}。请展开刚才引用的那部分资料。".ljust(1500, "。")
+                   for n in range(1, 12)) + "签收人为陆老师。"
+    with TestClient(app, base_url="http://localhost") as client:
+        base = "/api/workspace"
+        project = client.post(base + "/projects", json={"name": "校对"}).json()["id"]
+        doc = client.post(f"{base}/projects/{project}/documents",
+                          files={"file": ("记录.txt", body.encode())}).json()["id"]
+        path = f"{base}/documents/{doc}/questions"
+        for question in ("签收人是谁？", "请展开刚才引用的 [12]。", "请对照第 3 段和第十二段。"):
+            assert client.post(path, json={"question": question}).is_success
+            assert "[12] 签收人为陆老师。" in prompts[-1]
+        assert "[3] 记录标记-03" in prompts[-1]
+        assert len(prompts[-1]) < 13_000
+        records = client.get(base + "/questions").json()
+        for question, hint in (("请展开来源段 [13]。", "12"), ("请对照第 2 至 12 段。", "8")):
+            unavailable = client.post(path, json={"question": question})
+            assert unavailable.status_code == 422 and hint in unavailable.json()["detail"]
+        assert len(prompts) == 3 and client.get(base + "/questions").json() == records
+        assert client.get(f"{base}/documents/{doc}").content == body.encode()
+
+
 def test_configured_model_receives_source_and_provider_failure_is_retryable(tmp_path, monkeypatch):
     import json
     import httpx
@@ -207,3 +272,17 @@ def test_task_bookmark_requires_same_owner(tmp_path, monkeypatch):
             assert a.post(f"{base}/{pa}/bookmarks",json=body).status_code == 200
         assert len(a.get(f"{base}/{pa}").json()["bookmarks"]) == 1
     manager.executor.shutdown(wait=True)
+
+
+def test_document_prompt_reads_explicit_citation_ranges_in_order():
+    import pytest
+    from fastapi import HTTPException
+    from src.web.project_workspace import document_prompt
+
+    body = ''.join(f'记录-{i}'.ljust(1500, '。') for i in range(1, 13))
+    answer = document_prompt('记录.txt', body, '请展开来源段 [9] 至 [12]。')
+    assert all(f'[{i}] 记录-{i}' in answer for i in range(9, 13))
+    for question in ('请展开来源段 [3] 至 [12]。', '请对照来源段 [12] 到 [9]。'):
+        with pytest.raises(HTTPException) as exc:
+            document_prompt('记录.txt', body, question)
+        assert exc.value.status_code == 422

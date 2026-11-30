@@ -118,6 +118,140 @@ async def run(state, model, tools, progress=None, **budget):
         max_model_requests=budget.get("calls", 8), max_tool_attempts=budget.get("tools", 5))
 
 
+@pytest.mark.parametrize("fault", ["none", "guess_first", "wrong_winner", "short_batch", "tie", "early_finish",
+                                   "echo_ids", "echo_smiles", "echo_literal_ids", "echo_wrong_order", "echo_wrong_subjects"])
+def test_automatic_goal_binds_conditional_rules_to_verified_property_batch(fault):
+    batch = ("property_calculator", {"smiles": ["CCCO", "CCO"]})
+    winner = ("drug_likeness_assessment", {"smiles": ["CCO"]})
+    state = GoalState("先比较 CCCO、CCO，只检查较轻那个的类药性")
+    state.rule_dependency = {"field": "molecular_weight", "order": "min", "smiles": ["CCCO", "CCO"]}
+    tools = Tools()
+    def result(step):
+        facts = [{"smiles": "CCCO", "molecular_weight": 46.07 if fault == "tie" else 60.10},
+                 {"smiles": "CCO", "molecular_weight": 46.07}]
+        return {"ok": True, "message": "verified", "facts": facts if step.tool_name == batch[0] else []}
+    tools.execute_hook = result
+
+    async def decide(payload, n):
+        if fault == "guess_first":
+            return plan(winner)
+        if fault == "short_batch":
+            return plan(PROPERTY)
+        if fault.startswith("echo") and n <= 2:
+            proposed = plan(batch) if n == 1 else plan(batch, winner)
+            rule = dict(state.rule_dependency)
+            if fault != "echo_smiles":
+                structures = rule.pop("smiles")
+                rule["subject_ids"] = structures if fault == "echo_literal_ids" else ["smiles:1", "smiles:2"]
+            if fault == "echo_wrong_order":
+                rule["order"] = "max"
+            if fault == "echo_wrong_subjects":
+                rule["subject_ids"].reverse()
+            proposed.arguments["dependency"] = rule
+            return proposed
+        if n == 1:
+            return plan(batch)
+        if fault == "early_finish":
+            return finish("r1")
+        if fault == "wrong_winner":
+            return plan(batch, ("drug_likeness_assessment", {"smiles": ["CCCO"]}))
+        if n == 2 or fault == "tie":
+            return plan(batch, winner)
+        return finish("r1", "r2")
+
+    answer = asyncio.run(run(state, Model(decide), tools, calls=5))
+    if fault in ("none", "echo_smiles", "echo_ids", "echo_literal_ids"):
+        assert answer["status"] == "completed" and tools.calls == [batch, winner]
+    else:
+        assert answer["status"] != "completed"
+        assert tools.calls == ([] if fault in ("short_batch", "guess_first", "echo_wrong_order", "echo_wrong_subjects") else [batch])
+        if fault.startswith("echo_"):
+            assert "比较条件" in answer["text"]
+    assert state.rule_dependency == {"field": "molecular_weight", "order": "min", "smiles": ["CCCO", "CCO"]}
+
+
+@pytest.mark.parametrize('change', ['repeat', 'new_order', 'missing_order', 'wrong_order',
+                                    'unrelated', 'all_properties', 'all_rules', 'end_ranking', 'guessed_subset'])
+def test_ranked_rule_scope_follows_the_revised_goal(change):
+    original = '比较 CCCO、CCO，只看较轻那个的类药性。'
+    batch = ('property_calculator', {'smiles': ['CCCO', 'CCO']})
+    heavy = ('drug_likeness_assessment', {'smiles': ['CCCO']})
+    full_rules = ('drug_likeness_assessment', batch[1])
+    revised = {'repeat': original, 'unrelated': '改为查 UniProt P06276。',
+               'all_properties': '不再比较，只给全批性质。', 'all_rules': '不再比较，给全批做类药规则检查。',
+               'end_ranking': '不要只看较轻的那个了，给全批做类药规则检查。',
+               'guessed_subset': '不再比较，给全批做类药规则检查。'}.get(change, '改为只看较重那个的类药性。')
+    state = GoalState(original)
+    state.rule_dependency = {'field': 'molecular_weight', 'order': 'min', 'smiles': batch[1]['smiles']}
+    tools = Tools()
+    tools.execute_hook = lambda step: {'ok': True, 'message': step.tool_name, 'facts': [
+        {'smiles': 'CCCO', 'molecular_weight': 60.10}, {'smiles': 'CCO', 'molecular_weight': 46.07}
+    ] if step.tool_name == batch[0] else []}
+    events = []
+
+    async def progress(revision, phase, message, tool=None):
+        events.append((revision, phase, tool))
+        if revision == 1 and phase == 'observed':
+            state.revise(revised)
+
+    async def decide(request, n):
+        if n == 1:
+            return plan(batch)
+        if n == 2:
+            if change == 'repeat':
+                return plan(batch, heavy)
+            if change == 'missing_order':
+                return plan(heavy)
+            step = {'all_properties': batch, 'all_rules': full_rules, 'end_ranking': full_rules,
+                    'unrelated': TARGET}.get(change, heavy)
+            proposal = plan(batch, step) if change in ('new_order', 'wrong_order') else plan(step)
+            rule = {'field': 'molecular_weight', 'order': 'max' if change == 'new_order' else 'min',
+                    'subject_ids': ['smiles:1', 'smiles:2']} if change in ('new_order', 'wrong_order') else None
+            proposal.arguments['dependency'] = rule
+            return proposal
+        current_names = {'unrelated': [TARGET[0]], 'all_properties': [batch[0]],
+                         'all_rules': [full_rules[0]], 'end_ranking': [full_rules[0]]}
+        return finish(*(r['id'] for r in request['observations']
+                        if r['tool_name'] in current_names.get(change, [batch[0], heavy[0]])))
+
+    result = asyncio.run(run(state, Model(decide), tools, progress, calls=5))
+    if change in ('repeat', 'missing_order', 'wrong_order', 'guessed_subset'):
+        assert result['status'] != 'completed' and tools.calls == [batch]
+    else:
+        assert result['status'] == 'completed'
+        expected = {'new_order': [heavy], 'all_rules': [full_rules], 'end_ranking': [full_rules],
+                    'all_properties': [], 'unrelated': [TARGET]}
+        assert tools.calls == [batch, *expected[change]]
+        if change in ('new_order', 'all_properties'):
+            assert (2, 'reused', batch[0]) in events
+
+
+@pytest.mark.parametrize('corrected', [False, True])
+def test_ranked_goal_repairs_only_one_consecutive_invalid_plan(corrected):
+    batch = ('property_calculator', {'smiles': ['CCCO', 'CCO']})
+    state = GoalState('比较 CCCO 和 CCO，再对较轻的候选查规则')
+    state.rule_dependency = {'field': 'molecular_weight', 'order': 'min', 'smiles': batch[1]['smiles']}
+    tools = Tools()
+    tools.execute_hook = lambda step: {'ok': True, 'message': 'verified', 'facts': [
+        {'smiles': 'CCCO', 'molecular_weight': 60.1}, {'smiles': 'CCO', 'molecular_weight': 46.07}
+    ] if step.tool_name == batch[0] else []}
+
+    async def decide(prompt, n):
+        if not corrected or n in (1, 3):
+            return plan()
+        if n in (2, 4):
+            assert 'Plan rejected' in prompt['feedback']
+            return plan(batch) if n == 2 else plan(batch, RULES)
+        return finish('r1', 'r2')
+
+    answer = asyncio.run(run(state, Model(decide), tools))
+    if corrected:
+        assert answer['status'] == 'completed' and tools.calls == [batch, RULES]
+    else:
+        assert state.model_requests == 2 and not tools.calls
+        assert answer['status'] == 'not_calculated' and '请' in answer['text']
+
+
 def test_goal_revision_during_real_worker_reuses_only_shared_verified_inputs():
     async def scenario():
         state = GoalState("compare CCO and look up P06276")
