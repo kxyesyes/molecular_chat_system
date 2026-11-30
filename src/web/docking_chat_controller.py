@@ -7,7 +7,7 @@ The default remains disabled until trusted application assembly enables it.
 import asyncio
 import hashlib
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
 from uuid import uuid4
@@ -288,6 +288,11 @@ class DockingChatController:
         # Detach the caller's bounded plain history before the first await. The
         # coordinator remains the sole owner of the actual source snapshot.
         if clarification is not None:
+            from .docking_preflight import LigandPreflight
+            previous = getattr(sender, '_ligand_preflight', None)
+            prior = previous.last_checked_report() if previous and previous.owner == owner else None
+            sender._ligand_preflight = LigandPreflight(owner, '', (), input_error=clarification,
+                                                      previous_report=prior)
             await self._error(sender, 'docking_unavailable', rejected=True,
                               batch_clarification=True, message=clarification)
             return True
@@ -302,7 +307,7 @@ class DockingChatController:
         history = [dict(item) for item in history]
         query = payload['message']
         if preflight:
-            from .docking_preflight import choose_policy
+            from .docking_preflight import choose_policy, receptor_ids
             refresh = getattr(self.runtime.application, '_refresh_llm_config_from_env', None)
             if refresh:
                 await refresh()
@@ -311,6 +316,12 @@ class DockingChatController:
                 return False
             if not self._live(sender) or sender.websocket.scope['agent_session_id'] != owner:
                 return True
+            if policy != 'previous_report' and not preflight.input_error:
+                pdbs = receptor_ids(query)
+                if pdbs and pdbs != {preflight.pdb}:
+                    if preflight.pdb or len(pdbs) != 1:
+                        return False
+                    preflight = replace(preflight, pdb=pdbs.pop())
         structure = deepcopy(getattr(sender, '_docking_structure', None))
         attachment = _Attachment(owner, uuid4().hex, uuid4().hex)
         sender._chat_docking = attachment
@@ -325,7 +336,8 @@ class DockingChatController:
                                'trace_id': attachment.root_id}, ensure_ascii=False, allow_nan=False)
         await sender.send_text(None, capture=accepted, on_sent=mark_delivered)
         if delivered and self._live(sender, attachment):
-            sender._ligand_preflight = preflight
+            if not preflight or policy != 'previous_report':
+                sender._ligand_preflight = preflight
             operation = (self._preflight(sender, attachment, query, history, structure, preflight, policy)
                          if preflight else self._begin(sender, attachment, query, history, structure,
                              **({'batch': batch} if batch else {})))
@@ -333,18 +345,33 @@ class DockingChatController:
         return True
 
     async def _preflight(self, sender, attachment, query, history, structure, preflight, policy):
-        from .docking_preflight import check_ligands
+        from .docking_preflight import check_ligands, receptor_ids
 
         def live():
-            return self._live(sender, attachment) and sender._ligand_preflight is preflight
+            return self._live(sender, attachment) and (policy == 'previous_report'
+                or sender._ligand_preflight is preflight)
 
         if not live():
             return True
         text = None
-        if policy == 'clarify':
-            text = '请说明要预检哪些配体、解释哪项结果，或是否允许跳过未通过的配体。'
+        if policy == 'previous_report':
+            # A history question can quote an entire older ligand list.
+            # Read the saved batch without installing this turn's parsed inputs.
+            current = getattr(sender, '_ligand_preflight', None)
+            report = current.previous_report if current and current.owner == attachment.owner else None
+            pdbs = receptor_ids(query)
+            if report is None:
+                text = '当前会话没有上一批已完成的预检记录。'
+            elif pdbs and pdbs != {report.pdb}:
+                text = '上一批没有所问受体的预检记录。'
+            else:
+                text = f'上一批已完成的预检记录：\n受体 {report.pdb or "未指定"}\n{report.text}'
         elif policy == 'unavailable':
             text = '未能确认本次请求的意思，请重试。本次没有启动对接。'
+        elif preflight.input_error:
+            text = '本批清单尚未完成预检。' + preflight.input_error
+        elif policy == 'clarify':
+            text = '请说明要预检哪些配体、解释哪项结果，或是否允许跳过未通过的配体。'
         elif policy in {'explain', 'compare_history'} and not preflight.rows:
             text = '当前会话还没有这批配体的预检记录。可以先检查这批配体。'
         else:
