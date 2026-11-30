@@ -150,6 +150,47 @@ def test_long_document_prioritizes_current_topic_and_uses_history_for_ties():
     assert "[9] 签字人为林老师。" in follow_up
 
 
+def test_document_paragraphs_and_bibliography_are_not_generated_source_labels():
+    from src.web.project_workspace import document_prompt
+
+    body = "处理条件\n样本名称\n原文第三段，详见参考文献 [34]。"
+    assert body in document_prompt("记录", body, "请解释第 3 段提到的参考文献 [34]。")
+
+
+def test_document_followup_binds_the_requested_source_passages(tmp_path, monkeypatch):
+    from src.web.routes.workspace_routes import setup_workspace_routes
+
+    monkeypatch.setenv("MEDCHAT_AGENT_SESSION_DB", str(tmp_path / "sessions.sqlite"))
+    prompts = []
+
+    async def answer(prompt):
+        prompts.append(prompt)
+        return "记录见 [12]。"
+
+    app = FastAPI()
+    setup_agent_sessions(app)
+    setup_workspace_routes(app, tmp_path / "projects", answer)
+    body = "".join(f"记录标记-{n:02d}。请展开刚才引用的那部分资料。".ljust(1500, "。")
+                   for n in range(1, 12)) + "签收人为陆老师。"
+    with TestClient(app, base_url="http://localhost") as client:
+        base = "/api/workspace"
+        project = client.post(base + "/projects", json={"name": "校对"}).json()["id"]
+        doc = client.post(f"{base}/projects/{project}/documents",
+                          files={"file": ("记录.txt", body.encode())}).json()["id"]
+        path = f"{base}/documents/{doc}/questions"
+        for question in ("签收人是谁？", "请展开刚才引用的 [12]。", "请对照第 3 段和第十二段。"):
+            assert client.post(path, json={"question": question}).is_success
+            assert "[12] 签收人为陆老师。" in prompts[-1]
+        assert "[3] 记录标记-03" in prompts[-1]
+        assert len(prompts[-1]) < 13_000
+        records = client.get(base + "/questions").json()
+        for question, hint in (("请展开来源段 [13]。", "12"), ("请对照第 2 至 12 段。", "8")):
+            unavailable = client.post(path, json={"question": question})
+            assert unavailable.status_code == 422 and hint in unavailable.json()["detail"]
+        assert len(prompts) == 3 and client.get(base + "/questions").json() == records
+        assert client.get(f"{base}/documents/{doc}").content == body.encode()
+
+
 def test_configured_model_receives_source_and_provider_failure_is_retryable(tmp_path, monkeypatch):
     import json
     import httpx
