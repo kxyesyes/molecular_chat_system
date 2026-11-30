@@ -70,6 +70,13 @@ def proposal(tool, args):
     return ToolDecision(version="1", action="tool", tool_name=tool, arguments=args, purpose="Assess the candidates")
 
 
+def test_single_tool_proposal_cannot_drop_a_named_operation_from_chat():
+    catalog = {name: {"description": name} for name in ("property_calculator", "drug_likeness_assessment")}
+    _, result = run_proposal(proposal("property_calculator", {"subject_ids": ["smiles:1"]}),
+        query="请计算 CCO 的性质并检查 Lipinski。", subjects={"smiles:1": "CCO"}, catalog=catalog)
+    assert result.tool_name == "plan_goal" and result.arguments == {}
+
+
 def test_single_structured_call_preserves_original_request_and_binds_order():
     model, result = run_proposal(proposal("drug_likeness_assessment", {"subject_ids": ["smiles:2", "smiles:1"]}))
     assert result.arguments == {"smiles": ["CCN", "CCO"]}
@@ -110,8 +117,9 @@ def test_colloquial_prediction_uses_only_an_offered_structure(name, query):
 
 
 def test_expired_budget_makes_no_request():
-    model, result = run_proposal(proposal("drug_likeness_assessment", {"subject_ids": ["smiles:1"]}), timeout=0)
-    assert not model.calls and isinstance(result, ClarifyDecision)
+    from src.web.decision_request import DecisionAdmissionError
+    with pytest.raises(DecisionAdmissionError, match='task_deadline_exceeded'):
+        run_proposal(proposal("drug_likeness_assessment", {"subject_ids": ["smiles:1"]}), timeout=0)
 
 
 def test_provider_deadline_closes_the_selection_without_a_tool():
@@ -119,10 +127,11 @@ def test_provider_deadline_closes_the_selection_without_a_tool():
         async def decide(self, *args, **options):
             await asyncio.Event().wait()
 
-    result = asyncio.run(selection.propose_default_tool(SlowModel(), mode='json', query='How heavy is CCO?',
-        subjects={'smiles:1': 'CCO'}, catalog={'property_calculator': {'description': 'RDKit'}},
-        input_limit=9000, timeout_seconds=0.03))
-    assert isinstance(result, ClarifyDecision)
+    from src.web.decision_request import DecisionAdmissionError
+    with pytest.raises(DecisionAdmissionError, match='task_deadline_exceeded'):
+        asyncio.run(selection.propose_default_tool(SlowModel(), mode='json', query='How heavy is CCO?',
+            subjects={'smiles:1': 'CCO'}, catalog={'property_calculator': {'description': 'RDKit'}},
+            input_limit=9000, timeout_seconds=0.03))
 
 
 def test_smaller_configured_output_budget_is_preserved():

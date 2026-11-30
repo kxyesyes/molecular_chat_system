@@ -194,7 +194,8 @@ python -m pytest -q tests/agent/test_scientific_reference_execution.py::test_hom
 
 - 权威对象：[scientific_references.py](../src/agent/contracts/scientific_references.py)；专用原子存储：[persistence/scientific_references.py](../src/agent/persistence/scientific_references.py)。确认的展示顺序、来源观察、修订和归属共同定位候选，固定24小时，不随恢复/重放续期。
 - Web投影及解析：[web/scientific_references.py](../src/web/scientific_references.py)；确认/恢复路由：[scientific_reference_routes.py](../src/web/routes/scientific_reference_routes.py)。来源版本变化、失效、跨会话、协议损坏失败关闭，不从客户端SMILES或聊天历史重建事实。
-- 首页：[scientific_references.js](../src/web/static/js/home/scientific_references.js) 只在标签页保存不透明指针；实际挂载与严格顺序ACK之后才可引用。刷新恢复有效数据时需先进入可见聊天模式，多集合需明确选择，清除选择不删除科研历史。
+- 首页候选实际挂载并确认展示顺序后可供追问。标签页只保存各集合的指针和已选位置。重连时服务端按会话、修订和有效期核对每个集合，页面按原顺序恢复卡片及选择。展示确认失败可以在原卡上重试。[候选引用控制器](../src/web/static/js/home/scientific_references.js)
+- 普通科研追问通过已交付结果的只读快照恢复分子性质、候选、活性、靶点或文献记录。SQLite 启动时增建 `web_research_readbacks` 表，按会话和不透明指针回读，有效期为 24 小时。页面显示实际恢复的类别。对接授权仍由原确认流程管理。服务重启或切换 worker 后需要相同的会话身份和状态数据库。[WebSocket 协调器](../src/web/decision_runtime.py) · [恢复回归](../tests/agent/test_web_decision_runtime_recovery.py)
 - 网页追问由 [prepare_web_request](../src/web/web_request.py) 把已解析的分子放入 `AgentContext.resolved_molecule`。[Web 工具参数绑定](../src/agent/scientific_session/web_bindings.py) 重新核对会话内的来源后取出 `canonical_smiles`。从页面确认到工具执行之间，来源可能已经失效。[WebSocket 回归](../tests/agent/test_web_decision_runtime_references.py) 中的 `test_actual_route_reference_sources_cannot_authorize_wrong_calculation` 覆盖确认后撤销来源、换会话和错误修订，断言服务端拒绝追问且没有工具执行记录。
 - 直接调用 [SupervisorAgent.execute](../src/agent/supervisor.py) 的确定性工作流也接受同一[分子引用契约](../src/agent/contracts/resolved_molecule.py)。修改网页追问时从上一条的 Web 路径入手。新 SMILES 优先；改靶点时只继承结构，旧靶点的分数仍归原记录。
 - 验收入口：`tests/agent/test_scientific_reference_*.py`、`tests/home_scientific_references_test.js`；显式离线浏览器夹具 `python -B -m tests.scientific_reference_browser_lab --state-dir <本任务临时目录> --port 6017`。夹具不是生产启动方式，不读取用户模型配置；生成是合成候选，性质调用真实RDKit。

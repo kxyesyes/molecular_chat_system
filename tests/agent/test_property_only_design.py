@@ -59,8 +59,8 @@ def test_explicit_admet_is_not_silently_removed():
     QUERY.replace('EGFR', 'EGFR 和 PDE5A'),
 ])
 def test_unreviewed_or_additional_requirements_do_not_use_narrow_route(query):
-    from src.agent.contracts.property_ranking_request import property_only_design_request
-    assert not property_only_design_request(query)
+    from src.agent.contracts.property_ranking_request import design_analysis_tools
+    assert design_analysis_tools(query) != {'property_calculator', 'candidate_ranker'}
 
 
 @pytest.mark.parametrize('count', [2, 6])

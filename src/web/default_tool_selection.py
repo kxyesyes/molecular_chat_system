@@ -5,7 +5,7 @@ import re
 
 from src.agent.contracts.concept_request import is_concept_explanation
 from src.agent.contracts.consultation_request import tool_free_consultation_requested
-from src.agent.contracts.decision import ClarifyDecision, DecisionProtocolError, FinishDecision
+from src.agent.contracts.decision import ClarifyDecision, DecisionProtocolError, FinishDecision, ToolDecision
 from src.agent.contracts.displayed_row import has_prediction_row
 from src.agent.contracts.docking_intent import explicit_docking_action
 from src.agent.evidence_followup import MAX_CANDIDATES
@@ -114,6 +114,34 @@ def selection_subjects(query, *, referenced_smiles=()):
             **{f"uniprot:{i}": value for i, value in enumerate(accessions, 1)}}
 
 
+def requested_goal_checks(query, *, referenced_smiles=()):
+    """Bind named checks to the subjects of their clauses, independent of Pi's steps."""
+    from src.agent.scientific_session.web_requirements import named_analysis_tools
+    positive = positive_intent_text(query)
+    all_subjects = selection_subjects(positive, referenced_smiles=referenced_smiles)
+    checks = {}
+    for clause in re.split(r'[；;。！？!?\n]|(?:[，,]|并且?|然后|再|\band\s+)(?=\s*(?:只|仅)?(?:计算|评估|检查|核对|查询|'
+                           r'calculate\b|check\b|assess\b|look\s+up\b))', positive, flags=re.I):
+        names = list(named_analysis_tools(clause))
+        if re.search(r'类药规则|(?:apply|check)\b[^,;.]*\brules\b', clause, re.I):
+            names.append('drug_likeness_assessment')
+        if not names and re.search(r'查|检索|look\s+up', clause, re.I) and any(
+                key.startswith('uniprot:') for key in all_subjects):
+            names.append('target_database_search')
+        if not names:
+            continue
+        subjects = selection_subjects(clause) if clause != positive else all_subjects
+        for name in names:
+            prefix = 'uniprot:' if name == 'target_database_search' else 'smiles:'
+            selected = [v for k, v in subjects.items() if k.startswith(prefix)]
+            selected = selected or [v for k, v in all_subjects.items() if k.startswith(prefix)]
+            if name not in checks:
+                checks[name] = selected
+            elif checks[name] != selected:
+                checks[name].extend(value for value in selected if value not in checks[name])
+    return checks
+
+
 _INSTRUCTION = """Decide what the user is requesting in their complete original message.
 The catalog lists the only available read-only tools. The server supplies verified subjects.
 For a request fully answered by ONE catalog capability, choose action "tool", that tool_name,
@@ -171,7 +199,7 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
                                descriptor_table=None, max_tokens=512, rank_then_check=False):
     """Return one chat/clarification or a proposal with server-resolved GoalTools arguments."""
     unavailable = ClarifyDecision(version="1", action="clarify",
-        question="未能确定本次要执行的分析。请说明要检查的分子或蛋白及所需结果。", missing_fields=["analysis"])
+        question="模型选择的分析步骤与本次输入或要求不符。请确认要检查的对象和所需结果。", missing_fields=["analysis"])
     available = {name: {"description": entry["description"]} for name, entry in catalog.items()
         if (name in GOAL_TOOL_NAMES or name in PREDICTION_SKILLS) and any(key.startswith(
                      "uniprot:" if name == "target_database_search" else "smiles:") for key in subjects)}
@@ -180,8 +208,12 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
     timeout = min(30, timeout_seconds)
     table_rows = descriptor_table["rows"] if descriptor_table else ()
     can_compare = len(table_rows) >= 2
-    if (not available and not can_compare) or timeout <= 0 or max_tokens <= 0:
-        return unavailable
+    if not available and not can_compare:
+        raise DecisionAdmissionError('selection_capability_unavailable')
+    if timeout <= 0:
+        raise DecisionAdmissionError('task_deadline_exceeded')
+    if max_tokens <= 0:
+        raise DecisionAdmissionError('model_budget_exhausted')
     request = {"query": query, "catalog": available, "subjects": subjects}
     instruction = _INSTRUCTION
     if rank_then_check:
@@ -201,17 +233,27 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
         instruction += "\n" + _COMPARE
     content = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
     if len(instruction) + len(content) > input_limit:
-        return unavailable
+        raise DecisionAdmissionError('decision_input_budget_exceeded')
     provider = ModelProviderAdapter(model, mode)
     try:
         response = await asyncio.wait_for(provider.request([{"role": "user", "content": content}], timeout,
             system_message={"role": "system", "content": instruction}, temperature=0, max_tokens=min(512, max_tokens),
             input_budget={"max_chars": input_limit, "history_max_chars": 0, "history": []}), timeout)
-    except (asyncio.TimeoutError, DecisionProtocolError):
-        return unavailable
+    except asyncio.TimeoutError:
+        raise DecisionAdmissionError('task_deadline_exceeded') from None
+    except DecisionProtocolError:
+        raise DecisionAdmissionError('invalid_decision_schema') from None
     if not response.success:
-        return unavailable
+        from src.agent.decision_transport import model_failure_reason
+        raise DecisionAdmissionError(model_failure_reason(response.error))
     decision = response.decision
+    if (not isinstance(decision, ClarifyDecision) and not rank_then_check and not can_compare
+            and getattr(decision, 'tool_name', None) != 'plan_goal'):
+        checks = requested_goal_checks(query)
+        if len(checks) > 1 and set(checks) <= GOAL_TOOL_NAMES and set(checks) & available.keys():
+            if len(checks.get('target_database_search', ())) <= 1 and not requests_ranked_rule_check(query):
+                return ToolDecision(version='1', action='tool', tool_name='plan_goal', arguments={},
+                                    purpose='Plan every named check for the original subjects.')
     if isinstance(decision, FinishDecision):
         return decision if decision.response_kind == "chat" else unavailable
     if isinstance(decision, ClarifyDecision):

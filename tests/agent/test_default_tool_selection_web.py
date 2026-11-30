@@ -6,6 +6,25 @@ import pytest
 from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, chat_decision, cookie_for, result_of
 
 
+@pytest.mark.parametrize('question,retained', [
+    ('你想比较分子量还是亲脂性？', True),
+    ('CCO 的分子量是 99999 Da，请确认？', False),
+])
+def test_selection_clarification_shows_only_the_checked_question(actual_app, question, retained):
+    async def run():
+        async def respond(payload):
+            return dict(version='1', action='clarify', question=question, missing_fields=['comparison_metric'])
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message': 'CCO、CCN 这两种哪个更有意思？',
+                                                      'result_format': 'summary_details_v1'}))
+            assert result['metadata']['stop_reason'] == 'request_clarification_required'
+            assert (question in result['display_answer']) is retained
+            assert not bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(('followup', 'expected_smiles'), [
     ('上面第二个和 OCCO 比起来，谁更重？差多少？', ['CCO', 'OCCO']),
     ('第99项和第一项每摩尔相差多少？', []),

@@ -590,7 +590,7 @@ def test_partial_without_observations_never_promises_nonexistent_details(body, i
     assert frame['status'] == complete['status'] == 'partial'
     assert frame['details_state'] == 'none' and frame['details'] is None
     assert '明细' not in complete['content']
-    assert complete['content'] == (body or '本轮仅部分请求完成。')
+    assert complete['content'] == (body or '本轮缺少可核验的结果和停止原因，暂时无法给出结论。请重试本次请求。')
 
 
 def test_optin_suppresses_only_exact_admet_information_and_retains_original_details():

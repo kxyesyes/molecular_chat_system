@@ -5,7 +5,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from src.agent.property_constraints import requested_property_bounds, check_property_bounds
+from src.agent.property_constraints import requested_property_bounds, check_reported_property_bounds
 
 
 def _warning_value(value: Any) -> str:
@@ -132,7 +132,7 @@ class LeadOptimizationVerifier:
                     comparisons[-1].update(endpoint=baseline_evidence[1]["endpoint"],
                                            units=baseline_evidence[1]["units"])
 
-            constraint_checks = check_property_bounds(bounds, (property_row or {}).get("properties"), rounded=True)
+            constraint_checks = check_reported_property_bounds(bounds, property_row)
             missing.extend(check["metric"] for check in constraint_checks if check["satisfied"] is None)
             if not has_goals or missing or unverifiable_constraints:
                 status = "unverified"
@@ -320,7 +320,7 @@ class LeadOptimizationVerifier:
         activity: Mapping[str, Any] | None,
     ) -> float | None:
         if metric in {"logp", "qed"}:
-            values = properties.get("properties") if isinstance(properties, Mapping) else None
+            values = properties.get("raw_properties", properties.get("properties")) if isinstance(properties, Mapping) else None
             return cls._number(values.get(metric) if isinstance(values, Mapping) else None)
         if metric == "solubility":
             values = admet.get("admet") if isinstance(admet, Mapping) else None

@@ -102,7 +102,8 @@ def test_real_rdkit_success_requires_complete_citations_and_preserves_numbers(ma
 
 
 @pytest.mark.parametrize('complete', [False, True])
-@pytest.mark.parametrize('reason', ['decision_input_budget_exceeded', 'web_dependency_unusable'])
+@pytest.mark.parametrize('reason', ['decision_input_budget_exceeded', 'web_dependency_unusable',
+                                   'task_deadline_exceeded', 'model_budget_exhausted', 'invalid_decision_schema'])
 def test_server_interruption_displays_owned_work_without_finish_authority(make, complete, reason):
     case = make()
     results = [execute(case, 0)]
@@ -242,7 +243,7 @@ def test_ranking_missing_required_evidence_remains_incomplete():
 @pytest.mark.parametrize('constraint, passed, reason', [
     ('logP < -1', False, 'property_bounds_not_satisfied'),
     ('logP < 1', True, None),
-    ('logP <= -0.001', False, 'property_bounds_unverified'),
+    ('logP <= -0.001', True, None),
     ('logP = 1', False, 'property_bounds_unverified'),
 ])
 def test_generation_requested_bounds_use_real_property_evidence(make, constraint, passed, reason):
@@ -265,7 +266,7 @@ def test_generation_requested_bounds_use_real_property_evidence(make, constraint
     assert bounds['satisfied'] is passed
     if constraint != 'logP = 1':
         check = bounds['candidates'][0]['checks'][0]
-        assert check['value'] == properties.data[0]['properties']['logp']
+        assert check['value'] == properties.data[0]['raw_properties']['logp']
         assert check['satisfied'] is (None if reason == 'property_bounds_unverified' else passed)
         assert bounds['candidates'][0]['evidence_id'] == properties.quality['evidence_id']
     else:

@@ -242,6 +242,11 @@ class SQLiteAgentStateStore:
 
     def _initialize(self) -> None:
         schema = """
+        CREATE TABLE IF NOT EXISTS web_research_readbacks (
+            pointer TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+            facts_json TEXT NOT NULL, expires_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_readback_expiry ON web_research_readbacks(expires_at);
         CREATE TABLE IF NOT EXISTS agent_reference_requests (
             key TEXT PRIMARY KEY NOT NULL,
             trace_id TEXT NOT NULL UNIQUE,
@@ -390,6 +395,24 @@ class SQLiteAgentStateStore:
         """
         with self._lock, self._connect() as connection:
             connection.executescript(schema)
+
+    def save_research_readback(self, session_id: str, facts: dict) -> str:
+        """Keep only the verified read-only projection; the browser receives an opaque pointer."""
+        _, encoded = _reference_json(facts)
+        pointer = uuid4().hex
+        now = time.time()
+        with self._lock, self._connect() as connection:
+            connection.execute("DELETE FROM web_research_readbacks WHERE expires_at <= ?", (now,))
+            connection.execute("INSERT INTO web_research_readbacks VALUES (?, ?, ?, ?)",
+                               (pointer, session_id, encoded, now + 86400))
+        return pointer
+
+    def read_research_readback(self, session_id: str, pointer: str) -> dict | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT facts_json FROM web_research_readbacks WHERE pointer=? AND session_id=? AND expires_at>?",
+                (pointer, session_id, time.time())).fetchone()
+        return _reference_json_load(row[0]) if row else None
 
     def claim_reference_request(
         self, key: str, proposed_trace_id: str, *, user_id: str, session_id: str,

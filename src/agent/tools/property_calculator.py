@@ -86,10 +86,14 @@ class PropertyCalculator(BaseMolecularTool):
             formatted_outputs = []
 
             for smiles in smiles_list:
-                props = self.calculate_properties(smiles)
+                raw_values = {}
+                props = self.calculate_properties(smiles, raw_values=raw_values)
                 if props:
-                    calculated_results.append({'smiles': smiles, 'properties': props})
-                    formatted_outputs.append(self.format_properties(smiles, props))
+                    row = {'smiles': smiles, 'properties': props}
+                    if raw_values:
+                        row['raw_properties'] = raw_values
+                    calculated_results.append(row)
+                    formatted_outputs.append(self.format_properties(smiles, {**props, **raw_values}))
 
             if not calculated_results:
                 result['message'] = "无法计算分子属性。请检查SMILES结构是否正确。"
@@ -104,7 +108,7 @@ class PropertyCalculator(BaseMolecularTool):
             # 添加推理和解释
             if len(calculated_results) == 1:
                 smiles = calculated_results[0]['smiles']
-                props = calculated_results[0]['properties']
+                props = {**calculated_results[0]['properties'], **calculated_results[0].get('raw_properties', {})}
                 result['reasoning'] = f"我成功计算了 {smiles} 的分子属性。{self._generate_brief_reasoning(props)}"
             else:
                 result['reasoning'] = (
@@ -124,7 +128,7 @@ class PropertyCalculator(BaseMolecularTool):
 
         return result
 
-    def calculate_properties(self, smiles: str) -> Optional[Dict[str, Any]]:
+    def calculate_properties(self, smiles: str, *, raw_values=None) -> Optional[Dict[str, Any]]:
         """Adapt the shared molecular-design calculation to the legacy schema."""
         try:
             from src.molecular_design import chemistry
@@ -135,22 +139,26 @@ class PropertyCalculator(BaseMolecularTool):
             canonical = result["properties"]
             raw = result.get("raw_properties", {})
 
-            properties = {
+            descriptors = {
+                'molecular_weight': raw.get("mw", canonical["mw"]),
+                'logp': raw.get("logp", canonical["logp"]),
+                'tpsa': raw.get("tpsa", canonical["tpsa"]),
+                'qed': raw.get("qed", canonical["qed"]),
+            }
+            if not (math.isfinite(descriptors['qed']) and 0 <= descriptors['qed'] <= 1):
+                raise ValueError("QED outside [0, 1]")
+            if raw_values is not None and {'mw', 'logp', 'tpsa', 'qed'}.issubset(raw):
+                raw_values.update(descriptors)
+            return {
                 'molecular_formula': canonical["molecular_formula"],
-                'molecular_weight': round(raw.get("mw", canonical["mw"]), 2),
-                'logp': round(raw.get("logp", canonical["logp"]), 3),
+                'molecular_weight': round(descriptors['molecular_weight'], 2),
+                'logp': round(descriptors['logp'], 3),
                 'hba': canonical["hba"],
                 'hbd': canonical["hbd"],
-                'tpsa': round(raw.get("tpsa", canonical["tpsa"]), 2),
+                'tpsa': round(descriptors['tpsa'], 2),
                 'rotatable_bonds': canonical["rotbonds"],
-                'qed': round(raw.get("qed", canonical["qed"]), 3),
+                'qed': round(descriptors['qed'], 3),
             }
-
-            # ── 完整性校验（防止 RDKit 异常导致幻觉）──────────
-            if not (math.isfinite(properties["qed"]) and 0.0 <= properties["qed"] <= 1.0):
-                raise ValueError(f"QED={properties['qed']} out of [0,1] for {smiles}")
-
-            return properties
 
         except Exception as e:
             logger.error(f"Failed to calculate properties for {smiles}: {e}")
@@ -180,12 +188,12 @@ class PropertyCalculator(BaseMolecularTool):
 | 参数 | 数值 |
 |---|---|
 | 分子量 (MW) | {value('molecular_weight', 2)} Da |
-| 脂水分配系数 (LogP) | {value('logp')} |
+| 脂水分配系数 (LogP) | {value('logp', 3)} |
 | 拓扑极性表面积 (TPSA) | {value('tpsa', 2)} Å² |
 | 氢键受体 (HBA) | {value('hba')} |
 | 氢键供体 (HBD) | {value('hbd')} |
 | 可旋转键数 | {value('rotatable_bonds')} |
-| QED 类药性描述符 (0 ~ 1) | {value('qed')} |
+| QED 类药性描述符 (0 ~ 1) | {value('qed', 3)} |
 
 ### 💊 启发式筛选
 {la['detailed_assessment']}
@@ -232,11 +240,14 @@ class PropertyCalculator(BaseMolecularTool):
                     lines.append(f"- ⚪ {label}：缺失或不可用，未评估（阈值 ≤ {limit}）")
                     continue
                 assessed += 1
+                shown = format(value, '.6g')
+                if value > limit and float(shown) <= limit:
+                    shown = str(value)
                 if value > limit:
                     violations += 1
-                    lines.append(f"- ⚠️ {label} = {value} > {limit} — 超出筛选阈值")
+                    lines.append(f"- ⚠️ {label} = {shown} > {limit} — 超出筛选阈值")
                 else:
-                    lines.append(f"- ✅ {label} = {value} ≤ {limit} — 未超出筛选阈值")
+                    lines.append(f"- ✅ {label} = {shown} ≤ {limit} — 未超出筛选阈值")
             summary = f"{name}：已评估 {assessed}/{len(rules)} 项，违反 {violations} 项"
             if assessed < len(rules):
                 summary += "（输入不完整，违反数仅计已评估项，不能判定全部符合）"
@@ -257,7 +268,7 @@ class PropertyCalculator(BaseMolecularTool):
         assessment = self._assess_lipinski_rules(props)
         qed = self._descriptor_value(props, 'qed')
         qed_text = (
-            f"QED={qed}，是 0 ~ 1 的类药性描述符，不是成药成功概率。"
+            f"QED={qed:.3f}，是 0 ~ 1 的类药性描述符，不是成药成功概率。"
             if qed is not None else "QED 缺失或不可用，未作解读。"
         )
         return '\n'.join((

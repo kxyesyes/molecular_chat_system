@@ -87,7 +87,7 @@ async def execute_goal(runtime, handler, sender, turn, destination, *, model_hel
             revision = state.revision
             status = answer['status']
         turn.scientific_update = [{'user': state.goal, 'agent_used': True}]
-        if from_chat and status == 'completed':
+        if from_chat and status in {'completed', 'partial'}:
             # Publish only the unique property table from the delivered report. Later
             # ordinary turns can resolve row numbers without interpreting chat prose.
             batches = [record for record in state.completed_observations.values()

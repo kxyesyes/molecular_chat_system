@@ -118,6 +118,106 @@ async def run(state, model, tools, progress=None, **budget):
         max_model_requests=budget.get("calls", 8), max_tool_attempts=budget.get("tools", 5))
 
 
+@pytest.mark.parametrize("repair", [False, True])
+def test_goal_finish_covers_original_operations_even_when_model_omits_rules(repair):
+    state = GoalState("计算 CCO 的性质，并检查 Lipinski。")
+    tools = Tools()
+
+    async def decide(payload, n):
+        if n == 1:
+            return plan(PROPERTY)
+        if n == 3 and repair:
+            assert "drug_likeness_assessment" in payload["feedback"]
+            return plan(PROPERTY, RULES)
+        return finish(*(r["id"] for r in payload["observations"]))
+
+    answer = asyncio.run(run(state, Model(decide), tools, calls=4))
+    assert tools.calls == ([PROPERTY, RULES] if repair else [PROPERTY])
+    assert answer["status"] == ("completed" if repair else "partial")
+    assert "verified property_calculator" in answer["text"]
+    if not repair:
+        assert "类药" in answer["text"]
+
+
+def test_goal_requires_original_batch_and_the_requested_difference():
+    for query, step, expected in [
+        ("列出 CCO、CCN 的分子量", PROPERTY, "CCN"),
+        ("比较 CCO、CCN 的分子量，相差多少 Da？",
+         (PROPERTY[0], {"smiles": ["CCO", "CCN"]}), "差"),
+    ]:
+        async def decide(payload, n):
+            if n == 1:
+                return plan(step)
+            return finish(*(r["id"] for r in payload["observations"]))
+        tools = Tools()
+        answer = asyncio.run(run(GoalState(query), Model(decide), tools, calls=3))
+        assert answer["status"] != "completed"
+        assert expected in answer["text"]
+
+
+@pytest.mark.parametrize('verb', ['比较', '只列'])
+def test_goal_shows_the_requested_metrics_and_comparison_first(verb):
+    state = GoalState(f"请{verb} CCO 和 CCN 的分子量，并检查这两个分子的 Lipinski 规则。")
+    batch = {'smiles': ['CCO', 'CCN']}
+    tools = Tools()
+    def actual(step):
+        rows = ([{'smiles': s, 'molecular_weight': mw, 'logp': 2.0} for s, mw in zip(batch['smiles'], (46.07, 45.08))]
+                if step.tool_name == PROPERTY[0] else [{'smiles': s, 'lipinski_violations': 0} for s in batch['smiles']])
+        return dict(ok=True, facts=rows, message='QED 和 Veber 以及其他未要求的指标。')
+    tools.execute_hook = actual
+    async def decide(payload, n):
+        return plan((PROPERTY[0], batch), (RULES[0], batch)) if n < 3 else finish('r1', 'r2')
+    answer = asyncio.run(run(state, Model(decide), tools))
+    assert answer['status'] == 'completed' and len(tools.calls) == 2
+    assert all(s in answer['text'] for s in ('CCO', 'CCN', '46.07', '45.08', 'Lipinski'))
+    assert 'QED' not in answer['text'] and 'Veber' not in answer['text']
+    first = answer['text'].splitlines()[0]
+    if verb == '比较':
+        assert all(s in first for s in ('CCO', 'CCN', '重', '0.99 Da'))
+    else:
+        assert '0.99' not in answer['text']
+    assert any('logp' in row for r in state.completed_observations.values() for row in r['facts'])
+
+
+def test_goal_delivers_requested_property_threshold_from_raw_evidence():
+    state = GoalState("计算 CCO 的分子量，判断分子量 < 46.07 Da。")
+    tools = Tools()
+    tools.execute_hook = lambda step: {"ok": True, "message": "CCO：46.07 Da", "facts": [
+        {"smiles": "CCO", "molecular_weight": 46.07, "raw_properties": {"molecular_weight": 46.069}}]}
+    async def decide(payload, n):
+        return plan(PROPERTY) if n == 1 else finish("r1")
+    answer = asyncio.run(run(state, Model(decide), tools))
+    assert answer["status"] == "completed"
+    assert "| \x60CCO\x60 | 分子量 < 46.07 Da | 满足 |" in answer["text"]
+
+
+def test_goal_keeps_a_verified_original_step_when_model_replans_only_remaining_work():
+    state, tools = GoalState("计算 CCO 的性质并检查 Lipinski。"), Tools()
+    async def decide(payload, n):
+        if n < 3:
+            return plan(PROPERTY if n == 1 else RULES)
+        return finish("r1", "r2")
+    answer = asyncio.run(run(state, Model(decide), tools, calls=3))
+    assert answer["status"] == "completed"
+    assert tools.calls == [PROPERTY, RULES]
+    assert all("verified " + name in answer["text"] for name, _ in tools.calls)
+
+
+def test_goal_binds_each_requested_operation_and_rejects_excluded_checks():
+    from src.web.default_tool_selection import requested_goal_checks
+    query = "计算 CCO、CCN 的性质，只检查 CCN 的 Lipinski。"
+    assert requested_goal_checks(query) == {PROPERTY[0]: ["CCO", "CCN"], RULES[0]: ["CCN"]}
+    assert requested_goal_checks("列出 CCO、CCN、CCO 的分子量")[PROPERTY[0]] == ["CCO", "CCN", "CCO"]
+    state, tools = GoalState("计算 CCO 的性质，不用检查 Lipinski。"), Tools()
+    async def decide(payload, n):
+        if n <= 2:
+            return plan(PROPERTY, RULES) if n == 1 else plan(PROPERTY)
+        return finish("r1")
+    result = asyncio.run(run(state, Model(decide), tools))
+    assert tools.calls == [PROPERTY] and result["status"] == "completed"
+    assert state.model_requests == 3
+
+
 @pytest.mark.parametrize("fault", ["none", "guess_first", "wrong_winner", "short_batch", "tie", "early_finish",
                                    "echo_ids", "echo_smiles", "echo_literal_ids", "echo_wrong_order", "echo_wrong_subjects"])
 def test_automatic_goal_binds_conditional_rules_to_verified_property_batch(fault):
@@ -370,6 +470,7 @@ def test_missing_and_unverified_evidence_cannot_finish_or_invent_science():
         result = await run(state, Model(decide), tools, calls=3)
         assert result["status"] == "partial" and "99999" not in result["text"]
         assert tools.calls == [PROPERTY]
+        assert [r['tool_name'] for r in state.completed_observations.values()] == ['property_calculator']
     asyncio.run(scenario())
 
 

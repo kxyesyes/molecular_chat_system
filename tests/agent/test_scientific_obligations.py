@@ -97,6 +97,18 @@ def test_calculated_logp_alias_is_a_supported_property():
     assert plan.metrics == ('logp',)
 
 
+@pytest.mark.parametrize("query", [
+    "计算 CCO 的性质并检查 Lipinski",
+    "先对 CCO 做 Lipinski 检查，再给我理化性质",
+    "计算 CCO 的分子性质，核对五规则。",
+])
+def test_explicit_property_and_rule_checks_keep_both_obligations(query):
+    plan = ScientificObligationCompiler().compile(query)
+    assert plan.status == "ready", plan.missing_capabilities
+    assert plan.required_tools == ("property_calculator", "drug_likeness_assessment")
+    assert [step.input_data for step in plan.steps] == ["CCO", "CCO"]
+
+
 def test_property_and_assessment_can_refer_to_the_same_molecule():
     compiler = ScientificObligationCompiler()
     query = '计算 CCO 的分子性质，并评估它的成药性'
@@ -497,6 +509,19 @@ def test_batch_comparison_describes_only_requested_computed_differences():
     assert 'TPSA' not in result
 
 
+def test_named_batch_descriptor_order_uses_source_precision_and_reports_ties():
+    from src.web.property_comparison import batch_descriptor_comparison
+    rows = [{'smiles': s, 'properties': {'molecular_weight': round(mw, 2)},
+             'raw_properties': {'molecular_weight': mw}}
+            for s, mw in [('first', 46.071), ('second', 46.072), ('third', 46.071)]]
+    answer = batch_descriptor_comparison(rows, ('mw',))
+    assert 'second > first、third' in answer and '并列' in answer
+    for row in rows:
+        del row['raw_properties']
+    answer = batch_descriptor_comparison(rows, ('mw',))
+    assert '舍入精度不足以判断差异' in answer and '并列' not in answer
+
+
 def test_oral_explanation_rejects_specific_unmeasured_candidate_claims():
     from src.web.decision_runtime import _oral_explanation_has_candidate_claim
     assert _oral_explanation_has_candidate_claim('某个分子可能更易溶于水，另一个分子膜渗透性较低。')
@@ -547,16 +572,19 @@ def test_comparison_does_not_silently_drop_a_named_subject(query):
 
 
 def test_batch_property_results_must_match_every_requested_structure():
-    from src.web.decision_runtime import _batch_property_rows_match
-    plan = ScientificObligationCompiler().compile('比较 CCO 和 CCN 的分子性质。')
-    assert _batch_property_rows_match(plan, [{'smiles': 'CCO'}, {'smiles': 'CCN'}])
-    assert _batch_property_rows_match(plan, [{'smiles': 'CCN'}, {'smiles': 'OCC'}])
-    assert not _batch_property_rows_match(plan, [{'smiles': 'CCO'}, {'smiles': 'OCC'}])
-    assert not _batch_property_rows_match(plan, [{'smiles': 'CCO'}])
-    assert not _batch_property_rows_match(plan, [{'smiles': 'CCO'}, {'smiles': 'CCC'}])
-    combined = ScientificObligationCompiler().compile('比较 CCO 和 CCN 的分子量、logP 和 ADMET。')
-    assert combined.workflow_version == 'web-property-admet-batch-v1'
-    assert not _batch_property_rows_match(combined, [{'smiles': 'CCN'}, {'smiles': 'CCO'}])
+    from src.agent.contracts import ObservationStatus, ToolProvenance, ToolResult
+    from src.agent.validators.partial_observations import validate_molecular_batch_coverage
+
+    def check(smiles, *, reorder=True):
+        item = ToolResult('property_calculator', True, '', status=ObservationStatus.SUCCEEDED,
+                          data=[{'smiles': s} for s in smiles], quality={'validated': True},
+                          provenance=ToolProvenance('property_calculator', '1'))
+        return validate_molecular_batch_coverage(item, 'CCO\nCCN', allow_reordered=reorder).status
+
+    assert check(['CCO', 'CCN']) == check(['CCN', 'OCC']) == ObservationStatus.SUCCEEDED
+    assert check(['CCO']) == ObservationStatus.PARTIAL
+    assert check(['CCO', 'OCC']) == check(['CCO', 'CCC']) == ObservationStatus.FAILED
+    assert check(['CCN', 'CCO'], reorder=False) == ObservationStatus.FAILED
 
 
 def test_batch_plan_rejects_identity_and_step_tampering():

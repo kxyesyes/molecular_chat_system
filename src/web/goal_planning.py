@@ -153,15 +153,24 @@ def _bind_plan(decision, tools, user_texts, max_steps):
     return steps, difference
 
 
-def _checked_report(steps, observations, *, notice='', status='completed', difference=None):
-    paragraphs = [notice] if notice else []
+def _checked_report(steps, observations, *, notice='', status='completed', difference=None, query=''):
+    from .scientific_obligations import requested_descriptor_metrics
+    from .property_comparison import batch_descriptor_comparison
+    from .decision_chat import property_table
+    metrics = requested_descriptor_metrics(query) if query else ()
+    compare = bool(re.search(r'比较|对比|谁更|哪个更|\bcompare\b', query, re.I))
+    lipinski = (re.search(r'Lipinski|五规则|rule\s+of\s+five', query, re.I)
+                and not re.search(r'Veber|先导|lead[- ]?likeness|类药性|成药性', query, re.I))
+    conclusions, paragraphs = [], []
+    pending = []
     for step in steps:
         observation = observations.get(step.key)
         if observation:
             if difference and step.tool_name == 'property_calculator' and observation['ok']:
-                if observation['revision'] > 0:
-                    paragraphs.append(observation['message'])
                 rows = observation['facts']
+                if observation['revision'] > 0:
+                    paragraphs.append(property_table([(row['smiles'], row) for row in rows], metrics)
+                                      if metrics else observation['message'])
                 def select(selector):
                     if type(selector) is int:
                         return rows[selector - 1]
@@ -171,10 +180,34 @@ def _checked_report(steps, observations, *, notice='', status='completed', diffe
                 relation = '轻' if left < right else '重'
                 comparison = (f"比 {reference['smiles']}（{right} Da）{relation} {abs(right-left)} Da"
                               if left != right else f"与 {reference['smiles']} 的分子量相同，相差 0 Da")
-                paragraphs.append(f"{subject['smiles']}（{left} Da）{comparison}。")
+                (conclusions if query else paragraphs).append(f"{subject['smiles']}（{left} Da）{comparison}。")
+            elif (observation['ok'] and metrics and step.tool_name == 'property_calculator'
+                  and isinstance(observation['facts'], list) and observation['facts']
+                  and all('smiles' in row for row in observation['facts'])):
+                rows = observation['facts']
+                paragraphs.append(property_table([(row['smiles'], row) for row in rows], metrics))
+                if compare:
+                    comparison = batch_descriptor_comparison(
+                        [{'smiles': row['smiles'], 'properties': row, 'raw_properties': row.get('raw_properties')}
+                         for row in rows], metrics)
+                    if comparison:
+                        conclusions.append(comparison)
+            elif (observation['ok'] and lipinski and step.tool_name == 'drug_likeness_assessment'
+                  and isinstance(observation['facts'], list) and observation['facts']
+                  and all('lipinski_violations' in row and 'smiles' in row for row in observation['facts'])):
+                paragraphs.append('\n'.join(f"{row['smiles']}：Lipinski 违反 {row['lipinski_violations']} 项。"
+                                            for row in observation['facts']))
             else:
                 paragraphs.append(observation['message'])
-    return {'status': status, 'text': '\n\n'.join(paragraphs)}
+        else:
+            pending.append(TOOL_LABELS[step.tool_name])
+    if pending:
+        paragraphs.append('尚未完成：' + '、'.join(pending) + '。')
+    if notice:
+        paragraphs.append(notice)
+    if status == 'partial':
+        paragraphs.append('现有结论仅覆盖已核验的项目。可针对未完成项继续分析，再比较全部结果。')
+    return {'status': status, 'text': '\n\n'.join([*conclusions, *paragraphs])}
 
 
 class _GoalRun:
@@ -197,6 +230,8 @@ class _GoalRun:
         self.rejected_plan_revision = 0
         self.rule_goal = state.user_texts[0].strip()
         self.rule_dependency = state.rule_dependency
+        self.required_checks = {}
+        self.forbidden_checks = set()
         self.rule_subjects = None
         self.difference = None
         self.previous_inputs = []
@@ -307,6 +342,25 @@ class _GoalRun:
                 valid.append(step)
         return valid
 
+    def _missing_requirements(self, steps, difference):
+        """Check the current user revision independently of the model's last plan."""
+        gaps = []
+        for name, expected in self.required_checks.items():
+            matching = [s for s in steps if s.tool_name == name]
+            if not matching:
+                gaps.append((name, TOOL_LABELS.get(name, name)))
+                continue
+            if self.rule_dependency and name == 'drug_likeness_assessment':
+                continue  # The verified winning row is checked by _bind_ranked_rules.
+            actual = [v for step in matching for v in (
+                step.arguments['smiles'] if 'smiles' in step.arguments else [step.arguments['uniprot_id']])]
+            if expected and actual != expected:
+                gaps.append((name, f"{TOOL_LABELS[name]}（按请求顺序：{'、'.join(expected)}）"))
+        if not difference and re.search(r'(?:轻|重|相差|差了?)多少|差值|差异是多少|\b(?:difference|how much (?:lighter|heavier))\b',
+                                        self.state.goal, re.I):
+            gaps.append(('mass_difference', '分子量差值'))
+        return gaps
+
     def _bind_ranked_rules(self, steps, *, finishing=False):
         """Authorize the conditional rules call only from the original verified batch."""
         if self.state.rule_dependency and self.rule_goal != self.state.goal.strip():
@@ -345,21 +399,37 @@ class _GoalRun:
 
     def _stop(self, notice='', *, completed=False):
         steps = self._current_steps()
+        if not completed and self.proposal_revision == self.state.revision:
+            missing = self._missing_requirements(steps, self.difference)
+            if missing:
+                notice = (notice + '\n尚未完成：' + '、'.join(label for _, label in missing) + '。').strip()
         failed = self.failed_steps.get(self.state.revision, {})
         if failed:
             steps.extend(s for s in failed.values() if s.key not in {step.key for step in steps})
             completed = False
-        partial = any(self.observations.get(s.key, {}).get('ok') for s in steps)
+        from .property_constraints import property_constraint_report
+        rows = [dict(smiles=row['smiles'], properties=row, raw_properties=row.get('raw_properties'))
+                for step in steps if step.tool_name == 'property_calculator'
+                for row in self.observations.get(step.key, {}).get('facts', ())
+                if isinstance(row, dict) and 'smiles' in row]
+        bounds = property_constraint_report(self.state.goal, rows)
+        if bounds and bounds[1]:
+            completed = False
+        partial = any(record.get('ok') or record.get('facts') for step in steps
+                      if (record := self.observations.get(step.key)))
         status = 'completed' if completed else 'partial' if partial else 'not_calculated'
         self.answer = _checked_report(steps, self.observations, notice=notice, status=status,
-                                      difference=self.difference)
-        if completed:
-            selected = {s.key: self.observations[s.key] for s in steps}
+                                      difference=self.difference, query=self.state.goal)
+        if bounds:
+            self.answer['text'] = '\n\n'.join(filter(None, (self.answer['text'], bounds[0])))
+        if status in {'completed', 'partial'}:
+            selected = {step.key: record for step in steps
+                        if (record := self.observations.get(step.key)) and record['ok']}
             prior = {k: r for k, r in self.observations.items() if r['revision'] == 0}
             batches = [k for k, r in prior.items() if r['tool_name'] == 'property_calculator']
             # A narrower rule check still belongs to the displayed batch. A new
             # property batch (including a reordered one) starts its own context.
-            if len(batches) == 1:
+            if completed and len(batches) == 1:
                 batch = prior[batches[0]]
                 if all(s.key == batches[0] or (s.tool_name == 'drug_likeness_assessment'
                        and set(s.arguments['smiles']) <= set(batch['arguments']['smiles'])) for s in steps):
@@ -378,6 +448,12 @@ class _GoalRun:
     async def request_model(self, payload):
         self._check_cancel()
         if self.proposal_revision != self.state.revision:
+            from .default_tool_selection import requested_goal_checks
+            text = self.selection['goal'] if self.selection and self.state.revision == 1 else self.state.goal
+            refs = [self.selection['smiles']] if self.selection and self.state.revision == 1 else self.state.referenced_smiles
+            self.required_checks = requested_goal_checks(text, referenced_smiles=refs)
+            from src.agent.scientific_session.web_requirements import named_analysis_tools
+            self.forbidden_checks = set(named_analysis_tools(text)) - self.required_checks.keys()
             self.feedback = ''
         if not self.state.model_requests or self.proposal_revision != self.state.revision:
             await self.progress(self.state.revision, 'planning', '正在根据目标和已有结果选择下一步。')
@@ -388,7 +464,8 @@ class _GoalRun:
         request = dict(goal=self.state.goal, revision=self.proposal_revision, previous_goals=self.state.user_texts[:-1],
             catalog=self.tools.catalog, plan_revision=self.plan_revision,
             plan=[dict(tool_name=s.tool_name, arguments=s.arguments) for s in self.steps],
-            observations=list(self.observations.values()), feedback=self.feedback)
+            observations=list(self.observations.values()), feedback=self.feedback,
+            requested_checks=self.required_checks)
         if self.state.rule_dependency and self.rule_goal != self.state.goal.strip():
             from src.agent.planning.request_parsing import positive_intent_text
             from .default_tool_selection import selection_subjects
@@ -428,7 +505,9 @@ class _GoalRun:
                     self.repair_used = True
                     self.feedback = correction
                 else:
-                    self.stop_notice = '模型没有返回可用的计划。'
+                    from src.agent.decision_transport import model_failure_reason
+                    from src.agent.scientific_session.decision_clarification import DECISION_FAILURE_MESSAGES
+                    self.stop_notice = DECISION_FAILURE_MESSAGES[model_failure_reason(response.error)]
         self._check_cancel()
         proposal = self.decision
         if (self.proposal_revision != self.state.revision or proposal is None or self.stop_notice
@@ -469,7 +548,12 @@ class _GoalRun:
                 notice = '请补充要检索的 UniProt 编号。'
             else:
                 notice = '现有输入、结果或工具不足以完成目标，请补充分析对象或具体要回答的问题。'
-            return self._stop(notice)
+            from src.agent.scientific_session.decision_clarification import checked_clarification_question
+            question = checked_clarification_question(decision.question)
+            if question and ('smiles' in fields and 'smiles' not in question.casefold()
+                             or 'uniprot_id' in fields and 'uniprot' not in question.casefold()):
+                question += ' ' + notice
+            return self._stop(question or notice)
         elif isinstance(decision, FinishDecision):
             steps = self._current_steps()
             try:
@@ -477,9 +561,13 @@ class _GoalRun:
             except ValueError as exc:
                 return self._stop(str(exc))
             ids = [self.observations[s.key]['id'] for s in steps if self.observations.get(s.key, {}).get('ok')]
-            if steps and len(ids) == len(self.steps) and set(ids) == set(decision.evidence_ids):
+            missing = self._missing_requirements(steps, self.difference)
+            if missing:
+                self.feedback = 'Finish rejected. Cover the original request: ' + ', '.join(key for key, _ in missing)
+            elif steps and len(ids) == len(self.steps) and set(ids) == set(decision.evidence_ids):
                 return self._stop(completed=True)
-            self.feedback = 'Finish rejected: replan missing checks; cite exactly the current matching receipts.'
+            else:
+                self.feedback = 'Finish rejected: replan missing checks; cite exactly the current matching receipts.'
         elif isinstance(decision, ToolDecision):
             if self.state.rule_dependency and self.rule_goal != self.state.goal.strip():
                 from .default_tool_selection import bind_rule_dependency
@@ -516,6 +604,14 @@ class _GoalRun:
                     del args['replace_candidate_batch']
                     decision = decision.model_copy(update={'arguments': args})
                 steps, difference = _bind_plan(decision, self.tools, self.binding_inputs, self.tool_budget)
+                for step in steps:
+                    if step.tool_name in self.forbidden_checks:
+                        raise ValueError
+                    expected = self.required_checks.get(step.tool_name)
+                    if expected and not (self.rule_dependency and step.tool_name == 'drug_likeness_assessment'):
+                        subjects = step.arguments.get('smiles', [step.arguments.get('uniprot_id')])
+                        if any(value not in expected for value in subjects):
+                            raise ValueError
                 if replacing and steps[0].tool_name != 'property_calculator':
                     raise ValueError
                 if waiting:
@@ -556,6 +652,13 @@ class _GoalRun:
         return {'content': json.dumps({'revision': self.state.revision, 'feedback': self.feedback})}
 
     async def _advance(self, revision, steps):
+        if self.plan_revision == revision:
+            proposed_names = {s.tool_name for s in steps}
+            # Models often propose only the remaining work. Keep already checked
+            # operations of this same goal so reports and evidence IDs stay complete.
+            steps = [s for s in self._current_steps()
+                     if s.tool_name in self.required_checks and s.tool_name not in proposed_names
+                     and self.observations.get(s.key, {}).get('ok')] + steps
         changed = self.plan_revision != revision or [s.key for s in steps] != [s.key for s in self.steps]
         self.steps, self.plan_revision = steps, revision
         self.feedback = ''

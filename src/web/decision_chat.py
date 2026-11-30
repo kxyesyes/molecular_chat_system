@@ -72,6 +72,18 @@ def scientific_display_answer(results, *, concise=False, metrics=None):
             versions.append(version)
     if not rows:
         return None
+    lines = [property_table(rows, metrics)]
+    if not concise:
+        lines.extend(['', '来源：property_calculator（结构化工具结果）。'])
+        if versions:
+            lines.append('工具版本：' + ', '.join(dict.fromkeys(versions)) + '。')
+        if evidence_ids:
+            lines.append('证据 ID：' + '、'.join(dict.fromkeys(evidence_ids)) + '。')
+    return '\n'.join(lines)
+
+
+def property_table(rows, metrics):
+    """Display verified (SMILES, properties) rows in their supplied order."""
     columns = (
         ('formula', '分子式', 'molecular_formula'),
         ('mw', '分子量 (Da)', 'molecular_weight'),
@@ -93,12 +105,6 @@ def scientific_display_answer(results, *, concise=False, metrics=None):
         structure = f'`{_display_cell(smiles)}`'
         lines.append('| ' + ' | '.join((structure, *(_display_cell(props.get(column[2]))
             for column in selected))) + ' |')
-    if not concise:
-        lines.extend(['', '来源：property_calculator（结构化工具结果）。'])
-        if versions:
-            lines.append('工具版本：' + ', '.join(dict.fromkeys(versions)) + '。')
-        if evidence_ids:
-            lines.append('证据 ID：' + '、'.join(dict.fromkeys(evidence_ids)) + '。')
     return '\n'.join(lines)
 
 
@@ -557,7 +563,8 @@ def _compiled_display_observations(result):
             or any(type(name) is not str or name not in allowed for name in required)
             or not ((metadata.get('workflow_version') in {'web-admet-v1', 'web-admet-batch-v1', 'web-property-admet-batch-v1'} and 'admet_predictor' in required)
                     or (metadata.get('workflow_version') in {'web-property-v1', 'web-property-batch-v1'}
-                        and 'drug_likeness_assessment' in required and 'admet_predictor' not in required))
+                        and ('drug_likeness_assessment' in required or result.partial)
+                        and 'admet_predictor' not in required))
             or any(type(item) is not ToolResult or item.tool_name not in required
                    for item in result.tool_results)):
         return None
@@ -612,7 +619,7 @@ def web_display_observations(result, *, concise=False):
         return None
     try:
         payload = json.loads(result.final_answer)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         payload = None
     if (type(payload) is dict and type(payload.get('acceptance')) is dict
             and payload['acceptance'].get('profile') == 'medchat-web-v1'

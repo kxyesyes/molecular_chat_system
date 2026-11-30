@@ -6,7 +6,78 @@ No quality flag can substitute for validation of the rows themselves.
 """
 from html import escape
 
-from src.system.scientific_contracts import ObservationStatus, ToolProvenance, ToolResult
+from src.system.scientific_contracts import AgentErrorCode, ObservationStatus, ToolProvenance, ToolResult
+
+
+_ROW_FAILURES = {'failed': '计算失败', 'invalid_input': '输入无效', 'unavailable': '工具不可用',
+                 'not_calculated': '未返回计算结果'}
+
+
+def molecular_batch_coverage(expected, rows, *, identities=None, allow_reordered=False):
+    """Match each checked row to its input position; reject foreign or ambiguous identities."""
+    reported = identities if identities is not None else [row['smiles'] for row in rows]
+    states = [row.get('status', 'succeeded') for row in rows]
+    if not reported or any(state != 'succeeded' and state not in _ROW_FAILURES for state in states):
+        return None
+    if reported != expected:
+        seen = set(reported)
+        if (len(set(expected)) != len(expected) or len(seen) != len(reported) or not seen.issubset(expected)
+                or not allow_reordered and reported != [s for s in expected if s in seen]):
+            return None
+        by_smiles = dict(zip(reported, states))
+        states = [by_smiles.get(s, 'not_calculated') for s in expected]
+    return [dict(position=i, smiles=s, status=status) for i, (s, status) in enumerate(zip(expected, states), 1)]
+
+
+def batch_failure_message(coverage):
+    return '；'.join(f"第 {row['position']} 项 {row['smiles']} {_ROW_FAILURES[row['status']]}"
+                    for row in coverage if row['status'] != 'succeeded') + '。'
+
+
+def validate_molecular_batch_coverage(item, canonical_input, *, allow_reordered=False):
+    """Check typed rows and finalize the observation before any ledger or status write."""
+    from dataclasses import replace
+    from rdkit import Chem
+    from src.agent.evidence import EvidenceLedger
+
+    rejected = ToolResult.error_result(item.tool_name, AgentErrorCode.INVALID_OUTPUT,
+        '返回的分子与输入清单无法对应，本项结果未采用。')
+    if not isinstance(item.data, list) or not item.data:
+        return rejected
+    params = Chem.SmilesParserParams()
+    params.parseName = False
+    params.allowCXSMILES = False
+    identities = []
+    for row in item.data:
+        value = row.get('smiles') if isinstance(row, dict) else None
+        mol = Chem.MolFromSmiles(value, params) if isinstance(value, str) else None
+        if mol is None:
+            return rejected
+        identities.append(Chem.MolToSmiles(mol))
+    coverage = molecular_batch_coverage(canonical_input.splitlines(), item.data,
+                                        identities=identities, allow_reordered=allow_reordered)
+    if coverage is None:
+        return rejected
+    if all(row['status'] == 'succeeded' for row in coverage):
+        return item
+    if (item.tool_name not in {'property_calculator', 'drug_likeness_assessment'}
+            or item.quality.get('validated') is not True or item.error is not None
+            or item.provenance.demo_mode or item.provenance.fallback_used
+            or item.provenance.output_digest not in (None, EvidenceLedger.output_digest(item.data))):
+        return rejected
+    message = batch_failure_message(coverage)
+    retained = [row for row in item.data if row.get('status', 'succeeded') == 'succeeded']
+    if not retained:
+        return ToolResult.error_result(item.tool_name, AgentErrorCode.EMPTY_RESULT,
+            message, quality={'batch_rows': coverage})
+    item.status = ObservationStatus.PARTIAL
+    item.message = message
+    item.warnings.append(message)
+    item.quality['batch_rows'] = coverage
+    item.data = retained
+    item.provenance = replace(item.provenance, output_digest=EvidenceLedger.output_digest(retained))
+    item.formatted = ''
+    return item
 
 
 def verified_mixed_admet(item: ToolResult, expected_input: str) -> bool:

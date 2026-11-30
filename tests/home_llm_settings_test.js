@@ -139,6 +139,7 @@ function harness(responses = []) {
     },
   });
   vm.runInContext("let agentModelStatusRequestVersion = 0; let agentReadinessRequestVersion = 0; let agentReadiness = \"unknown\"; let agentConfigInputVersion = 0; let agentConfigSavedInputVersion = null; let agentConfigDraftKeyPresent = false; let agentConfigFingerprint = \"\"; let agentWireMode = \"native\"; let authoritativeAgentConfigFingerprint = \"\"; let llmConfigSaveGeneration = 0; let modelSwitchRequestVersion = 0; let authoritativeAgentModelName = \"\"; let ws = null; let decisionMode = true; let decisionWaiting = null; let decisionTurn = null; let decisionAbandonAwait = null; let protocolDesyncedSocket = null; const WebSocket = { OPEN: 1 };", context);
+  Object.assign(context, {readbackPending:false, scientificReferences:null});
   for (const name of ["openLlmSettings", "closeLlmSettings", "fillLlmSettingsForm", "collectLlmSettingsForm", "markLlmConfigInputChanged", "getAgentConfigFingerprint", "setLlmSettingsStatus", "testLlmConfig", "saveLlmConfig", "applyAgentModelLabel", "setAgentReadiness", "updateAgentReadinessFromTurn", "refreshAgentModelStatus", "refreshAgentReadiness", "sendDecisionMessage", "renderTransportStatus", "updateConnectionStatus", "bindEvents", "handleModelChange", "getModelDisplayName"]) {
     vm.runInContext(extractFunction(name), context, { filename: `main.js:${name}` });
   }
@@ -979,6 +980,6 @@ test("send readiness does not overwrite a draft typed before config load", async
 
 test("homepage loads the updated settings script instead of the stale cached version", () => {
   const activeHtml = html.replace(/<!--[\s\S]*?-->/g, "");
-  assert.ok(activeHtml.includes('<script src="/static/js/home/main.js?v=20261130-chat-planning"></script>'));
+  assert.ok(activeHtml.includes('<script src="/static/js/home/main.js?v=20261130-research-readback"></script>'));
   assert.match(activeHtml, /<button[^>]*class="btn"[^>]*aria-label="发送消息"/);
 });

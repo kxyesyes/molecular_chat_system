@@ -52,6 +52,7 @@ class WorkflowOrchestrator:
         workflow_version: str = "1",
         adapter_version: str = "1",
         semantic_validator: SemanticInputValidator | None = None,
+        independent_molecule_inputs: str | None = None,
     ):
         self.state_store = state_store
         self.event_bus = event_bus or (
@@ -59,6 +60,9 @@ class WorkflowOrchestrator:
         )
         self.validator = validator or AgentResultValidator()
         self.semantic_validator = semantic_validator or SemanticInputValidator()
+        # The compiled molecular workflow binds every step directly to this
+        # canonical input. Other workflows retain their own dependency policy.
+        self.independent_molecule_inputs = independent_molecule_inputs
         self.workflow_version = workflow_version
         self.adapter_version = adapter_version
         self.step_dispatch = None

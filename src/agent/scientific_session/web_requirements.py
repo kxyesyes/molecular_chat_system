@@ -14,7 +14,7 @@ from src.agent.orchestrators.base import WorkflowStep
 from src.agent.planning.compiler import PlanCompiler
 from src.agent.planning.task_planner import TaskPlanner, WorkflowPlan
 from src.agent.planning.request_parsing import (
-    extract_top_n, positive_intent_text, property_calculation_forbidden,
+    _NEGATION, extract_top_n, positive_intent_text, property_calculation_forbidden,
     target_lookup_result_annotation,
 )
 from src.agent.workflows import WorkflowCatalog, WorkflowPolicy
@@ -28,9 +28,9 @@ PREDICTION_SKILLS = {
     'reverse_target_predictor': 'reverse_target_prediction',
 }
 _PATTERNS = {
-    'property_calculator': r'性质|属性|理化|描述符|分子量|\b(?:propert(?:y|ies)|descriptors?|MW|logP|TPSA|QED|HBA|HBD)\b',
-    'drug_likeness_assessment': r'类药性|成药性|lipinski|drug[ -]?likeness',
-    'admet_predictor': r'\badmet?\b|吸收|分布|代谢|排泄|毒性',
+    'property_calculator': r'性质|属性|理化|描述符|分子量|(?<![A-Za-z0-9_])(?:propert(?:y|ies)|descriptors?|MW|logP|TPSA|QED|HBA|HBD)(?![A-Za-z0-9_])',
+    'drug_likeness_assessment': r'类药(?:性|规则)|成药性|lipinski|veber|五规则|rule\s+of\s+five|drug[ -]?likeness',
+    'admet_predictor': r'(?<![A-Za-z0-9_])admet?(?![A-Za-z0-9_])|吸收|分布|代谢|排泄|毒性',
     'activity_predictor': r'活性|(?<![A-Za-z0-9_])(?:activity|potency|pIC50|IC50|inhibition)(?![A-Za-z0-9_])',
     'reverse_target_predictor': r'反向寻靶|反向预测靶点|\breverse\s+target',
     'rag_search': r'知识库|数据库|文献|\b(?:rag|knowledge\s+base|database|literature)\b',
@@ -42,6 +42,13 @@ _PATTERNS = {
 def _property_intent_text(text):
     """Keep ADMET properties distinct from an independent descriptor request."""
     return re.sub(r'(?<![A-Za-z0-9_])ADMET?\s*(?:的\s*)?(?:性质|属性)', 'ADMET', text, flags=re.I)
+
+
+def named_analysis_tools(positive):
+    """The named analysis families in positive request text, independent of any plan."""
+    return tuple(name for name, pattern in _PATTERNS.items()
+                 if re.search(pattern, _property_intent_text(positive) if name == 'property_calculator'
+                              else positive, re.I))
 
 
 def _ordinary_knowledge_lookup(query):
@@ -102,7 +109,7 @@ def _forbidden(query):
     for clause in re.split(r'[;；。\n,，]', query):
         if positive_intent_text(clause).strip() == clause.strip():
             continue
-        tail = re.split(r'不要|无需|不需要|不做|不运行|不预测|禁止|跳过|避免|\bwithout\b|\bdo\s+not\b|\bdon.t\b|\bskip\b|\bexclude\b', clause, maxsplit=1, flags=re.I)
+        tail = re.split(_NEGATION, clause, maxsplit=1, flags=re.I)
         if len(tail) == 2:
             denied.update(name for name, pattern in _PATTERNS.items() if re.search(pattern, tail[1], re.I))
     if property_calculation_forbidden(query):
@@ -241,11 +248,8 @@ def _coverage(query, steps, workflow):
     if generation_requested and 'llm_molecular_generator' not in tools:
         raise ValueError('uncovered_web_obligation')
     unrouted_prediction = None
-    for name, pattern in _PATTERNS.items():
-        intent = _property_intent_text(positive) if name == 'property_calculator' else positive
-        if name == 'rag_search':
-            intent = re.sub(r'(?:若|如果)(?:模型或)?数据库不可用', '', intent)
-        if not re.search(pattern, intent, re.I) or name in tools:
+    for name in named_analysis_tools(re.sub(r'(?:若|如果)(?:模型或)?数据库不可用', '', positive)):
+        if name in tools:
             continue
         if name == 'candidate_ranker' and (
                 _comparison_ranking_covered(positive, tools, workflow)
@@ -253,7 +257,7 @@ def _coverage(query, steps, workflow):
             continue
         # Generation adjectives/bounds are not independent calculation calls.
         if 'llm_molecular_generator' in tools and name in {'drug_likeness_assessment', 'property_calculator'}:
-            if not re.search(r'(?:计算|评估|calculate|assess)\s*[^;；。]{0,30}(?:' + pattern + ')', positive, re.I):
+            if not re.search(r'(?:计算|评估|calculate|assess)\s*[^;；。]{0,30}(?:' + _PATTERNS[name] + ')', positive, re.I):
                 continue
         if not tools and name in PREDICTION_SKILLS and unrouted_prediction is None:
             unrouted_prediction = name
@@ -461,29 +465,26 @@ def compile_web_requirements(context, *, allowed_tools):
                           or re.search(_PATTERNS[step.tool_name],
                                        _property_intent_text(positive) if step.tool_name == 'property_calculator' else positive,
                                        re.I)]
-        from src.agent.contracts.property_ranking_request import (
-            descriptor_only_design_request, property_only_design_request,
-        )
-        if (not context.active_skill and policy.name == 'target_driven_design'
-                and descriptor_only_design_request(context.query)):
-            requested_admet = bool(re.search(_PATTERNS['admet_predictor'], positive, re.I))
-            plan.steps = [s for s in plan.steps if s.tool_name in (
-                'target_database_search', 'llm_molecular_generator', 'property_calculator',
-                *(('admet_predictor',) if requested_admet else ()))]
-        if policy.name == 'target_driven_design' and property_only_design_request(context.query):
-            # Only the explicit property basis is authorized for this bounded
-            # request. Do not pass optional prediction evidence into ranking.
-            plan.steps = [s for s in plan.steps if s.tool_name not in ('admet_predictor', 'activity_predictor')]
+        from src.agent.contracts.property_ranking_request import design_analysis_tools
+        design_tools = design_analysis_tools(context.query) if policy.name == 'target_driven_design' else ()
+        if design_tools and (not context.active_skill or 'candidate_ranker' in design_tools):
+            plan.steps = [s for s in plan.steps if s.tool_name in design_tools or
+                          s.tool_name in ('target_database_search', 'llm_molecular_generator')]
+        if 'candidate_ranker' in design_tools:
+            # Bind the requested evidence and rank the full generated batch.
+            # A template's optional output cannot refer to an unrequested step.
             plan.metadata['docking_top_n'] = plan.metadata['requested_count']
-            plan.steps = [replace(s, metadata={**s.metadata,
-                'docking_top_n': plan.metadata['requested_count'],
-                'workflow_output_keys': ('molecules', 'properties'),
-                'workflow_optional_output_keys': (),
-                'required_evidence': ['properties'],
-                'ranking_scope': 'properties_only',
-                'workflow_metadata_keys': ('docking_top_n', 'target', 'endpoint', 'units', 'required_evidence', 'ranking_scope')
-                }) if s.tool_name == 'candidate_ranker' else s
-                for s in plan.steps]
+            rank = plan.steps[-1]
+            predictors = tuple(s.output_key for s in plan.steps if s.tool_name in PREDICTION_SKILLS)
+            metadata = dict(rank.metadata, docking_top_n=plan.metadata['requested_count'],
+                            workflow_output_keys=('molecules', 'properties', *predictors),
+                            workflow_optional_output_keys=predictors,
+                            required_evidence=['properties', *predictors])
+            keys = ('docking_top_n', 'target', 'endpoint', 'units', 'required_evidence')
+            if not predictors:
+                metadata['ranking_scope'] = 'properties_only'
+                keys += ('ranking_scope',)
+            plan.steps[-1] = replace(rank, metadata={**metadata, 'workflow_metadata_keys': keys})
         if (plan.workflow_name == 'molecular_design'
                 and not any(s.tool_name == 'property_calculator' for s in plan.steps)
                 and 'property_calculator' not in forbidden

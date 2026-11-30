@@ -81,6 +81,17 @@ def test_partial_or_changed_row_never_becomes_a_reusable_receipt(tools, monkeypa
     assert tools.execute(step)["ok"] is False
 
 
+def test_one_failed_descriptor_keeps_other_verified_goal_rows(tools, monkeypatch):
+    tool = tools.registry.resolve("property_calculator").tool
+    calculate = tool.calculate_properties
+    monkeypatch.setattr(tool, "calculate_properties", lambda s, **kw: None if s == "CCN" else calculate(s, **kw))
+    step = tools.bind("property_calculator", {"smiles": ["CCO", "CCN", "CO"]}, user_texts=["CCO、CCN、CO"])
+    result = tools.execute(step)
+    assert not result["ok"] and [row["smiles"] for row in result["facts"]] == ["CCO", "CO"]
+    assert result["provenance"]["input_digest"] == step.key
+    assert "第 2 项 CCN" in result["message"] and "46.07" in result["message"]
+
+
 def test_conflicting_provenance_cannot_be_rebound_as_a_verified_result(tools, monkeypatch):
     from src.agent.contracts import ToolProvenance
     adapter = tools.registry.resolve("property_calculator")

@@ -90,14 +90,22 @@ def requested_property_bounds(query):
     return bounds, list(dict.fromkeys(unknown))
 
 
-def check_property_bounds(bounds, properties, *, rounded=False):
+def check_reported_property_bounds(bounds, row):
+    """Old records contain only rounded descriptors. New records retain RDKit precision."""
+    row = row or {}
+    return check_property_bounds(bounds, row.get('properties'), rounded=True, raw_properties=row.get('raw_properties'))
+
+
+def check_property_bounds(bounds, properties, *, rounded=False, raw_properties=None):
     properties = properties if isinstance(properties, dict) else {}
     checks = []
     half_steps = {"molecular_weight": .005, "logp": .0005, "tpsa": .005, "qed": .0005}
     for bound in bounds:
-        value = properties.get(bound["metric"])
+        metric = bound["metric"]
+        raw = raw_properties.get(metric) if isinstance(raw_properties, dict) else None
+        value = properties.get(metric) if raw is None else raw
         passed = None
-        uncertain = (rounded and finite_number(value) and bound['metric'] in half_steps
+        uncertain = (rounded and raw is None and finite_number(value) and metric in half_steps
                      and abs(value - bound['threshold']) <= half_steps[bound['metric']] + 1e-12)
         if finite_number(value) and not uncertain:
             threshold = bound["threshold"]

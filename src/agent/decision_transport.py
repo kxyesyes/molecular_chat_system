@@ -278,6 +278,25 @@ class DecisionResponse:
         return self.decision is not None and self.error is None
 
 
+def model_failure_reason(error):
+    """A bounded public failure code for an unsuccessful model proposal."""
+    if error is None:
+        return 'model_decision_unavailable'
+    details = error.details or {}
+    if error.code == AgentErrorCode.INVALID_OUTPUT:
+        return 'invalid_decision_schema'
+    if details.get('reason') == 'decision_input_budget_exceeded':
+        return 'decision_input_budget_exceeded'
+    if details.get('reason') == 'decision_timeout':
+        return 'task_deadline_exceeded'
+    if details.get('reason') == 'decision_http_error':
+        if details.get('http_status') == 401:
+            return 'model_authentication_failed'
+        if details.get('http_status') == 503:
+            return 'model_service_unavailable'
+    return 'model_decision_unavailable'
+
+
 @dataclass(frozen=True)
 class IntentResponse:
     intent: OrdinaryIntent | None

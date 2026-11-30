@@ -84,7 +84,7 @@ window.HomeFormatters = (function () {
       const divider = i + 1 < lines.length ? cells(lines[i + 1]) : null;
       if (!header || !divider || header.length !== divider.length ||
           !divider.every(function (cell) { return /^:?-{3,}:?$/.test(cell); })) {
-        plain.push(lines[i]);
+        plain.push(lines[i].replace(/^\s*#{1,6}\s+/, ""));
         continue;
       }
       const rows = [];
@@ -191,79 +191,29 @@ window.HomeFormatters = (function () {
   }
 
   function formatSynthesisRoute(content) {
-    const routeMatches = content.match(
-      /\*\*路线\s*\d+\*\*[\s\S]*?(?=\*\*路线\s*\d+\*\*|$)/g,
-    );
-
-    if (!routeMatches || routeMatches.length === 0) {
-      return renderMarkdownLike(content);
+    const parts = [];
+    let body = [];
+    let inFence = false;
+    let found = false;
+    function flush() {
+      if (body.length) parts.push(renderMarkdownLike(body.join("\n")));
+      body = [];
     }
-
-    let routesHtml = "";
-
-    routeMatches.forEach(function (route, index) {
-      const confidenceMatch = route.match(/置信[度息]?\s*[:：]?\s*(\d+\.?\d*%)/);
-      const confidence = confidenceMatch ? confidenceMatch[1] : "未知";
-      const stepMatches = route.match(
-        /步骤\s*\d+[:：]\s*`([^`]+)`\s*(?:→|->|=>)\s*`([^`]+)`/g,
-      );
-
-      let stepsHtml = "";
-      if (stepMatches && stepMatches.length) {
-        stepMatches.forEach(function (step) {
-          const stepMatch = step.match(
-            /步骤\s*\d+[:：]\s*`([^`]+)`\s*(?:→|->|=>)\s*`([^`]+)`/,
-          );
-          if (!stepMatch) return;
-
-          stepsHtml += `
-            <div style="display: flex; align-items: center; margin: 12px 0; padding: 12px; background: #f8fafc; border-radius: 8px;">
-              <div style="background: #e2e8f0; padding: 8px 12px; border-radius: 6px; font-family: monospace; font-size: 12px; color: #4a5568; margin-right: 12px; flex: 1;">
-                ${escapeHtml(stepMatch[1])}
-              </div>
-              <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 6px 12px; border-radius: 20px; font-size: 20px; margin: 0 12px;">→</div>
-              <div style="background: #e6fffa; padding: 8px 12px; border-radius: 6px; font-family: monospace; font-size: 12px; color: #234e52; flex: 1;">
-                ${escapeHtml(stepMatch[2])}
-              </div>
-            </div>
-          `;
-        });
+    for (const line of content.split(/\r?\n/)) {
+      if (/^\s*```/.test(line)) inFence = !inFence;
+      const header = !inFence && /^\s*(?:#{1,6}\s+)?\*\*路线\s*(\d+)\*\*\s*(.*)$/.exec(line);
+      if (header) {
+        flush();
+        found = true;
+        parts.push('<h4 class="home-result-heading">路线 ' + header[1] + '</h4>');
+        if (header[2]) body.push(header[2]);
       } else {
-        stepsHtml = `
-          <div style="padding: 12px; background: #fdf2e9; border-radius: 8px; color: #744210; text-align: center;">
-            暂无详细步骤信息
-          </div>
-        `;
+        body.push(line);
       }
-
-      routesHtml += `
-        <div style="background: white; border-radius: 12px; padding: 20px; margin: 16px 0; box-shadow: 0 4px 6px rgba(0,0,0,0.05);">
-          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px;">
-            <h4 style="margin: 0; color: #2d3748; font-size: 18px;">路线 ${index + 1}</h4>
-            <div style="background: linear-gradient(135deg, #48bb78 0%, #38a169 100%); color: white; padding: 6px 12px; border-radius: 20px; font-size: 14px; font-weight: bold;">
-              置信度 ${confidence}
-            </div>
-          </div>
-          ${stepsHtml}
-        </div>
-      `;
-    });
-
-    const noteHtml = `
-      <div style="margin-top: 20px; padding: 16px; background: rgba(102, 126, 234, 0.1); border-radius: 8px; border-left: 4px solid #667eea;">
-        <p style="margin: 0; font-size: 14px; color: #4a5568;">
-          <strong>说明：</strong> 合成路线按整体置信度排序，并结合了已知反应先例与可行性。
-        </p>
-      </div>
-    `;
-
-    return withCardFrame(
-      "🧪",
-      "逆合成分析结果",
-      "反应路线分析",
-      "linear-gradient(135deg, #667eea20 0%, #764ba220 100%)",
-      routesHtml + noteHtml,
-    );
+    }
+    if (!found) return renderMarkdownLike(content);
+    flush();
+    return parts.join("");
   }
 
   function formatReactionPrediction(content) {
@@ -462,16 +412,6 @@ window.HomeFormatters = (function () {
 
   function formatContent(content, options) {
     if (options?.displayKind === 'scientific_summary') return renderMarkdownLike(content, options);
-    if (typeof content === "string" && content) {
-      content = content.split(/(```[^\n]*(?:\n[\s\S]*?(?:```|$)|$)|`[^`\n]*(?:`|$))/g)
-        .map(function (part, index, parts) {
-          if (index % 2) return part;
-          // A segment after inline code is not necessarily at a line start.
-          const prefix = index && !parts[index - 1].endsWith("\n") ? "\u200B" : "";
-          return (prefix + part).replace(/\*\*/g, "")
-            .replace(/^\s*#{1,6}\s*/gm, "").slice(prefix.length);
-        }).join("");
-    }
 
     if (options?.displayKind === 'reverse_target_rank_v1') {
       return renderMarkdownLike(content, options);

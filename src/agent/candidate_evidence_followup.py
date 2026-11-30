@@ -179,6 +179,10 @@ def accepted_candidate_evidence(result, query, session_id):
                     if mw is None or logp is None:
                         continue
                     row["properties"] = {"molecular_weight": mw, "logp": logp}
+                    raw = value.get("raw_properties")
+                    if isinstance(raw, dict):
+                        row["raw_properties"] = {key: raw[key] for key in ("molecular_weight", "logp")
+                                                 if _safe_number(raw.get(key)) is not None}
                     tpsa = _safe_number(properties.get('tpsa'))
                     if tpsa is not None and isinstance(query, str) and re.search(r'(?<![A-Za-z0-9_])TPSA(?![A-Za-z0-9_])', query, re.I):
                         row['properties']['tpsa'] = tpsa

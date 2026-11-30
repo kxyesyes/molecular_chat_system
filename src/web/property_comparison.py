@@ -395,9 +395,12 @@ def accepted_batch_property_evidence(result, query, session_id):
         if canonical not in expected or canonical in rows or not isinstance(properties, dict):
             return None
         values = {key: properties.get(key) for key in ('molecular_weight', 'logp', 'hba', 'hbd')}
+        raw = row.get('raw_properties')
         if any(type(value) not in (int, float) or not math.isfinite(value) for value in values.values()):
             return None
         rows[canonical] = values
+        if raw is not None:
+            rows[canonical]['raw_properties'] = {key: raw[key] for key in ('molecular_weight', 'logp')}
     labels = {m['smiles']: m['label'] for m in _NAMED_COMPARISON_MEMBER.finditer(query)}
     for identity in identities:
         if identity.smiles in labels:
@@ -473,14 +476,23 @@ def batch_lipinski_followup(query, history, session_id):
     uncertain = False
     for row in evidence['rows']:
         checks = [('molecular_weight', 500, 0.005), ('logp', 5, 0.0005), ('hba', 10, 0), ('hbd', 5, 0)]
-        ambiguous = any(tolerance and abs(row[key] - limit) <= tolerance for key, limit, tolerance in checks)
-        violations = sum(row[key] > limit for key, limit, _ in checks)
+        values = {**row, **row.get('raw_properties', {})}
+        ambiguous = not row.get('raw_properties') and any(
+            tolerance and abs(row[key] - limit) <= tolerance for key, limit, tolerance in checks)
+        violations = sum(values[key] > limit for key, limit, _ in checks)
         verdict = '舍入导致边界未确定' if ambiguous else (f'超过 {violations} 项阈值' if violations else '四项均未超过阈值')
         uncertain |= ambiguous
         lines.append(f"| `{row['smiles']}` | {row['molecular_weight']:.2f} | {row['logp']:.3f} | {row['hba']} | {row['hbd']} | {verdict} |")
     lines.append('阈值为 MW ≤ 500、logP ≤ 5、HBA ≤ 10、HBD ≤ 5；规则筛选不能证明口服生物利用度或疗效。')
     return {'content': '\n'.join(lines), 'status': 'partial' if uncertain else 'completed',
             'reused_evidence': evidence}
+
+
+def raw_descriptor_values(rows, key):
+    values = [(row.get('raw_properties') or {}).get(key) for row in rows]
+    if all(type(value) in (int, float) and math.isfinite(value) for value in values):
+        return values
+    return None
 
 
 def batch_logp_followup(query, history, session_id):
@@ -508,19 +520,25 @@ def batch_logp_followup(query, history, session_id):
     if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
         return {'content': '上一轮缺少可比较的 LogP 数据，请重新计算。', 'status': 'not_calculated'}
     listings = '；'.join(f"`{row['smiles']}`：{row['logp']:.3f}" for row in rows)
+    raw = raw_descriptor_values(rows, 'logp')
+    ordering = raw or values
     difference = max(values) - min(values)
+    delta = f'{difference:.3f}'
+    if raw and difference == 0 and max(raw) != min(raw):
+        delta = f'{max(raw) - min(raw):.4g}（按原始值）'
     if compare_all:
-        conclusion = f'最高与最低的 LogP 差值为 {difference:.3f}。'
+        conclusion = f'最高与最低的 LogP 差值为 {delta}。'
     else:
         direction = match['direction']
-        extreme = max(values) if direction == '高' else min(values)
-        contenders = [row['smiles'] for row in rows if abs(row['logp'] - extreme) < 0.001]
+        extreme = max(ordering) if direction == '高' else min(ordering)
+        contenders = [row['smiles'] for row, value in zip(rows, ordering)
+                      if value == extreme or (not raw and abs(value - extreme) < 0.001)]
         if len(contenders) > 1:
-            conclusion = '、'.join(contenders) + ' 的显示值相近，无法根据当前精度确定高低。'
+            conclusion = '、'.join(contenders) + (' 的计算值并列。' if raw else ' 的显示值相近，无法根据当前精度确定高低。')
         elif len(rows) == 2:
-            conclusion = f"`{contenders[0]}` 的 LogP 更{direction}，差值为 {difference:.3f}。"
+            conclusion = f"`{contenders[0]}` 的 LogP 更{direction}，差值为 {delta}。"
         else:
-            conclusion = f"`{contenders[0]}` 的 LogP 最{direction}，最高与最低的差值为 {difference:.3f}。"
+            conclusion = f"`{contenders[0]}` 的 LogP 最{direction}，最高与最低的差值为 {delta}。"
     return {'content': f"{listings}。\n\n{conclusion}",
             'status': 'completed', 'reused_evidence': evidence}
 
@@ -532,8 +550,9 @@ def descriptor_answer(query, current, history, session_id):
 
 
 def batch_descriptor_comparison(rows, metrics):
-    """Describe two accepted rows without inferring unmeasured properties."""
-    if len(rows) != 2:
+    """Compare verified descriptor rows and retain ties at the available precision."""
+    from decimal import Decimal
+    if len(rows) < 2:
         return ''
     fields = {'mw': ('分子量', 'molecular_weight'), 'logp': ('logP', 'logp'),
               'hba': ('HBA', 'hba'), 'hbd': ('HBD', 'hbd'),
@@ -544,13 +563,30 @@ def batch_descriptor_comparison(rows, metrics):
         if metric not in fields:
             continue
         label, key = fields[metric]
-        values = [row['properties'].get(key) for row in rows]
-        if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
+        shown = [row['properties'].get(key) for row in rows]
+        if any(type(value) not in (int, float) or not math.isfinite(value) for value in shown):
             continue
-        relation = ('第一个结构较高' if values[0] > values[1] else
-                    '第二个结构较高' if values[1] > values[0] else
-                    '显示值相同，舍入精度不足以判断差异' if metric in {'mw', 'logp', 'tpsa', 'qed'}
-                    else '两者相同')
+        raw = raw_descriptor_values(rows, key)
+        values = raw or shown
+        rounded = raw is None and metric in {'mw', 'logp', 'tpsa', 'qed'}
+        names = [row.get('smiles') or f'第{i}项' for i, row in enumerate(rows, 1)]
+        if len(rows) > 2:
+            groups = ['、'.join(names[i] for i, v in enumerate(values) if v == value)
+                      for value in sorted(set(values), reverse=True)]
+            relation = '从高到低为 ' + ' > '.join(groups)
+            if len(groups) < len(rows):
+                relation += '（同组显示值相同，舍入精度不足以判断差异）' if rounded else '（同组并列）'
+        elif values[0] == values[1]:
+            relation = '显示值相同，舍入精度不足以判断差异' if rounded else '两者相同'
+        else:
+            high = 0 if values[0] > values[1] else 1
+            relation = ('第一个' if high == 0 else '第二个') + '结构较高'
+            if all(row.get('smiles') for row in rows):
+                direction = '重' if metric == 'mw' else '高'
+                relation += f'，{names[high]} 比 {names[1-high]} {direction}'
+                diff = abs(Decimal(str(shown[0])) - Decimal(str(shown[1])))
+                unit = ' Da' if metric == 'mw' else ' Å²' if metric == 'tpsa' else ''
+                relation += f'，按显示值相差 {diff}{unit}' if diff else '（显示值相同，按原始数值比较）'
         comparisons.append(f'{label}：{relation}')
     return '；'.join(comparisons) + '。' if comparisons else ''
 

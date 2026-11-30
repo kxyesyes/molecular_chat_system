@@ -56,8 +56,9 @@ _METRICS = {
 
 class DecisionAdmissionError(ValueError):
     """Fixed public code only; never echoes user/provider/validation text."""
-    def __init__(self, code):
+    def __init__(self, code, *, question=None):
         self.code = code
+        self.question = question
         super().__init__(code)
 
 

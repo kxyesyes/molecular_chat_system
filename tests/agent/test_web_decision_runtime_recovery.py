@@ -8,6 +8,61 @@ from test_web_decision_runtime import ActualSocket, actual_app, chat_decision, c
 
 
 @pytest.mark.parametrize('restart', [False, True])
+def test_reconnect_recalls_only_the_displayed_owners_verified_batch(actual_app, restart):
+    async def run():
+        async with actual_app(mode='pi', ordinary_policy='medchat-web-v1') as b:
+            owner = await cookie_for(b.app)
+            async with ActualSocket(b.app, owner) as first:
+                await first.ready()
+                frames = await first.turn({'message': '比较 CCO 和 CCCO 的分子量和 logP。',
+                                           'enable_tools': True, 'enable_rag': False,
+                                           'result_format': 'summary_details_v1'})
+                assert result_of(frames)['status'] == 'completed'
+                pointer = frames[-1]['metadata']['research_context']
+            if restart:
+                from src.web.decision_runtime import WebDecisionRuntime
+                await b.app.decision_runtime.shutdown()
+                b.app.decision_runtime = WebDecisionRuntime(b.app, wire_mode='native')
+                b.app.chat_handler.decision_runtime = b.app.decision_runtime
+            request = {'type': 'restore_research_context', 'pointer': pointer}
+            async with ActualSocket(b.app, await cookie_for(b.app)) as foreign:
+                await foreign.ready()
+                await foreign.send(request)
+                assert await foreign.receive() == {'type': 'research_context_restored', 'available': False}
+            async with ActualSocket(b.app, owner) as restored:
+                await restored.ready()
+                await restored.send(request)
+                receipt = await restored.receive()
+                assert receipt['type'] == 'research_context_restored' and receipt['available']
+                assert '分子性质' in receipt['scopes']
+                follow = await restored.turn({'message': '哪一个的 logP 更低？', 'enable_tools': True,
+                                              'enable_rag': False, 'result_format': 'summary_details_v1'})
+                assert follow[-1]['status'] == 'completed'
+                assert all(value in follow[-1]['content'] for value in ('CCO', '-0.001', '0.389'))
+                assert not any(frame.get('event', {}).get('event') == 'tool_started' for frame in follow)
+
+    asyncio.run(run())
+
+
+def test_readback_expiry_and_private_facts(tmp_path, monkeypatch):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.web.web_business import WebTurnProjection
+
+    record = {'session_id': 'owner', 'evidence_id': 'e1', 'trace_id': 't1', 'rows': [{'smiles': 'CCO'}]}
+    history = [{'agent_used': True, 'batch_property_evidence': record, 'pending_named_admet': 'old intent',
+                'target_structure_evidence': {'session_id':'other', 'structures':[]}}]
+    facts = WebTurnProjection.readback_facts(history, 'owner')
+    assert set(facts) == {'descriptor_carry'}
+    store = SQLiteAgentStateStore(tmp_path / 'state.sqlite')
+    monkeypatch.setattr('src.agent.persistence.sqlite_store.time.time', lambda: 100.0)
+    pointer = store.save_research_readback('owner', facts)
+    assert store.read_research_readback('owner', pointer) == facts
+    assert store.read_research_readback('other', pointer) is None
+    monkeypatch.setattr('src.agent.persistence.sqlite_store.time.time', lambda: 86500.0)
+    assert store.read_research_readback('owner', pointer) is None
+
+
+@pytest.mark.parametrize('restart', [False, True])
 def test_resumed_wait_retains_prior_ordinary_history_for_next_chat(actual_app, restart):
     from src.web.decision_runtime import WebDecisionRuntime
     from test_decision_loop import clarify, finish, tool

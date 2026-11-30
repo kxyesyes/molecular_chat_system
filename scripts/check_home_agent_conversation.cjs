@@ -7,7 +7,9 @@ const { chromium } = require("playwright");
 async function conversation(browser, executions, verifyModel = false) {
   const context = await browser.newContext();
   const page = await context.newPage();
-  const [socket] = await Promise.all([
+  let socket;
+  page.on("websocket", ws => { if (new URL(ws.url()).pathname === "/ws") socket = ws; });
+  await Promise.all([
     page.waitForEvent("websocket", ws => new URL(ws.url()).pathname === "/ws"),
     page.goto("http://127.0.0.1:6001/"),
   ]);
@@ -75,6 +77,10 @@ test("首页生成两个候选，选中第二个后复述和重算都使用同�
 }, async t => {
   const { browser, executions } = await verificationBrowser(t);
   const ask = await conversation(browser, executions, true);
+  const page = browser.contexts()[0].pages()[0];
+  let confirmations = 0;
+  await page.route("**/workflows/references/confirm", route => ++confirmations === 1
+    ? route.abort("failed") : route.continue());
   const generated = await ask("请生成两个类药候选分子。", ["llm_molecular_generator"]);
   const batch = generated.outputs[0].data;
   assert.equal(batch.requested_count, 2);
@@ -82,6 +88,9 @@ test("首页生成两个候选，选中第二个后复述和重算都使用同�
   assert.equal(batch.candidates.length, 2);
   const cards = generated.answer.page().locator(".molecule-card");
   await cards.nth(1).waitFor();
+  await cards.nth(1).getByRole("button", {name:"重试确认"}).click();
+  await cards.nth(1).getByRole("button", {name:"选择此分子"}).waitFor();
+  assert.equal(confirmations, 2);
   assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(n => n.dataset.candidateId)),
     batch.candidates.map(row => row.candidate_id));
   for (const [i, row] of batch.candidates.entries()) {
@@ -93,6 +102,11 @@ test("首页生成两个候选，选中第二个后复述和重算都使用同�
   const chosen = cards.nth(1).getByRole("button", { name: "选择此分子" });
   await chosen.click();
   assert.equal(await cards.nth(1).getByRole("button", {name: "已选择"}).getAttribute("aria-pressed"), "true");
+  await page.reload();
+  await cards.nth(1).getByRole("button", {name:"已选择"}).waitFor();
+  assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(n => n.dataset.candidateId)),
+    batch.candidates.map(row => row.candidate_id));
+  assert.equal(confirmations, 2, "restoring a confirmed selection must not generate or confirm new candidates");
   const result = await ask("请计算这个分子的分子量。", ["property_calculator"]);
   const [row] = result.outputs[0].data;
   assert.equal(result.outputs[0].data.length, 1);

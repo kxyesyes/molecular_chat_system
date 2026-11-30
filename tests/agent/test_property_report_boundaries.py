@@ -48,6 +48,27 @@ def assert_bounded(text):
     assert not any(claim in text for claim in UNSUPPORTED)
 
 
+def test_threshold_uses_same_unrounded_rdkit_descriptor_across_tools(calculator):
+    from src.agent.tools.drug_likeness_assessment import DrugLikenessAssessment
+
+    smiles = "Clc1cc(N)cnc1CCCCCCCCCC"
+    raw = Crippen.MolLogP(Chem.MolFromSmiles(smiles))
+    assert 5 < raw < 5.0005
+    result = calculator.execute(f"SMILES: {smiles}")
+    assert "违反 1 项" in result["reasoning"]
+    rules = DrugLikenessAssessment().assess_drug_likeness(smiles)["lipinski_rule_of_five"]
+    assert rules["violations"] == ["logp"]
+    row = result["data"][0]
+    assert row["properties"]["logp"] == 5
+    assert row["raw_properties"]["logp"] == raw
+    from src.web.property_constraints import property_constraint_report
+    text, incomplete = property_constraint_report("判断 logP 不超过 5。", [row])
+    assert not incomplete and '不满足' in text
+    old_row = {'smiles': smiles, 'properties': row['properties']}
+    text, incomplete = property_constraint_report("判断 logP 不超过 5。", [old_row])
+    assert incomplete and '舍入精度不足' in text
+
+
 @pytest.mark.parametrize("smiles", SMILES)
 def test_real_descriptor_values_and_legacy_schema_are_unchanged(calculator, smiles):
     mol = Chem.MolFromSmiles(smiles)
@@ -64,7 +85,9 @@ def test_real_descriptor_values_and_legacy_schema_are_unchanged(calculator, smil
     assert calculator.calculate_properties(smiles) == expected
     result = calculator.execute(f"SMILES: {smiles}")
     assert result["success"], result["message"]
-    assert result["data"] == [{"smiles": smiles, "properties": expected}]
+    row, = result["data"]
+    assert row["smiles"] == smiles and row["properties"] == expected
+    assert row["raw_properties"]["logp"] == Crippen.MolLogP(mol)
     assert {"success", "data", "formatted", "reasoning", "message"} <= result.keys()
     assert_bounded(result["formatted"])
     assert_bounded(result["reasoning"])

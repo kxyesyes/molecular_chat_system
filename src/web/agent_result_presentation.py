@@ -7,6 +7,7 @@ import re
 
 from src.agent.contracts import AgentResult
 from src.system.scientific_diagnostics import sanitize_reverse_target_diagnostics
+from src.agent.scientific_session.decision_clarification import DECISION_FAILURE_MESSAGES
 from src.agent.scientific_session.ordinary_chat_policy import scan_claim_risks
 from src.agent.persistence.redaction import (
     contains_secret_material,
@@ -30,35 +31,9 @@ _AGENT_FAILURE_WARNING_MAX_CHARS = 256
 _AGENT_FAILURE_WARNING_LIMIT = 20
 ACTIVITY_TRAINING_PAGE_MESSAGE = "请打开“活性预测”页的“模型训练”，上传训练文件并确认参数后启动训练。"
 _DECISION_FAILURE_MESSAGES = {
+    **DECISION_FAILURE_MESSAGES,
     "activity_training_page_required": ACTIVITY_TRAINING_PAGE_MESSAGE,
-    "answer_length_mismatch": "模型未能按要求的句数完成回答，请重试。",
-    "content_review_requires_chat_finish": "模型在复核时没有返回修订后的回答，请重试。",
-    "unsupported_split_claim": "现有信息不足以断定训练与测试样本的重叠或新骨架的覆盖情况，本次解释未通过核对。",
-    "rag_disabled": (
-        "本次请求需要知识库检索，请先开启页面上的“RAG检索”开关后重试。当前请求未执行检索。"
-    ),
-    "decision_runtime_failed": (
-        "智能体决策未完成；请先在模型设置中运行连接测试，并确认模型支持工具调用或结构化输出。"
-    ),
-    "model_decision_unavailable": (
-        "模型未能完成 Agent 决策；请先在模型设置中运行连接测试，并确认模型支持工具调用或结构化输出。"
-    ),
-    "model_authentication_failed": "模型服务返回 HTTP 401。请在模型设置中核对凭据并运行连接测试。",
-    "invalid_decision_schema": (
-        "模型返回的决策格式不符合 MedChat 协议；请更换支持工具调用或结构化输出的模型。"
-    ),
-    "pi_terminal_missing": (
-        "模型未返回可验证的终止决策；请在模型设置中确认 Agent 协议兼容性。"
-    ),
-    "decision_request_failed": (
-        "智能体决策接口不可用；请检查模型服务是否运行，以及模型地址和名称是否正确。"
-    ),
-    "model_budget_exhausted": (
-        "模型未在请求预算内完成智能体决策；请缩短请求或调整模型上下文设置。"
-    ),
-    "task_deadline_exceeded": (
-        "模型决策超时；请检查本地模型服务是否运行，或稍后重试。"
-    ),
+    "rag_disabled": "本次请求需要知识库检索，请先开启页面上的“RAG检索”开关后重试。当前请求未执行检索。",
 }
 
 
