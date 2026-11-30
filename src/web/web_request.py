@@ -42,6 +42,9 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
                         descriptor_repeat_of=None):
     envelope = validate_request_envelope(payload, session_id=session_id, trace_id=trace_id,
                                         config_generation=config_generation)
+    from src.agent.tools.activity_input import requests_activity_training
+    if requests_activity_training(envelope.query):
+        raise DecisionAdmissionError('activity_training_page_required')
     try:
         if type(max_output_tokens) is not int or not 1 <= max_output_tokens <= 8192:
             raise DecisionAdmissionError('invalid_decision_model_options')

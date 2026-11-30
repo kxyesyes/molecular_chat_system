@@ -18,6 +18,10 @@ Pi 入口核对日期：2026-10-23。当前分支的网页通用 Agent 唯一运
 
 ## 2. 意图到证据的定位顺序
 
+普通聊天中的口语化问题由首页已配置的模型选择只读工具。排查“为什么没调用”时，先看显式工作流或历史结果是否已经接管，再看 `selection_subjects` 是否从本轮输入或本会话已展示的候选绑定了结构或 UniProt 编号。模型能看到 `GoalTools.catalog` 中已注册且可用的性质计算、类药规则与靶点查询。判断某轮有无实际执行，应核对该轮的工具执行记录。[默认工具选择](../src/web/default_tool_selection.py) · [能力目录](../src/web/goal_tools.py)
+
+例如，问两个分子“谁更重”会得到一张性质表，追问“相差多少”可以直接从表中取数。若要求再检查较轻者的类药规则，目标规划器先取得整批性质结果，再根据实算值校验下一步的分子。浏览器中的训练指令引导到活性预测页确认训练参数，对接任务沿用已有确认单。[目标规划](../src/web/goal_planning.py) · [普通聊天回归](../tests/agent/test_default_tool_selection_web.py) · [条件规划回归](../tests/agent/test_default_chat_planning.py)
+
 接手首页时，可以从以下用户操作追踪输入和结果的去向。
 
 - 靶点检索后立即追问对接时，首页在收到 `complete` 后展示结果。仅当 `metadata.structure_handoff_pending` 为 `true` 时，保留输入草稿并等待同一连接、同一 `turn_id` 和 `trace_id` 的 `followup_ready`，再开放发送。该事件只表示可以继续提问。受体是否可用取决于本会话的结构核验，运行 Vina 仍需确认。[服务端交接](../src/web/decision_runtime.py) · [浏览器回归](../tests/home_decision_runtime_test.js)

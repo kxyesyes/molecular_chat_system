@@ -24,6 +24,7 @@ _CATALOG = {
                                "arguments": {"uniprot_id": "one literal user-supplied UniProt accession"}},
 }
 GOAL_TOOL_NAMES = frozenset(_CATALOG)
+WEB_TARGET_FUNCTION = "The homepage target lookup can also retrieve public UniProt function annotations."
 _DELIMITERS = re.compile(r"""[\s,;，；。、！？：（）“”‘’「」`"'\u3400-\u9fff]+""")
 _ACCESSION_LABEL = re.compile(r"(?<![a-z0-9_])UniProt(?:\s+ID)?\s*[:=]", re.I)
 
@@ -141,7 +142,7 @@ class GoalTools:
             if ([row.get("smiles") for row in result.data] != step.arguments["smiles"]
                     or any(row.get("status", "succeeded") != "succeeded" for row in result.data)):
                 return receipt
-            facts, message = _molecular_facts(step.tool_name, result.data)
+            facts, message = molecular_facts(step.tool_name, result.data)
         return dict(receipt, ok=True, facts=facts, message=message, provenance={
             "tool_name": step.tool_name, "tool_version": step.version, "input_digest": step.key,
             "output_digest": output_digest})
@@ -151,7 +152,7 @@ class _GoalSuperseded(Exception):
     pass
 
 
-def _molecular_facts(name, rows):
+def molecular_facts(name, rows):
     facts, display = [], []
     for row in rows:
         smiles = row["smiles"]

@@ -4,6 +4,7 @@ from collections.abc import Mapping
 
 from src.activity.family_contract import resolve_activity_family
 from src.agent.contracts.comparison_presentation import without_comparison_presentation
+from src.agent.contracts.concept_request import ACTIVITY_TRAINING_DATA_QUESTION
 from src.agent.contracts.target_request import _TARGET_ROLE, analyze_target_request
 from src.system.molecular_input_parser import LABELED_ACTIVITY_COMPARISON
 from src.target_identifiers import TARGET_PATTERN
@@ -58,6 +59,22 @@ _INVALID = "SMILES 无效或缺失；请提供完整结构，并用换行或分�
 _SPECIES_DECLARATION = re.compile(
     r'(?:靶点)?物种\s*(?:为|是|[:：=])\s*([^，,。；;!?！？\n]+)', re.I,
 )
+
+
+def requests_activity_training(text):
+    """Distinguish starting a training job from predicting with a trained model."""
+    from src.agent.planning.request_parsing import positive_intent_text
+    command = re.compile(
+        r"(?:请|帮我|请帮我|先)?(?:用.{0,96}(?:CSV|文件|数据|样本|训练集)\s*)?"
+        r"(?:重新)?训练\s*(?:一个|新的|这个)?\s*(?:分子)?活性(?:预测|分类|回归)*模型"
+        r"|(?:please\s+|can you\s+)?(?:re)?train\s+(?:an?\s+|the\s+)?"
+        r"(?:new\s+)?activity(?:\s+(?:prediction|classification|regression))*\s+model\b",
+        re.I)
+    for clause in re.split(r'[，,；;。!?！？\n]|\.(?=\s|$)', positive_intent_text(text)):
+        clause = clause.strip()
+        if command.match(clause) and not ACTIVITY_TRAINING_DATA_QUESTION.fullmatch(clause):
+            return True
+    return False
 
 
 def activity_intent_requested(text):

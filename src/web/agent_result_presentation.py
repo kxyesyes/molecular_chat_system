@@ -28,7 +28,9 @@ _AGENT_FAILURE_FALLBACK = "科学计算未成功完成，请检查输入或工�
 _AGENT_FAILURE_CONTENT_MAX_CHARS = 1024
 _AGENT_FAILURE_WARNING_MAX_CHARS = 256
 _AGENT_FAILURE_WARNING_LIMIT = 20
+ACTIVITY_TRAINING_PAGE_MESSAGE = "请打开“活性预测”页的“模型训练”，上传训练文件并确认参数后启动训练。"
 _DECISION_FAILURE_MESSAGES = {
+    "activity_training_page_required": ACTIVITY_TRAINING_PAGE_MESSAGE,
     "answer_length_mismatch": "模型未能按要求的句数完成回答，请重试。",
     "content_review_requires_chat_finish": "模型在复核时没有返回修订后的回答，请重试。",
     "unsupported_split_claim": "现有信息不足以断定训练与测试样本的重叠或新骨架的覆盖情况，本次解释未通过核对。",

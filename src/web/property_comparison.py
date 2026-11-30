@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from src.agent.planning.request_parsing import positive_intent_text, restricted_properties
 from src.agent.utils.validators import InputValidator
-from src.agent.contracts.displayed_row import ORDINAL, displayed_row_position
+from src.agent.contracts.displayed_row import ORDINAL, displayed_row_position, ordinal_number
 
 
 def _pure_property_operation(query, smiles):
@@ -36,7 +36,10 @@ def _pure_property_operation(query, smiles):
 
 def _adjacent_molecule_label(query, smiles):
     """Bind a single name directly preceding the structure in a positive clause."""
-    prefix = query.split(smiles, 1)[0]
+    return _preceding_molecule_label(query.split(smiles, 1)[0])
+
+
+def _preceding_molecule_label(prefix):
     prefix = re.sub(r'\s*[（(]\s*SMILES\s*[:：=]\s*$', '', prefix, flags=re.I)
     clause = re.split(r"[,，;；。.!！?？\n]", prefix)[-1].strip()
     if positive_intent_text(clause) != clause:
@@ -84,6 +87,47 @@ def descriptor_context(history, session_id):
                 context.get('agent_used') is True or context.get('batch_property_evidence_reused') is True):
             records['batch_property_evidence_reused'] = True
     return records
+
+
+_DESCRIPTOR_ROWS = re.compile(rf'第\s*({ORDINAL}(?:\s*[、,，和与及]\s*{ORDINAL})*)\s*(?:个|项|行)')
+
+
+def descriptor_positions(query):
+    return [ordinal_number(n) for group in _DESCRIPTOR_ROWS.findall(query) for n in re.findall(ORDINAL, group)]
+
+
+def bind_descriptor_ordinals(query, rows):
+    """Render the referenced structures in place, after callers validate every position."""
+    return _DESCRIPTOR_ROWS.sub(lambda m: ' ' + '、'.join(
+        rows[ordinal_number(n) - 1]['smiles'] for n in re.findall(ORDINAL, m[1])) + ' ', query)
+
+
+def referenced_descriptor_row(query, context):
+    """Resolve a single ordinal in the original displayed order."""
+    batch = context.get('batch_property_evidence')
+    if not batch:
+        return None
+    numbers = descriptor_positions(query)
+    if len(numbers) == 1:
+        i = numbers[0]
+        if 1 <= i <= len(batch['rows']):
+            return batch['rows'][i - 1]
+    return None
+
+
+def descriptor_difference(table, choice, query):
+    """Render only the two bound rows and the requested unit from verified measurements."""
+    from decimal import Decimal
+
+    field = choice['field']
+    first, second = (table['rows'][index - 1] for index in choice['rows'])
+    left, right = (Decimal(str(row[field])) for row in (first, second))
+    molar = field == 'molecular_weight' and (choice['unit'] == 'g/mol' or
+        re.search(r'g\s*/\s*mol|每摩尔|摩尔质量', query, re.I))
+    unit = (' g/mol' if molar else ' Da') if field == 'molecular_weight' else ''
+    label = '摩尔质量' if molar else '分子量' if field == 'molecular_weight' else 'logP'
+    return (f"{first['smiles']}（{left}{unit}）与 {second['smiles']}（{right}{unit}）"
+            f"的计算{label}相差 {abs(left-right)}{unit}。")
 
 
 @dataclass(frozen=True)

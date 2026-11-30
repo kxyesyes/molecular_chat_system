@@ -1,0 +1,186 @@
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from src.agent.contracts.decision import ClarifyDecision, FinishDecision, ToolDecision
+from src.web import default_tool_selection as selection
+
+
+def test_subjects_bind_only_whole_literal_or_verified_inputs():
+    assert selection.selection_subjects("CCO 和 CCN，你会先看哪一个？") == {
+        "smiles:1": "CCO", "smiles:2": "CCN"}
+    assert selection.selection_subjects("麻烦看看 UniProt: P01308。") == {"uniprot:1": "P01308"}
+    assert selection.selection_subjects("UniProt: P02768") == {"uniprot:1": "P02768"}
+    assert selection.selection_subjects("How heavy is CCO?") == {"smiles:1": "CCO"}
+    assert selection.selection_subjects("我指刚才那个。", referenced_smiles=("CCN",)) == {"smiles:1": "CCN"}
+    assert selection.selection_subjects("这次说的是 CCO。", referenced_smiles=("CCN",)) == {"smiles:1": "CCO"}
+    assert not selection.selection_subjects("SMILES: CCO invalid_suffix", referenced_smiles=("CCN",))
+    assert not selection.selection_subjects("Vitamin C is often discussed.")
+    assert selection.selection_subjects("SMILES: C") == {"smiles:1": "C"}
+    assert selection.selection_subjects("CCO、CCN、C，谁更重？") == {
+        "smiles:1": "CCO", "smiles:2": "CCN", "smiles:3": "C"}
+
+
+@pytest.mark.parametrize("query", ["不要计算 CCO，只解释概念。", "把 CCO 保存到库里。", "用 CCO 训练模型。",
+                                    "把 CCO 与 6SAM 进行分子对接。", "CCO，请不要使用任何工具。",
+                                    "先核对 CCO 的理化性质，接着训练并保存分类模型。"])
+def test_reserved_actions_do_not_open_default_tool_selection(query):
+    assert selection.selection_subjects(query) == {}
+
+
+def run_proposal(decision, *, timeout=6, subjects=None, catalog=None, query=None, **extra):
+    class MainModel:
+        async def decide(self, messages, **opts):
+            self.messages = messages
+            self.opts = opts
+            self.calls += 1
+            return SimpleNamespace(success=True, decision=decision)
+
+    model = MainModel()
+    model.calls = 0
+    query = query or "这两个 CCO 和 CCN 哪个更容易拿来做先导？"
+    result = asyncio.run(selection.propose_default_tool(model, mode="json", query=query,
+        subjects=subjects if subjects is not None else {"smiles:1": "CCO", "smiles:2": "CCN"},
+        catalog=catalog or {"drug_likeness_assessment": {"description": "Evaluate lead-likeness."}},
+        input_limit=9000, timeout_seconds=timeout, **extra))
+    return model, result
+
+
+def proposal(tool, args):
+    return ToolDecision(version="1", action="tool", tool_name=tool, arguments=args, purpose="Assess the candidates")
+
+
+def test_single_structured_call_preserves_original_request_and_binds_order():
+    model, result = run_proposal(proposal("drug_likeness_assessment", {"subject_ids": ["smiles:2", "smiles:1"]}))
+    assert result.arguments == {"smiles": ["CCN", "CCO"]}
+    assert model.calls == 1 and model.opts["timeout_seconds"] <= 6 and 0 < model.opts["max_tokens"] <= 600
+    assert model.opts["input_budget"]["max_chars"] == 9000
+    prompt = json.loads(model.messages[-1]["content"])
+    assert prompt["query"] == "这两个 CCO 和 CCN 哪个更容易拿来做先导？"
+    assert set(prompt["catalog"]) == {"drug_likeness_assessment"}
+
+
+@pytest.mark.parametrize("decision", [
+    proposal("molecular_docking", {"subject_ids": ["smiles:1"]}),
+    proposal("property_calculator", {"subject_ids": ["smiles:1"]}),
+    proposal("drug_likeness_assessment", {"smiles": ["CCO"]}),
+    proposal("drug_likeness_assessment", {"subject_ids": ["smiles:9"]}),
+    proposal("drug_likeness_assessment", {"subject_ids": ["smiles:1", "smiles:1"]}),
+    FinishDecision(version="1", action="finish", response_kind="scientific", text="done", evidence_ids=["unseen"]),
+])
+def test_invalid_or_unoffered_proposals_cannot_dispatch(decision):
+    model, result = run_proposal(decision)
+    assert model.calls == 1 and isinstance(result, ClarifyDecision)
+
+
+def test_expired_budget_makes_no_request():
+    model, result = run_proposal(proposal("drug_likeness_assessment", {"subject_ids": ["smiles:1"]}), timeout=0)
+    assert not model.calls and isinstance(result, ClarifyDecision)
+
+
+def test_provider_deadline_closes_the_selection_without_a_tool():
+    class SlowModel:
+        async def decide(self, *args, **options):
+            await asyncio.Event().wait()
+
+    result = asyncio.run(selection.propose_default_tool(SlowModel(), mode='json', query='How heavy is CCO?',
+        subjects={'smiles:1': 'CCO'}, catalog={'property_calculator': {'description': 'RDKit'}},
+        input_limit=9000, timeout_seconds=0.03))
+    assert isinstance(result, ClarifyDecision)
+
+
+def test_smaller_configured_output_budget_is_preserved():
+    model, _ = run_proposal(proposal("drug_likeness_assessment", {"subject_ids": ["smiles:1"]}), max_tokens=128)
+    assert model.opts["max_tokens"] == 128
+
+
+def test_dependent_read_only_request_hands_off_only_an_empty_plan_control():
+    catalog = {name: {"description": desc} for name, desc in [
+        ("property_calculator", "RDKit"), ("drug_likeness_assessment", "Evaluate lead-likeness.")]}
+    _, select = run_proposal(proposal("plan_goal", {}), catalog=catalog)
+    assert select.tool_name == "plan_goal" and select.arguments == {}
+    _, invalid = run_proposal(proposal("plan_goal", {"steps": ["molecular_docking"]}), catalog=catalog)
+    assert isinstance(invalid, ClarifyDecision)
+
+
+@pytest.mark.parametrize("change,valid", [
+    ({}, True), ({"field": "affinity"}, False), ({"order": "last"}, False),
+    ({"subject_ids": ["smiles:1"]}, False), ({"subject_ids": ["smiles:2", "smiles:1"]}, False),
+    ({"winner": "CCN"}, False),
+])
+def test_ranking_dependency_covers_all_original_subjects(change, valid):
+    rule = {"field": "molecular_weight", "order": "min", "subject_ids": ["smiles:1", "smiles:2"], **change}
+    catalog = {name: {"description": "read only"} for name in ("property_calculator", "drug_likeness_assessment")}
+    _, select = run_proposal(proposal("plan_goal", {"dependency": rule}), catalog=catalog)
+    if valid:
+        assert select.arguments == {"dependency": {
+            "field": "molecular_weight", "order": "min", "smiles": ["CCO", "CCN"]}}
+    else:
+        assert isinstance(select, ClarifyDecision)
+
+
+@pytest.mark.parametrize("field,order", [("molecular_weight", "max"), ("logp", "min")])
+def test_rank_declaration_cannot_reverse_explicit_rule_subject(field, order):
+    catalog = {name: {"description": "read only"} for name in ("property_calculator", "drug_likeness_assessment")}
+    rule = {"field": field, "order": order, "subject_ids": ["smiles:1", "smiles:2"]}
+    _, select = run_proposal(proposal("plan_goal", {"dependency": rule}), catalog=catalog,
+        query="先看看 CCO 和 CCN 哪个重，再只对较轻那个检查类药规则。")
+    assert isinstance(select, ClarifyDecision)
+
+
+def test_web_target_description_covers_real_function_lookup():
+    from src.web.goal_tools import GoalTools
+
+    registry = SimpleNamespace(resolve=lambda *a, **k: SimpleNamespace(health=lambda: {"available": True}))
+    model, result = run_proposal(proposal("target_database_search", {"subject_ids": ["uniprot:1"]}),
+        catalog=GoalTools(registry).catalog, query="P02768 平时做什么？", subjects={"uniprot:1": "P02768"})
+    prompt = json.loads(model.messages[-1]["content"])
+    assert "function" in prompt["catalog"]["target_database_search"]["description"].lower()
+    assert result.arguments == {"uniprot_id": "P02768"}
+
+
+@pytest.mark.parametrize('subjects,value,accepted', [
+    ({'uniprot:1': 'P02768'}, 'P02768', True),
+    ({'uniprot:1': 'P02768'}, 'P01308', False),
+    ({'uniprot:1': 'P02768', 'uniprot:2': 'P02768'}, 'P02768', False),
+    ({'uniprot:1': 'P02768', 'smiles:1': 'CCO'}, 'CCO', False),
+])
+def test_literal_accession_must_match_one_offered_target(subjects, value, accepted):
+    _, result = run_proposal(proposal('target_database_search', {'subject_ids': [value]}),
+        subjects=subjects, catalog={'target_database_search': {'description': 'Lookup a UniProt accession'}})
+    if accepted:
+        assert isinstance(result, ToolDecision) and result.arguments == {'uniprot_id': value}
+    else:
+        assert isinstance(result, ClarifyDecision)
+
+
+@pytest.mark.parametrize("field,rows,unit,valid", [
+    ("molecular_weight", [2, 1], "g/mol", True), ("logp", [1, 2], "logP", True),
+    ("logp", [0, 2], "logP", False), ("molecular_weight", [1, 1], "Da", False),
+    ("molecular_weight", [1, 3], "Da", False), ("logp", [1, 2], "kg", False),
+    ("molecular_weight", [1, 2], "logP", False), ("affinity", [1, 2], "Da", False),
+])
+def test_compare_decision_uses_only_current_descriptor_table(field, rows, unit, valid):
+    table = {"selected_smiles": "CCN", "rows": [
+        {"smiles": "CCO", "molecular_weight": 46.07, "logp": -0.001},
+        {"smiles": "CCN", "molecular_weight": 45.08, "logp": -0.04}]}
+    args = {"field": field, "rows": rows, "unit": unit}
+    model, result = run_proposal(proposal("compare_recorded_values", args),
+        query="刚刚那个和第一个，数值差在哪儿？", subjects={}, descriptor_table=table)
+    assert model.calls == 1
+    prompt = json.loads(model.messages[-1]["content"])
+    assert prompt["descriptor_table"] == table and not prompt["subjects"]
+    assert isinstance(result, ToolDecision if valid else ClarifyDecision)
+    if valid:
+        assert result.arguments == args
+    _, blocked = run_proposal(proposal("plan_goal", {}), subjects={}, descriptor_table=table)
+    assert isinstance(blocked, ClarifyDecision)
+
+
+def test_direct_chat_and_clarification_need_no_scientific_calls():
+    for d in (FinishDecision(version="1", action="finish", response_kind="chat", text="好的。", evidence_ids=[]),
+              ClarifyDecision(version="1", action="clarify", question="想看哪一项？", missing_fields=["scope"])):
+        _, result = run_proposal(d)
+        assert result == d

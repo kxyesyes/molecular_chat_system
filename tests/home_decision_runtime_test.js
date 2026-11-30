@@ -191,6 +191,21 @@ async function test(name, fn) {
   catch (error) {failed++; console.error("FAIL " + name, error.stack);}
 }
 async function run() {
+  await test("a default chat can revise a server-selected scientific plan", () => {
+    const h = loadHome(); h.ready("pi", false, false, true);
+    h.input.value = "比较两个结构，只检查较轻的那个"; h.send();
+    assert.equal(h.socket.sent.at(-1).type, "chat");
+    h.socket.emit(accepted());
+    const planning = {type: "goal_progress", turn_id: turn, trace_id: trace, revision: 1,
+      phase: "planning", message: "正在比较", from_chat: true};
+    h.socket.emit({...planning, trace_id: nonce});
+    assert(!h.chat.textContent.includes("正在比较"));
+    h.socket.emit(planning);
+    assert(h.chat.textContent.includes("正在比较"));
+    h.input.value = "只比较，不再检查规则"; h.send();
+    assert.deepEqual(h.socket.sent.at(-1), {type: "goal_update", turn_id: turn, trace_id: trace,
+      revision: 1, message: "只比较，不再检查规则"});
+  });
   await test("goal revisions update one live analysis and preserve a newer draft", () => {
     const h = loadHome(); h.ready("pi", false, false, true);
     const mode = h.button("按目标分析"), send = h.render.elements.sendBtn;
@@ -1375,7 +1390,7 @@ async function run() {
     const scripts = [...template.matchAll(/<script\s+src="([^"]*\/home\/(?:main|scientific_references)\.js[^"]*)"/g)].map(m => m[1]);
     assert.deepEqual(scripts, [
       "/static/js/home/scientific_references.js?v=20261124-selection-confirmation",
-      "/static/js/home/main.js?v=20261126-batch",
+      "/static/js/home/main.js?v=20261130-chat-planning",
     ]);
   });
   await test("WebSocket transport follows the page protocol", () => {

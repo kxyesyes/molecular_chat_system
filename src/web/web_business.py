@@ -84,17 +84,19 @@ def _has_unverified_molecule_name(query, tool_results):
     observed = [row['smiles'] for item in tool_results
         if item.tool_name in {'property_calculator', 'admet_predictor'} and isinstance(item.data, list)
         for row in item.data if isinstance(row, dict) and isinstance(row.get('smiles'), str) and row['smiles']]
-    spans = [match.span() for smiles in observed for match in re.finditer(re.escape(smiles), query)]
+    # Match the whole longer row first (e.g. CCCO followed by CCO). An atom
+    # inside one displayed structure is not a name for the next structure.
+    pattern = '|'.join(re.escape(s) for s in sorted(set(observed), key=len, reverse=True))
+    spans = [match.span() for match in re.finditer(pattern, query)] if pattern else []
     names = re.finditer(
         r'(?:计算|分析|预测|评估|比较|对比|和|与|、)\s*([\u4e00-\u9fffA-Za-z0-9_-]{2,32})\s*[（(][^）)]+[）)]', query)
     labels = []
-    for smiles in observed:
-        if smiles not in query:
-            continue
-        segments = re.split(r'和|与|、|，|,', query.split(smiles, 1)[0])
-        label = property_comparison._adjacent_molecule_label(query, smiles)
+    for start, _ in spans:
+        prefix = query[:start]
+        segments = re.split(r'和|与|、|，|,', prefix)
+        label = property_comparison._preceding_molecule_label(prefix)
         if not label and len(segments) > 1:
-            label = property_comparison._adjacent_molecule_label('计算 ' + segments[-1] + smiles, smiles)
+            label = property_comparison._preceding_molecule_label('计算 ' + segments[-1])
         labels.append(label)
     return (any(label and label not in {'分子', '化合物', '结构'}
                 and not re.fullmatch(r'[A-Z]\s*的\s*SMILES\s*(?:是|为|[:：=])', label)
@@ -2129,6 +2131,32 @@ class WebTurnProjection:
     def capture(self, result, *, context, reverse_count=10, reverse_restricted=False):
         view = self._capture(result, context=context, reverse_count=reverse_count,
                              reverse_restricted=reverse_restricted)
+        selected_tool = context.metadata.get('model_selected_tool') if context is not None else None
+        if (selected_tool and result.success and len(result.tool_results) == 1
+                and (not view or selected_tool == 'drug_likeness_assessment'
+                     and view.get('status') == 'completed' and not view.get('warnings'))):
+            observation = result.tool_results[0]
+            if observation.tool_name == selected_tool and observation.quality.get('evidence_id'):
+                if selected_tool == 'drug_likeness_assessment':
+                    from .goal_tools import molecular_facts
+                    _, answer = molecular_facts(selected_tool, observation.data)
+                else:
+                    from .decision_chat import scientific_display_answer
+                    from .scientific_obligations import requested_descriptor_metrics
+                    metrics = requested_descriptor_metrics(self.query)
+                    answer = scientific_display_answer([observation], concise=True, metrics=metrics or None)
+                    if answer and re.search(r'g\s*/\s*mol|每摩尔|摩尔质量', self.query, re.I):
+                        answer = answer.replace('分子量 (Da)', '摩尔质量 (g/mol)')
+                    if answer and len(observation.data) > 1:
+                        for metric, field, conclusion in (('mw', 'molecular_weight', '计算分子量最大'),
+                                ('logp', 'logp', '计算 logP 最高，亲油性最强')):
+                            if metrics and metric not in metrics:
+                                continue
+                            values = [r['properties'][field] for r in observation.data]
+                            leaders = [r['smiles'] for r, value in zip(observation.data, values) if value == max(values)]
+                            answer += '\n\n' + '、'.join(leaders) + ('并列' if len(leaders) > 1 else '') + conclusion + '。'
+                if answer:
+                    view = dict(final_answer=answer, summary_answer=answer, status='completed', suppress_raw_answer=True)
         if self.repeated_batch and result.outcome == RunOutcome.COMPLETED and 'property_evidence' in self.entry:
             current = self.entry['property_evidence']
             if any(row['smiles'] == current['canonical_smiles'] for row in self.repeated_batch['rows']):

@@ -527,6 +527,12 @@
       return true;
     }
     if (message.type === "goal_progress") {
+      if (message.from_chat === true && message.revision === 1 && message.phase === "planning" &&
+          turn.goalRevision === null && !turn.result && !turn.repeat && !turn.resume &&
+          goalModeButton && !goalModeButton.hidden) {
+        turn.goalRevision = 1;
+        updateDecisionControls();
+      }
       if (!turn.result && turn.goalRevision > 0 && message.revision === turn.goalRevision &&
           ["planning", "running", "observed", "reused"].includes(message.phase) && typeof message.message === "string") {
         decisionStatus(turn, message.message);
