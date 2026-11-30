@@ -2089,7 +2089,14 @@ class WebTurnProjection:
             return {'content': view['final_answer'],
                     'summary_content': view.get('summary_answer', view['final_answer']),
                     'status': view['status']}
-        return None
+        from src.agent.target_structure_followup import target_batch_followup
+        batch_reply = target_batch_followup(self.query, self.history, self.session_id)
+        if batch_reply is not None:
+            if 'batch' in batch_reply:
+                self.entry['target_batch_evidence'] = batch_reply.pop('batch')
+            else:
+                self.entry['needs_target_list'] = self.session_id
+        return batch_reply
 
     def _retain_activity_selection(self):
         previous = self.history[-1]
@@ -2101,6 +2108,7 @@ class WebTurnProjection:
         # The structure and function are two views of the same lookup. An
         # explanation can carry both records, but cannot resume a pending action.
         for key, fields in (
+            ('target_batch_evidence', ('session_id', 'evidence_id', 'rows', 'topic')),
             ('target_function_evidence', ('session_id', 'uniprot_id', 'gene_symbol', 'function', 'source_url')),
             ('target_structure_evidence', ('session_id', 'trace_id', 'structures', 'selected_structure_id',
                                            'component', 'mechanism', 'binding_sites')),
@@ -2476,10 +2484,19 @@ class WebTurnProjection:
             self.entry['target_structure_evidence'] = target_evidence
         if (len(result.tool_results) == 1 and result.tool_results[0].tool_name == 'target_database_search'
                 and result.tool_results[0].quality.get('accession_functions')):
-            from .decision_chat import web_scientific_display
+            from src.agent.target_structure_followup import displayed_target_batch
+            from src.agent.tools.target_observation import target_resolution_limit
+            from .decision_chat import _target_display_answer, web_display_observations
+            blocks = web_display_observations(result, concise=True)
+            if (not blocks or len(blocks) != 1 or not blocks[0].get('accession_functions')
+                    or blocks[0]['evidence_id'] != result.tool_results[0].quality.get('evidence_id')):
+                return None
+            block = blocks[0]
             experimental = bool(re.search(r'实验(?:蛋白(?:质)?)?结构', self.query))
-            answer = web_scientific_display(result, concise=True, experimental_only=experimental)
+            answer = _target_display_answer(block['data'], concise=True, experimental_only=experimental,
+                resolution_limit=target_resolution_limit(query), accession_functions=block['accession_functions'])
             if answer:
+                self.entry['target_batch_evidence'] = displayed_target_batch(block, self.session_id)
                 incomplete = result.outcome != RunOutcome.COMPLETED or (experimental and any(
                     not any(structure.get('structure_type') == 'experimental'
                             for structure in row.get('recommended_structures', []))

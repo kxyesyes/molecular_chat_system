@@ -4,6 +4,80 @@ import re
 import html
 from copy import deepcopy
 
+from src.agent.contracts.displayed_row import ORDINAL, ordinal_number
+
+
+FUNCTION_LOOKUP_LIMITATIONS = {
+    'not_found': '未找到匹配记录', 'unavailable': '查询服务暂时不可用',
+    'ambiguous': '查询返回多个匹配，无法核对', 'unverified': '无法核对返回记录与编号',
+    'missing_annotation': '记录未返回功能注释',
+}
+_BATCH_QUESTION = re.compile(
+    rf'\s*(?:那|请)?\s*(?:只讲|只说|说说|看看)?\s*第\s*(?P<number>{ORDINAL})\s*'
+    r'(?:个|项)(?P<target>蛋白(?:质)?|靶点)?\s*'
+    r'(?:(?P<function>(?:的)?(?:生物学)?功能(?:是什么)?|(?:主要)?(?:做什么|做些什么|起什么作用))'
+    r'|(?P<structure>(?:有(?:没有)?|是否有)实验结构))?(?:呢|吗|么)?[。！？!?]?\s*')
+
+
+def _retrieved_structure(structure, pdb):
+    return (structure.get('stale') is False and structure.get('cache_status') != 'unverified'
+            and structure.get('source_url') == f'https://www.rcsb.org/structure/{pdb.upper()}')
+
+
+def displayed_target_batch(block, session_id):
+    """Keep the accession order and facts that the cited Web observation actually displayed."""
+    by_id = {row['uniprot_id']: row for row in block['data']}
+    rows = []
+    for slot in block['accession_functions']:
+        accession = slot['accession']
+        row = by_id.get(accession, {})
+        structure = row.get('has_experimental_structure')
+        pdb = None
+        if row.get('structure_evidence_status') in ('unavailable', 'stale') or row.get('structures_stale'):
+            structure = None
+        else:
+            for candidate in row.get('recommended_structures', []):
+                pdb_id = candidate.get('structure_id') or ''
+                if (candidate.get('source') == 'RCSB_PDB' and candidate.get('structure_type') == 'experimental'
+                        and re.fullmatch(r'[0-9][A-Z0-9]{3}', pdb_id) and _retrieved_structure(candidate, pdb_id)):
+                    pdb, structure = pdb_id, True
+                    break
+        rows.append({'uniprot_id': accession, 'status': slot['status'],
+                     'function': row.get('function') if slot['status'] == 'annotated' else None,
+                     'experimental': structure, 'example_pdb': pdb})
+    return {'session_id': session_id, 'evidence_id': block['evidence_id'], 'rows': rows, 'topic': 'function'}
+
+
+def target_batch_followup(query, history, session_id):
+    question = _BATCH_QUESTION.fullmatch(query)
+    if not question:
+        return None
+    batch = history[-1].get('target_batch_evidence') if history else None
+    if not batch or batch['session_id'] != session_id:
+        if (history and not batch and not question['target'] and not question['structure']
+                and history[-1].get('needs_target_list') != session_id):
+            return None
+        return {'content': '请说明这个编号指的是哪一项，或提供要查询的清单。', 'status': 'partial'}
+    position = ordinal_number(question['number'])
+    if not 1 <= position <= len(batch['rows']):
+        return {'content': f"本批只有 {len(batch['rows'])} 个靶点，请选择其中的编号。", 'status': 'partial',
+                'batch': batch}
+    row = batch['rows'][position - 1]
+    accession = row['uniprot_id']
+    topic = question.lastgroup if question.lastgroup in ('structure', 'function') else batch['topic']
+    if row['status'] not in ('annotated', 'missing_annotation'):
+        view = {'content': f"{accession}：{FUNCTION_LOOKUP_LIMITATIONS[row['status']]}。", 'status': 'partial'}
+    elif topic == 'function':
+        view = _target_summary(query, None, row, function_question=True, docking_choice=False)
+    elif row['experimental'] is None:
+        view = {'content': f'{accession} 的实验结构未能从本批记录中核实。', 'status': 'partial'}
+    else:
+        detail = '查到了实验结构' if row['experimental'] else '未返回实验结构'
+        if row['example_pdb']:
+            detail += f"，例如 {row['example_pdb']}"
+        view = {'content': f'本批为 {accession} {detail}。', 'status': 'completed'}
+    return {**view, 'batch': {**batch, 'topic': topic}}
+
 
 def accepted_target_function_evidence(result, session_id):
     from src.target_search.remote_clients import _is_uniprot_accession
@@ -76,8 +150,7 @@ def accepted_target_evidence(result, session_id):
                 record = {'structure_id': pdb.upper(), 'resolution': resolution, 'ligand_ids': ligands}
                 if structure.get('stale') is True or target.get('structures_stale') is True:
                     record['record_status'] = 'stale'
-                elif (structure.get('cache_status') != 'unverified' and structure.get('stale') is False
-                        and structure.get('source_url') == f'https://www.rcsb.org/structure/{pdb.upper()}'):
+                elif _retrieved_structure(structure, pdb):
                     record['record_status'] = 'retrieved'
                 else:
                     record['record_status'] = 'unverified'
