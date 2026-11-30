@@ -276,7 +276,7 @@ class TargetSearchService:
         target_cached = self._read_target_cache(target_key)
         if include_function and target_cached is not None and not target_cached.payload.get('function'):
             target_cached = None
-        if pdb_id is not None and target_cached is not None:
+        if (pdb_id is not None or include_function) and target_cached is not None:
             cached = target_cached.payload
             if (self._canonical_organism(cached["organism"]) != self._canonical_organism(self.organism)
                     or (_UNIPROT_ACCESSION_RE.fullmatch(query.upper())
@@ -331,9 +331,18 @@ class TargetSearchService:
         resolution = self._resolve_safely(resolve_query, **({"pdb_id": pdb_id} if pdb_id is not None else {}))
         lookup_path = ["local", *resolution.lookup_path]
 
-        if resolution.status == "resolved":
+        # The UniProt function can be verified independently of a failed RCSB
+        # lookup. Existing retryable structure-cache fallback remains available.
+        function_only = (include_function and pdb_id is None and resolution.status == "unavailable"
+                         and resolution.source == "RCSB_PDB" and resolution.target is not None
+                         and bool(resolution.target.get("function"))
+                         and not (resolution.retryable and structures_cached is not None))
+        if resolution.status == "resolved" or function_only:
             try:
                 normalized_target = self._normalize_target_evidence(resolution.target)
+                if (include_function and _UNIPROT_ACCESSION_RE.fullmatch(query.upper())
+                        and normalized_target["uniprot_id"] != query.upper()):
+                    raise ValueError("requested UniProt identity mismatch")
                 normalized_structures = self._normalize_structure_evidence(
                     resolution.structures,
                     accession=normalized_target["uniprot_id"],
@@ -390,21 +399,25 @@ class TargetSearchService:
                 target_state = "refreshed"
 
             accession = str(target_evidence.payload["uniprot_id"])
-            structures_evidence = self.cache.upsert(
-                self._structures_cache_key(accession, **({"pdb_id": pdb_id,
-                    "organism": str(target_evidence.payload["organism"])} if pdb_id is not None else {})),
-                "structures",
-                self._structure_cache_source(normalized_structures),
-                accession,
-                {"structures": normalized_structures},
-            )
-            record = self._record_from_cache(target_evidence, structures_evidence)
+            if function_only:
+                record = self._target_only_record(target_evidence)
+            else:
+                structures_evidence = self.cache.upsert(
+                    self._structures_cache_key(accession, **({"pdb_id": pdb_id,
+                        "organism": str(target_evidence.payload["organism"])} if pdb_id is not None else {})),
+                    "structures",
+                    self._structure_cache_source(normalized_structures),
+                    accession,
+                    {"structures": normalized_structures},
+                )
+                record = self._record_from_cache(target_evidence, structures_evidence)
             return self._authoritative_success_payload(
                 query,
                 record,
+                status="partial" if function_only else "resolved",
                 warnings=list(resolution.warnings),
                 lookup_path=lookup_path,
-                cache={"target": target_state, "structures": "refreshed"},
+                cache={"target": target_state, "structures": "unavailable" if function_only else "refreshed"},
                 filters={
                     "target_type": target_type,
                     "source": source,

@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import threading
-from src.target_identifiers import canonical_target_identifier, target_mentions
+from src.target_identifiers import MAX_TARGET_LOOKUPS, canonical_target_identifier, target_mentions
 from src.target_search.exact_pdb import parse_gene_structure_lookup, requested_pdb_id, target_text_without_pdb
 
 from .base_tool import BaseMolecularTool
@@ -158,6 +158,13 @@ class TargetDatabaseTool(BaseMolecularTool):
             return result
         target_query = target_text_without_pdb(query) if pdb_id is not None else query
         search_queries = self._search_queries(target_query)
+        if isinstance(target_query, str) and len(search_queries) > MAX_TARGET_LOOKUPS:
+            message = f"每次最多查询 {MAX_TARGET_LOOKUPS} 个不同靶点，请缩小范围后重试。"
+            result.update(status="invalid_input", message=message,
+                          error={"code": "validation_error", "message": message})
+            return result
+        # Ranked records from reverse-target workflows use a bounded shortlist.
+        search_queries = search_queries[:MAX_TARGET_LOOKUPS]
         named_comparison = (isinstance(query, (list, tuple)) and len(query) > 1
                             and all(canonical_target_identifier(item) for item in query))
         # Preserve names when prose was reduced to accession lookup keys, but
@@ -208,6 +215,8 @@ class TargetDatabaseTool(BaseMolecularTool):
             return result
 
         logger.info("Target database search queries: %s", search_queries)
+        batch_functions = (include_function and len(search_queries) > 1
+                           and all(re.fullmatch(_ACCESSION, key) for key in search_queries))
 
         try:
             service = self._get_service(organism) if organism == 'Mus musculus' else self._get_service()
@@ -218,13 +227,37 @@ class TargetDatabaseTool(BaseMolecularTool):
             evidence: list[dict[str, Any]] = []
             service_statuses: list[str] = []
             service_retryabilities: list[bool] = []
+            accession_functions = []
             result["warnings"] = []
             for search_query in search_queries:
-                search_result = service.search_targets(search_query,
-                    **({"pdb_id": pdb_id} if pdb_id is not None else {}),
-                    **({'include_function': True} if include_function else {}))
+                try:
+                    search_result = service.search_targets(search_query,
+                        **({"pdb_id": pdb_id} if pdb_id is not None else {}),
+                        **({'include_function': True} if include_function else {}))
+                except Exception:
+                    if not batch_functions:
+                        raise
+                    search_result = {"status": "unavailable", "results": []}
                 searched.append(search_query)
                 service_results = search_result.get("results", [])
+                if batch_functions:
+                    status = search_result.get('status', 'resolved' if service_results else 'not_found')
+                    if service_results:
+                        row = service_results[0]
+                        if (len(service_results) != 1 or not isinstance(row, dict)
+                                or row.get('uniprot_id') != search_query or row.get('source') != 'UniProt'
+                                or row.get('source_record_id') != search_query
+                                or row.get('source_url') != f'https://www.uniprot.org/uniprotkb/{search_query}/entry'
+                                or row.get('target_stale') or row.get('stale')
+                                or status not in {'resolved', 'partial'}):
+                            status, service_results = 'unverified', []
+                        elif not isinstance(row.get('function'), str) or not row['function'].strip():
+                            status = 'missing_annotation'
+                        else:
+                            status = 'annotated'
+                    elif status not in {'not_found', 'unavailable', 'ambiguous'}:
+                        status = 'unavailable'
+                    accession_functions.append({'accession': search_query, 'status': status})
                 if organism is not None and any(
                         not isinstance(target, dict) or target.get('organism') != organism
                         for target in service_results):
@@ -343,8 +376,10 @@ class TargetDatabaseTool(BaseMolecularTool):
                 "status": "complete",
                 "service_statuses": service_statuses,
             }
+            if batch_functions:
+                result['quality']['accession_functions'] = accession_functions
 
-            if not targets:
+            if not targets and not batch_functions:
                 if any(status == "ambiguous" for status in service_statuses):
                     result["status"] = "ambiguous"
                     result["quality"]["status"] = "partial"
@@ -418,6 +453,8 @@ class TargetDatabaseTool(BaseMolecularTool):
                        for structure in target.get('recommended_structures', [])):
                     partial = True
                     result['warnings'].append('structure_resolution_missing')
+            if batch_functions and any(item['status'] != 'annotated' for item in accession_functions):
+                partial = True
             if partial:
                 result["status"] = "partial"
                 result["quality"]["status"] = "partial"
@@ -775,4 +812,4 @@ class TargetDatabaseTool(BaseMolecularTool):
                     collect(item)
 
         collect(query)
-        return queries[:5]
+        return queries

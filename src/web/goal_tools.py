@@ -24,7 +24,7 @@ _CATALOG = {
                                "arguments": {"uniprot_id": "one literal user-supplied UniProt accession"}},
 }
 GOAL_TOOL_NAMES = frozenset(_CATALOG)
-WEB_TARGET_FUNCTION = "The homepage target lookup can also retrieve public UniProt function annotations."
+WEB_TARGET_FUNCTION = "Homepage chat can retrieve public UniProt function annotations for several accessions in one lookup."
 _DELIMITERS = re.compile(r"""[\s,;，；。、！？：（）“”‘’「」`"'\u3400-\u9fff]+""")
 _ACCESSION_LABEL = re.compile(r"(?<![a-z0-9_])UniProt(?:\s+ID)?\s*[:=]", re.I)
 

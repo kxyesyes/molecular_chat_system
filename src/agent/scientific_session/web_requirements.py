@@ -358,6 +358,11 @@ def compile_web_requirements(context, *, allowed_tools):
     policy = catalog.get(context.active_skill) if context.active_skill else None
     explanation = not context.active_skill and (consultation or _concept_explanation(context.query))
     selected = context.metadata.get('selected_prediction')
+    accessions = context.metadata.get('selected_target_accessions')
+    if accessions is not None:
+        if selected is not None or explanation or context.active_skill or 'target_database_search' not in allowed:
+            raise ValueError('task_requirements_not_authorized')
+        policy = catalog.require('target_database_search')
     if selected is not None:
         if (type(selected) is not dict or set(selected) not in (
                 {'tool', 'smiles'}, {'tool', 'smiles', 'rows'}, {'tool', 'smiles', 'rows', 'row_count'})
@@ -427,7 +432,12 @@ def compile_web_requirements(context, *, allowed_tools):
             count_supplied='requested_count' in context.metadata,
             active_molecular_skill='llm_molecular_generator' in policy.allowed_tools)
         from src.agent.contracts.displayed_row import has_prediction_row
-        if selected:
+        if accessions is not None:
+            # Server-issued slots already identify each subject. Keep the original
+            # question for coverage, species and resolution checks in the binding.
+            plan = WorkflowPlan('target_database_search', [WorkflowStep('target_database_search',
+                'target_database_search', accessions, output_key='result')], {'input_type': 'target_hint', 'atomic': True})
+        elif selected:
             plan = _prediction_plan(context, selected['tool'], selected)
         elif (not context.active_skill and policy.name in PREDICTION_SKILLS.values()
               and has_prediction_row(context.query)

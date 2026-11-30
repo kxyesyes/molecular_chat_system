@@ -6028,6 +6028,36 @@ def test_fresh_target_without_structure_cache_does_not_claim_empty_fresh_evidenc
     assert structure_count == 0
 
 
+def test_function_lookup_keeps_uniprot_evidence_when_rcsb_rejects_a_structure(
+    project_root, clock
+):
+    from src.target_search.authoritative_resolver import AuthoritativeTargetResolver
+    from src.target_search.remote_clients import RemoteSourceError
+
+    target = {**_authoritative_target(), "function": "Annotation from UniProt."}
+    rcsb = _ResolverClient(error=RemoteSourceError("RCSB_PDB", "invalid_response", retryable=False))
+    resolver = AuthoritativeTargetResolver(_ResolverClient(result=target), rcsb, _ResolverClient())
+    with _remote_service(project_root, clock, resolver) as service:
+        partial = service.search_targets("P00533", include_function=True)
+        assert partial["status"] == "partial"
+        assert partial["lookup_path"] == ["local", "UniProt", "RCSB_PDB"]
+        assert "RCSB_PDB:invalid_response" in partial["warnings"]
+        assert partial["cache"] == {"target": "refreshed", "structures": "unavailable"}
+        row, = partial["results"]
+        assert (row["uniprot_id"], row["function"]) == ("P00533", target["function"])
+        assert row["structure_count"] is None and row["structure_evidence_status"] == "unavailable"
+        assert not row["recommended_structures"]
+        assert service.cache.get(service._structures_cache_key("P00533")) is None
+
+        assert service.search_targets("P00533")["results"] == []
+        assert service.search_targets("P01308", include_function=True)["results"] == []
+        rcsb.result, rcsb.error = [_experimental_structure()], None
+        recovered = service.search_targets("P00533", include_function=True)
+        assert recovered["status"] == "resolved"
+        assert recovered["results"][0]["structure_count"] == 1
+        assert recovered["results"][0]["function"] == target["function"]
+
+
 def test_fresh_target_uses_existing_stale_structures_on_retryable_outage(
     project_root, clock
 ):

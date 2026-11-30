@@ -7,6 +7,8 @@ import re
 from types import MappingProxyType
 
 
+MAX_TARGET_LOOKUPS = 5
+
 PDE_SUBTYPES = (
     '1A', '1B', '1C', '2A', '3A', '3B', '4A', '4B', '4C', '4D',
     '5A', '6A', '6B', '6C', '6D', '6G', '6H', '7A', '7B', '8A',
