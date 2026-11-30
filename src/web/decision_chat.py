@@ -459,9 +459,7 @@ def _target_display_answer(data, evidence_id=None, *, concise=False, experimenta
         return escape(re.sub(r'\s*\(PubMed:\d+(?:,\s*PubMed:\d+)*\)', '', row['function'].strip()))
 
     if accession_functions:
-        missing = {'not_found': '未找到匹配记录', 'unavailable': '查询服务暂时不可用',
-                   'ambiguous': '查询返回多个匹配，无法核对', 'unverified': '无法核对返回记录与编号',
-                   'missing_annotation': '记录未返回功能注释'}
+        from src.agent.target_structure_followup import FUNCTION_LOOKUP_LIMITATIONS
         by_accession = {row['uniprot_id']: row for row in rows}
         functions = []
         for item in accession_functions:
@@ -471,7 +469,7 @@ def _target_display_answer(data, evidence_id=None, *, concise=False, experimenta
                 gene = _display_cell(row.get('gene_symbol', '靶点'))
                 functions.extend(['', f'**{_display_cell(accession)}（{gene}）功能**', '', annotation(row)])
             else:
-                detail = missing.get(item['status'], '本次未取得可展示的功能注释')
+                detail = FUNCTION_LOOKUP_LIMITATIONS.get(item['status'], '本次未取得可展示的功能注释')
                 functions.extend(['', f'{_display_cell(accession)}：{detail}。'])
         lines[1:1] = functions
     elif include_function:
@@ -606,9 +604,8 @@ def _bound_activity_display_observations(result):
     return blocks or None
 
 
-def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(), experimental_only=False,
-                           focused_admet_only=False, include_target_function=True):
-    """Project cited answers or reviewed compiled records, never raw tool prose."""
+def web_display_observations(result, *, concise=False):
+    """Read the structured observations eligible for display on this turn."""
     if (result.metadata.get('binding_profile') != 'medchat-web-v1'
             or result.metadata.get('waiting_for_input')
             or result.outcome.value not in {'completed', 'partial'}):
@@ -626,6 +623,13 @@ def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(
         observations = _compiled_display_observations(result) if concise else None
         if observations is None:
             observations = _bound_activity_display_observations(result)
+    return observations
+
+
+def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(), experimental_only=False,
+                           focused_admet_only=False, include_target_function=True):
+    """Project cited answers or reviewed compiled records, never raw tool prose."""
+    observations = web_display_observations(result, concise=concise)
     if observations is None:
         return None
     from types import SimpleNamespace
