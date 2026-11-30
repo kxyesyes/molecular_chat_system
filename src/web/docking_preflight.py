@@ -1,6 +1,6 @@
 """Socket-local ligand checks. The model selects a policy, never scientific inputs."""
 import asyncio
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import json
 import re
 import time
@@ -16,6 +16,7 @@ _TOKEN = re.compile(r"(?:(?=[!-~])[^,;])+")
 _JOIN = re.compile(r"\s*(?:、|，|,|以及|和|\band\b)\s*", re.I)
 _SEPARATOR = re.compile(_JOIN.pattern + r"|\s+", re.I)
 _LIST_LABEL = re.compile(r"(?:配体(?:清单|列表)?|\bligands?\b)\s*[:：]?\s*", re.I)
+_QUESTION_AFTER_LABEL = re.compile(r"(?:[中里]\s*(?:[,，?？]|哪|有几|有多少)|[,，]\s*(?:哪|有几|有多少))")
 _INSTRUCTION_CLAUSE = re.compile(
     r"\s*(?:先|请|全部|都|只|检查|预检|开始|不要|暂(?:时)?(?:不|别)|分别|"
     r"(?:please|check|preflight)(?=\s|$))[^、]*", re.I)
@@ -37,6 +38,12 @@ _STAGES = {
 }
 
 
+@dataclass(frozen=True)
+class PreflightReport:
+    pdb: str
+    text: str
+
+
 @dataclass
 class LigandPreflight:
     owner: str
@@ -45,11 +52,11 @@ class LigandPreflight:
     # Entries contain original row numbers and private SDFs, never model output.
     rows: list = field(default_factory=list)
     input_error: str = ""
-    previous_report: str = ""
+    previous_report: PreflightReport | None = None
 
     def last_checked_report(self):
         if self.rows:
-            return f"受体 {self.pdb or '未指定'}\n{self.report()}"
+            return PreflightReport(self.pdb, self.report())
         return self.previous_report
 
     def skipped(self):
@@ -64,13 +71,17 @@ class LigandPreflight:
             for i, raw, result in self.rows)
 
 
+def receptor_ids(query):
+    return {match.upper() for match in _PDB.findall(query)}
+
+
 def read_turn(query, owner, previous, max_ligands):
     if len(query) > 16384 or contains_secret_material(query):
         return None
-    pdbs = set(match.upper() for match in _PDB.findall(query))
+    pdbs = receptor_ids(query)
     label = _LIST_LABEL.search(query)
     explicit = ""
-    if label and not re.match(r"[中里]\s*(?:[,，?？]|哪|有几|有多少)", query[label.end():]):
+    if label and not _QUESTION_AFTER_LABEL.match(query, label.end()):
         parts = re.split(r"([,，；;。])", query[label.end():].strip().rstrip("。.!！"))
         if len(parts) > 1 and _INSTRUCTION_CLAUSE.fullmatch(parts[-1]):
             del parts[-2:]
@@ -115,13 +126,12 @@ def read_turn(query, owner, previous, max_ligands):
         pdb = next(iter(pdbs), "")
         if previous and previous.owner == owner and (pdb, inputs) == (previous.pdb, previous.inputs):
             return previous
-        prior = previous.last_checked_report() if previous and previous.owner == owner else ""
+        prior = previous.last_checked_report() if previous and previous.owner == owner else None
         return LigandPreflight(owner, pdb, inputs, previous_report=prior)
     if previous and previous.owner == owner:
-        if previous.input_error or not pdbs or pdbs == {previous.pdb}:
-            return previous
-        if not previous.pdb and len(pdbs) == 1:
-            return replace(previous, pdb=pdbs.pop())
+        # A follow-up may name the receptor of the report it wants to read.
+        # Resolve that reference after the model selects the operation.
+        return previous
     return None
 
 

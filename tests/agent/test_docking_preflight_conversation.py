@@ -90,6 +90,8 @@ def test_unavailable_model_never_starts_a_preparation(tmp_path):
 @pytest.mark.parametrize("question", [
     "刚刚这批配体中，哪些通过了预检？只解释，不要运行对接。",
     "这批配体里哪些通过了预检，只解释一下。",
+    "上一批配体，哪些通过了预检？",
+    "这批配体，哪些通过了预检？",
 ])
 def test_current_batch_question_is_not_a_replacement_list(question):
     from src.web.docking_preflight import read_turn
@@ -103,7 +105,8 @@ def test_rejected_replacement_keeps_previous_report_read_only(tmp_path, monkeypa
     from src.web import docking_preflight
 
     calls = []
-    policies = iter(["inspect", "explain", "previous_report", "require_all", "inspect", "explain"])
+    policies = iter(["inspect", "explain", "previous_report", "require_all", "inspect",
+                     "previous_report", "previous_report", "previous_report", "explain"])
 
     async def choose(*_):
         return next(policies)
@@ -132,11 +135,15 @@ def test_rejected_replacement_keeps_previous_report_read_only(tmp_path, monkeypa
             assert "第 2 项" in await turn("换一批。PDB 1CRN，配体 C、bad_smiles，先预检。")
             answer = await turn("刚换的这批，哪些通过了预检？")
             assert "第 2 项" in answer and "CCC" not in answer
-            old = await turn("请只回顾上一批的预检结果。")
+            old = await turn("上一批配体，哪些通过了预检？")
             assert "上一批" in old and "6SAM" in old and "候选 2 · CCC · 通过" in old
             assert "第 2 项" in await turn("把这批都拿去对接。")
             assert not rig.calls and not c.coordinator._roots
             assert "候选 2 · CC · 通过" in await turn("PDB 1CRN，配体 C、CC，先预检。")
+            assert await turn("请回顾上一批 PDB 6SAM 的预检结果。") == old
+            missing = await turn("请回顾上一批 PDB 2XYZ 的预检结果。")
+            assert "没有" in missing and "CCC" not in missing
+            assert await turn("请回顾上一批的预检结果：PDB 6SAM，配体 CO、CCC。") == old
             new = await turn("哪些通过了预检？")
             assert "候选 2 · CC · 通过" in new and "CCC" not in new
             assert calls == [("CO", "CCC"), ("C", "CC")]
