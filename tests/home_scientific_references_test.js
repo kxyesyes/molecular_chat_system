@@ -73,9 +73,12 @@ async function run() {
   assert.equal(controller.outgoing().selection.candidate_id, e.reference.ordered_keys[1][1]);
   await controller.present(payloads, mounted);
   assert.deepEqual(controller.outgoing(), {}, "multiple collections cannot default to latest");
+  assert.deepEqual(controller.outgoing({includeUnselected: true}), {unselected_candidate_collections: true});
   assert.equal(storage.value(), null);
   assert(controller.select(second.reference.presentation_id, second.reference.ordered_keys[0]));
+  assert.deepEqual(controller.outgoing({includeUnselected: true}), controller.outgoing());
   controller.clear(); assert.deepEqual(controller.outgoing(), {});
+  assert.deepEqual(controller.outgoing({includeUnselected: true}), {});
   const acknowledgements = new Map();
   const concurrent = api.createController({storage, request: (_action, body) => new Promise(resolve => {
     acknowledgements.set(body.presentation_id, resolve);
