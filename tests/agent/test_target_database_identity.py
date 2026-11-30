@@ -157,6 +157,7 @@ def test_explicit_accession_limit_never_searches_a_subset(count):
     else:
         assert result['status'] == 'invalid_input'
         assert result['error']['code'] == 'validation_error'
+        assert '最多查询 5 个不同靶点' in result['message']
         assert not service.calls and not result['data']
 
 

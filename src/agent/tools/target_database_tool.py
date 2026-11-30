@@ -158,11 +158,13 @@ class TargetDatabaseTool(BaseMolecularTool):
             return result
         target_query = target_text_without_pdb(query) if pdb_id is not None else query
         search_queries = self._search_queries(target_query)
-        if len(search_queries) > MAX_TARGET_LOOKUPS:
-            message = f"Please narrow the request to at most {MAX_TARGET_LOOKUPS} distinct targets."
+        if isinstance(target_query, str) and len(search_queries) > MAX_TARGET_LOOKUPS:
+            message = f"每次最多查询 {MAX_TARGET_LOOKUPS} 个不同靶点，请缩小范围后重试。"
             result.update(status="invalid_input", message=message,
                           error={"code": "validation_error", "message": message})
             return result
+        # Ranked records from reverse-target workflows use a bounded shortlist.
+        search_queries = search_queries[:MAX_TARGET_LOOKUPS]
         named_comparison = (isinstance(query, (list, tuple)) and len(query) > 1
                             and all(canonical_target_identifier(item) for item in query))
         # Preserve names when prose was reduced to accession lookup keys, but
