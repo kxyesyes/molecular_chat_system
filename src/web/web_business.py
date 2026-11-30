@@ -2131,7 +2131,7 @@ class WebTurnProjection:
     def capture(self, result, *, context, reverse_count=10, reverse_restricted=False):
         view = self._capture(result, context=context, reverse_count=reverse_count,
                              reverse_restricted=reverse_restricted)
-        selected_tool = context.metadata.get('model_selected_tool') if context is not None else None
+        selected_tool = getattr(context, 'metadata', {}).get('model_selected_tool')
         if (selected_tool and result.success and len(result.tool_results) == 1
                 and (not view or selected_tool == 'drug_likeness_assessment'
                      and view.get('status') == 'completed' and not view.get('warnings'))):

@@ -158,8 +158,13 @@ class UnroutedPrediction(ValueError):
 
 def _validate_prediction_controls(query, workflow):
     """Reject explicit settings the registered prediction cannot bind."""
-    from src.agent.tools.activity_input import requested_activity_species, requested_activity_targets
+    from src.agent.tools.activity_input import (
+        activity_prediction_query, requested_activity_species, requested_activity_targets,
+    )
 
+    if workflow == 'activity_prediction':
+        query = activity_prediction_query(query)
+    query = positive_intent_text(query)
     reason = 'prediction_options_clarification_required'
     if external_operation_requested(query) or re.search(
             r'(?:我的|自己的|自定义|专用)(?:的)?\s*(?:模型|分类器|回归器)|'
@@ -408,7 +413,7 @@ def compile_web_requirements(context, *, allowed_tools):
         if policy.name == 'docking_simulation':
             raise ValueError('docking_consent_required')
         if policy.name in PREDICTION_SKILLS.values():
-            _validate_prediction_controls(positive_intent_text(context.query), policy.name)
+            _validate_prediction_controls(context.query, policy.name)
         from src.agent.contracts.generation_request import preflight_generation_request
         preflight_generation_request(context.query, context.metadata.get('requested_count'),
             count_supplied='requested_count' in context.metadata,

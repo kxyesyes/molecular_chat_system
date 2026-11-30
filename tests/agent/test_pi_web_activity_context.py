@@ -6,6 +6,8 @@ from copy import deepcopy
 import pytest
 
 from src.agent.evidence_followup import accepted_activity_evidence
+from src.agent.tools.activity_input import parse_activity_input, requested_activity_endpoint, requested_activity_species
+from src.agent.tools.activity_predictor_tool import ActivityPredictorTool
 from src.web.web_business import WebTurnProjection
 from src.web.web_request import prepare_web_request
 from tests.agent.test_browser_evidence_followup import accepted_result
@@ -195,6 +197,28 @@ def test_scope_report_question_is_read_only_without_hiding_new_operations(questi
         return
     mixed = prepare_web_request(payload, session_id='s', trace_id='t')
     assert mixed.request_kind == 'scientific' and mixed.required_tools == {'activity_predictor'}
+    step, = mixed.requirements.steps
+    assert mixed.context.query == payload['message']
+    assert parse_activity_input(step.input_data, ActivityPredictorTool())[1:] == (['CCO'], 'PDE')
+    assert requested_activity_species(step.input_data) is None
+    assert requested_activity_endpoint(step.input_data) is None
+
+
+def test_new_prediction_keeps_its_own_target_species_and_endpoint():
+    query = PRIORITY + '然后预测 CCO 对小鼠 BuChE 的活性，给出 IC50。'
+    prepared = prepare_web_request({'message': query}, session_id='s', trace_id='t')
+    step, = prepared.requirements.steps
+    assert parse_activity_input(step.input_data, ActivityPredictorTool())[1:] == (['CCO'], 'BuChE')
+    assert requested_activity_species(step.input_data) == 'mouse'
+    assert requested_activity_endpoint(step.input_data) == 'IC50'
+
+
+def test_activity_discussion_cannot_hide_two_current_prediction_targets():
+    from src.web.decision_request import DecisionAdmissionError
+
+    query = PRIORITY + '然后预测 CCO 的 PDE4 和 PDE5 活性。'
+    with pytest.raises(DecisionAdmissionError, match='target_clarification_required'):
+        prepare_web_request({'message': query}, session_id='s', trace_id='t')
 
 
 def test_activity_context_is_detached_and_not_attached_to_unrelated_chat():

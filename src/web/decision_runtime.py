@@ -59,7 +59,7 @@ from .decision_chat import (
 )
 from .decision_request import (
     prepare_decision_request, DecisionAdmissionError, validate_request_envelope,
-    assess_whole_request, prepare_with_intent, ASSESSMENT_REVISION,
+    assess_whole_request, prepare_with_intent, ASSESSMENT_REVISION, SOCIAL_TURN,
 )
 from .ordinary_capabilities import ORIGINAL_FOUR
 from . import docking_consent as _docking
@@ -138,6 +138,8 @@ def terminal_message_for_reason(reason):
         return '请提供有效 SMILES，并将完整请求和 SMILES 一起重新提交。当前未调用模型或科学工具。'
     if reason == 'target_clarification_required':
         return '请明确本次使用的单一靶点标识后重试。'
+    if reason == 'correction_operation_required':
+        return '请把更正后的 SMILES 和要执行的计算一起发来。'
     if reason == 'descriptor_row_out_of_range':
         return '所选序号超出了当前分子表的范围。请按表中的编号重新选择。'
     if reason == 'prediction_row_clarification_required':
@@ -1509,18 +1511,21 @@ class WebDecisionRuntime:
         from src.agent.scientific_session.web_requirements import PREDICTION_SKILLS
         from .goal_tools import GoalTools
         from src.agent.contracts.displayed_row import bind_descriptor_ordinals, descriptor_positions
-        from .property_comparison import descriptor_context, descriptor_difference
+        from .property_comparison import descriptor_context, descriptor_difference, is_bare_structure_correction
         from .web_request import prepare_web_request
 
         query = envelope.query
-        if not eligible_default_question(query):
+        projection = turn.scientific_projection
+        if projection.acknowledgement or SOCIAL_TURN.fullmatch(query) or not eligible_default_question(query):
             if only_prediction:
                 raise DecisionAdmissionError('request_clarification_required')
             return prepared
-        projection = turn.scientific_projection
         prior = descriptor_context(projection.history, envelope.session_id)
         explicit = selection_subjects(query)
         stated_smiles = [s for key, s in explicit.items() if key.startswith('smiles:')]
+        if len(stated_smiles) == 1 and is_bare_structure_correction(query, stated_smiles[0]):
+            # Corrections with a resumable operation were resolved before default selection.
+            raise DecisionAdmissionError('correction_operation_required')
         batch = prior.get('batch_property_evidence')
         rows = batch['rows'] if batch else []
         # A complete new list owns its own numbering. Never add a molecule from
@@ -2182,20 +2187,18 @@ class WebDecisionRuntime:
                         except DecisionAdmissionError as exc:
                             # Review the unchanged inferential question, never a browser selection.
                             # The classifier cannot authorize computation or resolve a candidate.
-                            reviewable = self.full_web and (
-                                exc.code == 'activity_target_conflict_or_unknown' and mentions_assay_concentration(envelope.query)
-                                or exc.code == 'scientific_reference_unavailable' and asks_about_given_information(
-                                    envelope.query, prior_candidate_context=projection.readback_contexts.get('prior_candidate_context'))
-                                or exc.code == 'molecular_input_required' and projection.readback_contexts.get(
-                                    'prior_candidate_context', {}).get('scope') == 'selected_descriptor')
-                            if (turn.scientific_plan is not None or turn.tool_free_consultation
+                            if (not self.full_web or turn.scientific_plan is not None or turn.tool_free_consultation
                                     or envelope.reference is not None or envelope.selection is not None
                                     or execution_payload['message'] != envelope.query):
                                 raise
-                            if self.full_web and envelope.enable_tools and isinstance(exc.__cause__, UnroutedPrediction):
+                            if envelope.enable_tools and isinstance(exc.__cause__, UnroutedPrediction):
                                 only_prediction = exc.__cause__.tool_name
                                 prepared = None
-                            elif reviewable:
+                            elif (exc.code == 'activity_target_conflict_or_unknown' and mentions_assay_concentration(envelope.query)
+                                  or exc.code == 'scientific_reference_unavailable' and asks_about_given_information(
+                                      envelope.query, prior_candidate_context=projection.readback_contexts.get('prior_candidate_context'))
+                                  or exc.code == 'molecular_input_required' and projection.readback_contexts.get(
+                                      'prior_candidate_context', {}).get('scope') == 'selected_descriptor'):
                                 turn.tool_free_consultation = True
                                 await self._classify_tool_free_consultation(sender, turn, model, generation,
                                     handler._input_limit(), rejection=exc.code)

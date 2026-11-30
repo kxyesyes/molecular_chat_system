@@ -200,6 +200,14 @@ def recorded_descriptor(query, history, session_id, *, selected_smiles=None):
             'history_update': {**context, 'property_evidence': single, 'descriptor_metric': key}}
 
 
+def is_bare_structure_correction(query, smiles):
+    """A replacement structure, optionally followed by a request to continue."""
+    correction = (r"\s*(?:更正为|纠正为|correct(?:ed)?\s+to)\s*"
+                  + re.escape(smiles)
+                  + r"\s*(?:[,，]\s*)?(?:(?:请)?继续(?:(?:原来|之前|原先)的计算)?|(?:please\s+)?continue)?[。.]?\s*")
+    return re.fullmatch(correction, query, re.I) is not None
+
+
 def corrected_property_query(query, history):
     """Resume a narrowly specified, immediately rejected property request."""
     batch = re.fullmatch(r'\s*第(?P<ordinal>一|二|1|2)个(?:改成|改为|更正为|写错了[，,]\s*(?:应该是|应为))\s*'
@@ -234,10 +242,7 @@ def corrected_property_query(query, history):
         return query
     # Explicit new instructions always win. Only an otherwise bare correction
     # (optionally "please continue") may inherit the rejected operation.
-    correction = (r"\s*(?:更正为|纠正为|correct(?:ed)?\s+to)\s*"
-                  + re.escape(current.valid_smiles[0])
-                  + r"\s*(?:[,，]\s*)?(?:(?:请)?继续(?:(?:原来|之前|原先)的计算)?|(?:please\s+)?continue)?[。.]?\s*")
-    if not re.fullmatch(correction, query, re.I):
+    if not is_bare_structure_correction(query, current.valid_smiles[0]):
         return query
     previous = history[-1]
     old_query = previous.get("user", "")
