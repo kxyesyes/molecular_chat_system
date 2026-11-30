@@ -2474,6 +2474,19 @@ class WebTurnProjection:
         target_evidence = accepted_target_evidence(candidate_snapshot, self.session_id)
         if target_evidence is not None:
             self.entry['target_structure_evidence'] = target_evidence
+        if (len(result.tool_results) == 1 and result.tool_results[0].tool_name == 'target_database_search'
+                and result.tool_results[0].quality.get('accession_functions')):
+            from .decision_chat import web_scientific_display
+            experimental = bool(re.search(r'实验(?:蛋白(?:质)?)?结构', self.query))
+            answer = web_scientific_display(result, concise=True, experimental_only=experimental)
+            if answer:
+                incomplete = result.outcome != RunOutcome.COMPLETED or (experimental and any(
+                    not any(structure.get('structure_type') == 'experimental'
+                            for structure in row.get('recommended_structures', []))
+                    for row in result.tool_results[0].data or []))
+                return {'final_answer': answer, 'summary_answer': answer,
+                        'status': 'partial' if incomplete else 'completed',
+                        'partial': incomplete, 'success': not incomplete}
         target_function = accepted_target_function_evidence(candidate_snapshot, self.session_id)
         if target_function is not None:
             self.entry['target_function_evidence'] = target_function

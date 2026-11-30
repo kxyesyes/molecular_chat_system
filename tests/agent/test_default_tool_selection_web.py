@@ -181,3 +181,60 @@ def test_colloquial_uniprot_function_question_reaches_the_scoped_target_service(
                 result = result_of(await socket.turn({'message': '人血清白蛋白 P02768 在体内忙些什么？请查一下它公开记录的作用。'}))
             assert lookups == [('P02768', {'include_function': True})], result['final_answer']
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(('accessions', 'selected_slots'), [
+    (('P02768', 'P01308'), ['uniprot:1', 'uniprot:2']),
+    (('P01308', 'P02768'), ['uniprot:1', 'uniprot:2']),
+    (('P02768', 'P01308'), ['uniprot:1']),
+], ids=['complete', 'reversed-question', 'incomplete-selection'])
+def test_colloquial_uniprot_batch_requires_all_named_targets(actual_app, monkeypatch, accessions, selected_slots):
+    from src.agent.tools.target_database_tool import TargetDatabaseTool
+    from tests.agent.test_pi_web_business import compiled_decision
+
+    annotations = {'P02768': 'Recorded function A.', 'P01308': 'Recorded function B.'}
+    lookups = []
+    offered = []
+
+    class Service:
+        def search_targets(self, accession, **kwargs):
+            lookups.append((accession, kwargs))
+            record = dict(uniprot_id=accession, source='UniProt', source_record_id=accession,
+                          source_url=f'https://www.uniprot.org/uniprotkb/{accession}/entry',
+                          function=annotations[accession], recommended_structures=[])
+            return dict(status='resolved', results=[record])
+
+    monkeypatch.setattr(TargetDatabaseTool, '_get_service', lambda self, organism=None: Service())
+
+    async def run():
+        async def respond(payload):
+            message = payload['messages'][-1]
+            if message['role'] == 'user' and '"subjects"' in message['content']:
+                offered.append(json.loads(message['content'])['subjects'])
+                return dict(version='1', action='tool', tool_name='target_database_search',
+                            arguments={'subject_ids': selected_slots}, purpose='查阅所指蛋白的功能')
+            return await compiled_decision(payload)
+
+        async with actual_app(ordinary_policy=None, optional_tools=True, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                query = f'{accessions[0]} 和 {accessions[1]} 在体内各自忙些什么？'
+                result = result_of(await socket.turn({'message': query, 'result_format': 'summary_details_v1'}))
+            assert not bundle.protocol_errors, bundle.protocol_errors
+            assert offered == [{'uniprot:1': accessions[0], 'uniprot:2': accessions[1]}]
+            executions = bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+            if len(selected_slots) < len(accessions):
+                assert not lookups and not executions
+                assert result['metadata']['stop_reason'] == 'request_clarification_required'
+                return
+            assert lookups == [(accession, {'include_function': True}) for accession in accessions]
+            assert [entry['tool_name'] for entry in executions] == ['target_database_search']
+            answer = result['display_answer']
+            assert result['status'] == 'completed', answer
+            first, second = accessions
+            first_section, marker, remaining = answer.partition(annotations[first])
+            assert marker and first_section.rfind(first) > first_section.rfind(second), answer
+            second_section, marker, _ = remaining.partition(annotations[second])
+            assert marker and second_section.rfind(second) > second_section.rfind(first), answer
+
+    asyncio.run(run())

@@ -432,7 +432,7 @@ def render_web_scientific_answer(resolver, *, required_tools=(), evidence_ids, i
             or (interrupted and evidence_ids is not None)
             or (evidence_ids is None and not interrupted)):
         raise DecisionBoundaryError(_ERROR)
-    from .decision_binding_acceptance import _warnings, _provenance, _artifacts
+    from .decision_binding_acceptance import _warnings, _provenance, _artifacts, _pick
     from src.agent.persistence.redaction import redact_sensitive
     report, results, reasons = _evaluate(resolver, required_tools, evidence_ids)
     if report['request_kind'] != 'scientific':
@@ -466,6 +466,9 @@ def render_web_scientific_answer(resolver, *, required_tools=(), evidence_ids, i
             block['data'] = _scientific_data(result)
         if result.tool_name == 'target_database_search' and identity in cited:
             block['lookup_status'] = result.quality.get('lookup_status')
+            if display and result.quality.get('accession_functions'):
+                block['accession_functions'] = [_pick(item, ('accession', 'status'))
+                    for item in result.quality['accession_functions']]
         blocks.append(block)
     payload = dict(acceptance=report, observations=blocks,
         limitations=['Computed/predicted/retrieved evidence is not experimental validation.',

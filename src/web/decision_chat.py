@@ -411,7 +411,7 @@ def _activity_display_answer(data, *, concise=False):
 
 
 def _target_display_answer(data, evidence_id=None, *, concise=False, experimental_only=False, include_function=True,
-                           resolution_limit=None):
+                           resolution_limit=None, accession_functions=()):
     """Render the bounded target lookup rows without exposing audit JSON."""
     if not isinstance(data, list):
         return ''
@@ -424,7 +424,7 @@ def _target_display_answer(data, evidence_id=None, *, concise=False, experimenta
         return '未知'
 
     rows = [row for row in data[:20] if isinstance(row, dict)]
-    if not rows:
+    if not rows and not accession_functions:
         return ''
 
     lines = [
@@ -433,6 +433,8 @@ def _target_display_answer(data, evidence_id=None, *, concise=False, experimenta
         '| 靶点 | 蛋白名称 | 物种 | UniProt | 结构记录数 | 实验结构 | AlphaFold |',
         '|---|---|---|---|---:|---|---|',
     ]
+    if not rows:
+        lines = lines[:1]
     for row in rows:
         structure_status = row.get('structure_evidence_status')
         structure_count = (
@@ -453,18 +455,38 @@ def _target_display_answer(data, evidence_id=None, *, concise=False, experimenta
             ),
         )) + ' |')
 
-    for row in rows:
-        function = row.get('function')
-        if include_function and isinstance(function, str) and function.strip():
-            target = _display_cell(row.get('gene_symbol', row.get('target_name', '靶点')))
-            description = re.sub(r'\s*\(PubMed:\d+(?:,\s*PubMed:\d+)*\)', '', function.strip())
-            lines.extend(['', f'**{target} 功能**', '', escape(description)])
+    def annotation(row):
+        return escape(re.sub(r'\s*\(PubMed:\d+(?:,\s*PubMed:\d+)*\)', '', row['function'].strip()))
+
+    if accession_functions:
+        missing = {'not_found': '未找到匹配记录', 'unavailable': '查询服务暂时不可用',
+                   'ambiguous': '查询返回多个匹配，无法核对', 'unverified': '无法核对返回记录与编号',
+                   'missing_annotation': '记录未返回功能注释'}
+        by_accession = {row['uniprot_id']: row for row in rows}
+        functions = []
+        for item in accession_functions:
+            accession = item['accession']
+            row = by_accession.get(accession)
+            if item['status'] == 'annotated' and row and row.get('function'):
+                gene = _display_cell(row.get('gene_symbol', '靶点'))
+                functions.extend(['', f'**{_display_cell(accession)}（{gene}）功能**', '', annotation(row)])
+            else:
+                detail = missing.get(item['status'], '本次未取得可展示的功能注释')
+                functions.extend(['', f'{_display_cell(accession)}：{detail}。'])
+        lines[1:1] = functions
+    elif include_function:
+        for row in rows:
+            if isinstance(row.get('function'), str) and row['function'].strip():
+                target = _display_cell(row.get('gene_symbol', row.get('target_name', '靶点')))
+                lines.extend(['', f'**{target} 功能**', '', annotation(row)])
 
     for row in rows:
         structures = row.get('recommended_structures')
         if not isinstance(structures, list):
             structures = []
         if not structures and not experimental_only and resolution_limit is None:
+            if accession_functions and row.get('structure_evidence_status') == 'unavailable':
+                lines.extend(['', f"{_display_cell(row['uniprot_id'])} 的实验结构查询暂时不可用。"])
             continue
         target = _display_cell(row.get('gene_symbol', row.get('target_name', '靶点')))
         lines.extend(['', f'**{target} 检索到的结构记录**'])
@@ -480,7 +502,10 @@ def _target_display_answer(data, evidence_id=None, *, concise=False, experimenta
             structures = [structure for structure in structures if isinstance(structure, dict)
                           and structure.get('structure_type') == 'experimental']
             if not structures:
-                lines.append('已返回的记录中未返回实验结构记录。')
+                if accession_functions and row.get('structure_evidence_status') == 'unavailable':
+                    lines.append(f"{_display_cell(row['uniprot_id'])} 的实验结构查询暂时不可用。")
+                else:
+                    lines.append('已返回的记录中未返回实验结构记录。')
                 continue
         for structure in structures[:20]:
             if not isinstance(structure, dict):
@@ -730,12 +755,13 @@ def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(
                        and e.get('admet_score') is None and e.get('activity_score') is None for e in evidence):
                     section.append('排序依据：0.5 ×（0.7 × QED + 0.3 × LogP 区间评分）；仅使用分子性质。')
                 lines.append('\n'.join(section))
-        elif name == 'target_database_search' and data:
+        elif name == 'target_database_search' and (data or block.get('accession_functions')):
             query = result.metadata.get('task_requirements', {}).get('request', {}).get('query', '')
             lines.append(_target_display_answer(data, block.get('evidence_id'), concise=concise,
                                                 experimental_only=experimental_only,
                                                 include_function=include_target_function,
-                                                resolution_limit=target_resolution_limit(query)))
+                                                resolution_limit=target_resolution_limit(query),
+                                                accession_functions=block.get('accession_functions', ())))
         elif (name == 'target_database_search' and (data is None or data == [])
               and block.get('lookup_status') == 'not_found'
               and block.get('status') == 'succeeded'

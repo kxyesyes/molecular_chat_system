@@ -180,7 +180,36 @@ def test_web_target_description_covers_real_function_lookup():
         catalog=GoalTools(registry).catalog, query="P02768 平时做什么？", subjects={"uniprot:1": "P02768"})
     prompt = json.loads(model.messages[-1]["content"])
     assert "function" in prompt["catalog"]["target_database_search"]["description"].lower()
-    assert result.arguments == {"uniprot_id": "P02768"}
+    assert result.arguments == {"uniprot_ids": ["P02768"]}
+
+
+@pytest.mark.parametrize('slots,accepted', [
+    (['uniprot:1', 'uniprot:2'], True), (['uniprot:1'], False),
+    (['uniprot:2', 'uniprot:1'], False), (['uniprot:1', 'uniprot:1'], False),
+    (['uniprot:1', 'uniprot:3'], False),
+])
+def test_target_selection_covers_the_whole_original_order(slots, accepted):
+    query = 'P02768 和 P01308 在体内各自忙些什么？'
+    _, result = run_proposal(proposal('target_database_search', {'subject_ids': slots}),
+        subjects=selection.selection_subjects(query), query=query,
+        catalog={'target_database_search': {'description': 'UniProt lookup'}})
+    if accepted:
+        assert isinstance(result, ToolDecision) and result.arguments == {'uniprot_ids': ['P02768', 'P01308']}
+    else:
+        assert isinstance(result, ClarifyDecision)
+
+
+@pytest.mark.parametrize('query', [
+    'P02768 和 P01308 在体内忙些什么？这一轮只查第二个。',
+    'P02768 和 P01308，后者在体内忙些什么？',
+    'P02768 和 P01308，我只想知道后者在体内忙些什么？',
+    'P02768、P01308、P00533、P04637、P24941、P15056 各自忙些什么？',
+])
+def test_unrepresentable_target_scope_does_not_dispatch_all_offered_ids(query):
+    subjects = selection.selection_subjects(query)
+    _, result = run_proposal(proposal('target_database_search', {'subject_ids': list(subjects)}),
+        subjects=subjects, query=query, catalog={'target_database_search': {'description': 'UniProt lookup'}})
+    assert isinstance(result, ClarifyDecision)
 
 
 @pytest.mark.parametrize('subjects,value,accepted', [
@@ -193,7 +222,7 @@ def test_literal_accession_must_match_one_offered_target(subjects, value, accept
     _, result = run_proposal(proposal('target_database_search', {'subject_ids': [value]}),
         subjects=subjects, catalog={'target_database_search': {'description': 'Lookup a UniProt accession'}})
     if accepted:
-        assert isinstance(result, ToolDecision) and result.arguments == {'uniprot_id': value}
+        assert isinstance(result, ToolDecision) and result.arguments == {'uniprot_ids': [value]}
     else:
         assert isinstance(result, ClarifyDecision)
 

@@ -1606,13 +1606,9 @@ class WebDecisionRuntime:
             return prepare_web_request(turn.payload, prediction_tool=proposal.tool_name,
                 prediction_smiles=tuple(proposal.arguments['smiles']), prediction_rows=row_smiles,
                 prediction_row_count=row_count, **options)
+        if proposal.tool_name == 'target_database_search':
+            return prepare_web_request(turn.payload, target_accessions=proposal.arguments['uniprot_ids'], **options)
         bound = GoalTools(self.registry).bind(proposal.tool_name, proposal.arguments, user_texts=tuple(subjects.values()))
-        if bound.tool_name == 'target_database_search':
-            prompt = f"查询 UniProt: {bound.arguments['uniprot_id']} 的蛋白功能和实验结构。"
-            request = prepare_web_request({**turn.payload, 'message': prompt}, **options)
-            if request.required_tools != {bound.tool_name}:
-                raise DecisionAdmissionError('request_clarification_required')
-            return request
         smiles = bound.arguments['smiles']
         if smiles != [value for key, value in subjects.items() if key.startswith('smiles:')]:
             raise DecisionAdmissionError('request_clarification_required')

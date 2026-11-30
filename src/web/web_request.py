@@ -40,7 +40,7 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
                         prior_candidate_context=None, prior_activity_context=None, tool_free_consultation=False,
                         implicit_records=None,
                         descriptor_repeat_of=None, prediction_tool=None, prediction_smiles=(), prediction_rows=None,
-                        prediction_row_count=None):
+                        prediction_row_count=None, target_accessions=None):
     envelope = validate_request_envelope(payload, session_id=session_id, trace_id=trace_id,
                                         config_generation=config_generation)
     from src.agent.contracts.activity_training_request import requests_activity_training
@@ -103,6 +103,8 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
             context.metadata['descriptor_repeat_of'] = descriptor_repeat_of
         if tool_free_consultation:
             context.metadata['tool_free_consultation'] = True
+        if target_accessions is not None:
+            context.metadata['selected_target_accessions'] = list(target_accessions)
         if prediction_tool is not None:
             # Model-proposed structures have already been resolved to server-issued slots.
             # The immutable compiler checks them against the original input and permissions.

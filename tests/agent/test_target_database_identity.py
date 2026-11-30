@@ -141,6 +141,25 @@ def test_name_free_accession_lists_still_query_each_identifier(query):
     assert [row["uniprot_id"] for row in result["data"]] == ["P06276", "P00533"]
 
 
+@pytest.mark.parametrize('count', [5, 6])
+def test_explicit_accession_limit_never_searches_a_subset(count):
+    accessions = ['P02768', 'P01308', 'P00533', 'P06276', 'P04637', 'P24941'][:count]
+    query = '查询 UniProt ' + '、'.join(accessions) + ' 的蛋白功能和实验结构。'
+    rows = {key: [dict(uniprot_id=key, source='UniProt', source_record_id=key,
+                       source_url=f'https://www.uniprot.org/uniprotkb/{key}/entry',
+                       function='Synthetic annotation')] for key in accessions}
+    result, service = execute({'query': query, 'include_function': True}, rows)
+
+    if count == 5:
+        assert result['status'] == 'resolved'
+        assert service.calls == [(key, {'include_function': True}) for key in accessions]
+        assert [row['uniprot_id'] for row in result['data']] == accessions
+    else:
+        assert result['status'] == 'invalid_input'
+        assert result['error']['code'] == 'validation_error'
+        assert not service.calls and not result['data']
+
+
 @pytest.mark.parametrize("query", [
     "UNLISTED42 (UniProt P06276)",
     "Find UNLISTED42; UniProt P06276 for experimental structures.",

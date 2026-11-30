@@ -6,6 +6,7 @@ import re
 from src.agent.contracts.concept_request import is_concept_explanation
 from src.agent.contracts.consultation_request import tool_free_consultation_requested
 from src.agent.contracts.decision import ClarifyDecision, DecisionProtocolError, FinishDecision
+from src.agent.contracts.displayed_row import has_prediction_row
 from src.agent.contracts.docking_intent import explicit_docking_action
 from src.agent.evidence_followup import MAX_CANDIDATES
 from src.agent.pi_runtime.provider import ModelProviderAdapter
@@ -14,6 +15,8 @@ from src.agent.scientific_session.web_requirements import PREDICTION_SKILLS, ext
 from src.agent.tools.base_tool import BaseMolecularTool
 from src.agent.tools.molecular_input import MolecularInputMissing, _MARKER, parse_molecular_smiles
 from src.target_search.remote_clients import _is_uniprot_accession
+from src.target_search.exact_pdb import has_pdb_constraint
+from src.target_identifiers import MAX_TARGET_LOOKUPS
 from .decision_request import DecisionAdmissionError
 from .goal_tools import GOAL_TOOL_NAMES, GoalTools, WEB_TARGET_FUNCTION
 
@@ -114,8 +117,9 @@ def selection_subjects(query, *, referenced_smiles=()):
 _INSTRUCTION = """Decide what the user is requesting in their complete original message.
 The catalog lists the only available read-only tools. The server supplies verified subjects.
 For a request fully answered by ONE catalog capability, choose action "tool", that tool_name,
-and arguments {"subject_ids":["<supplied ID>", ...]} in the requested order. For target_database_search
-choose one supplied slot, e.g. {"subject_ids":["uniprot:1"]}. For a molecular computation choose the requested SMILES IDs. Do not supply literal
+and arguments {"subject_ids":["<supplied ID>", ...]} in the requested order. For a lookup about several proteins,
+call target_database_search ONCE with every requested UniProt slot in order, e.g. {"subject_ids":["uniprot:1","uniprot:2"]}.
+Clarify if only a subset is intended. For a molecular computation choose the requested SMILES IDs. Do not supply literal
 structures or a new accession. For absorption, distribution, metabolism, excretion or toxicity questions
 about a supplied structure, use admet_predictor. For activity against an explicitly named target use
 activity_predictor. For discovering possible targets of ONE molecule use reverse_target_predictor.
@@ -213,6 +217,8 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
     if isinstance(decision, ClarifyDecision):
         return decision
     if decision.tool_name == "plan_goal":
+        if available.keys() == {'target_database_search'} and len(subjects) > 1:
+            return unavailable
         if not decision.arguments:
             return decision if available.keys() & GOAL_TOOL_NAMES else unavailable
         rule = decision.arguments.get("dependency")
@@ -240,13 +246,22 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
         return unavailable
     ids = decision.arguments["subject_ids"]
     target = decision.tool_name == "target_database_search"
-    if target and type(ids) is list and len(ids) == 1 and type(ids[0]) is str and ids[0] not in subjects:
-        # A provider may echo the offered accession. Resolve it against this turn's target slots only.
-        ids = [key for key, value in subjects.items() if key.startswith("uniprot:") and value == ids[0]]
-    if (type(ids) is not list or not 1 <= len(ids) <= (1 if target else MAX_CANDIDATES)
+    if target:
+        # Providers sometimes echo accessions. Accept either representation only
+        # when it covers this turn's entire target list in the user's order.
+        accessions = list(subjects.values())
+        if (not 1 <= len(subjects) <= MAX_TARGET_LOOKUPS or len(set(accessions)) != len(accessions)
+                or not all(key.startswith('uniprot:') for key in subjects)
+                or ids not in (list(subjects), accessions) or has_pdb_constraint(query)):
+            return unavailable
+        if len(accessions) > 1 and (has_prediction_row(query) or re.search(
+            r'前者|后者|(?:只|仅)(?:查|看|问|对|要)?\s*(?:其中|[A-Za-z0-9])'
+            r'|\bonly\s+(?:the\s+)?(?:last|former|latter|[A-Z0-9]*\d[A-Z0-9]*)\b', query, re.I)):
+            return unavailable
+        return decision.model_copy(update={'arguments': {'uniprot_ids': accessions}})
+    if (type(ids) is not list or not 1 <= len(ids) <= MAX_CANDIDATES
             or any(type(key) is not str or key not in subjects
-                   or not key.startswith("uniprot:" if target else "smiles:") for key in ids)
+                   or not key.startswith("smiles:") for key in ids)
             or len(set(ids)) != len(ids)):
         return unavailable
-    arguments = {"uniprot_id": subjects[ids[0]]} if target else {"smiles": [subjects[key] for key in ids]}
-    return decision.model_copy(update={"arguments": arguments})
+    return decision.model_copy(update={"arguments": {"smiles": [subjects[key] for key in ids]}})

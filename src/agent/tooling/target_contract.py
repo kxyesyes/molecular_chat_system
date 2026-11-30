@@ -161,10 +161,16 @@ class ReverseRecord(TargetRecord):
         return self
 
 
+class AccessionFunction(_View):
+    accession: str
+    status: Literal['annotated', 'missing_annotation', 'not_found', 'unavailable', 'ambiguous', 'unverified']
+
+
 class QualityFields(_View):
     lookup_status: str | None = None
     lookup_path: list[str] | None = None
     service_statuses: list[str] | None = None
+    accession_functions: list[AccessionFunction] | None = None
     retryable: bool | None = None
 
 
@@ -409,6 +415,13 @@ class TargetToolAdapter(LegacyPythonToolAdapter):
             result = execute_tool_compat(CompletedInvocation(), payload)
             result.elapsed_ms = elapsed_ms
             if isinstance(raw, dict):
+                # The generic legacy adapter invents an internal error for every
+                # false success flag. Per-accession coverage is an expected partial
+                # outcome, and each missing record already has its own status.
+                if (name == 'target_database_search' and raw.get('status') == 'partial'
+                        and raw.get('error') is None and result.quality.get('accession_functions')
+                        and result.status == ObservationStatus.PARTIAL):
+                    result.error = None
                 # Compat keeps partial text but drops other failure text. Keep
                 # ambiguity/provider explanations visible without changing status.
                 result.formatted = raw.get("formatted", "")
