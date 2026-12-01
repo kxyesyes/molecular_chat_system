@@ -308,7 +308,7 @@ class HybridSkillRouter:
                 "ADMET request remains primary; target prediction is a follow-up task"
             )
         if (
-            self._contains(lower, "admet", "类药性")
+            self._contains(lower, "admet", "类药性", "类药规则")
             and not generation
             and not self._contains(
                 lower,

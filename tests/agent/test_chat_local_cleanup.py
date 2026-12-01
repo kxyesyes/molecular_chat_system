@@ -283,7 +283,7 @@ def test_batch_descriptor_focus_and_comparison_survive_readbacks(tmp_path):
         await ask('那第一个呢？', 'CCO', '46.07')
         await ask('它的分子量是多少？', 'CCO', '46.07')
         assert (await ask('谢谢！'))['status'] == 'completed'
-        await ask('刚才那两个，哪个 logP 更低？差多少？', 'CCN', '0.034')
+        await ask('刚才那两个，哪个 logP 更低？差多少？', 'CCN', '0.0336')
         assert properties.calls == ['CCO\nCCN']
         await ask('重新算一次', 'CCO', '46.07')
         await ask('那第二个呢？', 'CCN', '45.08')

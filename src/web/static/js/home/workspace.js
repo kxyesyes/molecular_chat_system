@@ -73,15 +73,32 @@ window.HomeWorkspace = (() => {
       if (content.childElementCount) {
         content.hidden = !content.hidden;
       } else {
-        const response = await request(kind === "run" ? path + "/events" : path);
         if (kind === "run") {
-          const reference = await request(base + "/runs/" + encoded + "/reference");
-          if (reference) window.HomeResultDetails.mount(content, {traceId:key, reference});
-          else content.append(node("p", "此记录未保存回答正文或结果明细。"));
-          const events = response.data.events || [];
-          for (const e of events) content.append(node("p", e.message || e.event));
-          if (!events.length) content.append(node("p", "尚无运行事件"));
+          const loadSection = async (label, read) => {
+            const section = node("div");
+            content.append(section);
+            const load = async () => {
+              section.replaceChildren();
+              try { await read(section); }
+              catch (_) { section.append(node("p", label + "加载失败。"), button("重试" + label, load)); }
+            };
+            await load();
+          };
+          await Promise.all([
+            loadSection("结果明细", async section => {
+              const reference = await request(base + "/runs/" + encoded + "/reference");
+              if (reference) window.HomeResultDetails.mount(section, {traceId:key, reference});
+              else section.append(node("p", "此记录未保存回答正文或结果明细。"));
+            }),
+            loadSection("运行事件", async section => {
+              const response = await request(path + "/events");
+              const events = response.data.events || [];
+              for (const e of events) section.append(node("p", e.message || e.event));
+              if (!events.length) section.append(node("p", "尚无运行事件"));
+            }),
+          ]);
         } else {
+          const response = await request(path);
           const task = response.data;
           content.append(node("p", states[task.status] || task.status));
           if (task.result) content.append(node("pre", typeof task.result === "string" ? task.result : JSON.stringify(task.result, null, 2)));

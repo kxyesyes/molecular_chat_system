@@ -33,7 +33,9 @@ from src.agent.runtime.allocation import (
 )
 from src.agent.runtime.task_state import TaskEventType
 from src.agent.validators import align_candidate_results
-from src.agent.validators.partial_observations import has_usable_observation, verified_mixed_admet
+from src.agent.validators.partial_observations import (
+    has_usable_observation, validate_molecular_batch_coverage, verified_mixed_admet,
+)
 from src.task_runtime.cancellation import current_task_cancellation
 
 if TYPE_CHECKING:
@@ -167,6 +169,7 @@ class WorkflowRunSession:
         self.orchestrator = orchestrator
         self.context = context
         self.steps = list(steps)
+        self.compiled_molecules = orchestrator.independent_molecule_inputs
         self.tools = tools
         self.continue_on_error = continue_on_error
         self.idempotency_key = idempotency_key
@@ -679,6 +682,9 @@ class WorkflowRunSession:
                     result,
                     trusted_checkpoint=journal.checkpoint_reused,
                 )
+                if self.compiled_molecules and "\n" in self.compiled_molecules and result.success:
+                    result = validate_molecular_batch_coverage(result, self.compiled_molecules,
+                        allow_reordered=len(self.steps) == 1 and step.tool_name == "property_calculator")
             # Validation may replace/scrub the observation. These identifiers
             # belong to the runtime, never to the returned provider payload.
             result.quality = {**result.quality, "step_id": step.name, "output_key": step.output_key}
@@ -890,7 +896,8 @@ class WorkflowRunSession:
 
         terminal = not self.dynamic and index == len(self.steps) - 1
         reason = "last_step" if terminal else None
-        if not has_usable_observation(result) and not step.continue_after_failure():
+        if (not has_usable_observation(result) and not step.continue_after_failure()
+                and not (self.compiled_molecules and not self._cancel_requested())):
             terminal = True
             reason = (
                 "required_step_failed" if step.required else "step_failed"
@@ -1240,9 +1247,10 @@ class WorkflowRunSession:
         if tool is None:
             journal.result = ToolResult.error_result(
                 tool_name=step.tool_name,
-                code=AgentErrorCode.INTERNAL_ERROR,
-                message=f"Tool not found: {step.tool_name}",
+                code=AgentErrorCode.TOOL_UNAVAILABLE if self.compiled_molecules else AgentErrorCode.INTERNAL_ERROR,
+                message="工具当前不可用，本项未执行。" if self.compiled_molecules else f"Tool not found: {step.tool_name}",
                 details={"step": step.name},
+                status=ObservationStatus.UNAVAILABLE if self.compiled_molecules else ObservationStatus.FAILED,
             )
             return
         if not journal.running_checkpoint_saved:

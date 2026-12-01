@@ -102,19 +102,42 @@ def referenced_descriptor_row(query, context):
     return None
 
 
-def descriptor_difference(table, choice, query):
+def difference_metric(query, *, unspecified=None):
+    query = positive_intent_text(query)
+    delta = re.search(r'(?:轻|重|相差|差了?)多少|差值|差异是多少|\b(?:difference|how much (?:lighter|heavier))\b', query, re.I)
+    if not delta:
+        return None
+    if re.search(r'轻|重|lighter|heavier', delta[0], re.I):
+        return 'molecular_weight'
+    metric = r'log\s*p|分子量|摩尔质量|\b(?:(?:molecular\s+)?(?:mass|weight)|MW|Da)\b'
+    complement = re.match(r'\s+(?:in|of)\s+(?:(?:the|their)\s+)?(' + metric + r')', query[delta.end():], re.I)
+    if complement:
+        return 'logp' if complement[1].lower().startswith('log') else 'molecular_weight'
+    metrics = list(re.finditer(metric, query, re.I))
+    if metrics:
+        nearest = min(metrics, key=lambda m: max(m.start() - delta.end(), delta.start() - m.end(), 0))
+        return 'logp' if nearest[0].lower().startswith('log') else 'molecular_weight'
+    return unspecified
+
+
+def descriptor_difference(batch, choice, query):
     """Render only the two bound rows and the requested unit from verified measurements."""
     from decimal import Decimal
 
     field = choice['field']
-    first, second = (table['rows'][index - 1] for index in choice['rows'])
+    first, second = (batch['rows'][index - 1] for index in choice['rows'])
+    if field == 'logp':
+        raw = raw_descriptor_values([first, second], field)
+        pair = f"{first['smiles']} 与 {second['smiles']}"
+        if not raw:
+            return f'{pair} 的记录只有显示值，缺少计算差值所需的原始 logP。', False
+        return f'{pair} 的 logP 差值为 {abs(raw[0] - raw[1]):.6g}（按原始值）。', True
     left, right = (Decimal(str(row[field])) for row in (first, second))
-    molar = field == 'molecular_weight' and (choice['unit'] == 'g/mol' or
-        re.search(r'g\s*/\s*mol|每摩尔|摩尔质量', query, re.I))
-    unit = (' g/mol' if molar else ' Da') if field == 'molecular_weight' else ''
-    label = '摩尔质量' if molar else '分子量' if field == 'molecular_weight' else 'logP'
+    molar = choice['unit'] == 'g/mol' or re.search(r'g\s*/\s*mol|每摩尔|摩尔质量', query, re.I)
+    unit = ' g/mol' if molar else ' Da'
+    label = '摩尔质量' if molar else '分子量'
     return (f"{first['smiles']}（{left}{unit}）与 {second['smiles']}（{right}{unit}）"
-            f"的计算{label}相差 {abs(left-right)}{unit}。")
+            f"的计算{label}相差 {abs(left-right)}{unit}。"), True
 
 
 @dataclass(frozen=True)
@@ -395,9 +418,12 @@ def accepted_batch_property_evidence(result, query, session_id):
         if canonical not in expected or canonical in rows or not isinstance(properties, dict):
             return None
         values = {key: properties.get(key) for key in ('molecular_weight', 'logp', 'hba', 'hbd')}
+        raw = row.get('raw_properties')
         if any(type(value) not in (int, float) or not math.isfinite(value) for value in values.values()):
             return None
         rows[canonical] = values
+        if raw is not None:
+            rows[canonical]['raw_properties'] = {key: raw[key] for key in ('molecular_weight', 'logp')}
     labels = {m['smiles']: m['label'] for m in _NAMED_COMPARISON_MEMBER.finditer(query)}
     for identity in identities:
         if identity.smiles in labels:
@@ -473,8 +499,10 @@ def batch_lipinski_followup(query, history, session_id):
     uncertain = False
     for row in evidence['rows']:
         checks = [('molecular_weight', 500, 0.005), ('logp', 5, 0.0005), ('hba', 10, 0), ('hbd', 5, 0)]
-        ambiguous = any(tolerance and abs(row[key] - limit) <= tolerance for key, limit, tolerance in checks)
-        violations = sum(row[key] > limit for key, limit, _ in checks)
+        values = {**row, **row.get('raw_properties', {})}
+        ambiguous = not row.get('raw_properties') and any(
+            tolerance and abs(row[key] - limit) <= tolerance for key, limit, tolerance in checks)
+        violations = sum(values[key] > limit for key, limit, _ in checks)
         verdict = '舍入导致边界未确定' if ambiguous else (f'超过 {violations} 项阈值' if violations else '四项均未超过阈值')
         uncertain |= ambiguous
         lines.append(f"| `{row['smiles']}` | {row['molecular_weight']:.2f} | {row['logp']:.3f} | {row['hba']} | {row['hbd']} | {verdict} |")
@@ -483,46 +511,77 @@ def batch_lipinski_followup(query, history, session_id):
             'reused_evidence': evidence}
 
 
+def raw_descriptor_values(rows, key):
+    values = [(row.get('raw_properties') or {}).get(key) for row in rows]
+    if all(type(value) in (int, float) and math.isfinite(value) for value in values):
+        return values
+    return None
+
+
 def batch_logp_followup(query, history, session_id):
     """Compare stored logP values in the original display order."""
+    ordinal = rf'第\s*{ORDINAL}\s*(?:项|个|行)(?:分子)?'
+    pair_question = re.fullmatch(
+        rf'\s*(?:沿用上面的数值[，,]\s*)?(?:(?:上面|刚才)?{ordinal}\s*(?:和|与|跟)\s*{ordinal}'
+        r'|(?P<both>(?:这|那)两[个种](?:分子|结构)?|两者))\s*的?\s*log\s*p\s*'
+        r'(?:相?差多少|差值(?:是|为)?多少)[？?。]?\s*', query, re.I)
     match = re.fullmatch(
         r'\s*(?P<prior>(?:(?:刚才|之前|上一轮)(?:比较的)?)?'
         r'(?:(?:这|那)?(?P<pair>两个|两种)|这批|那批|整批)(?:分子)?[，,]?\s*)?'
         r'哪(?:一)?个(?:分子)?的?\s*log\s*p\s*(?:更|较|最)(?P<direction>高|低)'
-        r'(?:[？?，,]\s*差(?:值)?(?:是)?多少)?[？?。.!！]?'
+        r'(?:[？?，,]\s*(?P<delta>差(?:值)?(?:是)?多少))?[？?。.!！]?'
         r'(?:\s*仅根据(?:刚才|之前|上一轮)的计算回答[。.!！]?)?\s*', query, re.I)
     compare_all = re.fullmatch(r'\s*(?:请)?比较(?:一下)?(?:这批|那批|整批)(?:分子)?的?\s*log\s*p[？?。.!！]?\s*',
                                query, re.I)
-    if not match and not compare_all:
+    if not match and not compare_all and not pair_question:
         return None
     context = descriptor_context(history, session_id)
     evidence = context.get('batch_property_evidence')
     if not evidence and match and not match['prior']:
         return None  # Other workflows may own an implicit candidate comparison.
     rows = evidence.get('rows', []) if evidence else []
+    if pair_question and not evidence:
+        return None
     if (not context.get('batch_property_evidence_reused') or not isinstance(rows, list) or len(rows) < 2
             or (match and match['pair'] and len(rows) != 2)):
         return {'content': '无法核对要比较的分子性质记录，请提供要比较的 SMILES。',
                 'status': 'not_calculated'}
+    if pair_question:
+        positions = ([1, 2] if len(rows) == 2 else []) if pair_question['both'] else descriptor_positions(query, len(rows))
+        if len(set(positions)) != 2 or 0 in positions:
+            return {'content': f'请从本批 {len(rows)} 个分子中选择两个不同的序号。',
+                    'status': 'not_calculated', 'reused_evidence': evidence}
+        answer, complete = descriptor_difference(evidence, dict(field='logp', rows=positions), query)
+        return {'content': answer, 'status': 'completed' if complete else 'partial', 'reused_evidence': evidence}
     values = [row.get('logp') for row in rows]
     if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
         return {'content': '上一轮缺少可比较的 LogP 数据，请重新计算。', 'status': 'not_calculated'}
     listings = '；'.join(f"`{row['smiles']}`：{row['logp']:.3f}" for row in rows)
-    difference = max(values) - min(values)
+    raw = raw_descriptor_values(rows, 'logp')
+    if not raw and match and match['delta']:
+        return {'content': f'{listings}。缺少计算差值所需的原始 logP。', 'status': 'partial',
+                'reused_evidence': evidence}
+    ordering = raw or values
+    difference = max(ordering) - min(ordering)
+    delta = f'{difference:.6g}（按原始值）' if raw else f'{difference:.3f}（按显示值）'
+    status = 'completed'
     if compare_all:
-        conclusion = f'最高与最低的 LogP 差值为 {difference:.3f}。'
+        conclusion = f'最高与最低的 LogP 差值为 {delta}。'
     else:
         direction = match['direction']
-        extreme = max(values) if direction == '高' else min(values)
-        contenders = [row['smiles'] for row in rows if abs(row['logp'] - extreme) < 0.001]
+        extreme = max(ordering) if direction == '高' else min(ordering)
+        contenders = [row['smiles'] for row, value in zip(rows, ordering)
+                      if value == extreme or (not raw and abs(value - extreme) < 0.001)]
         if len(contenders) > 1:
-            conclusion = '、'.join(contenders) + ' 的显示值相近，无法根据当前精度确定高低。'
+            conclusion = '、'.join(contenders) + (' 的计算值并列。' if raw else ' 的显示值相近，无法根据当前精度确定高低。')
+            if not raw:
+                status = 'partial'
         elif len(rows) == 2:
-            conclusion = f"`{contenders[0]}` 的 LogP 更{direction}，差值为 {difference:.3f}。"
+            conclusion = f"`{contenders[0]}` 的 LogP 更{direction}，差值为 {delta}。"
         else:
-            conclusion = f"`{contenders[0]}` 的 LogP 最{direction}，最高与最低的差值为 {difference:.3f}。"
+            conclusion = f"`{contenders[0]}` 的 LogP 最{direction}，最高与最低的差值为 {delta}。"
     return {'content': f"{listings}。\n\n{conclusion}",
-            'status': 'completed', 'reused_evidence': evidence}
+            'status': status, 'reused_evidence': evidence}
 
 
 def descriptor_answer(query, current, history, session_id):
@@ -532,8 +591,9 @@ def descriptor_answer(query, current, history, session_id):
 
 
 def batch_descriptor_comparison(rows, metrics):
-    """Describe two accepted rows without inferring unmeasured properties."""
-    if len(rows) != 2:
+    """Compare verified descriptor rows and retain ties at the available precision."""
+    from decimal import Decimal
+    if len(rows) < 2:
         return ''
     fields = {'mw': ('分子量', 'molecular_weight'), 'logp': ('logP', 'logp'),
               'hba': ('HBA', 'hba'), 'hbd': ('HBD', 'hbd'),
@@ -544,13 +604,35 @@ def batch_descriptor_comparison(rows, metrics):
         if metric not in fields:
             continue
         label, key = fields[metric]
-        values = [row['properties'].get(key) for row in rows]
-        if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
+        shown = [row['properties'].get(key) for row in rows]
+        if any(type(value) not in (int, float) or not math.isfinite(value) for value in shown):
             continue
-        relation = ('第一个结构较高' if values[0] > values[1] else
-                    '第二个结构较高' if values[1] > values[0] else
-                    '显示值相同，舍入精度不足以判断差异' if metric in {'mw', 'logp', 'tpsa', 'qed'}
-                    else '两者相同')
+        raw = raw_descriptor_values(rows, key)
+        values = raw or shown
+        rounded = raw is None and metric in {'mw', 'logp', 'tpsa', 'qed'}
+        names = [row.get('smiles') or f'第{i}项' for i, row in enumerate(rows, 1)]
+        if len(rows) > 2:
+            groups = ['、'.join(names[i] for i, v in enumerate(values) if v == value)
+                      for value in sorted(set(values), reverse=True)]
+            relation = '从高到低为 ' + ' > '.join(groups)
+            if len(groups) < len(rows):
+                relation += '（同组显示值相同，舍入精度不足以判断差异）' if rounded else '（同组并列）'
+        elif values[0] == values[1]:
+            relation = '显示值相同，舍入精度不足以判断差异' if rounded else '两者相同'
+        else:
+            high = 0 if values[0] > values[1] else 1
+            relation = ('第一个' if high == 0 else '第二个') + '结构较高'
+            if all(row.get('smiles') for row in rows):
+                direction = '重' if metric == 'mw' else '高'
+                relation += f'，{names[high]} 比 {names[1-high]} {direction}'
+                diff = abs(Decimal(str(shown[0])) - Decimal(str(shown[1])))
+                unit = ' Da' if metric == 'mw' else ' Å²' if metric == 'tpsa' else ''
+                if metric == 'logp' and raw is not None:
+                    if not diff:
+                        relation += '（显示值相同，按原始数值比较）'
+                    relation += f'，按原始值相差 {abs(raw[0]-raw[1]):.6g}'
+                else:
+                    relation += f'，按显示值相差 {diff}{unit}' if diff else '（显示值相同，按原始数值比较）'
         comparisons.append(f'{label}：{relation}')
     return '；'.join(comparisons) + '。' if comparisons else ''
 

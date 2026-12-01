@@ -11,6 +11,7 @@ import html
 import json
 import logging
 import re
+import sqlite3
 import time
 from types import SimpleNamespace
 from uuid import uuid4
@@ -82,26 +83,6 @@ def _should_compile_scientific_plan(envelope):
     )
 
 
-def _batch_property_rows_match(plan, rows):
-    from rdkit import Chem
-    expected = plan.canonical_smiles.split('\n')
-    if not isinstance(rows, list) or len(rows) != len(expected):
-        return False
-    identities = []
-    for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get('smiles'), str):
-            return False
-        molecule = Chem.MolFromSmiles(row['smiles'])
-        if molecule is None:
-            return False
-        identities.append(Chem.MolToSmiles(molecule))
-    # A single descriptor table carries its own SMILES per row. Multi-tool
-    # workflows still require positional alignment across their observations.
-    if plan.required_tools == ('property_calculator',) and len(set(expected)) == len(expected):
-        return set(identities) == set(expected)
-    return identities == expected
-
-
 def _oral_explanation_has_candidate_claim(text):
     for clause in re.split(r'[，,。！？!?；;\n]', text):
         if (re.search(r'(?:某个|另一个|第[一二]|该|此)(?:个|种)?(?:分子|结构|候选)', clause)
@@ -170,7 +151,12 @@ def terminal_message_for_reason(reason):
     if reason == 'request_clarification_required':
         return ('请明确要处理的对象和具体问题；如包含多个任务，请拆分后重试。'
                 '当前请求未执行科学工具。')
-    return '请求未执行或未完成。'
+    if reason == 'unsupported_scientific_request':
+        return '首页暂时无法执行这项分析。请说明需要的具体计算或检索，以便核对可用工具。'
+    if reason == 'scientific_tools_disabled':
+        return '本次分析需要科学工具，请在首页启用工具后重新提交。'
+    from src.agent.scientific_session.decision_clarification import DECISION_FAILURE_MESSAGES
+    return DECISION_FAILURE_MESSAGES.get(reason, '请求未执行或未完成。')
 
 
 def _enabled_docking_controller(handler, runtime=None):
@@ -1113,7 +1099,7 @@ class WebDecisionRuntime:
         except (DecisionAdmissionError, DecisionBoundaryError, ValueError, TypeError):
             raise DecisionAdmissionError('continuation_rejected') from None
 
-    async def _terminal(self, handler, sender, turn, outcome, reason):
+    async def _terminal(self, handler, sender, turn, outcome, reason, *, question=None):
         if turn.allocation_timed_out:
             return
         if outcome in {RunOutcome.CANCELLED, RunOutcome.FAILED}:
@@ -1122,7 +1108,7 @@ class WebDecisionRuntime:
             # waiting audit and bad-resume REJECTED retry behavior unchanged.
             sender.waiting = None
             turn.next_waiting = None
-        message = terminal_message_for_reason(reason)
+        message = question or terminal_message_for_reason(reason)
         if self.full_web and reason == 'molecular_input_required':
             from .web_business import named_admet_request
             if named_admet_request(turn.payload.get('message', '')):
@@ -1280,96 +1266,67 @@ class WebDecisionRuntime:
         from src.agent.orchestrators.workflow import WorkflowOrchestrator
         from src.agent.scientific_session.decision_execution import settle_owned_call
 
+        from src.agent.validators.partial_observations import verified_mixed_admet
+
         if plan.status != "ready":
             result = self._compiled_terminal_result(context, plan)
         else:
             tools = {}
-            unavailable = []
             for tool_name in plan.required_tools:
                 try:
                     tools[tool_name] = self.registry.resolve(
                         tool_name, require_available=False
                     )
                 except (KeyError, PermissionError, RuntimeError):
-                    unavailable.append(tool_name)
+                    # The workflow records the missing tool and runs independent steps.
+                    continue
 
-            if unavailable:
-                observations = [
-                    ToolResult.error_result(
-                        tool_name,
-                        AgentErrorCode.TOOL_UNAVAILABLE,
-                        "Reviewed scientific tool is unavailable",
-                        details={"reason": "tool_unavailable"},
-                    )
-                    for tool_name in unavailable
-                ]
-                result = AgentResult.from_tool_results(
-                    trace_id=context.trace_id,
-                    skill_name=context.active_skill,
-                    tool_results=observations,
-                    message="科学工具当前不可用；未产生可验证结果。",
-                    metadata={},
-                )
-            else:
-                buffer = _EventBuffer()
-                bus = AgentEventBus(on_event=lambda event: buffer.publish(
-                    lambda: _event_frame(handler, event, getattr(websocket, 'result_format', None))), state_store=self.store)
-                orchestrator = WorkflowOrchestrator(
-                    event_bus=bus, state_store=self.store, workflow_version=plan.workflow_version)
-                worker = _create_owned_task(settle_owned_call(
-                    lambda: orchestrator.run(context, list(plan.steps), tools,
-                        idempotency_key="web-property:" + context.trace_id, cancel_event=cancel_event),
-                    worker_owner=worker_owner))
-                worker.add_done_callback(lambda _: buffer.finish())
-                try:
-                    while (event := await buffer.get()) is not None:
-                        # Drain an in-flight progress frame before cancellation uses the same socket.
-                        delivery = _create_owned_task(
-                            await_with_deadline(websocket.send_text(event[0]), timeout=SEND_TIMEOUT_SECONDS))
-                        await retain_until_done(delivery, on_cancel=cancel_event.set)
-                    result = await worker
-                except (WorkerCleanupError, ConnectionError, WebSocketDisconnect, asyncio.TimeoutError, asyncio.CancelledError):
-                    raise
-                except Exception:
-                    result = AgentResult(
-                        trace_id=context.trace_id,
-                        success=False,
-                        message="科学工具执行未完成；未发布未经验证的结果。",
-                        skill_name=context.active_skill,
-                        final_answer="",
-                        outcome=RunOutcome.FAILED,
-                        error=AgentExecutionError(
-                            AgentErrorCode.INTERNAL_ERROR,
-                            "Scientific execution failed",
-                        ),
-                        metadata={"stop_reason": "scientific_execution_failed"},
-                    )
-                finally:
-                    buffer.close()
-                    if not worker.done():
-                        await _settle(worker)
-
-            if (plan.workflow_version in {'web-property-batch-v1', 'web-admet-batch-v1', 'web-property-admet-batch-v1'}
-                    and (result.success or result.partial) and result.tool_results
-                    and ((result.success and [item.tool_name for item in result.tool_results] != list(plan.required_tools))
-                         or any(item.success and not _batch_property_rows_match(plan, item.data)
-                                for item in result.tool_results))):
+            buffer = _EventBuffer()
+            bus = AgentEventBus(on_event=lambda event: buffer.publish(
+                lambda: _event_frame(handler, event, getattr(websocket, 'result_format', None))), state_store=self.store)
+            orchestrator = WorkflowOrchestrator(
+                event_bus=bus, state_store=self.store, workflow_version=plan.workflow_version,
+                independent_molecule_inputs=plan.canonical_smiles)
+            worker = _create_owned_task(settle_owned_call(
+                lambda: orchestrator.run(context, list(plan.steps), tools,
+                    idempotency_key="web-property:" + context.trace_id, cancel_event=cancel_event),
+                worker_owner=worker_owner))
+            worker.add_done_callback(lambda _: buffer.finish())
+            try:
+                while (event := await buffer.get()) is not None:
+                    # Drain an in-flight progress frame before cancellation uses the same socket.
+                    delivery = _create_owned_task(
+                        await_with_deadline(websocket.send_text(event[0]), timeout=SEND_TIMEOUT_SECONDS))
+                    await retain_until_done(delivery, on_cancel=cancel_event.set)
+                result = await worker
+            except (WorkerCleanupError, ConnectionError, WebSocketDisconnect, asyncio.TimeoutError, asyncio.CancelledError):
+                raise
+            except Exception:
                 result = AgentResult(
-                    trace_id=context.trace_id, success=False,
-                    message='部分分子的计算结果缺失或无法与输入对应，请重试。',
-                    final_answer='部分分子的计算结果缺失或无法与输入对应，请重试。',
-                    skill_name=context.active_skill, outcome=RunOutcome.FAILED,
-                    error=AgentExecutionError(AgentErrorCode.INTERNAL_ERROR,
-                                              'Batch property result does not match input'),
-                    metadata={'stop_reason': 'scientific_execution_failed'},
+                    trace_id=context.trace_id,
+                    success=False,
+                    message="科学工具执行未完成；未发布未经验证的结果。",
+                    skill_name=context.active_skill,
+                    final_answer="",
+                    outcome=RunOutcome.FAILED,
+                    error=AgentExecutionError(
+                        AgentErrorCode.INTERNAL_ERROR,
+                        "Scientific execution failed",
+                    ),
+                    metadata={"stop_reason": "scientific_execution_failed"},
                 )
+            finally:
+                buffer.close()
+                if not worker.done():
+                    await _settle(worker)
+
             if (plan.workflow_version == 'web-admet-batch-v1'
                     and not result.success and len(result.tool_results) == 1):
                 item = result.tool_results[0]
                 if (item.tool_name == 'admet_predictor'
-                        and _batch_property_rows_match(plan, item.data)):
+                        and verified_mixed_admet(item, plan.smiles)):
                     failed = [row['smiles'] for row in item.data
-                              if row.get('status') in {'failed', 'invalid_input', 'unavailable'}]
+                              if isinstance(row, dict) and row.get('status') in {'failed', 'invalid_input', 'unavailable'}]
                     if failed:
                         result.final_answer = (
                             '以下分子的 ADMET 预测失败：' + '、'.join(failed)
@@ -1570,7 +1527,9 @@ class WebDecisionRuntime:
         if turn.cancel_event.is_set():
             raise asyncio.CancelledError()
         if isinstance(proposal, ClarifyDecision):
-            raise DecisionAdmissionError('request_clarification_required')
+            from src.agent.scientific_session.decision_clarification import checked_clarification_question
+            raise DecisionAdmissionError('request_clarification_required',
+                question=checked_clarification_question(proposal.question))
         if not isinstance(proposal, ToolDecision):
             if only_prediction or conditional:
                 raise DecisionAdmissionError('request_clarification_required')
@@ -1594,11 +1553,12 @@ class WebDecisionRuntime:
                 required_rows.add(row_by_smiles[current])
             if not required_rows.issubset(proposal.arguments['rows']):
                 raise DecisionAdmissionError('request_clarification_required')
-            answer = descriptor_difference(table, proposal.arguments, query)
+            answer, complete = descriptor_difference(batch, proposal.arguments, query)
             projection.entry.update(prior)
             turn.scientific_update = [projection.entry]
-            result = AgentResult(turn.trace_id, True, answer, final_answer=answer,
-                outcome=RunOutcome.COMPLETED, metadata={'binding_profile': 'medchat-web-v1'})
+            result = AgentResult(turn.trace_id, complete, answer, final_answer=answer, partial=not complete,
+                outcome=RunOutcome.COMPLETED if complete else RunOutcome.PARTIAL,
+                metadata={'binding_profile': 'medchat-web-v1'})
             for frame in await _prepare_result_frames(handler, result, False, websocket=destination, store=self.store):
                 await destination.send_text(frame)
             return None
@@ -1777,7 +1737,7 @@ class WebDecisionRuntime:
                     if search_query:
                         attempts = []
                         interpretations = []
-                        unavailable = False
+                        search_issue = ''
                         type_filter = (' AND PUB_TYPE:research-article NOT PUB_TYPE:review'
                                        if followup['primary_only'] else '')
                         title_abstract_query = re.sub(r'(?:TITLE:)?("[^"]+")',
@@ -1785,19 +1745,22 @@ class WebDecisionRuntime:
                         queries = [search_query + type_filter,
                                    title_abstract_query + type_filter + ' sort_cited:y']
                         for candidate_query in queries:
+                            if len(candidate_query) > EuropePMCClient.MAX_QUERY_LENGTH:
+                                search_issue = (f'加入字段和筛选条件后的检索式超过 {EuropePMCClient.MAX_QUERY_LENGTH} 个字符，'
+                                                '这次检索未发送。可减少关键词后重试。')
+                                continue
                             def retrieve_literature():
-                                try:
-                                    with BoundedJsonClient(operation_timeout=20, timeout=(3, 7), max_attempts=2) as http:
-                                        return EuropePMCClient(http).search(candidate_query, limit=10)
-                                except RemoteSourceError:
-                                    return None
-                            literature = await settle_owned_call(retrieve_literature, worker_owner=turn.worker_owner)
+                                with BoundedJsonClient(operation_timeout=20, timeout=(3, 7), max_attempts=2) as http:
+                                    return EuropePMCClient(http).search(candidate_query, limit=10)
+                            try:
+                                literature = await settle_owned_call(retrieve_literature, worker_owner=turn.worker_owner)
+                            except RemoteSourceError as exc:
+                                search_issue = ('检索参数无效，请精简关键词后重试。' if exc.code == 'invalid_request'
+                                                else '文献服务暂不可用，请稍后重试。')
+                                break
                             self._credit(turn)
                             if turn.cancel_event.is_set():
                                 raise asyncio.CancelledError()
-                            if literature is None:
-                                unavailable = True
-                                break
                             sources = select_research_sources(literature['articles'], primary_only=followup['primary_only'])
                             source_ids = {source['pmid'] for source in sources}
                             candidates = [{'pmid': article['pmid'], 'title': article['title'], 'year': article.get('year')}
@@ -1820,8 +1783,7 @@ class WebDecisionRuntime:
                                         f"条匹配记录；本次检查其中 {len(attempt['sources'])} 篇可用摘要。")
                         if followup['primary_only'] and attempts:
                             heading += '依据数据库发表类型筛选；未被标记不等于不是原始研究。'
-                        if unavailable:
-                            heading += '文献服务暂不可用。'
+                        heading += search_issue
                         if interpretations:
                             followup['content'] = heading + '\n\n' + '\n\n'.join(interpretations)
                         else:
@@ -2417,7 +2379,12 @@ class WebDecisionRuntime:
                 return
             self._check_retry_authority(sender, turn)
             if sender.writable:
-                await self._terminal(handler, sender, turn, RunOutcome.REJECTED, exc.code)
+                outcome = RunOutcome.FAILED if exc.code in {
+                    'model_budget_exhausted', 'task_deadline_exceeded', 'invalid_decision_schema',
+                    'model_decision_unavailable', 'model_authentication_failed', 'model_service_unavailable',
+                    'selection_capability_unavailable',
+                } else RunOutcome.REJECTED
+                await self._terminal(handler, sender, turn, outcome, exc.code, question=exc.question)
         except asyncio.CancelledError:
             if turn.allocation_timed_out:
                 return
@@ -2468,7 +2435,25 @@ class WebDecisionRuntime:
                                          'history_evicted_pairs': turn.history_update.evicted_pairs}
                 if handoff:
                     frame.setdefault('metadata', {})['structure_handoff_pending'] = True
-                if turn.history_update is not None or handoff:
+                if (self.full_web and turn.result_format == 'summary_details_v1' and turn.scientific_update
+                        and terminal_status in {'completed', 'partial'}):
+                    from .web_business import WebTurnProjection
+                    from src.agent.scientific_session.decision_execution import settle_owned_call
+                    owner = sender.scope['agent_session_id']
+                    facts = WebTurnProjection.readback_facts(turn.scientific_update, owner)
+                    source = turn.scientific_update[-1]
+                    for name in ('reverse_target_evidence', 'generated_candidate_evidence', 'literature_evidence',
+                                 'literature_research', 'literature_fulltext', 'model_source_evidence'):
+                        record = source.get(name)
+                        if isinstance(record, dict) and record.get('session_id') == owner:
+                            facts[name] = record
+                    if facts:
+                        try:
+                            pointer = await settle_owned_call(lambda: self.store.save_research_readback(owner, facts))
+                        except (OSError, ValueError, TypeError, sqlite3.Error):
+                            pointer = None
+                        frame.setdefault('metadata', {})['research_context'] = pointer
+                if frame.get('metadata'):
                     turn.pending_complete = json.dumps(frame, ensure_ascii=False, allow_nan=False)
                 def completed():
                     nonlocal capture_delivered
@@ -2476,7 +2461,7 @@ class WebDecisionRuntime:
                     # disconnect cleared this socket's server-only state.
                     if sender.writable and not self.closing:
                         capture_delivered = terminal_status == 'completed'
-                        if capture_delivered and turn.goal is not None:
+                        if terminal_status in {'completed', 'partial'} and turn.goal is not None:
                             sender.completed_goal = turn.goal.completed_observations
                         elif terminal_status == 'waiting_for_input' and turn.goal is not None and turn.goal.next_candidate_question:
                             sender.completed_goal = turn.goal.completed_observations
@@ -2556,6 +2541,7 @@ class WebDecisionRuntime:
                 'run_snapshot_api': True,
                 'capabilities': {'cancel': True, 'rag_retrieval': self.full_web and 'rag_search' in registered,
                                  **({'goal_steering': True} if goals else {}),
+                                 **({'research_readback': True} if self.full_web else {}),
                                  'scientific_tools': sorted(registered & scientific_tools),
                                  **({'result_formats': ['summary_details_v1']} if self.full_web else {}),
                                  **({'chat_docking': {'preparation_available': True,
@@ -2598,6 +2584,34 @@ class WebDecisionRuntime:
                         await sender.send({'type': 'pong', 'timestamp': payload.get('timestamp', 0)})
                     else:
                         await sender.send({'type': 'error', 'code': 'invalid_control'})
+                    continue
+                if kind == 'restore_research_context' and self.full_web:
+                    pointer = payload.get('pointer')
+                    if (turn is not None or sender.scientific_memory or set(payload) != {'type', 'pointer'}
+                            or type(pointer) is not str or not re.fullmatch(r'[a-f0-9]{32}', pointer)):
+                        await sender.send({'type': 'error', 'code': 'invalid_control'})
+                        continue
+                    from src.agent.scientific_session.decision_execution import settle_owned_call
+                    try:
+                        facts = await settle_owned_call(lambda: self.store.read_research_readback(
+                            sender.scope['agent_session_id'], pointer))
+                    except (OSError, sqlite3.Error):
+                        await sender.send({'type': 'research_context_restored', 'available': False, 'retryable': True})
+                        continue
+                    except (ValueError, TypeError):
+                        facts = None
+                    if facts:
+                        sender.scientific_memory = [{'user': '', 'agent_used': False, **facts}]
+                    scopes = [label for label, keys in (
+                        ('分子性质', ('descriptor_carry',)), ('活性预测', ('activity_evidence',)),
+                        ('候选分子', ('candidate_evidence', 'generated_candidate_evidence')),
+                        ('靶点检索', ('target_batch_evidence', 'target_structure_evidence', 'target_function_evidence')),
+                        ('反向寻靶', ('reverse_target_evidence',)), ('文献', ('literature_evidence', 'literature_research',
+                                                                          'literature_fulltext')),
+                        ('模型来源', ('model_source_evidence',)),
+                    ) if facts and any(key in facts for key in keys)]
+                    await sender.send({'type': 'research_context_restored', 'available': bool(facts),
+                                       **({'scopes': scopes} if scopes else {})})
                     continue
                 if kind == 'cancel':
                     if (set(payload) == {'type', 'turn_id'} and turn is not None

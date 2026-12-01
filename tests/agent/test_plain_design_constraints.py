@@ -229,7 +229,7 @@ class RecordedProperties(PropertyCalculator):
         return result
 
 
-@pytest.mark.parametrize("clause", BOUNDS + UNKNOWN + ["MW < 46"])
+@pytest.mark.parametrize("clause", BOUNDS + UNKNOWN + ["MW < 46", "MW < 46.07"])
 @pytest.mark.parametrize("fail_properties", [False, True])
 def test_real_router_through_runtime_to_bounded_property_report(clause, fail_properties):
     query = "生成 2 个候选分子，要求 " + clause
@@ -270,5 +270,7 @@ def test_real_router_through_runtime_to_bounded_property_report(clause, fail_pro
             assert "未验证的约束语法" in report and "| 满足 |" not in report
         elif clause == "MW < 46":
             assert "46.07 | 不满足" in report and "45.08 | 满足" in report
+        elif clause == "MW < 46.07":
+            assert "46.07 | 满足" in report and "未舍入" in report
         else:
             assert report.count("| 满足 |") == 2

@@ -23,6 +23,13 @@ def test_explicit_literature_keywords_return_linked_records(monkeypatch):
     assert '2008' in result['content'] and '不代表' in result['content']
 
 
+def test_explicit_search_reports_local_query_limit():
+    query = '检索文献：' + 'a' * 513
+    result = WebTurnProjection(query, 's', []).followup(enable_tools=True)
+    assert result and result['status'] == 'not_calculated'
+    assert '512' in result['content'] and '暂不可用' not in result['content']
+
+
 def test_literature_search_respects_tool_permission_and_reports_failure(monkeypatch):
     from src.literature.europe_pmc import EuropePMCClient
     from src.target_search.remote_clients import RemoteSourceError

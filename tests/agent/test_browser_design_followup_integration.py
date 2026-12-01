@@ -104,6 +104,7 @@ def test_generator_receives_the_displayed_second_parent(confirmed, offline_model
                  r"OCCCCCCCC/C=C\CCCCCCCC(=O)OC[C@H](O)COP(=O)([O-])OCC[N+](C)(C)C", id="phospholipid"),
     pytest.param("C[C@H](CCCC(C)C)[C@H]1CC[C@@H]2[C@@H]3CC=C4C[C@@H](O)CC[C@]4(C)[C@H]3CC[C@]12C",
                  "C[C@H](CCCC(C)CO)[C@H]1CC[C@@H]2[C@@H]3CC=C4C[C@@H](O)CC[C@]4(C)[C@H]3CC[C@]12C", id="sterol"),
+    pytest.param("CCc1cc(N)cc(OC)c1", "Cc1cc(O)cc(F)c1", id="distinct-logp-displayed-tie"),
     pytest.param("N[C@@H](Cc1ccc(O)cc1)C(=O)N[13CH2]C(=O)O",
                  "N[C@@H](Cc1cc(O)c(O)cc1)C(=O)N[13CH2]C(=O)O", id="isotope-peptide"),
 ])
@@ -121,12 +122,14 @@ def test_complex_modification_preserves_comparison(tmp_path, offline_models, par
     assert len(model.prompts) == 1
     seed = model.prompts[0].split("Original SMILES: ", 1)[1].splitlines()[0]
     assert Chem.MolToSmiles(Chem.MolFromSmiles(seed)) == Chem.MolToSmiles(original)
-    baseline, value = (round(Crippen.MolLogP(mol), 3) for mol in (original, product))
+    baseline, value = (Crippen.MolLogP(mol) for mol in (original, product))
     verdict = "满足比较目标" if value < baseline else "未满足比较目标"
     assert complete["status"] == ("completed" if value < baseline else "partial")
     rows = [row for row in complete["content"].splitlines() if " | logP | " in row
             and row.endswith(("| 满足比较目标 |", "| 未满足比较目标 |"))]
-    assert rows == [f"| {Chem.MolToSmiles(product)} | logP | {baseline} | {value} | {verdict} |"]
+    assert rows == [f"| {Chem.MolToSmiles(product)} | logP | {round(baseline, 3)} | {round(value, 3)} | {verdict} |"]
+    if baseline != value and round(baseline, 3) == round(value, 3):
+        assert "未舍入" in complete["content"]
 
 
 def test_handler_displays_independent_generation_constraint_summary(tmp_path):

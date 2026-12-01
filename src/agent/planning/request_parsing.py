@@ -234,7 +234,7 @@ _PATH_TOKEN = (
 )
 _CLAUSE_PART = re.compile(_PATH_TOKEN + r"|(?P<boundary>" + _CLAUSE_END + r")", re.I)
 # 别 is imperative except inside compounds such as 分别/特别/识别/类别.
-_NEGATION = r"(?:不要|无需|不需要|不做|不运行|不预测|禁止|跳过|避免|勿|(?<![分特区识鉴辨类级差个])别|\bwithout\b|\bdo\s+not\b|\bdon't\b|\bskip\b|\bexclude\b)"
+_NEGATION = r"(?:不要|无需|不需要|不用(?=做|检查|计算|运行|评估|预测|检索|查询)|不做|不运行|不预测|禁止|跳过|避免|勿|(?<![分特区识鉴辨类级差个])别|\bwithout\b|\bdo\s+not\b|\bdon't\b|\bskip\b|\bexclude\b)"
 
 
 def without_past_result_actions(query: str) -> str:

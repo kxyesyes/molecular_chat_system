@@ -6,6 +6,25 @@ import pytest
 from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, chat_decision, cookie_for, result_of
 
 
+@pytest.mark.parametrize('question,retained', [
+    ('你想比较分子量还是亲脂性？', True),
+    ('CCO 的分子量是 99999 Da，请确认？', False),
+])
+def test_selection_clarification_shows_only_the_checked_question(actual_app, question, retained):
+    async def run():
+        async def respond(payload):
+            return dict(version='1', action='clarify', question=question, missing_fields=['comparison_metric'])
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message': 'CCO、CCN 这两种哪个更有意思？',
+                                                      'result_format': 'summary_details_v1'}))
+            assert result['metadata']['stop_reason'] == 'request_clarification_required'
+            assert (question in result['display_answer']) is retained
+            assert not bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(('followup', 'expected_smiles'), [
     ('上面第二个和 OCCO 比起来，谁更重？差多少？', ['CCO', 'OCCO']),
     ('第99项和第一项每摩尔相差多少？', []),
@@ -139,6 +158,34 @@ def test_colloquial_comparison_displays_units_then_reads_the_recorded_difference
                 assert '14.03 g/mol' in answer['final_answer'] and 'CCCO' in answer['final_answer']
                 assert not bundle.app.agent_state_store.get_tool_executions(answer['trace_id'])
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('question', ['第二个和第一个的 logP 差多少？', '沿用上面的数值，这两种结构的 logP 相差多少？'])
+def test_logp_difference_reuses_unrounded_measurements(actual_app, question):
+    async def run():
+        async def respond(payload):
+            prompt = json.loads(payload['messages'][-1]['content'])
+            if 'descriptor_table' in prompt:
+                return dict(version='1', action='tool', tool_name='compare_recorded_values', purpose='比较记录',
+                            arguments={'field': 'logp', 'rows': [2, 1], 'unit': 'logP'})
+            return dict(version='1', action='tool', tool_name='property_calculator', purpose='计算性质',
+                        arguments={'subject_ids': ['smiles:1', 'smiles:2']})
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                first = result_of(await socket.turn({'message': 'CCO 和 CCN 谁更亲油？请列出数值。'}))
+                assert [r['tool_name'] for r in first['tool_result_sequence']] == ['property_calculator']
+                answer = result_of(await socket.turn({'message': question}))
+                assert answer['status'] == 'completed' and '0.0336' in answer['final_answer'], answer
+                assert not bundle.app.agent_state_store.get_tool_executions(answer['trace_id'])
+    asyncio.run(run())
+
+
+def test_display_only_rows_cannot_supply_an_exact_logp_difference():
+    from src.web.property_comparison import descriptor_difference
+    batch = {'rows': [dict(smiles='CCO', logp=-.001), dict(smiles='CCN', logp=-.035)]}
+    answer, complete = descriptor_difference(batch, dict(field='logp', rows=[1, 2], unit='logP'), '')
+    assert not complete and '原始 logP' in answer and '0.034' not in answer
 
 
 def test_selected_property_tool_preserves_an_unfinished_interpretation(actual_app):

@@ -202,6 +202,26 @@ def test_target_design_with_activity_admet_and_ranking_preserves_all_obligations
         assert ScientificObligationCompiler().compile(altered).status == 'rejected'
 
 
+@pytest.mark.parametrize("query", [
+    "针对 BuChE 生成 2 个候选分子；评估 ADMET 和活性，计算理化性质，然后按这些证据排序。",
+    "请针对 BuChE 设计 2 个候选小分子。计算分子性质，预测 ADMET 及活性。按上述结果排名。",
+    "先预测活性与 ADMET，计算理化性质，再按这些证据排序。针对 BuChE 设计 2 个候选分子。",
+    "Generate 2 candidate molecules for BuChE, predict activity and ADMET, calculate molecular properties, then rank by these results.",
+])
+def test_target_design_composes_analysis_clauses_in_either_order(query):
+    from src.web.scientific_obligations import ScientificObligationCompiler
+    c, a = api()
+    assert not ScientificObligationCompiler.is_profile_candidate(query)
+    req = a.compile_web_requirements(AgentContext(query, 'equivalent-design'), allowed_tools=c.WEB_TOOLS)
+    assert {s.tool_name for s in req.steps} == {
+        'target_database_search', 'llm_molecular_generator', 'property_calculator',
+        'admet_predictor', 'activity_predictor', 'candidate_ranker'}
+    assert set(req.steps[-1].metadata['required_evidence']) == {'properties', 'activity', 'admet'}
+    altered = query.replace('性质', '性质和 FooMetric').replace('properties', 'properties and FooMetric')
+    assert ScientificObligationCompiler.is_profile_candidate(altered)
+    assert ScientificObligationCompiler().compile(altered).status == 'rejected'
+
+
 @pytest.mark.parametrize('suffix', ['', '不要将预测结果当作实验事实。'])
 def test_target_design_with_admet_reaches_generated_candidate_workflow(suffix):
     from src.web.scientific_obligations import ScientificObligationCompiler
@@ -219,6 +239,18 @@ def test_target_design_with_unknown_metric_is_not_silently_forwarded():
     query = '请针对人源 EGFR 设计 2 个候选小分子，计算 logD，并预测 ADMET。'
     assert ScientificObligationCompiler.is_profile_candidate(query)
     assert ScientificObligationCompiler().compile(query).status == 'rejected'
+
+
+@pytest.mark.parametrize('endpoint,required', [('活性', 'activity'), ('ADMET', 'admet')])
+def test_rank_explicit_evidence_across_all_candidates(endpoint, required):
+    c, a = api()
+    query = f'针对 BuChE 生成 8 个候选分子；评估{endpoint}，计算理化性质，然后按这些证据排序。'
+    req = a.compile_web_requirements(AgentContext(query, 'partial-catalog'), allowed_tools=c.WEB_TOOLS)
+    rank = req.steps[-1]
+    assert rank.tool_name == 'candidate_ranker'
+    assert tuple(rank.metadata['workflow_output_keys']) == ('molecules', 'properties', required)
+    assert set(rank.metadata['required_evidence']) == {'properties', required}
+    assert rank.metadata['docking_top_n'] == 8
 
 
 def context(query='生成 3 个候选分子', skill='molecular_design', **kwargs):

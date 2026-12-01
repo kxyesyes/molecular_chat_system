@@ -19,6 +19,10 @@ class AgentStateStore(Protocol):
 
     def get_run(self, trace_id: str) -> dict[str, Any] | None: ...
 
+    def save_research_readback(self, session_id: str, facts: dict) -> str: ...
+
+    def read_research_readback(self, session_id: str, pointer: str) -> dict | None: ...
+
     def get_scientific_sources(self, trace_id: str, *, session_id: str):
         """Return bounded, validated latest candidate checkpoints for an owner."""
         raise NotImplementedError

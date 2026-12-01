@@ -52,6 +52,19 @@
   let tabStorage;
   try { tabStorage = window.sessionStorage; } catch (_) { tabStorage = null; }
   const decisionWaitingStorageKey = "medchat.decision.waiting.v1";
+  const researchStorageKey = "medchat.decision.readback.v1";
+  let readbackPending = false, researchPointer = null;
+  try {
+    const saved = tabStorage?.getItem(researchStorageKey);
+    if (/^[a-f0-9]{32}$/.test(saved || "")) researchPointer = saved;
+  } catch (_) { /* Current-page reconnect still works when tab storage is unavailable. */ }
+  function rememberResearch(pointer) {
+    researchPointer = /^[a-f0-9]{32}$/.test(pointer || "") ? pointer : null;
+    try {
+      if (researchPointer) tabStorage?.setItem(researchStorageKey, researchPointer);
+      else tabStorage?.removeItem(researchStorageKey);
+    } catch (_) { /* The pointer is also held by this page. */ }
+  }
 
   function readStoredDecisionWaiting() {
     if (!tabStorage) return null;
@@ -77,30 +90,32 @@
     const selected = outgoing?.selection || null;
     document.querySelectorAll(".molecule-selection-button").forEach(button => {
       const presentation = button.getAttribute("data-presentation-id");
-      button.disabled = !scientificReferences.isConfirmed(presentation);
+      const retry = scientificReferences.canRetry(presentation);
+      button.disabled = !retry && !scientificReferences.isConfirmed(presentation);
       const isSelected = Boolean(selected && presentation === outgoing.reference.presentation_id
         && button.getAttribute("data-observation-id") === selected.observation_id
         && button.getAttribute("data-candidate-id") === selected.candidate_id);
-      button.textContent = isSelected ? "已选择" : "选择此分子";
+      button.textContent = retry ? "重试确认" : isSelected ? "已选择" : "选择此分子";
       button.setAttribute("aria-pressed", String(isSelected));
-      button.style.background = isSelected ? "#ecfdf5" : "#fff";
-      button.style.color = isSelected ? "#047857" : "#475569";
-      button.style.border = isSelected ? "1px solid #10b981" : "1px solid #cbd5e1";
-      button.style.fontWeight = isSelected ? "600" : "500";
-      button.style.cursor = button.disabled ? "default" : "pointer";
-      button.style.opacity = button.disabled ? "0.6" : "1";
     });
+    updateDecisionControls();
   }
 
   const scientificReferences = window.HomeScientificReferences?.createController({
     storage: tabStorage,
     request: async (action, body) => {
-      const response = await fetch(`${window.HomeConfig?.scientificReferences?.baseUrl || "/api/agent/workflows/references"}/${action}`, {
-        method: "POST", credentials: "same-origin", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
-      });
-      const envelope = await response.json();
-      if (!response.ok || envelope.success !== true) throw new Error("Reference unavailable");
-      return envelope.data;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), HomeConfig.websocket.connectTimeoutMs);
+      try {
+        const response = await fetch(`${window.HomeConfig?.scientificReferences?.baseUrl || "/api/agent/workflows/references"}/${action}`, {
+          method: "POST", credentials: "same-origin", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify(body), signal:controller.signal,
+        });
+        if (!response.ok) throw Object.assign(new Error("Reference unavailable"), {retryable:response.status >= 500});
+        const envelope = await response.json();
+        if (envelope.success !== true) throw new Error("Reference unavailable");
+        return envelope.data;
+      } finally { clearTimeout(timer); }
     },
     onStatus: message => HomeChatRenderer.showNotification(message, "warning"),
     onChange: updateScientificReferenceSelection,
@@ -214,15 +229,16 @@
 
   function updateDecisionControls() {
     const updatingGoal = decisionActive() && decisionTurn.goalRevision > 0;
+    const restoring = readbackPending || scientificReferences?.isRestoring();
     if (elements.sendBtn) {
       elements.sendBtn.disabled = documentQuestionPending ||
-        (decisionAwaitingReady && !window.HomeWorkspace?.selected) ||
+        ((decisionAwaitingReady || restoring) && !window.HomeWorkspace?.selected) ||
         (typeof dockingUI !== "undefined" && dockingUI?.blocked()) ||
         (decisionMode && Boolean(decisionActive() && !canUpdateGoal(decisionTurn) || decisionWaiting || decisionAbandonAwait));
       elements.sendBtn.setAttribute("aria-label", updatingGoal ? "更新目标" : "发送消息");
     }
     if (goalModeButton) {
-      goalModeButton.disabled = Boolean(decisionActive() || decisionWaiting || decisionAbandonAwait ||
+      goalModeButton.disabled = Boolean(restoring || decisionActive() || decisionWaiting || decisionAbandonAwait ||
         window.HomeWorkspace?.selected || documentQuestionPending || dockingUI?.blocked());
       if (!window.HomeWorkspace?.selected) {
         let placeholder = initialMessagePlaceholder;
@@ -273,6 +289,7 @@
   }
 
   function clearDecisionConnection() {
+    readbackPending = false;
     if (goalModeButton) {
       goalModeButton.hidden = true;
       goalModeButton.setAttribute("aria-pressed", "false");
@@ -311,6 +328,9 @@
       message.capabilities?.chat_docking?.preparation_available === true &&
       message.capabilities.chat_docking.execution_authorized === false);
     decisionMode = ["pi", "decision_a2"].includes(message.normal_chat_mode);
+    if (decisionMode && researchPointer && message.capabilities?.research_readback === true) {
+      readbackPending = sendDecisionControl({type:"restore_research_context", pointer:researchPointer});
+    }
     decisionResultFormat = decisionMode && window.HomeResultDetails &&
       Array.isArray(message.capabilities?.result_formats) &&
       message.capabilities.result_formats.includes("summary_details_v1") ? "summary_details_v1" : null;
@@ -368,6 +388,7 @@
   }
 
   function sendDecisionMessage(resume = false, repeat = null) {
+    if (readbackPending || scientificReferences?.isRestoring()) return;
     if (typeof dockingUI !== "undefined" && dockingUI?.blocked()) return;
     const message = repeat ? repeat.payload.message : elements.input.value;
     if (decisionActive() && !canUpdateGoal(decisionTurn) || decisionAbandonAwait ||
@@ -422,6 +443,20 @@
 
   function handleDecisionMessage(message, socket) {
     if (["connection_ready", "pong"].includes(message.type)) return false;
+    if (message.type === "research_context_restored") {
+      if (readbackPending) {
+        readbackPending = false;
+        if (!message.available && !message.retryable) rememberResearch(null);
+        enterChatMode();
+        const scopes = Array.isArray(message.scopes) ? message.scopes.join("、") : "";
+        HomeChatRenderer.addSystemMessage(message.available
+          ? `已恢复上一轮可核验的研究结果${scopes ? "（" + scopes + "）" : ""}，可以接着追问。进行中的任务请在分析记录中查看。`
+          : message.retryable ? "暂时无法读取上一轮研究结果，可稍后刷新重试。"
+          : "上一轮研究结果无法恢复。可查看分析记录，或重新指定要分析的分子。", !message.available);
+        updateDecisionControls();
+      }
+      return true;
+    }
     if (message.type === "continuation_abandoned") {
       if (decisionAbandonAwait?.socket === socket && message.trace_id === decisionAbandonAwait.traceId) {
         decisionAbandonAwait = null; setDecisionWaiting(null);
@@ -494,6 +529,7 @@
         turn.goalRevision = 1;
       }
       turn.turnId = message.turn_id; turn.traceId = message.trace_id; turn.phase = "active";
+      rememberResearch(null);
       agentTaskState = window.HomeTaskState.create();
       decisionSeenTurns.add(turn.turnId);
       if (decisionSeenTurns.size > 64) decisionSeenTurns.delete(decisionSeenTurns.values().next().value);
@@ -566,17 +602,16 @@
       let structuredReason = message.error && typeof message.error.message === "string"
         ? message.error.message : typeof message.metadata?.failure_reason === "string"
           ? message.metadata.failure_reason : "";
-      if (window.MedChatStatus.isNonSuccess(message.status)) {
+      const showFailureReason = window.MedChatStatus.isNonSuccess(message.status) || message.status === "partial";
+      if (showFailureReason) {
         const diagnostic = 'Decision publication invalidated';
         const explanation = '结果校验未通过，无法交付本次任务结果。';
         if (baseText === diagnostic) baseText = explanation;
         if (structuredReason === diagnostic) structuredReason = explanation;
       }
-      const showFailureReason = window.MedChatStatus.isNonSuccess(message.status) ||
-        (message.status === "partial" && ["model_authentication_failed", "model_service_unavailable"].includes(message.metadata?.stop_reason));
       const text = showFailureReason && structuredReason &&
         !baseText.includes(structuredReason)
-        ? `${baseText}\n\n失败原因：${structuredReason}` : baseText;
+        ? `${baseText}\n\n${message.status === "partial" ? "未完成原因" : "失败原因"}：${structuredReason}` : baseText;
       let retrievalNotice = "";
       if (message.metadata?.rag_requested === true) {
         if (message.metadata.retrieval_performed === false) retrievalNotice = " 本轮未执行知识库检索。";
@@ -628,6 +663,7 @@
       const {status, text, metadata} = turn.result;
       const isNonSuccess = window.MedChatStatus.isNonSuccess(status);
       const projectionFailed = message.status === "failed" && message.error?.code === "result_projection_failed";
+      if (!projectionFailed && ["completed", "partial"].includes(status)) rememberResearch(message.metadata?.research_context);
       const progress = turn.taskPanel?.querySelector(".agent-task-progress");
       if (progress) progress.textContent = projectionFailed ? "结果展示失败" : decisionStatuses[status];
       decisionStatus(turn, decisionStatuses[status] + turn.result.retrievalNotice);
@@ -668,6 +704,7 @@
         moleculeCandidateLifecycle.clear(); evidenceReportLifecycle?.clear();
       }
       completeLastMessage(finalText, {displayKind: metadata.display_kind}); clearToolStatus();
+      if (turn.taskPanel) turn.box.appendChild(turn.taskPanel);
       if (!projectionFailed && turn.result.retrievalCards) {
         try {
           displayRAGInfo(turn.result.retrievalCards, null, turn.box);
@@ -1029,10 +1066,13 @@
           console.log("WebSocket ready");
           HomeChatRenderer.updateConnectionStatus("connected");
           if (!moleculeCandidateLifecycle.isRequestInFlight()) {
-            void scientificReferences?.restore(payload => {
+            let box;
+            void scientificReferences?.restore((payload, selected) => {
               enterChatMode();
               const follow = HomeChatRenderer.isNearBottom();
-              const box = addAssistantMessage("已恢复此前确认的候选集合；这不是新的计算结果。");
+              box ||= addAssistantMessage(selected
+                ? `已恢复此前确认的候选集合，当前选中第 ${selected} 个分子。`
+                : "已恢复此前确认的候选集合，请选择要继续分析的分子。");
               const rendered = renderMoleculeCandidates(box, payload);
               if (follow) HomeChatRenderer.scrollToBottom();
               return rendered;
@@ -2720,7 +2760,7 @@
     ragInfoContainer.appendChild(header);
 
     // 横向滑动布局参数（统一固定比例，避免随数量突变）
-    const minCardWidth = "260px";
+    const minCardWidth = "min(260px, 100%)";
     const imageHeight = "180px";
     const gap = "20px";
 
@@ -3421,11 +3461,8 @@
       gap: ${gap};
       width: 100%;
       padding-bottom: 12px;
-      padding-right: 40px; /* 右侧渐变空间 */
       scroll-behavior: smooth;
       -webkit-overflow-scrolling: touch;
-      -webkit-mask-image: linear-gradient(to right, black 90%, transparent 100%);
-      mask-image: linear-gradient(to right, black 90%, transparent 100%);
     `;
 
     moleculesArray.forEach((candidate, index) => {
@@ -3568,13 +3605,7 @@
 
       // 操作按钮区域
       const actionsSection = document.createElement("div");
-      actionsSection.style.cssText = `
-      display: flex;
-      gap: 8px;
-      padding: 12px 16px;
-      border-top: 1px solid #f1f5f9;
-      background: #f8fafc;
-    `;
+      actionsSection.className = "molecule-card-actions";
 
       const copyBtn = document.createElement("button");
       copyBtn.style.cssText = `
@@ -3608,18 +3639,6 @@
         selectBtn.className = "molecule-selection-button";
         selectBtn.disabled = true;
         selectBtn.setAttribute("data-presentation-id", payload.reference.presentation_id);
-        selectBtn.style.cssText = `
-          flex: 1;
-          background: #fff;
-          color: #475569;
-          border: 1px solid #cbd5e1;
-          border-radius: 6px;
-          padding: 8px 12px;
-          font-size: 12px;
-          cursor: default;
-          opacity: 0.6;
-          font-weight: 500;
-        `;
         const compoundKey = payload.reference.ordered_keys.find(k => k[1] === candidate.candidate_id);
         if (compoundKey) {
           selectBtn.setAttribute("data-observation-id", compoundKey[0]);
@@ -3628,6 +3647,10 @@
         selectBtn.setAttribute("aria-pressed", "false");
         selectBtn.textContent = "选择此分子";
         selectBtn.addEventListener("click", () => {
+          if (scientificReferences.canRetry(payload.reference.presentation_id)) {
+            void scientificReferences.retry(payload.reference.presentation_id);
+            return;
+          }
           scientificReferences.select(payload.reference.presentation_id, compoundKey);
         });
         actionsSection.appendChild(selectBtn);

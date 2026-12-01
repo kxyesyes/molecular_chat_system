@@ -105,7 +105,7 @@ def _status(result):
 def prepare_summary(handler, result, *, business_view=None):
     """Build a small public envelope and detached full details before storage."""
     from .agent_result_presentation import partial_projection
-    from .decision_chat import web_scientific_display, scientific_display_answer
+    from .decision_chat import web_display_observations, web_scientific_display, scientific_display_answer
 
     if (type(result) is not AgentResult or type(result.metadata) is not dict
             or type(result.warnings) is not list or type(result.success) is not bool
@@ -281,8 +281,22 @@ def prepare_summary(handler, result, *, business_view=None):
     uncovered_target = (plan.get('metadata') or {}).get('unsupported_activity_target')
     if uncovered_target and has_observations:
         issues.append(f'当前活性模型仅覆盖 PDE 和 BuChE，无法预测 {uncovered_target} 活性。本轮排序未计入活性。')
-    generic_partial_issue = False
     if status == 'partial':
+        from src.agent.scientific_session.decision_clarification import DECISION_FAILURE_MESSAGES
+        observed = web_display_observations(result, concise=True) if has_observations and result.outcome is not None else None
+        delivered = list(dict.fromkeys(TOOL_LABELS[block['tool']] for block in observed or ()
+                                      if isinstance(block, dict) and block.get('data')
+                                      and isinstance(block.get('tool'), str) and block['tool'] in TOOL_LABELS))
+        if delivered:
+            issues.append('已取得' + '、'.join(delivered) + '的可核验结果。')
+        reason = DECISION_FAILURE_MESSAGES.get(result.metadata.get('stop_reason'))
+        if reason and reason not in safe_body:
+            issues.append(reason)
+        acceptance = result.metadata.get('task_acceptance') or {}
+        missing_tools = [TOOL_LABELS[name] for name in acceptance.get('missing_required_tools', ())
+                         if name in TOOL_LABELS]
+        if missing_tools:
+            issues.append('尚缺' + '、'.join(missing_tools) + '。')
         if (any(item.tool_name == 'reverse_target_predictor' and item.success and item.data == []
                 and item.quality.get('prediction_status') == 'verified_empty' for item in result.tool_results)
                 and plan.get('workflow_name') == 'comprehensive_evaluation'
@@ -290,8 +304,6 @@ def prepare_summary(handler, result, *, business_view=None):
             issues.append('当前相似度阈值下没有匹配靶点，已跳过后续结构检索。')
         if re.search(r'重复执行\s*\d+\s*次', str(plan.get('request', {}).get('query', ''))):
             issues.append('本轮只执行了一次工作流，尚未完成多轮一致性比较。')
-        if result.metadata.get('stop_reason') == 'activity_target_conflict_or_unknown':
-            issues.append('活性预测的靶点或物种不受支持、存在冲突或不明确；本次未进行活性预测。')
         for step in diagnostic['failed_steps']:
             name = TOOL_LABELS.get(step.get('tool_name'), '计算步骤')
             state = _STATUS_LABELS.get(step.get('status'), '未完成')
@@ -300,28 +312,28 @@ def prepare_summary(handler, result, *, business_view=None):
                 message = message.removesuffix(_ACTIVITY_INFORMATIONAL_SUFFIX)
             message = human_text(message)
             issues.append(f'{name}：{state}。{message}')
-        if not issues and not public_warnings and not target_scope_shown:
-            if has_observations and not details_error:
-                issues.append('部分请求尚未完成，详情见明细。')
-                generic_partial_issue = True
-            elif not safe_body:
-                issues.append('本轮仅部分请求完成。')
-    # Put specific issues first so a long result table cannot hide them.
-    lines = []
+        if not issues and not public_warnings and not target_scope_shown and not safe_body:
+            issues.append('本轮缺少可核验的结果和停止原因，暂时无法给出结论。请重试本次请求。')
+        if has_observations and (diagnostic['failed_steps'] or missing_tools or reason):
+            issues.append('结论仅适用于已核验的项目。请针对未完成项继续分析，再进行完整比较。')
+    notices = []
     for line in [*issues, *public_warnings]:
-        _append_summary_line(lines, line)
-    if safe_body:
-        _append_summary_line(lines, human_text(safe_body))
-    full_content = '\n\n'.join(lines)
-    # Freeze both bounded variants before publication. Only our generated
-    # guidance differs; supplied prose/warnings are never searched or rewritten.
-    unavailable_issues = (issues[:-1] + ['部分请求尚未完成。'] if generic_partial_issue else issues)
-    unavailable_lines = []
-    for line in [*unavailable_issues, *public_warnings]:
-        _append_summary_line(unavailable_lines, line)
-    if safe_body_without_details:
-        _append_summary_line(unavailable_lines, human_text(safe_body_without_details))
-    unavailable_full = '\n\n'.join(unavailable_lines)
+        _append_summary_line(notices, line)
+
+    def compose(body):
+        lines = notices.copy()
+        if body:
+            _append_summary_line(lines, human_text(body))
+        content = '\n\n'.join(lines)
+        # Lead with verified results when the whole report fits. Keep reasons
+        # ahead of long tables when truncation would hide a failed step.
+        if (status == 'partial' and has_observations and len(lines) > len(notices)
+                and len(json.dumps(content, ensure_ascii=False).encode('utf-8')) <= MAX_SUMMARY_BYTES):
+            return '\n\n'.join([lines[-1], *notices])
+        return content
+
+    full_content = compose(safe_body)
+    unavailable_full = compose(safe_body_without_details) if safe_body_without_details != safe_body else full_content
     unavailable_content = _bounded_summary(unavailable_full, details_available=False)
     details_may_publish = not details_error and has_observations
     if not details_may_publish:

@@ -15,6 +15,7 @@ from src.agent.persistence.redaction import redact_sensitive, sanitize_bounded
 from src.agent.runtime.event_bus import AgentEventBus
 from src.agent.runtime.worker_ownership import WorkerCleanupError
 from .model_lifecycle import finish_on_cancel
+from src.agent.property_constraints import display_descriptor
 from src.agent.tools.target_observation import resolution_preview, target_resolution_limit
 
 
@@ -72,6 +73,18 @@ def scientific_display_answer(results, *, concise=False, metrics=None):
             versions.append(version)
     if not rows:
         return None
+    lines = [property_table(rows, metrics)]
+    if not concise:
+        lines.extend(['', '来源：property_calculator（结构化工具结果）。'])
+        if versions:
+            lines.append('工具版本：' + ', '.join(dict.fromkeys(versions)) + '。')
+        if evidence_ids:
+            lines.append('证据 ID：' + '、'.join(dict.fromkeys(evidence_ids)) + '。')
+    return '\n'.join(lines)
+
+
+def property_table(rows, metrics):
+    """Display verified (SMILES, properties) rows in their supplied order."""
     columns = (
         ('formula', '分子式', 'molecular_formula'),
         ('mw', '分子量 (Da)', 'molecular_weight'),
@@ -93,12 +106,6 @@ def scientific_display_answer(results, *, concise=False, metrics=None):
         structure = f'`{_display_cell(smiles)}`'
         lines.append('| ' + ' | '.join((structure, *(_display_cell(props.get(column[2]))
             for column in selected))) + ' |')
-    if not concise:
-        lines.extend(['', '来源：property_calculator（结构化工具结果）。'])
-        if versions:
-            lines.append('工具版本：' + ', '.join(dict.fromkeys(versions)) + '。')
-        if evidence_ids:
-            lines.append('证据 ID：' + '、'.join(dict.fromkeys(evidence_ids)) + '。')
     return '\n'.join(lines)
 
 
@@ -557,7 +564,8 @@ def _compiled_display_observations(result):
             or any(type(name) is not str or name not in allowed for name in required)
             or not ((metadata.get('workflow_version') in {'web-admet-v1', 'web-admet-batch-v1', 'web-property-admet-batch-v1'} and 'admet_predictor' in required)
                     or (metadata.get('workflow_version') in {'web-property-v1', 'web-property-batch-v1'}
-                        and 'drug_likeness_assessment' in required and 'admet_predictor' not in required))
+                        and ('drug_likeness_assessment' in required or result.partial)
+                        and 'admet_predictor' not in required))
             or any(type(item) is not ToolResult or item.tool_name not in required
                    for item in result.tool_results)):
         return None
@@ -612,7 +620,7 @@ def web_display_observations(result, *, concise=False):
         return None
     try:
         payload = json.loads(result.final_answer)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         payload = None
     if (type(payload) is dict and type(payload.get('acceptance')) is dict
             and payload['acceptance'].get('profile') == 'medchat-web-v1'
@@ -711,6 +719,7 @@ def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(
             section = ['## 优化目标检查', '',
                        f"基线结构：`{_display_cell(data.get('baseline_smiles'))}`", '',
                        '| 候选 SMILES | 指标 | 基线 | 候选 | 检查结果 |', '|---|---|---:|---:|---|']
+            rounded_tie = False
             for candidate in candidates:
                 if not isinstance(candidate, dict):
                     continue
@@ -725,11 +734,17 @@ def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(
                     status = '满足比较目标' if comparison['satisfied'] else '未满足比较目标'
                     if candidate.get('status') == 'unverified':
                         status += '；其他要求未验证'
+                    baseline_shown = display_descriptor(metric, baseline)
+                    value_shown = display_descriptor(metric, value)
+                    if baseline_shown == value_shown and baseline != value:
+                        rounded_tie = True
                     section.append('| ' + ' | '.join(_display_cell(item) for item in (
                         candidate.get('smiles'), 'logP' if metric == 'logp' else metric,
-                        baseline, value, status)) + ' |')
+                        baseline_shown, value_shown, status)) + ' |')
                 if not comparisons:
                     section.append(f"| {_display_cell(candidate.get('smiles'))} | 未验证 | — | — | 缺少可比较的证据 |")
+            if rounded_tie:
+                section.append('基线与候选的显示值舍入后相同，比较采用未舍入的计算值。')
             section.append('比较基于计算或预测结果，不代表实验验证。')
             lines.append('\n'.join(section))
         elif name == 'candidate_ranker' and any(reason in block.get('reason_codes', []) for reason in

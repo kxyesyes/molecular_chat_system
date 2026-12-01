@@ -71,10 +71,23 @@ async function run() {
   assert(!storage.value().includes("CCO") && !storage.value().includes("owner") && !storage.value().includes("ordered_keys"));
   assert(controller.select(e.reference.presentation_id, e.reference.ordered_keys[1]));
   assert.equal(controller.outgoing().selection.candidate_id, e.reference.ordered_keys[1][1]);
+  const savedChoice = controller.outgoing();
+  const reload = api.createController({storage, request: async () => ({reference: e.reference, events: [e],
+    source_status: "succeeded", warnings: [], expires_at: Date.now() / 1000 + 100})});
+  await reload.restore(mounted);
+  assert.deepEqual(reload.outgoing(), savedChoice, "restore the specific card only after verifying its collection");
   await controller.present(payloads, mounted);
   assert.deepEqual(controller.outgoing(), {}, "multiple collections cannot default to latest");
-  assert.equal(storage.value(), null);
+  assert.equal(JSON.parse(storage.value()).collections.length, 2);
   assert(controller.select(second.reference.presentation_id, second.reference.ordered_keys[0]));
+  const many = api.createController({storage, request: async (_action, ptr) => {
+    const source = ptr.presentation_id === e.reference.presentation_id ? e : second;
+    return {reference:source.reference, events:[source], source_status:"succeeded", warnings:[], expires_at:Date.now()/1000+100};
+  }});
+  const groups = [];
+  await many.restore((p, ordinal) => {groups.push([p.reference.presentation_id, ordinal]); return mounted(p);});
+  assert.deepEqual(groups, [[e.reference.presentation_id,3],[second.reference.presentation_id,3]]);
+  assert.deepEqual(many.outgoing(), controller.outgoing());
   controller.clear(); assert.deepEqual(controller.outgoing(), {});
   const acknowledgements = new Map();
   const concurrent = api.createController({storage, request: (_action, body) => new Promise(resolve => {
@@ -94,9 +107,19 @@ async function run() {
   const pending = stale.present([payloads[0]], mounted);
   stale.clear(); finish({confirmed: true}); await pending;
   assert.equal(storage.value(), null, "late ACK cannot undo clear");
-  const failed = api.createController({storage, request: async () => { throw Error("ACK failed"); }});
+  let attempts = 0;
+  const failed = api.createController({storage, request: async () => {
+    if (++attempts === 1) throw Error("ACK failed");
+    return {confirmed: true};
+  }});
   await failed.present([payloads[0]], mounted);
   assert.deepEqual(failed.outgoing(), {}); assert.equal(storage.value(), null);
+  const id = e.reference.presentation_id;
+  assert(failed.canRetry(id));
+  await Promise.all([failed.retry(id), failed.retry(id)]);
+  assert.equal(attempts, 2, "a double click must retry only the original confirmation");
+  assert(failed.isConfirmed(id));
+  assert(failed.select(id, e.reference.ordered_keys[1]));
   storage.setItem("", JSON.stringify(pointer(second.reference)));
   let restored;
   const restore = api.createController({storage, request: async () => ({reference: second.reference, events: [second], source_status: "succeeded", warnings: [], expires_at: Date.now() / 1000 + 100})});
