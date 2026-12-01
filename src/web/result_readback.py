@@ -23,9 +23,15 @@ def available_reads(projection):
     admet = admet_read_catalog(candidate, projection.session_id)
     # Established consultation turns already call Pi with the accepted facts.
     # They can propose this read in their existing response without another request.
-    if admet and not projection.readback_contexts.get('prior_candidate_context'):
+    if admet:
+        from src.agent.contracts.displayed_row import descriptor_positions
+        try:
+            multiple_rows = len(descriptor_positions(question, len(admet['rows']))) > 1
+        except ValueError:
+            multiple_rows = False
         focus = candidate.get('read_focus', {})
-        catalog['admet'] = {**admet, 'fields': ['value', 'compare', 'explain'], 'focus': focus}
+        if focus or multiple_rows or not projection.readback_contexts.get('prior_candidate_context'):
+            catalog['admet'] = {**admet, 'fields': ['value', 'compare', 'explain'], 'focus': focus}
     # These are domains with live evidence, not complete question templates.
     descriptor = descriptor_context(projection.history, projection.session_id).get('property_evidence')
     if descriptor and re.search(r'测|来源|出处|实验|怎么算|怎么得|origin|measur|experiment|derived', question, re.I):
@@ -66,13 +72,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         return None
     prompt = _PROMPT
     if 'admet' in catalog:
-        prompt += (' For source admet only use {"source":"admet","field":"value|compare|explain",'
-                   '"positions":[],"endpoints":[],"scope":"existing","remaining":""}. '
-                   'Use exact endpoint IDs matching the requested concepts and 1-based displayed positions in '
-                   'requested order. For implicit follow-ups reuse focus. For compare all, use all positions. '
-                   'If the user is simply asking about a score, explain its meaning from the existing record. '
-                   'Do not choose an arbitrary molecule for an ambiguous singular reference. '
-                   'For a new prediction, a rerun, or a broader consultation outside these three reads, return {}.')
+        from src.agent.admet_readback import READ_INSTRUCTION
+        prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
     response = await ModelProviderAdapter(model, mode).request(
         [{'role': 'user', 'content': json.dumps({'question': question, 'catalog': catalog}, ensure_ascii=False)}],
         timeout_seconds, system_message={'role': 'system', 'content': prompt},
@@ -91,12 +92,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if not source or not isinstance(read.get('remaining'), str):
         return None
     if read['source'] == 'admet':
-        if (set(read) != {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'}
-                or read['field'] not in source['fields'] or read['scope'] not in ('current', 'existing')
-                or not isinstance(read['positions'], list) or not isinstance(read['endpoints'], list)
-                or any(type(i) is not int for i in read['positions'])
-                or any(not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', key)
-                       for key in read['endpoints'])):
+        from src.agent.admet_readback import valid_admet_read
+        if not valid_admet_read(read):
             return None
     elif (set(read) != {'source', 'field', 'position', 'scope', 'remaining'} or read['field'] != source['field']
             or type(read['position']) is not int or read['position'] < 1

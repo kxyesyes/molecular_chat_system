@@ -6,6 +6,24 @@ import re
 
 
 _ENDPOINT = re.compile(r'[A-Za-z0-9_-]{1,100}')
+READ_INSTRUCTION = (
+    'For a simple ADMET read, return finish/chat with text containing only '
+    '{"source":"admet","field":"value|compare|explain","positions":[],"endpoints":[],'
+    '"scope":"existing","remaining":""}. Return the matching field, exact endpoint IDs and '
+    '1-based candidate positions in requested order; the server supplies the values. '
+    'Reuse focus for omitted subjects and endpoints. Include all positions for the whole batch. '
+    'Leave ambiguous singular references empty. Never turn a rerun or a new molecule into a read.')
+
+
+def valid_admet_read(read):
+    return (set(read) == {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'}
+            and read['source'] == 'admet' and read['field'] in ('value', 'compare', 'explain')
+            and read['scope'] in ('current', 'existing') and isinstance(read['remaining'], str)
+            and isinstance(read['positions'], list) and all(type(i) is int for i in read['positions'])
+            and isinstance(read['endpoints'], list)
+            and all(isinstance(key, str) and _ENDPOINT.fullmatch(key) for key in read['endpoints']))
+
+
 _KNOWN = {
     'DILI': ('classification', '药物性肝损伤', '-'),
     'hERG': ('classification', 'hERG 通道阻断', '-'),
@@ -53,7 +71,8 @@ def _endpoint_value(name, detail):
     if kind not in ('regression', 'classification') or (kind == 'classification' and not 0 <= value <= 1):
         return None
     known = _KNOWN.get(name)
-    if known and (kind != known[0] or unit != known[2]):
+    if known and (kind != known[0] or not (
+            unit == known[2] or kind == 'classification' and unit == 'probability')):
         return None
     if name == 'Half_Life_Obach' and value < 0:
         return None
@@ -111,14 +130,14 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                     name = _KNOWN.get(key, (None, key, None))[1]
                     if kind == 'classification':
                         explanations[key] = f'{name}的分类分数是模型输出。'
-                        explanations['calibration'] = '记录未提供概率校准证据，不能由此推断人体事件发生概率。'
+                        explanations['calibration'] = '该端点记录未提供概率校准证据，不能由此推断人体事件发生概率。'
                     else:
                         explanations[key] = f'{name}的回归值是模型对该端点的数值估计，实验测量需要单独核实。'
     if operation == 'compare':
         for key, values in scores.items():
             if len(values) != len(positions):
                 continue
-            if len({item[2] for item in values}) > 1:
+            if len({item[2] for item in values}) > 1 or any(not item[2][2] for item in values):
                 lines.append(f'{key} 的任务、单位或模型版本不同，无法直接比较。')
                 missing = True
                 continue

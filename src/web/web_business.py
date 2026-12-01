@@ -586,16 +586,43 @@ class WebTurnProjection:
         return record, rows if isinstance(rows, list) else []
 
     def read_admet(self, operation, endpoints, positions, *, quoted_values=None):
-        from src.agent.admet_readback import read_admet_evidence
+        from src.agent.admet_readback import admet_read_catalog, read_admet_evidence
         from src.agent.contracts.displayed_row import descriptor_positions
+        from src.agent.planning.request_parsing import positive_intent_text
+        from .default_tool_selection import selection_subjects
+        from .decision_request import DecisionAdmissionError
         evidence, rows = self._prior_candidate_rows()
+        positive = positive_intent_text(self.query)
+        if re.search(r'(?:重新|再做|重跑|重做|再)\s*(?:一次)?\s*(?:预测|评估)|'
+                     r'\b(?:rerun|repredict|predict again)\b', positive, re.I):
+            return {'content': '当前操作只能读取已有预测，本次尚未执行新的预测。', 'status': 'not_calculated'}
         focus = evidence.get('read_focus', {})
         try:
             named_positions = descriptor_positions(self.query, len(rows))
-        except ValueError:
+            named = [subject for key, subject in selection_subjects(positive).items() if key.startswith('smiles:')]
+        except (ValueError, DecisionAdmissionError):
             return {'content': '请确认要读取的候选编号。', 'status': 'needs_clarification'}
+        if named:
+            display = [row['canonical_smiles'] for row in rows]
+            if any(subject not in display for subject in named):
+                return {'content': '本批 ADMET 记录中没有所指定的结构。', 'status': 'not_calculated'}
+            named_rows = [display.index(subject) + 1 for subject in named]
+            if named_positions and named_rows != named_positions:
+                return {'content': '所给结构与候选编号不一致，请核对。', 'status': 'needs_clarification'}
+            positions = named_rows
         if named_positions and (operation != 'compare' or len(named_positions) > 1):
             positions = named_positions
+        catalog = admet_read_catalog(evidence, self.session_id)
+        if catalog:
+            names = {key.casefold(): key for key in catalog['endpoints']}
+            names.update({'herg': 'hERG', 'dili': 'DILI', '水溶解度': 'Solubility_AqSolDB',
+                          '溶解度': 'Solubility_AqSolDB', '水溶性': 'Solubility_AqSolDB',
+                          '肝毒性': 'DILI', '肝损伤': 'DILI', '半衰期': 'Half_Life_Obach'})
+            pattern = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+            explicit = [names[m[0].casefold()] for m in re.finditer(
+                r'(?<![A-Za-z0-9_])(?:' + pattern + r')(?![A-Za-z0-9_])', positive, re.I)]
+            if explicit:
+                endpoints = list(dict.fromkeys(explicit))
         if not endpoints:
             endpoints = focus.get('endpoints', [])
         if not positions and operation != 'compare':
@@ -2381,13 +2408,13 @@ class WebTurnProjection:
                 displayed = answer
                 if context.metadata['prior_candidate_context'].get('admet_reads') and answer.lstrip().startswith('{'):
                     from src.agent.contracts.decision import DecisionProtocolError, decode_protocol_json
+                    from src.agent.admet_readback import valid_admet_read
                     try:
                         read = decode_protocol_json(answer, max_bytes=4096, max_depth=3)
                     except DecisionProtocolError:
                         read = None
                     if isinstance(read, dict) and read.get('source') == 'admet':
-                        if set(read) == {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'} and (
-                                read['scope'] in ('current', 'existing') and read['remaining'] == ''):
+                        if valid_admet_read(read) and not read['remaining']:
                             reply = self.read_admet(read['field'], read['endpoints'], read['positions'])
                         else:
                             reply = {'content': '请确认要读取的候选和端点。', 'status': 'partial'}

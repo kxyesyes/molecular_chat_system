@@ -275,14 +275,8 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
         else '')
     if (candidate_context_guidance
             and requirement_payload['request']['metadata']['prior_candidate_context'].get('admet_reads')):
-        candidate_context_guidance += (
-            'For a simple ADMET value, comparison, or score-meaning read, return finish/chat with text containing '
-            'just {"source":"admet","field":"value|compare|explain","positions":[],"endpoints":[],'
-            '"scope":"existing","remaining":""}. The server will supply the numbers and result. '
-            'Use 1-based positions in requested order and exact endpoint IDs. Reuse admet_reads.focus '
-            'for implied positions or endpoints. Include every position for an explicit whole-batch read. '
-            'Leave ambiguous singular positions empty. For a broader consultation or an additional action, '
-            'answer the complete request under the normal rules. ')
+        from src.agent.admet_readback import READ_INSTRUCTION
+        candidate_context_guidance += READ_INSTRUCTION + ' For a broader consultation answer the complete request. '
     if (candidate_context_guidance
             and requirement_payload['request']['metadata']['prior_candidate_context'].get('scope') == 'selected_descriptor'):
         candidate_context_guidance = (

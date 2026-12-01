@@ -107,6 +107,62 @@ def test_explicit_ordinal_wins_over_incorrect_model_row_and_honors_full_precisio
     assert '.4000712345678912' in answer['content'] and 'CCO' not in answer['content']
 
 
+def test_legacy_probability_unit_is_retained_without_claiming_calibration(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    evidence['candidates'][0]['admet']['endpoints']['DILI']['unit'] = 'probability'
+    answer = read_admet_evidence(evidence, 'owner', operation='explain', endpoints=['DILI'], positions=[1])
+    assert answer['status'] == 'completed'
+    assert all(term in answer['content'] for term in ('probability', '0.40008', '未提供概率校准'))
+
+
+def test_supplied_calibration_remains_sample_scoped_with_admet_already_in_session(evidence):
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_supplied_calibration import QUESTION
+    history = [{'candidate_evidence': evidence}]
+    report = WebTurnProjection(QUESTION, 'owner', history).followup(enable_tools=True)
+    assert report['supplied_calibration'] and report['status'] == 'completed'
+    assert all(term in report['content'] for term in ('0.04', '0.25', '样本'))
+    assert 'DILI' not in report['content']
+    history[-1]['assistant'] = report['content']
+    turn = WebTurnProjection('那第二个候选的肝毒性分数有临床校准吗？', 'owner', history)
+    answer = turn.read_admet('explain', ['DILI'], [2])
+    assert '该端点记录未提供概率校准' in answer['content']
+    assert not any(term in answer['content'] for term in ('0.04', '0.25', 'Brier'))
+
+
+def test_explicit_structure_endpoint_and_new_execution_take_precedence_over_wrong_proposal(evidence):
+    from src.web.web_business import WebTurnProjection
+    history = [{'candidate_evidence': evidence}]
+    requested = WebTurnProjection('告诉我 CCN 的 DILI 数值。', 'owner', history)
+    answer = requested.read_admet('value', ['Solubility_AqSolDB'], [1])
+    assert 'CCN' in answer['content'] and '0.40007' in answer['content']
+    assert 'CCO' not in answer['content'] and 'Solubility' not in answer['content']
+    for query in ('换成 CCF，重新预测肝毒性。', '不要读旧结果，重新预测 CCN 的 DILI。', '那 CCF 的 DILI 呢？'):
+        rejected = WebTurnProjection(query, 'owner', history).read_admet('value', ['DILI'], [1])
+        assert rejected['status'] != 'completed' and '0.400' not in rejected['content']
+
+
+def test_missing_model_version_cannot_authorize_a_cross_candidate_ordering(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    for row in evidence['candidates']:
+        del row['admet']['model_version']
+    result = read_admet_evidence(evidence, 'owner', operation='compare', endpoints=['DILI'], positions=[2, 1])
+    assert result['status'] == 'partial' and '最高' not in result['content']
+
+
+def test_admet_row_comparison_from_existing_batch_avoids_generated_card_resolver(evidence, tmp_path):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    model = ReadModel(dict(source='admet', field='compare', endpoints=['Solubility_AqSolDB'], positions=[2, 1],
+                           scope='existing', remaining=''))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'compare.sqlite'), model)
+    query = '按照第二个、第一个的顺序，把它们的水溶性估计摆在一起，哪个数字大？'
+    answer, frames = run_web_turn(handler, query, [{'candidate_evidence': evidence}], 'owner')
+    assert answer['status'] == 'completed' and '记录值相同' in answer['content']
+    assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+
+
 def test_comparison_does_not_sort_predictions_with_different_units_or_versions(evidence):
     from src.agent.admet_readback import read_admet_evidence
     evidence['candidates'][0]['admet']['model_version'] = 'older-fixture'
