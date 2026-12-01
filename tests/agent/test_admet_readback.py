@@ -113,3 +113,24 @@ def test_all_requested_endpoint_meanings_and_ties(evidence):
     assert all(term in view['content'] for term in ('药物性肝损伤', '通道阻断'))
     tie = read_admet_evidence(evidence, 'owner', operation='compare', positions=[], endpoints=['Solubility_AqSolDB'])
     assert '记录值相同' in tie['content']
+
+
+def test_home_semantic_read_and_ellipsis_share_candidate_and_endpoint(evidence, tmp_path):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    def proposal(field, endpoints, positions):
+        return dict(source='admet', field=field, positions=positions, endpoints=endpoints, scope='existing', remaining='')
+    model = ReadModel(proposal('value', ['DILI'], [2]), proposal('explain', [], []),
+                      proposal('compare', ['DILI'], [2, 1]))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'reads.sqlite'), model)
+    history = [{'candidate_evidence': evidence}]
+    for question, expected in [('列表后面那个，肝损伤一项给了几分？', ['CCN', '0.40007']),
+                               ('这个数字什么意思？', ['CCN', '药物性肝损伤', '校准']),
+                               ('顺序反过来并排看看刚才这个指标。', ['CCN', 'CCO', '最高'])]:
+        answer, frames = run_web_turn(handler, question, history, 'owner')
+        assert answer['status'] == 'completed', answer
+        assert all(term in answer['content'] for term in expected)
+        assert not any(frame.get('tool_result_sequence') for frame in frames)
+    assert len(model.calls) == 3

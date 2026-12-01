@@ -18,6 +18,12 @@ def available_reads(projection):
     previous = projection.history[-1]
     question = projection.query
     catalog = {}
+    from src.agent.admet_readback import admet_read_catalog
+    candidate = previous.get('candidate_evidence')
+    admet = admet_read_catalog(candidate, projection.session_id)
+    if admet:
+        focus = candidate.get('read_focus', {})
+        catalog['admet'] = {**admet, 'fields': ['value', 'compare', 'explain'], 'focus': focus}
     # These are domains with live evidence, not complete question templates.
     descriptor = descriptor_context(projection.history, projection.session_id).get('property_evidence')
     if descriptor and re.search(r'测|来源|出处|实验|怎么算|怎么得|origin|measur|experiment|derived', question, re.I):
@@ -56,9 +62,18 @@ _PROMPT = (
 async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget):
     if contains_secret_material(question):
         return None
+    prompt = _PROMPT
+    if 'admet' in catalog:
+        prompt += (' For source admet only use {"source":"admet","field":"value|compare|explain",'
+                   '"positions":[],"endpoints":[],"scope":"existing","remaining":""}. '
+                   'Use exact endpoint IDs matching the requested concepts and 1-based displayed positions in '
+                   'requested order. For implicit follow-ups reuse focus. For compare all, use all positions. '
+                   'If the user is simply asking about a score, explain its meaning from the existing record. '
+                   'Do not choose an arbitrary molecule for an ambiguous singular reference. '
+                   'For a new prediction, a rerun, or a broader consultation outside these three reads, return {}.')
     response = await ModelProviderAdapter(model, mode).request(
         [{'role': 'user', 'content': json.dumps({'question': question, 'catalog': catalog}, ensure_ascii=False)}],
-        timeout_seconds, system_message={'role': 'system', 'content': _PROMPT},
+        timeout_seconds, system_message={'role': 'system', 'content': prompt},
         max_tokens=max_tokens, temperature=0, input_budget=input_budget)
     decision = response.decision
     if (not response.success or not isinstance(decision, FinishDecision) or decision.response_kind != 'chat'
@@ -68,12 +83,22 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         read = decode_protocol_json(decision.text, max_bytes=4096, max_depth=3)
     except DecisionProtocolError:
         return None
-    if not isinstance(read, dict) or set(read) != {'source', 'field', 'position', 'scope', 'remaining'}:
+    if not isinstance(read, dict):
         return None
-    source = catalog.get(read['source']) if isinstance(read['source'], str) else None
-    if (not source or read['field'] != source['field'] or type(read['position']) is not int
-            or read['position'] < 1 or read['scope'] not in ('current', 'existing', 'refresh')
-            or not isinstance(read['remaining'], str)):
+    source = catalog.get(read['source']) if isinstance(read.get('source'), str) else None
+    if not source or not isinstance(read.get('remaining'), str):
+        return None
+    if read['source'] == 'admet':
+        if (set(read) != {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'}
+                or read['field'] not in source['fields'] or read['scope'] not in ('current', 'existing')
+                or not isinstance(read['positions'], list) or not isinstance(read['endpoints'], list)
+                or any(type(i) is not int for i in read['positions'])
+                or any(not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', key)
+                       for key in read['endpoints'])):
+            return None
+    elif (set(read) != {'source', 'field', 'position', 'scope', 'remaining'} or read['field'] != source['field']
+            or type(read['position']) is not int or read['position'] < 1
+            or read['scope'] not in ('current', 'existing', 'refresh')):
         return None
     remaining = read['remaining']
     read_part = question
@@ -90,7 +115,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                    r'(?:计算|评估|训练|保存|启动|对接|提交|运行|预测|生成|calculate|execute|predict)', question, re.I):
         return None
     ordinal = re.search(r'(?P<back>倒数)?第\s*(?P<n>' + ORDINAL + r')', read_part)
-    if ordinal:
+    if ordinal and read['source'] != 'admet':
         position = ordinal_number(ordinal['n'])
         if ordinal['back']:
             position = source['positions'] + 1 - position
@@ -107,7 +132,10 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
 
 
 def read_result(projection, read, *, enable_tools, resolve_selection=None):
-    source, position = read['source'], read['position']
+    source = read['source']
+    if source == 'admet':
+        return projection.read_admet(read['field'], read['endpoints'], read['positions'])
+    position = read['position']
     if source == 'papers':
         return projection.paper_abstract(position, fetch=enable_tools and read['scope'] != 'existing',
                                          refresh=read['scope'] == 'refresh')
