@@ -139,6 +139,86 @@ def test_goal_finish_covers_original_operations_even_when_model_omits_rules(repa
         assert "类药" in answer["text"]
 
 
+@pytest.mark.parametrize("legacy,wrong_metric", [(False, False), (True, False), (False, True)])
+def test_goal_logp_difference_uses_verified_unrounded_pair(legacy, wrong_metric):
+    from rdkit import Chem
+    from rdkit.Chem import Crippen
+    batch = (PROPERTY[0], {"smiles": ["CCO", "CCN"]})
+    rows = []
+    for smiles in batch[1]["smiles"]:
+        value = Crippen.MolLogP(Chem.MolFromSmiles(smiles))
+        row = dict(smiles=smiles, logp=round(value, 3))
+        if not legacy:
+            row['raw_properties'] = {'logp': value}
+        rows.append(row)
+    tools = Tools()
+    tools.execute_hook = lambda step: dict(ok=True, message='verified', facts=rows)
+    async def decide(payload, n):
+        if n == 1 or (wrong_metric and n == 2):
+            proposed = plan(batch)
+            if wrong_metric and n == 1:
+                proposed.arguments['mass_difference'] = dict(subject='max', reference='min')
+            return proposed
+        return finish('r1')
+    answer = asyncio.run(run(GoalState('计算 CCO 和 CCN 的 logP 差值。'), Model(decide), tools))
+    assert tools.calls == [batch] and ' Da' not in answer['text']
+    if legacy:
+        assert answer['status'] == 'partial' and '原始' in answer['text']
+    else:
+        assert answer['status'] == 'completed'
+        assert '0.0336' in answer['text']
+
+
+@pytest.mark.parametrize("choice,legacy", [(0, False), (1, False), (1, True)])
+def test_ranked_lipinski_uses_raw_logp_when_display_values_tie(choice, legacy):
+    from rdkit import Chem
+    from rdkit.Chem import Crippen
+    smiles = ['Cc1cc(O)cc(F)c1', 'CCc1cc(N)cc(OC)c1']
+    state = GoalState('比较 ' + ' 和 '.join(smiles) + '，只对 logP 较高的候选检查 Lipinski。')
+    state.rule_dependency = dict(field='logp', order='max', smiles=smiles)
+    batch, rules = (PROPERTY[0], dict(smiles=smiles)), (RULES[0], dict(smiles=[smiles[choice]]))
+    rows = [dict(smiles=s, logp=1.840, raw_properties={'logp': Crippen.MolLogP(Chem.MolFromSmiles(s))}) for s in smiles]
+    if legacy:
+        for row in rows:
+            del row['raw_properties']
+        rows[0]['logp'] = 1.83  # Distinct display values alone cannot authorize the rule check.
+    tools = Tools()
+    tools.execute_hook = lambda step: dict(ok=True, message='verified', facts=rows if step.tool_name == batch[0] else [])
+    async def decide(payload, n):
+        if n == 1:
+            return plan(batch)
+        return plan(batch, rules) if n == 2 else finish('r1', 'r2')
+    answer = asyncio.run(run(state, Model(decide), tools))
+    allowed = choice == 1 and not legacy
+    assert tools.calls == ([batch, rules] if allowed else [batch])
+    assert (answer['status'] == 'completed') == allowed
+
+
+def test_difference_metric_binds_to_the_requested_measurement():
+    from src.web.property_comparison import difference_metric
+    assert difference_metric('列出 CCO 和 CCN 的 logP，并计算它们的分子量差值') == 'molecular_weight'
+    assert difference_metric('列出分子量，并计算两者的 logP 差值') == 'logp'
+    assert difference_metric('Show logP and the difference in molecular weight for CCO and CCN.') == 'molecular_weight'
+    assert difference_metric('Show molecular weight and the difference in their logP.') == 'logp'
+
+
+def test_logp_selectors_must_resolve_to_two_different_rows():
+    from src.web.goal_planning import _logp_pair
+    rows = [dict(smiles=s, raw_properties={'logp': v}) for s, v in [('CCO', -.0014), ('CCN', -.035)]]
+    assert _logp_pair(rows, dict(subject=1, reference='max')) is None
+    rows[1]['raw_properties']['logp'] = rows[0]['raw_properties']['logp']
+    assert _logp_pair(rows, dict(subject='min', reference='max')) == ('CCO', 'CCN', 0)
+
+
+@pytest.mark.parametrize('field,order', [('molecular_weight', 'max'), ('logp', 'min')])
+def test_ranked_logp_request_rejects_a_different_model_condition(field, order):
+    from src.web.default_tool_selection import bind_rule_dependency
+    subjects = {'smiles:1': 'CCO', 'smiles:2': 'CCN'}
+    with pytest.raises(ValueError):
+        bind_rule_dependency(dict(field=field, order=order, subject_ids=list(subjects)),
+                             subjects, '比较 CCO、CCN，只对 logP 较高的候选检查 Lipinski')
+
+
 def test_goal_requires_original_batch_and_the_requested_difference():
     for query, step, expected in [
         ("列出 CCO、CCN 的分子量", PROPERTY, "CCN"),

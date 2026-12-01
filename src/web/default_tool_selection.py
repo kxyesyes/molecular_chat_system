@@ -19,6 +19,7 @@ from src.target_search.exact_pdb import has_pdb_constraint
 from src.target_identifiers import MAX_TARGET_LOOKUPS
 from .decision_request import DecisionAdmissionError
 from .goal_tools import GOAL_TOOL_NAMES, GoalTools, WEB_TARGET_FUNCTION
+from .property_comparison import difference_metric
 
 
 def chat_tool_catalog(registry):
@@ -37,6 +38,8 @@ _RESERVED = re.compile(
     r"|\b(?:train(?:ing)?|save|persist|delete|upload|download)\b", re.I)
 _ONLY_BY_WEIGHT = re.compile(r"(?:只|仅)(?:对|看|给|查)?(?:较|更|最)(轻|重)"
                              r"|\bonly\s+(?:for\s+)?the\s+(light(?:er|est)|heav(?:ier|iest))\b", re.I)
+_ONLY_BY_LOGP = re.compile(r"(?:只|仅)(?:对|看|给|查)?\s*log\s*p\s*(?:较|更|最)(高|低)"
+                           r"|\bonly\b[^,;.!?\n]*?\b(high(?:er|est)|low(?:er|est))\s+log\s*p\b", re.I)
 _RULE_NAME = r'(?:规则|类药|Lipinski|Veber|drug[- ]?likeness|rules?)'
 _RANK = r'(?:最|较|更)(?:轻|重|小|大|高|低|亲油|疏水)'
 _WHOLE_BATCH_RULES = re.compile(
@@ -178,7 +181,8 @@ or difference. This comparison reads existing evidence and does not authorize a 
 def bind_rule_dependency(rule, subjects, query):
     """Verify a proposed ranking against this goal's complete, ordered subject slots."""
     restrictions = list(_ONLY_BY_WEIGHT.finditer(query))
-    if rule is None and not restrictions:
+    logp_restriction = _ONLY_BY_LOGP.search(query)
+    if rule is None and not restrictions and not logp_restriction:
         return None
     if _WHOLE_BATCH_RULES.search(query):
         raise ValueError("请对本次指定的全部候选检查类药规则。")
@@ -191,6 +195,11 @@ def bind_rule_dependency(rule, subjects, query):
         word = (match[1] or match[2]).lower()
         order = "min" if word == "轻" or word.startswith("light") else "max"
         if (rule["field"], rule["order"]) != ("molecular_weight", order):
+            raise ValueError("拟选择的比较条件与请求不一致，请确认要检查的候选。")
+    if logp_restriction:
+        word = (logp_restriction[1] or logp_restriction[2]).lower()
+        order = 'max' if word == '高' or word.startswith('high') else 'min'
+        if (rule['field'], rule['order']) != ('logp', order):
             raise ValueError("拟选择的比较条件与请求不一致，请确认要检查的候选。")
     return {"field": rule["field"], "order": rule["order"], "smiles": [subjects[key] for key in ids]}
 
@@ -278,6 +287,7 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
             return unavailable
         field, rows, unit = args["field"], args["rows"], args["unit"]
         if (field not in ("molecular_weight", "logp")
+                or difference_metric(query) not in (None, field)
                 or unit not in (("logP",) if field == "logp" else ("Da", "g/mol"))
                 or type(rows) is not list or len(rows) != 2 or rows[0] == rows[1]
                 or any(type(i) is not int or not 1 <= i <= len(table_rows)

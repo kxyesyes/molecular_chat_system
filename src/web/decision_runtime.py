@@ -1553,11 +1553,12 @@ class WebDecisionRuntime:
                 required_rows.add(row_by_smiles[current])
             if not required_rows.issubset(proposal.arguments['rows']):
                 raise DecisionAdmissionError('request_clarification_required')
-            answer = descriptor_difference(table, proposal.arguments, query)
+            answer, complete = descriptor_difference(batch, proposal.arguments, query)
             projection.entry.update(prior)
             turn.scientific_update = [projection.entry]
-            result = AgentResult(turn.trace_id, True, answer, final_answer=answer,
-                outcome=RunOutcome.COMPLETED, metadata={'binding_profile': 'medchat-web-v1'})
+            result = AgentResult(turn.trace_id, complete, answer, final_answer=answer, partial=not complete,
+                outcome=RunOutcome.COMPLETED if complete else RunOutcome.PARTIAL,
+                metadata={'binding_profile': 'medchat-web-v1'})
             for frame in await _prepare_result_frames(handler, result, False, websocket=destination, store=self.store):
                 await destination.send_text(frame)
             return None

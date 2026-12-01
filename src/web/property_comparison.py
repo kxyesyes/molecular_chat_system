@@ -102,19 +102,41 @@ def referenced_descriptor_row(query, context):
     return None
 
 
-def descriptor_difference(table, choice, query):
+def difference_metric(query, *, unspecified=None):
+    delta = re.search(r'(?:轻|重|相差|差了?)多少|差值|差异是多少|\b(?:difference|how much (?:lighter|heavier))\b', query, re.I)
+    if not delta:
+        return None
+    if re.search(r'轻|重|lighter|heavier', delta[0], re.I):
+        return 'molecular_weight'
+    metric = r'log\s*p|分子量|摩尔质量|\b(?:(?:molecular\s+)?(?:mass|weight)|MW|Da)\b'
+    complement = re.match(r'\s+(?:in|of)\s+(?:(?:the|their)\s+)?(' + metric + r')', query[delta.end():], re.I)
+    if complement:
+        return 'logp' if complement[1].lower().startswith('log') else 'molecular_weight'
+    metrics = list(re.finditer(metric, query, re.I))
+    if metrics:
+        nearest = min(metrics, key=lambda m: max(m.start() - delta.end(), delta.start() - m.end(), 0))
+        return 'logp' if nearest[0].lower().startswith('log') else 'molecular_weight'
+    return unspecified
+
+
+def descriptor_difference(batch, choice, query):
     """Render only the two bound rows and the requested unit from verified measurements."""
     from decimal import Decimal
 
     field = choice['field']
-    first, second = (table['rows'][index - 1] for index in choice['rows'])
+    first, second = (batch['rows'][index - 1] for index in choice['rows'])
+    if field == 'logp':
+        raw = raw_descriptor_values([first, second], field)
+        pair = f"{first['smiles']} 与 {second['smiles']}"
+        if not raw:
+            return f'{pair} 的记录只有显示值，缺少计算差值所需的原始 logP。', False
+        return f'{pair} 的 logP 差值为 {abs(raw[0] - raw[1]):.6g}（按原始值）。', True
     left, right = (Decimal(str(row[field])) for row in (first, second))
-    molar = field == 'molecular_weight' and (choice['unit'] == 'g/mol' or
-        re.search(r'g\s*/\s*mol|每摩尔|摩尔质量', query, re.I))
-    unit = (' g/mol' if molar else ' Da') if field == 'molecular_weight' else ''
-    label = '摩尔质量' if molar else '分子量' if field == 'molecular_weight' else 'logP'
+    molar = choice['unit'] == 'g/mol' or re.search(r'g\s*/\s*mol|每摩尔|摩尔质量', query, re.I)
+    unit = ' g/mol' if molar else ' Da'
+    label = '摩尔质量' if molar else '分子量'
     return (f"{first['smiles']}（{left}{unit}）与 {second['smiles']}（{right}{unit}）"
-            f"的计算{label}相差 {abs(left-right)}{unit}。")
+            f"的计算{label}相差 {abs(left-right)}{unit}。"), True
 
 
 @dataclass(frozen=True)
@@ -497,35 +519,50 @@ def raw_descriptor_values(rows, key):
 
 def batch_logp_followup(query, history, session_id):
     """Compare stored logP values in the original display order."""
+    ordinal = rf'第\s*{ORDINAL}\s*(?:项|个|行)(?:分子)?'
+    pair_question = re.fullmatch(
+        rf'\s*(?:沿用上面的数值[，,]\s*)?(?:(?:上面|刚才)?{ordinal}\s*(?:和|与|跟)\s*{ordinal}'
+        r'|(?P<both>(?:这|那)两[个种](?:分子|结构)?|两者))\s*的?\s*log\s*p\s*'
+        r'(?:相?差多少|差值(?:是|为)?多少)[？?。]?\s*', query, re.I)
     match = re.fullmatch(
         r'\s*(?P<prior>(?:(?:刚才|之前|上一轮)(?:比较的)?)?'
         r'(?:(?:这|那)?(?P<pair>两个|两种)|这批|那批|整批)(?:分子)?[，,]?\s*)?'
         r'哪(?:一)?个(?:分子)?的?\s*log\s*p\s*(?:更|较|最)(?P<direction>高|低)'
-        r'(?:[？?，,]\s*差(?:值)?(?:是)?多少)?[？?。.!！]?'
+        r'(?:[？?，,]\s*(?P<delta>差(?:值)?(?:是)?多少))?[？?。.!！]?'
         r'(?:\s*仅根据(?:刚才|之前|上一轮)的计算回答[。.!！]?)?\s*', query, re.I)
     compare_all = re.fullmatch(r'\s*(?:请)?比较(?:一下)?(?:这批|那批|整批)(?:分子)?的?\s*log\s*p[？?。.!！]?\s*',
                                query, re.I)
-    if not match and not compare_all:
+    if not match and not compare_all and not pair_question:
         return None
     context = descriptor_context(history, session_id)
     evidence = context.get('batch_property_evidence')
     if not evidence and match and not match['prior']:
         return None  # Other workflows may own an implicit candidate comparison.
     rows = evidence.get('rows', []) if evidence else []
+    if pair_question and not evidence:
+        return None
     if (not context.get('batch_property_evidence_reused') or not isinstance(rows, list) or len(rows) < 2
             or (match and match['pair'] and len(rows) != 2)):
         return {'content': '无法核对要比较的分子性质记录，请提供要比较的 SMILES。',
                 'status': 'not_calculated'}
+    if pair_question:
+        positions = ([1, 2] if len(rows) == 2 else []) if pair_question['both'] else descriptor_positions(query, len(rows))
+        if len(set(positions)) != 2 or 0 in positions:
+            return {'content': f'请从本批 {len(rows)} 个分子中选择两个不同的序号。',
+                    'status': 'not_calculated', 'reused_evidence': evidence}
+        answer, complete = descriptor_difference(evidence, dict(field='logp', rows=positions), query)
+        return {'content': answer, 'status': 'completed' if complete else 'partial', 'reused_evidence': evidence}
     values = [row.get('logp') for row in rows]
     if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
         return {'content': '上一轮缺少可比较的 LogP 数据，请重新计算。', 'status': 'not_calculated'}
     listings = '；'.join(f"`{row['smiles']}`：{row['logp']:.3f}" for row in rows)
     raw = raw_descriptor_values(rows, 'logp')
+    if not raw and match and match['delta']:
+        return {'content': f'{listings}。缺少计算差值所需的原始 logP。', 'status': 'partial',
+                'reused_evidence': evidence}
     ordering = raw or values
-    difference = max(values) - min(values)
-    delta = f'{difference:.3f}'
-    if raw and difference == 0 and max(raw) != min(raw):
-        delta = f'{max(raw) - min(raw):.4g}（按原始值）'
+    difference = max(ordering) - min(ordering)
+    delta = f'{difference:.6g}（按原始值）' if raw else f'{difference:.3f}（按显示值）'
     status = 'completed'
     if compare_all:
         conclusion = f'最高与最低的 LogP 差值为 {delta}。'
@@ -589,7 +626,12 @@ def batch_descriptor_comparison(rows, metrics):
                 relation += f'，{names[high]} 比 {names[1-high]} {direction}'
                 diff = abs(Decimal(str(shown[0])) - Decimal(str(shown[1])))
                 unit = ' Da' if metric == 'mw' else ' Å²' if metric == 'tpsa' else ''
-                relation += f'，按显示值相差 {diff}{unit}' if diff else '（显示值相同，按原始数值比较）'
+                if metric == 'logp' and raw is not None:
+                    if not diff:
+                        relation += '（显示值相同，按原始数值比较）'
+                    relation += f'，按原始值相差 {abs(raw[0]-raw[1]):.6g}'
+                else:
+                    relation += f'，按显示值相差 {diff}{unit}' if diff else '（显示值相同，按原始数值比较）'
         comparisons.append(f'{label}：{relation}')
     return '；'.join(comparisons) + '。' if comparisons else ''
 
