@@ -52,7 +52,7 @@ def available_reads(projection):
         except ValueError:
             multiple_rows = False
         focus = candidate.get('read_focus', {})
-        if focus or multiple_rows or not projection.readback_contexts.get('prior_candidate_context'):
+        if focus or multiple_rows or previous_batch_requested(question) or not projection.readback_contexts.get('prior_candidate_context'):
             catalog['admet'] = {**admet, 'fields': ['value', 'compare', 'explain'], 'focus': focus}
     # These are domains with live evidence, not complete question templates.
     descriptor = descriptor_context(projection.history, projection.session_id).get('property_evidence')
@@ -217,13 +217,16 @@ def prior_catalog_projection(projection, history):
             return None
         if key == 'property_evidence':
             return (data['trace_id'], data['evidence_id'])
+        if key == 'candidate_evidence':
+            from src.agent.admet_readback import admet_read_catalog
+            return data.get('trace_id') if admet_read_catalog(data, owner) else None
         if key == 'literature_research':
             return tuple(row['pmid'] for row in data.get('candidates', [])) or None
         return data.get('result_digest')
     latest, prior = {}, {}
     for entry in reversed(history):
         descriptor = descriptor_context([entry], owner)
-        records = dict(property_evidence=descriptor.get('property_evidence'),
+        records = dict(property_evidence=descriptor.get('property_evidence'), candidate_evidence=entry.get('candidate_evidence'),
                        literature_research=entry.get('literature_research'),
                        reverse_target_evidence=entry.get('reverse_target_evidence'))
         for key, data in records.items():

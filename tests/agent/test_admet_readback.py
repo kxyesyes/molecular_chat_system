@@ -183,6 +183,20 @@ def test_explicit_values_only_format_omits_comparison(evidence):
     assert not any(term in answer['content'] for term in ('最高', '最低'))
 
 
+def test_explicit_previous_batch_reads_previous_admet_without_replacing_current(evidence):
+    from src.web.result_readback import available_reads, prior_catalog_projection, read_result
+    from src.web.web_business import WebTurnProjection
+    current = deepcopy(evidence)
+    current.update(trace_id='later', candidates=[current['candidates'][1]])
+    history = [{'candidate_evidence': evidence}, {'candidate_evidence': current}]
+    turn = WebTurnProjection('回看上一批第一个候选的 DILI。', 'owner', history)
+    past = prior_catalog_projection(turn, history)
+    assert 'admet' in available_reads(past)
+    read = dict(source='admet', field='value', endpoints=['DILI'], positions=[1], remaining='')
+    assert '0.40008' in read_result(past, read, enable_tools=False)['content']
+    assert current['trace_id'] == 'later' and 'read_focus' not in current
+
+
 def test_comparison_does_not_sort_predictions_with_different_units_or_versions(evidence):
     from src.agent.admet_readback import read_admet_evidence
     evidence['candidates'][0]['admet']['model_version'] = 'older-fixture'
