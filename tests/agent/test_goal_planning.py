@@ -74,6 +74,26 @@ def test_conditional_request_cannot_authorize_new_work_without_evidence_or_match
 
 
 PROPERTY = ("property_calculator", {"smiles": ["CCO"]})
+
+
+def test_invalid_conditional_proposal_gets_one_actionable_repair_without_dispatch():
+    state = GoalState('如果 CCO 分子量超过 500 Da 才查 Lipinski')
+    tools = Tools()
+
+    async def decide(payload, n):
+        attempt = plan(PROPERTY)
+        attempt.arguments['condition'] = dict(metric='molecular_weight', operator='>', threshold=505,
+                                              unit='Da', action='drug_likeness_assessment', smiles=['CCO'])
+        return attempt
+
+    model = Model(decide)
+    result = asyncio.run(run(state, model, tools))
+    assert len(model.inputs) == 2
+    assert '条件' in model.inputs[1]['feedback']
+    assert result['status'] == 'not_calculated'
+    assert '条件' in result['text']
+    assert tools.calls == []
+
 RULES = ("drug_likeness_assessment", {"smiles": ["CCO"]})
 TARGET = ("target_database_search", {"uniprot_id": "P06276"})
 

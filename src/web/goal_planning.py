@@ -76,11 +76,13 @@ Submit one MedChat decision per round, version "1". At the start of each revisio
 For a condition, first plan only the checks justified now; reconsider the condition when their facts arrive.
 When numeric_condition is true, your first plan_goal arguments must also declare "condition" with
 "metric" (molecular_weight/logp/tpsa/qed/hba/hbd), "operator" (>, >=, <, <=), numeric "threshold",
-"unit" (Da/dimensionless/Å²/count as applicable), "smiles" (the supplied ordered SMILES) and
+"unit" (Da/dimensionless/Å²/count as applicable) and
 "action" ("drug_likeness_assessment" for a requested check, "select" for a hypothetical selection).
-Start with property_calculator covering those SMILES. After its observation include the drug-likeness
-step only for matching rows in their original order, only for an execution request. Finish a verified
-empty selection using the property receipt. A previous_condition supplies omitted details on revisions.
+The server binds the subjects. Use an array of literal ordered SMILES in property_calculator.arguments.smiles.
+Keep this property step in the plan. verified_selection, when present, is the server's comparison of
+the bound rows; use exactly those SMILES in order for an authorized rule check. An empty list or a request
+to preview needs only the property receipt. When the user authorizes execution after a preview, keep the
+previous_condition metric, operator, threshold and unit and change action to drug_likeness_assessment.
 If rule_dependency is present, include property_calculator for its complete ordered SMILES batch. After its
 verified observation arrives, retain that step and include drug_likeness_assessment for the single row
 selected by its field and min/max order. Compare raw_properties when available; only a tie at the available
@@ -376,6 +378,8 @@ class _GoalRun:
 
     @property
     def binding_inputs(self):
+        if self.numeric_condition and self.state.condition:
+            return (self.state.goal, *self.state.condition.smiles)
         if self.rule_subjects is not None:
             return tuple(self.rule_subjects.values())
         return (*self.state.user_texts, *self.state.referenced_smiles, *self.previous_inputs)
@@ -543,13 +547,21 @@ class _GoalRun:
     async def request_model(self, payload):
         self._check_cancel()
         if self.proposal_revision != self.state.revision:
-            from .default_tool_selection import requested_goal_checks
+            from .default_tool_selection import requested_goal_checks, selection_subjects
             text = self.selection['goal'] if self.selection and self.state.revision == 1 else self.state.goal
             if self.state.condition:
                 self.state.previous_condition = self.state.condition
             self.state.condition = None
             self.numeric_condition = threshold_request(text, self.state.previous_condition)
             refs = [self.selection['smiles']] if self.selection and self.state.revision == 1 else self.state.referenced_smiles
+            if self.numeric_condition and self.state.previous_condition:
+                explicit = selection_subjects(positive_intent_text(text), referenced_smiles=refs)
+                rows = tuple(v for k, v in explicit.items() if k.startswith('smiles:'))
+                if rows and rows != self.state.previous_condition.smiles:
+                    self.state.previous_condition = None
+                    self.observations.clear()
+                    self.previous_inputs.clear()
+                    self.steps.clear()
             self.required_checks = requested_goal_checks(text, referenced_smiles=refs)
             from src.agent.scientific_session.web_requirements import named_analysis_tools
             self.forbidden_checks = set(named_analysis_tools(text)) - self.required_checks.keys()
@@ -569,6 +581,12 @@ class _GoalRun:
             request['numeric_condition'] = True
             if self.state.previous_condition:
                 request['previous_condition'] = vars(self.state.previous_condition)
+            if self.state.condition:
+                for step in self._current_steps():
+                    if step.tool_name == 'property_calculator' and (record := self.observations.get(step.key)):
+                        if record['ok']:
+                            request['verified_selection'] = self.state.condition.selected(record['facts'])
+                        break
         if self.state.rule_dependency and self.rule_goal != self.state.goal.strip():
             from .default_tool_selection import selection_subjects
             previous_rows = (self.rule_dependency['smiles'] if self.rule_dependency else
@@ -744,12 +762,18 @@ class _GoalRun:
                             s.tool_name == 'property_calculator' and s.key in self.observations)
                         for s in steps):
                     raise ValueError
-            except ValueError:
-                if self.rule_dependency:
+            except ValueError as exc:
+                self.feedback = 'Plan rejected: use plan_goal, catalog arguments and explicit user inputs.'
+                if self.numeric_condition:
+                    notice = '请核对筛选条件和工具步骤中的候选及顺序。'
+                    if self.rejected_plan_revision == revision:
+                        return self._stop(notice)
+                    self.rejected_plan_revision = revision
+                    self.feedback = notice + ' ' + str(exc)
+                elif self.rule_dependency:
                     if self.rejected_plan_revision == revision:
                         return self._stop('连续两次未能生成可执行的比较步骤，请确认要比较的候选和后续规则检查。')
                     self.rejected_plan_revision = revision
-                self.feedback = 'Plan rejected: use plan_goal, catalog arguments and explicit user inputs.'
                 if self.candidate_records and revision == 1:
                     self.feedback += (' To inspect waiting rows use one candidate_view step. For an explicit new batch '
                                       'set replace_candidate_batch:true alongside steps using the new user inputs.')

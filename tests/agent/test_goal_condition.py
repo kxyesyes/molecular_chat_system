@@ -1,0 +1,78 @@
+import pytest
+
+from src.web.goal_condition import GoalCondition, threshold_request
+from tests.agent.test_goal_planning import controlled_scheduler
+
+
+def condition(**changes):
+    return dict(dict(metric='molecular_weight', operator='>', threshold=40, unit='Da',
+                     action='drug_likeness_assessment', smiles=['CCO']), **changes)
+
+
+@pytest.mark.parametrize('query,changes', [
+    ('有 40 个候选，如果 CCO 分子量大于 500 Da 才查 Lipinski。', {}),
+    ('CCO 的分子量大于 40 Da 且 logP 大于 3 才做 Lipinski。', {}),
+    ('计算 CCO 的分子量和 logP，只对 logP 大于 40 的检查 Lipinski。', {}),
+    ('如果 CCO 的分子量不大于 40 Da 才做 Lipinski。', {}),
+    ('如果 CCO 分子量超过 40 + 500 Da 才做 Lipinski。', {}),
+    ('如果 CCO 分子量超过 40–50 Da 才做 Lipinski。', {}),
+])
+def test_proposal_cannot_detach_a_threshold_from_its_predicate(query, changes):
+    with pytest.raises(ValueError):
+        GoalCondition.bind(condition(**changes), query, ['CCO'])
+
+
+def test_upper_bound_and_qualified_predicate_do_not_fall_through_to_unconditional_check():
+    query = 'CCO，分子量不大于 40 Da 的做 Lipinski。'
+    assert threshold_request(query)
+    assert GoalCondition.bind(condition(operator='<='), query, ['CCO']).operator == '<='
+
+
+@pytest.mark.parametrize('echo,expected', [(None, True), ('CCO', True), (['CCO'], True),
+                                           ('CO', False), (['CO', 'CCO'], False)])
+def test_subjects_come_from_the_server_and_model_echo_must_match(echo, expected):
+    query = 'CCO 的分子量如果超过 40 Da 才检查 Lipinski。'
+    proposal = condition(smiles=echo)
+    if echo is None:
+        del proposal['smiles']
+    if expected:
+        assert GoalCondition.bind(proposal, query, ['CCO']).smiles == ('CCO',)
+    else:
+        with pytest.raises(ValueError):
+            GoalCondition.bind(proposal, query, ['CCO'])
+
+
+def test_preview_only_carries_a_named_operation_for_an_explicit_execution_continuation():
+    first = GoalCondition.bind(condition(threshold=500), 'CCO 分子量若大于 500 Da 就查 Lipinski。', ['CCO'])
+    preview = GoalCondition.bind(condition(action='select'), '改成 40 Da，会选中谁？', ['CCO'], first)
+    for request in ('那就查', '按这个条件检查一下。', '现在执行'):
+        assert threshold_request(request, preview)
+        assert GoalCondition.bind(condition(), request, ['CCO'], preview).action == 'drug_likeness_assessment'
+        with pytest.raises(ValueError):
+            GoalCondition.bind(condition(threshold=41), request, ['CCO'], preview)
+    for request in ('不用查', '谢谢', '那就查下一个靶点', '能解释一下吗？'):
+        assert not threshold_request(request, preview)
+    assert not threshold_request('那就查')
+
+
+def test_new_batch_does_not_expose_old_observations_to_pi():
+    import asyncio
+    from src.web.goal_planning import GoalState
+    from tests.agent.test_goal_planning import Model, Tools, run, plan, finish
+
+    tools = Tools()
+    old = tools.bind('property_calculator', {'smiles': ['CCO']}, user_texts=['CCO'])
+    previous = {old.key: dict(tool_name=old.tool_name, arguments=old.arguments,
+                              ok=True, message='verified', facts=[dict(smiles='CCO', molecular_weight=46.07)])}
+    prior = GoalCondition(**condition(smiles=('CCO',)))
+    state = GoalState('换一批，若 CO 的分子量超过 40 Da 才查 Lipinski。', previous, previous_condition=prior)
+    async def decide(payload, n):
+        if n == 1:
+            assert not payload['observations']
+            assert 'previous_condition' not in payload
+            step = plan(('property_calculator', {'smiles': ['CO']}))
+            step.arguments['condition'] = condition(smiles=['CO'])
+            return step
+        return finish(payload['observations'][0]['id'])
+    tools.execute_hook = lambda step: dict(ok=True, message='verified', facts=[dict(smiles='CO', molecular_weight=32.04)])
+    assert asyncio.run(run(state, Model(decide), tools))['status'] == 'completed'
