@@ -47,12 +47,15 @@ def available_reads(projection):
     # Established consultation turns already call Pi with the accepted facts.
     # They can propose this read in their existing response without another request.
     if admet:
+        from src.agent.contracts.concept_request import is_concept_explanation
         try:
             multiple_rows = len(descriptor_positions(question, len(admet['rows']))) > 1
         except ValueError:
             multiple_rows = False
         focus = candidate.get('read_focus', {})
-        if focus or multiple_rows or previous_batch_requested(question) or not projection.readback_contexts.get('prior_candidate_context'):
+        needs_table = previous_batch_requested(question) or multiple_rows or bool(focus)
+        if ((needs_table and not is_concept_explanation(question))
+                or not projection.readback_contexts.get('prior_candidate_context')):
             catalog['admet'] = {**admet, 'fields': ['value', 'compare', 'explain'], 'focus': focus}
     # These are domains with live evidence, not complete question templates.
     descriptor = descriptor_context(projection.history, projection.session_id).get('property_evidence')

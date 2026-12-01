@@ -6,6 +6,9 @@ import re
 
 
 _ENDPOINT = re.compile(r'[A-Za-z0-9_-]{1,100}')
+ENDPOINT_ALIASES = {'herg': 'hERG', 'dili': 'DILI', '水溶解度': 'Solubility_AqSolDB',
+                    '溶解度': 'Solubility_AqSolDB', '水溶性': 'Solubility_AqSolDB',
+                    '肝毒性': 'DILI', '肝损伤': 'DILI', '半衰期': 'Half_Life_Obach'}
 READ_INSTRUCTION = (
     'For a simple ADMET read, return finish/chat with text containing only '
     '{"source":"admet","field":"value|compare|explain","positions":[],"endpoints":[],'

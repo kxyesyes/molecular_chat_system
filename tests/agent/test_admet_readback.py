@@ -197,6 +197,12 @@ def test_explicit_previous_batch_reads_previous_admet_without_replacing_current(
     assert current['trace_id'] == 'later' and 'read_focus' not in current
 
 
+def test_home_first_report_includes_both_identifiers_and_translated_endpoint_names():
+    from src.web.decision_chat import _requested_admet_endpoints
+    query = '请预测 CCO 和 CCN 的 ADMET，重点关注 DILI、hERG 和水溶解度。'
+    assert _requested_admet_endpoints(query) == ('DILI', 'hERG', 'Solubility_AqSolDB')
+
+
 def test_comparison_does_not_sort_predictions_with_different_units_or_versions(evidence):
     from src.agent.admet_readback import read_admet_evidence
     evidence['candidates'][0]['admet']['model_version'] = 'older-fixture'

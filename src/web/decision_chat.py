@@ -131,12 +131,13 @@ def _requested_admet_endpoints(query):
     for match in _ADMET_ENDPOINT_PREDICTION.finditer(positive):
         names.extend({'herg': 'hERG', 'dili': 'DILI', 'bbb': 'BBB_Martins'}[name.casefold()]
                      for name in re.findall(r'hERG|DILI|BBB', match.group(), re.I))
+    from src.agent.admet_readback import ENDPOINT_ALIASES
+    endpoint_name = '(?:' + '|'.join(map(re.escape, ENDPOINT_ALIASES)) + r'|[A-Za-z][A-Za-z0-9_-]{0,63})'
     focused_lists = re.finditer(
-        r'重点(?:列出|查看|关注|给出)\s*(?:各自的)?\s*'
-        r'([A-Za-z][A-Za-z0-9_-]{0,63}(?:\s*(?:、|，|,|和|与|及|and)\s*'
-        r'[A-Za-z][A-Za-z0-9_-]{0,63})*)\s*(?=[，,。；;！？!?]|$)', positive, re.I)
-    names.extend(name for match in focused_lists
-                 for name in re.findall(r'[A-Za-z][A-Za-z0-9_-]{0,63}', match.group(1))
+        rf'重点(?:列出|查看|关注|给出)\s*(?:各自的)?\s*({endpoint_name}'
+        rf'(?:\s*(?:、|，|,|和|与|及|and)\s*{endpoint_name})*)\s*(?=[，,。；;！？!?]|$)', positive, re.I)
+    names.extend(ENDPOINT_ALIASES.get(name.casefold(), name) for match in focused_lists
+                 for name in re.split(r'\s*(?:、|，|,|和|与|及|\band\b)\s*', match[1], flags=re.I)
                  if name.casefold() not in {'adme', 'admet', 'and'})
     included_lists = re.finditer(
         r'(?:包括|包含)\s*([A-Za-z][A-Za-z0-9_-]{0,63}'

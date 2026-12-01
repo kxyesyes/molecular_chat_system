@@ -586,7 +586,7 @@ class WebTurnProjection:
         return record, rows if isinstance(rows, list) else []
 
     def read_admet(self, operation, endpoints, positions, *, quoted_values=None, query=None):
-        from src.agent.admet_readback import admet_read_catalog, read_admet_evidence
+        from src.agent.admet_readback import ENDPOINT_ALIASES, admet_read_catalog, read_admet_evidence
         from src.agent.contracts.displayed_row import descriptor_positions
         from src.agent.planning.request_parsing import positive_intent_text
         from .default_tool_selection import selection_subjects
@@ -616,9 +616,7 @@ class WebTurnProjection:
         catalog = admet_read_catalog(evidence, self.session_id)
         if catalog:
             names = {key.casefold(): key for key in catalog['endpoints']}
-            names.update({'herg': 'hERG', 'dili': 'DILI', '水溶解度': 'Solubility_AqSolDB',
-                          '溶解度': 'Solubility_AqSolDB', '水溶性': 'Solubility_AqSolDB',
-                          '肝毒性': 'DILI', '肝损伤': 'DILI', '半衰期': 'Half_Life_Obach'})
+            names.update(ENDPOINT_ALIASES)
             pattern = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
             explicit = [names[m[0].casefold()] for m in re.finditer(
                 r'(?<![A-Za-z0-9_])(?:' + pattern + r')(?![A-Za-z0-9_])', positive, re.I)]
