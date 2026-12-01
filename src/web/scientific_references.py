@@ -401,8 +401,8 @@ class ScientificReferenceService:
             raise ValueError(REFERENCE_CLARIFICATION)
         return query + "\n靶点: " + target
 
-    def resolve(self, query, pointer=None, selection=None, *, session_id, enable_tools):
-        if not enable_tools or not scientific_intent(query):
+    def resolve(self, query, pointer=None, selection=None, *, session_id, enable_tools, conditional_goal=False):
+        if not enable_tools or not (conditional_goal or scientific_intent(query)):
             return None
         # New valid OR invalid explicit structure stays authoritative and goes
         # through the normal input validator. Never rescue it with an old molecule.

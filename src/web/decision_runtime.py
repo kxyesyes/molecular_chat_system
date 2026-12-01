@@ -1689,12 +1689,12 @@ class WebDecisionRuntime:
             except InputBudgetExceeded:
                 raise DecisionAdmissionError('input_budget_exceeded') from None
 
-            def resolve_selection(query):
+            def resolve_selection(query, **options):
                 if self.references is None:
                     raise DecisionAdmissionError('scientific_reference_unavailable')
                 try:
                     return self.references.resolve(query, envelope.reference, envelope.selection,
-                        session_id=envelope.session_id, enable_tools=envelope.enable_tools)
+                        session_id=envelope.session_id, enable_tools=envelope.enable_tools, **options)
                 except ValueError:
                     raise DecisionAdmissionError('scientific_reference_unavailable') from None
 
@@ -1707,7 +1707,7 @@ class WebDecisionRuntime:
                 from .goal_delivery import execute_goal
                 refs = ()
                 if envelope.reference is not None or envelope.selection is not None:
-                    selected = await settle_owned_call(lambda: resolve_selection(envelope.query),
+                    selected = await settle_owned_call(lambda: resolve_selection(envelope.query, conditional_goal=True),
                                                        worker_owner=turn.worker_owner)
                     if selected is not None:
                         refs = (selected.canonical_smiles,)

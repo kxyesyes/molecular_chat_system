@@ -12,12 +12,17 @@ def test_conditional_card_uses_confirmed_row_and_rejects_revoked_view(actual_app
     async def scenario():
         async def decide(payload):
             request = json.loads(payload['messages'][-1]['content'])
-            if not request['observations']:
+            if request['plan_revision'] != request['revision']:
                 assert request['referenced_smiles'] == ['CCN']
+                preview = '会选中谁' in request['goal']
+                execute = request['goal'] == '那就查'
+                steps = [dict(tool_name='property_calculator', arguments=dict(smiles=['CCN']))]
+                if execute:
+                    steps.append(dict(tool_name='drug_likeness_assessment', arguments=dict(smiles=['CCN'])))
                 return dict(version='1', action='tool', tool_name='plan_goal', purpose='筛选已选候选',
-                            arguments=dict(steps=[dict(tool_name='property_calculator', arguments=dict(smiles=['CCN']))],
-                                           condition=dict(metric='molecular_weight', operator='>', threshold=500,
-                                                          unit='Da', action='drug_likeness_assessment')))
+                            arguments=dict(steps=steps, condition=dict(metric='molecular_weight', operator='>',
+                                           threshold=40 if preview or execute else 500, unit='Da',
+                                           action='select' if preview else 'drug_likeness_assessment')))
             return dict(version='1', action='finish', response_kind='scientific', text='完成',
                         evidence_ids=[r['id'] for r in request['observations']])
         async with actual_app(ordinary_policy=None, respond=decide) as bundle:
@@ -33,6 +38,11 @@ def test_conditional_card_uses_confirmed_row_and_rejects_revoked_view(actual_app
                 assert result['status'] == 'completed' and '跳过' in result['final_answer'], result
                 assert 'CCN' in result['final_answer'] and 'CCO' not in result['final_answer']
                 assert [f['tool'] for f in frames if f.get('phase') == 'running'] == ['property_calculator']
+                for text, tools in [('如果改成 40 Da，会选中谁？', []), ('那就查', ['drug_likeness_assessment'])]:
+                    reply = await ws.turn(dict(query, message=text))
+                    result = result_of(reply)
+                    assert result['status'] == 'completed' and 'CCN' in result['final_answer'], result
+                    assert [f['tool'] for f in reply if f.get('phase') == 'running'] == tools
                 bundle.app.agent_state_store.update_run_status('trace', 'failed')
                 frames = await ws.turn(query)
                 assert result_of(frames)['status'] == 'rejected'
