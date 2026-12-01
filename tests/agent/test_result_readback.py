@@ -151,11 +151,13 @@ def test_explicit_current_card_cannot_read_logp_origin_of_another_card():
     assert answer['status'] == 'partial' and '46.07' not in answer['content']
 
 
-def test_ambiguous_molecular_row_requires_table_source_without_execution(tmp_path):
+@pytest.mark.parametrize('reply,model_calls', [('预检那份', 0), ('I meant the list that was screened before docking.', 1)])
+def test_ambiguous_molecular_row_requires_table_source_without_execution(tmp_path, reply, model_calls):
     from src.web.docking_preflight import LigandPreflight
     from tests.agent.pi_web_support import WebSocket
     from src.web.decision_runtime import _Sender
-    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'ambiguous.sqlite'), ReadModel())
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'ambiguous.sqlite'),
+                               ReadModel(read('preflight', 'identity', 2)))
     history = [{'agent_used': True, 'batch_property_evidence': {'session_id': 'owner', 'trace_id': 't',
         'evidence_id': 'e', 'rows': [{'smiles': 'CCO'}, {'smiles': 'CCN'}]}}]
     sender = _Sender(WebSocket('owner'))
@@ -167,9 +169,9 @@ def test_ambiguous_molecular_row_requires_table_source_without_execution(tmp_pat
     clarification, frames = run_web_turn(handler, '第二个的 SMILES 是什么？', history, 'owner')
     assert '性质表' in clarification['content'] and '预检' in clarification['content']
     assert not any(frame.get('tool_result_sequence') for frame in frames)
-    chosen, _ = run_web_turn(handler, '预检那份', history, 'owner')
+    chosen, _ = run_web_turn(handler, reply, history, 'owner')
     assert '第 2 项' in chosen['content'] and 'SMILES：C。' in chosen['content']
-    assert 'CCN' not in chosen['content'] and not handler.model.calls
+    assert 'CCN' not in chosen['content'] and len(handler.model.calls) == model_calls
 
 
 def test_previous_descriptor_read_leaves_new_batch_active(tmp_path):

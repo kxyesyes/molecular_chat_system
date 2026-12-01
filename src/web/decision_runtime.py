@@ -1710,10 +1710,25 @@ class WebDecisionRuntime:
             # only be consulted by a readback explicitly scoped to a named batch.
             activity_history = (sender.scientific_memory[:-1]
                                 if envelope.reference is None and envelope.selection is None else None)
-            from .molecular_row_readback import read_molecular_row
-            followup = (None if envelope.selection is not None else await settle_owned_call(
-                lambda: read_molecular_row(projection, getattr(sender, '_ligand_preflight', None),
-                    self.references, envelope.reference), worker_owner=turn.worker_owner))
+            from .molecular_row_readback import pending_table_catalog, read_molecular_row, row_read_requested
+            table_question = projection.history[-1].get('row_read_pending') if projection.history else None
+            followup = None
+            if envelope.selection is None:
+                def read_table(selected_table=None):
+                    return read_molecular_row(projection, getattr(sender, '_ligand_preflight', None),
+                        self.references, envelope.reference, selected_table=selected_table)
+                if row_read_requested(envelope.query, table_question):
+                    followup = await settle_owned_call(read_table, worker_owner=turn.worker_owner)
+                elif table_question:
+                    catalog = pending_table_catalog(envelope.query, table_question, envelope.session_id)
+                    if catalog:
+                        from .result_readback import propose_read
+                        await self.application._refresh_llm_config_from_env()
+                        choice = await self._literature_model_request(handler, turn, propose_read, envelope.query,
+                            catalog, timeout_seconds=30, max_tokens=400)
+                        if (choice and choice['position'] == table_question['position'] and not choice['remaining']
+                                and choice['scope'] == 'current'):
+                            followup = await settle_owned_call(lambda: read_table(choice['source']), worker_owner=turn.worker_owner)
             if (followup is None and envelope.reference is None and envelope.selection is None
                     and selected_activity_values_requested(envelope.query)):
                 followup = await settle_owned_call(projection.selected_activity_values, worker_owner=turn.worker_owner)

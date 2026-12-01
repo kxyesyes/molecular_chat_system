@@ -180,8 +180,10 @@ class DockingChatController:
             if kind != 'chat' or not isinstance(query, str) or payload.get('enable_tools', True) is not True:
                 return False
             if getattr(sender, '_ligand_preflight', None) and getattr(sender, 'scientific_memory', None):
-                from .molecular_row_readback import row_read_requested
+                from .molecular_row_readback import pending_table_catalog, row_read_requested
                 previous = sender.scientific_memory[-1]
+                if pending_table_catalog(query, previous.get('row_read_pending'), sender.websocket.scope['agent_session_id']):
+                    return False
                 if row_read_requested(query, previous.get('row_read_pending')) and (
                         previous.get('row_read_pending') or payload.get('reference')
                         or previous.get('batch_property_evidence') or previous.get('descriptor_carry')):
