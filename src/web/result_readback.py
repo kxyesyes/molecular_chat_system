@@ -3,6 +3,7 @@ import json
 import re
 
 from src.agent.contracts.decision import DecisionProtocolError, FinishDecision, decode_protocol_json
+from src.agent.contracts.displayed_row import ORDINAL, ordinal_number
 from src.agent.pi_runtime.provider import ModelProviderAdapter
 from src.system.redaction import contains_secret_material
 from .decision_request import SOCIAL_TURN
@@ -49,7 +50,7 @@ _PROMPT = (
     'Return finish/chat with empty evidence_ids and text containing just JSON '
     '{"source":"...","field":"...","position":1,"scope":"current","remaining":""}. '
     'Use scope current by default, existing if only previously retrieved data may be used, '
-    'or refresh only when explicitly asked to fetch structure metadata again.')
+    'or refresh only when explicitly asked to fetch a paper abstract or structure metadata again.')
 
 
 async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget):
@@ -75,24 +76,45 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
             or not isinstance(read['remaining'], str)):
         return None
     remaining = read['remaining']
+    read_part = question
     if remaining:
         if not question.endswith(remaining):
             return None
         # Never drop a modifier from the start of an executable clause.
         prefix = question[:-len(remaining)]
-        if not re.search(r'[？?！!。；;，,]\s*(?:然后|接着|再|并且?|and then|then)?\s*$', prefix, re.I):
+        if (not re.search(r'[？?！!。；;，,]\s*(?:然后|接着|再|并且?|and then|then)?\s*$', prefix, re.I)
+                or re.search(r'如果|假如|假设|条件|只有|\b(?:if|unless|assuming)\b', prefix, re.I)):
+            return None
+        read_part = prefix
+    elif re.search(r'(?:然后|接着|然后再|并且?|再|\bthen\b)\s*(?:请)?\s*'
+                   r'(?:计算|评估|训练|保存|启动|对接|提交|运行|预测|生成|calculate|execute|predict)', question, re.I):
+        return None
+    ordinal = re.search(r'(?P<back>倒数)?第\s*(?P<n>' + ORDINAL + r')', read_part)
+    if ordinal:
+        position = ordinal_number(ordinal['n'])
+        if ordinal['back']:
+            position = source['positions'] + 1 - position
+        if position != read['position']:
+            return None
+    if read['scope'] == 'refresh' and not re.search(r'重新|刷新|重查|再查|最新|refresh|again|latest', read_part, re.I):
+        return None
+    if read['source'] == 'properties':
+        from .default_tool_selection import selection_subjects
+        named = selection_subjects(read_part)
+        if named and list(named.values()) != [source.get('smiles')]:
             return None
     return read
 
 
-def read_result(projection, read, *, enable_tools):
+def read_result(projection, read, *, enable_tools, resolve_selection=None):
     source, position = read['source'], read['position']
     if source == 'papers':
-        return projection.paper_abstract(position)
+        return projection.paper_abstract(position, fetch=enable_tools and read['scope'] != 'existing',
+                                         refresh=read['scope'] == 'refresh')
     if position != 1:
         return {'content': '当前记录没有该序号，请核对原列表。', 'status': 'partial'}
     if source == 'properties':
-        return projection.property_origin()
+        return projection.property_origin(resolve_selection)
     view = read_first_rank_structures(projection.history, session_id=projection.session_id,
         enable_tools=enable_tools and read['scope'] != 'existing', boundary=projection.reverse_boundary,
         refresh=read['scope'] == 'refresh')

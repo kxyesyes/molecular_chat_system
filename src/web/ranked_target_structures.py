@@ -166,7 +166,6 @@ def ranked_structure_followup(message, history, *, session_id, enable_tools, bou
     kind = rank_followup_kind(message)
     if kind is None:
         return None
-    unavailable = dict(status='partial', content='排名证据不可用：缺少同会话最后选定、已接受且仍有效的排名。需要先在本会话重新运行反向寻靶。', context=None)
     if kind != 'first':
         return dict(status='partial', content='请明确要引用的排名、靶点及物种；当前仅支持查询刚才排名第一的靶点结构。结构查询不授权对接。', context=None)
     return read_first_rank_structures(history, session_id=session_id, enable_tools=enable_tools, boundary=boundary)
@@ -178,14 +177,14 @@ def read_first_rank_structures(history, *, session_id, enable_tools, boundary, r
         return unavailable
     context = history[-1].get('reverse_target_evidence')
     cached = history[-1].get('ranked_structure_record')
-    if (not refresh and isinstance(cached, dict) and cached.get('version') == 1
-            and context and cached.get('context') == context
-            and boundary.resolve(context, session_id=session_id, rank=1) == cached.get('ranked_record')
-            and cached.get('ranked_record') is not None):
-        return dict(status='succeeded', content=cached['content'], context=context, record=cached)
-    if not enable_tools:
-        return dict(status='partial', content='工具已关闭，未查询排名靶点结构，也未启动对接。', context=context)
-    result = resolve_ranked_structures(boundary, context, session_id=session_id)
+    if (not refresh and isinstance(cached, dict) and cached.get('version') == 1 and context
+            and isinstance(cached.get('ranked_record'), dict)
+            and boundary.resolve(context, session_id=session_id, rank=1) == cached['ranked_record']):
+        result = cached
+    elif not enable_tools:
+        return dict(status='partial', content='工具已关闭，未查询排名靶点结构，也未启动对接。', context=None)
+    else:
+        result = resolve_ranked_structures(boundary, context, session_id=session_id)
     if result['status'] != 'resolved':
         if result['reason'] == 'rank_source_unavailable':
             return unavailable
@@ -214,5 +213,5 @@ def read_first_rank_structures(history, *, session_id, enable_tools, boundary, r
     content = '\n'.join(lines)
     if boundary.resolve(context, session_id=session_id, rank=1) != ranked:
         return unavailable
-    record = dict(version=1, content=content, context=deepcopy(context), ranked_record=ranked)
+    record = dict(result, version=1)
     return dict(status='succeeded', content=content, context=deepcopy(context), record=record)

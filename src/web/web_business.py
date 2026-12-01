@@ -700,7 +700,7 @@ class WebTurnProjection:
             r'\s*(?:刚才|上一轮)的\s*log\s*p\s*是实验测得的吗[？?]\s*'
             r'这两个数值是怎么得到的[？?。]?\s*', self.query, re.I)
         if origin_question:
-            return self.property_origin()
+            return self.property_origin(resolve_selection)
         from src.agent.pdb_origin import answer_pdb_origin
         pdb_origin = answer_pdb_origin(self.query, enable_tools=enable_tools,
                                        history=self.history, session_id=self.session_id)
@@ -2081,21 +2081,21 @@ class WebTurnProjection:
                 self.entry['needs_target_list'] = self.session_id
         return batch_reply
 
-    def property_origin(self):
+    def property_origin(self, resolve_selection=None):
         evidence = property_comparison.descriptor_context(self.history, self.session_id).get('property_evidence')
-        if (not isinstance(evidence, dict)
-                or not self.session_id or evidence.get('session_id') != self.session_id
-                or not evidence.get('trace_id') or not evidence.get('evidence_id')
+        selected = resolve_selection('只计算所选分子的 LogP。') if resolve_selection else None
+        if (not evidence or (resolve_selection and
+                             (not selected or selected.canonical_smiles != evidence.get('canonical_smiles')))
                 or any(type(evidence.get(key)) not in (int, float)
                        or not math.isfinite(evidence[key]) for key in ('molecular_weight', 'logp'))):
             return {'content': '无法核对上一轮的性质计算记录，请重新计算后查看来源。', 'status': 'partial'}
-        self.entry['property_evidence'] = deepcopy(evidence)
+        self.entry.update(property_comparison.descriptor_context(self.history, self.session_id))
         return {'content': (f"上一轮分子量为 {evidence['molecular_weight']:.2f} Da，"
                 f"logP 为 {evidence['logp']:.2f}。两者由 RDKit 根据输入结构计算；"
                 'logP 是结构估算值，不是实验测得的分配系数。本轮未重新计算。'),
                 'status': 'completed'}
 
-    def paper_abstract(self, index):
+    def paper_abstract(self, index, *, fetch=False, refresh=False):
         evidence = self.history[-1].get('literature_research') if self.history else None
         if not isinstance(evidence, dict) or not self.session_id or evidence.get('session_id') != self.session_id:
             return {'content': '缺少本会话可核对的文献列表，请先检索文献。', 'status': 'partial'}
@@ -2104,12 +2104,15 @@ class WebTurnProjection:
             return {'content': '上一轮没有对应序号的文献，请检查列表。', 'status': 'partial'}
         candidate = candidates[index - 1]
         pmid = candidate['pmid']
+        self.entry['literature_research'] = deepcopy(evidence)
         from src.literature.summary_evidence import prepare_abstract
         sources = [source for attempt in evidence.get('attempts', []) for source in attempt.get('sources', [])
                    if source.get('pmid') == pmid and prepare_abstract(source) == source]
-        if not sources:
+        if refresh or not sources:
+            if fetch and isinstance(pmid, str) and re.fullmatch(r'[1-9][0-9]{0,11}', pmid):
+                return {'content': f'正在核对第 {index} 篇的摘要。', 'status': 'partial',
+                        'research_lookup_pmid': pmid, 'source_research_question': self.query}
             return {'content': f'第 {index} 篇的摘要不可用，尚未生成研究结论。', 'status': 'partial'}
-        self.entry['literature_research'] = deepcopy(evidence)
         title = html.escape(candidate['title']).replace('[', '［').replace(']', '］').replace('`', r'\`')
         heading = f'第 {index} 篇：{title}（PMID {pmid}）。\n\n'
         return {'content': heading + research_abstract_message(sources[0], self.query), 'status': 'partial',
@@ -2143,6 +2146,16 @@ class WebTurnProjection:
     def _retain_acknowledged_results(self):
         """Keep accepted facts from this connection; pending actions belong to their original turn."""
         self.entry.update(self.readback_facts(self.history, self.session_id))
+        if self.history:
+            previous = self.history[-1]
+            for key in ('literature_research', 'reverse_target_evidence'):
+                record = previous.get(key)
+                if isinstance(record, dict) and record.get('session_id') == self.session_id:
+                    self.entry[key] = deepcopy(record)
+            cached = previous.get('ranked_structure_record')
+            if (isinstance(cached, dict) and self.entry.get('reverse_target_evidence')
+                    and cached.get('ranked_record', {}).get('context') == self.entry['reverse_target_evidence']):
+                self.entry['ranked_structure_record'] = deepcopy(cached)
 
     @staticmethod
     def readback_facts(history, session_id):
