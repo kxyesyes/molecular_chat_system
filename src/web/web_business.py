@@ -17,6 +17,7 @@ from . import property_comparison
 from .decision_request import SOCIAL_TURN
 from .property_constraints import generation_constraint_report
 from .ranked_target_structures import rank_followup_kind, ranked_structure_followup
+from .result_readback import displayed_papers
 from .scientific_obligations import OPTIMIZATION_INTERPRETATION
 
 
@@ -932,7 +933,7 @@ class WebTurnProjection:
             if re.search(r'[，,；;。]\s*(?:(?:请|再|并|然后)\s*)*(?:计算|预测|运行|执行|生成|设计|对接)\s*',
                          self.query, re.I):
                 return None
-            evidence = self.history[-1].get('literature_research') if self.history else None
+            evidence = displayed_papers(self.history[-1], self.session_id) if self.history else None
             from src.literature.summary_evidence import prepare_abstract
             sources = ([source for attempt in evidence.get('attempts', []) if isinstance(attempt, dict)
                         for source in attempt.get('sources', []) if isinstance(source, dict)
@@ -2096,8 +2097,8 @@ class WebTurnProjection:
                 'status': 'completed'}
 
     def paper_abstract(self, index, *, fetch=False, refresh=False):
-        evidence = self.history[-1].get('literature_research') if self.history else None
-        if not isinstance(evidence, dict) or not self.session_id or evidence.get('session_id') != self.session_id:
+        evidence = displayed_papers(self.history[-1], self.session_id) if self.history else None
+        if evidence is None:
             return {'content': '缺少本会话可核对的文献列表，请先检索文献。', 'status': 'partial'}
         candidates = evidence.get('candidates', [])
         if not isinstance(candidates, list) or not 1 <= index <= len(candidates):
@@ -2151,7 +2152,7 @@ class WebTurnProjection:
         self.entry.update(self.readback_facts(self.history, self.session_id))
         if self.history:
             previous = self.history[-1]
-            for key in ('literature_research', 'reverse_target_evidence'):
+            for key in ('literature_research', 'literature_evidence', 'reverse_target_evidence'):
                 record = previous.get(key)
                 if isinstance(record, dict) and record.get('session_id') == self.session_id:
                     self.entry[key] = deepcopy(record)
