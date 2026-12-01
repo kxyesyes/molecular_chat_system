@@ -1688,6 +1688,18 @@ class WebDecisionRuntime:
                 scientific_character_limit(handler.config, bool(getattr(handler.model, 'provider_name', None)))
             except InputBudgetExceeded:
                 raise DecisionAdmissionError('input_budget_exceeded') from None
+            from .goal_condition import threshold_request
+            previous = (turn.scientific_update or [{}])[-1].get('conditional_goal', {})
+            if previous.get('session_id') != envelope.session_id:
+                previous = {}
+            if (envelope.enable_tools and envelope.reference is None and envelope.selection is None
+                    and threshold_request(envelope.query, previous.get('condition'))):
+                from .goal_planning import GoalState
+                from .goal_delivery import execute_goal
+                turn.goal = GoalState(envelope.query, previous.get('observations'),
+                                      previous_condition=previous.get('condition'))
+                await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
+                return
             from src.agent.contracts.concept_request import is_concept_explanation
             turn.tool_free_consultation = (tool_free_consultation_requested(envelope.query)
                                           and not is_concept_explanation(envelope.query))

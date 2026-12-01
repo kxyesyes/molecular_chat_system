@@ -6,6 +6,43 @@ import pytest
 from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, cookie_for, result_of
 
 
+def test_chat_threshold_reuses_rdkit_and_preserves_preview_vs_execution(actual_app):
+    async def scenario():
+        async def decide(payload):
+            request = json.loads(payload['messages'][-1]['content'])
+            text = request['goal']
+            preview = '选中谁' in text
+            limit = 500 if '500' in text else 40
+            steps = [dict(tool_name='property_calculator', arguments=dict(smiles=['CCO']))]
+            records = request['observations']
+            if limit == 40 and not preview and records:
+                steps.append(dict(tool_name='drug_likeness_assessment', arguments=dict(smiles=['CCO'])))
+            if request['plan_revision'] != request['revision'] or len(records) < len(steps):
+                condition = dict(metric='molecular_weight', operator='>', threshold=limit, unit='Da',
+                    smiles=['CCO'], action='select' if preview else 'drug_likeness_assessment')
+                return dict(version='1', action='tool', tool_name='plan_goal', purpose='根据性质筛选',
+                            arguments=dict(steps=steps, condition=condition))
+            return dict(version='1', action='finish', response_kind='scientific', text='完成',
+                        evidence_ids=[r['id'] for r in records if r['tool_name'] in {s['tool_name'] for s in steps}])
+
+        async with actual_app(ordinary_policy=None, respond=decide) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as ws:
+                await ws.ready()
+                for message, calls, reused, word in [
+                    ('计算 CCO 的分子量；如果大于 500 Da，才检查 Lipinski 规则。', ['property_calculator'], [], '跳过'),
+                    ('如果改成 40 Da，会选中谁？', [], ['property_calculator'], 'CCO'),
+                    ('大于 40 Da 就查 Lipinski。', ['drug_likeness_assessment'], ['property_calculator'], 'Lipinski'),
+                ]:
+                    frames = await ws.turn(dict(type='chat', message=message))
+                    result = result_of(frames)
+                    assert result['status'] == 'completed' and word in result['final_answer'], result
+                    assert [f['tool'] for f in frames if f.get('phase') == 'running'] == calls
+                    assert [f['tool'] for f in frames if f.get('phase') == 'reused'] == reused
+                    receipt = bundle.app.agent_state_store.get_run(result['trace_id'])['metadata']['goal_receipts']
+                    assert [r['tool_name'] for r in receipt] == calls
+    asyncio.run(scenario())
+
+
 def test_goal_receives_only_the_single_row_bound_by_chat():
     from src.web.goal_planning import GoalState, _GoalRun
     state = GoalState('对选中的那个先看性质，再看规则。', referenced_smiles=('CCO',))
