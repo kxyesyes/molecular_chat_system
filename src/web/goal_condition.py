@@ -2,6 +2,7 @@
 import re
 from dataclasses import dataclass
 
+from src.agent.planning.request_parsing import positive_intent_text
 from src.agent.property_constraints import check_reported_property_bounds, finite_number
 
 
@@ -16,7 +17,7 @@ _METRICS = {
 _COMPARATORS = {
     '>=': r'>=|≥|至少|达到|不低于|不小于|大于等于|大于或等于|at least',
     '<=': r'<=|≤|至多|不超过|不高于|不大于|小于等于|小于或等于|at most',
-    '>': r'>|大于|高于|超过|greater than|above|over',
+    '>': r'>|大于|高于|超过|greater than|more than|above|over',
     '<': r'<|小于|低于|less than|below|under',
 }
 _COMPARISON = re.compile('(?:' + '|'.join(f'(?P<op{i}>{expr})'
@@ -80,6 +81,10 @@ class GoalCondition:
             comparison, = operators
             operator = tuple(_COMPARATORS)[comparison.lastindex - 1]
             prefix = query[:comparison.start()].rstrip()
+            negation = re.search(r'(?:没有|并非|不是|并不|不|\bnot|\bno)$', prefix, re.I)
+            if negation:
+                operator = {'>': '<=', '>=': '<', '<': '>=', '<=': '>'}[operator]
+                prefix = prefix[:negation.start()].rstrip()
             # When the user names several descriptors, the one immediately
             # qualifying the comparator identifies the actual filter.
             direct = {k for k, (pattern, _) in _METRICS.items() if re.search(f'(?:{pattern})$', prefix, re.I)}
@@ -99,14 +104,16 @@ class GoalCondition:
             raise ValueError('请确认阈值所用单位。')
         if re.match(r'\s*(?:[+\-*/–—~～]|到\s*\d|至\s*\d)', query[unit.end() if unit else number.end():]):
             raise ValueError('请给出单个明确的阈值。')
-        preview = bool(_PREVIEW.search(query))
+        named_rule = bool(_RULE.search(query))
+        prohibited = named_rule and not _RULE.search(positive_intent_text(query))
+        preview = bool(prohibited or _PREVIEW.search(query))
         action = proposal['action']
         if (action not in ('select', 'drug_likeness_assessment') or preview and action != 'select'
-                or action == 'select' and not preview and _RULE.search(query)
-                or action == 'drug_likeness_assessment' and not (_RULE.search(query) or previous and previous.action == action)):
+                or action == 'select' and not preview and named_rule
+                or action == 'drug_likeness_assessment' and not (named_rule or previous and previous.action == action)):
             raise ValueError('请确认是只查看符合条件的候选，还是实际检查类药规则。')
         pending = None
-        if preview and (_RULE.search(query) or previous and (
+        if preview and not prohibited and (named_rule or previous and (
                 previous.action == 'drug_likeness_assessment' or previous.pending_action)):
             pending = 'drug_likeness_assessment'
         return cls(metric, op, limit, proposal['unit'], action, tuple(subjects), pending)

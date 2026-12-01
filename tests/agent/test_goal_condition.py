@@ -88,3 +88,34 @@ def test_new_batch_does_not_expose_old_observations_to_pi():
         return finish(payload['observations'][0]['id'])
     tools.execute_hook = lambda step: dict(ok=True, message='verified', facts=[dict(smiles='CO', molecular_weight=32.04)])
     assert asyncio.run(run(state, Model(decide), tools))['status'] == 'completed'
+
+
+def test_conditional_plan_does_not_dispatch_an_unrequested_catalog_tool():
+    import asyncio
+    from src.web.goal_planning import GoalState
+    from tests.agent.test_goal_planning import Model, Tools, plan, run, PROPERTY, TARGET
+
+    state = GoalState('项目代号 P06276。若 CCO 分子量高于 40 Da，才查 Lipinski。')
+    tools = Tools()
+    async def decide(payload, n):
+        proposed = plan(TARGET, PROPERTY)
+        proposed.arguments['condition'] = condition()
+        return proposed
+    result = asyncio.run(run(state, Model(decide), tools, calls=2))
+    assert not tools.calls and result['status'] != 'completed'
+
+
+@pytest.mark.parametrize('query', [
+    'Use Lipinski if the molecular weight of CCO is not greater than 40 Da.',
+    '如果 CCO 的分子量没有超过 40 Da，则检查 Lipinski。',
+])
+def test_negated_comparator_does_not_authorize_inverse_membership(query):
+    assert GoalCondition.bind(condition(operator='<='), query, ['CCO']).operator == '<='
+    with pytest.raises(ValueError):
+        GoalCondition.bind(condition(operator='>'), query, ['CCO'])
+
+
+def test_prohibition_in_execution_clause_does_not_authorize_a_check():
+    query = "If the molecular weight of CCO is above 40 Da, don't check Lipinski."
+    with pytest.raises(ValueError):
+        GoalCondition.bind(condition(), query, ['CCO'])

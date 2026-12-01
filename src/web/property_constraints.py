@@ -63,13 +63,15 @@ def generation_scope_matches(result, evidence):
     return {row.get('canonical_smiles') for row in candidates if isinstance(row, dict)} == set(identities.values())
 
 
+DESCRIPTOR_LABELS = {'molecular_weight': '分子量', 'logp': 'logP', 'tpsa': 'TPSA',
+                     'qed': 'QED', 'hba': 'HBA', 'hbd': 'HBD'}
+
+
 def property_constraint_report(query, rows):
     """Evaluate explicit bounds only as precisely as the published descriptors allow."""
     bounds, unknown = requested_property_bounds(query)
     if not bounds and not unknown:
         return None
-    labels = {'molecular_weight': '分子量', 'logp': 'logP', 'tpsa': 'TPSA',
-              'qed': 'QED', 'hba': 'HBA', 'hbd': 'HBD'}
     lines = ['## 约束检查']
     if bounds and rows:
         lines.extend(['', '| SMILES | 约束 | 结果 |', '|---|---|---|'])
@@ -82,9 +84,9 @@ def property_constraint_report(query, rows):
             state = '未验证（舍入精度不足）' if value is not None and uncertain else (
                 '未验证（数值不可用）' if value is None else '满足' if check['satisfied'] else '不满足')
             unit = '' if check['unit'] in ('dimensionless', 'count') else ' ' + check['unit']
-            lines.append(f"| `{row['smiles']}` | {labels[check['metric']]} {check['operator']} {check['threshold']}{unit} | {state} |")
+            lines.append(f"| `{row['smiles']}` | {DESCRIPTOR_LABELS[check['metric']]} {check['operator']} {check['threshold']}{unit} | {state} |")
     if unknown:
-        names = '、'.join(labels.get(code.removesuffix('_bound'), code) for code in unknown)
+        names = '、'.join(DESCRIPTOR_LABELS.get(code.removesuffix('_bound'), code) for code in unknown)
         lines.extend(['', f'部分约束无法识别或存在歧义，未验证：{names}。'])
     if not rows:
         lines.append('未取得可验证的性质结果，约束未验证。')
@@ -133,8 +135,6 @@ def generation_constraint_report(result, query):
                 valid = False
                 break
             by_id[row["candidate_id"]] = row
-    labels = {'molecular_weight': '分子量', 'logp': 'logP', 'tpsa': 'TPSA',
-              'qed': 'QED', 'hba': 'HBA', 'hbd': 'HBD'}
     lines = ["## 用户约束逐项检查", "", "| 候选 | 约束 | 计算值 | 结果 |", "|---|---|---|---|"]
     rounded_at_threshold = False
     for index, identity in enumerate(expected, 1):
@@ -147,7 +147,7 @@ def generation_constraint_report(result, query):
             if value is None:
                 value = "不可用"
             unit = '' if check['unit'] in ('dimensionless', 'count') else ' ' + check['unit']
-            lines.append(f"| 候选 {index} `{expected[identity]}` | {labels[check['metric']]} {check['operator']} {check['threshold']}{unit} | {value} | {state} |")
+            lines.append(f"| 候选 {index} `{expected[identity]}` | {DESCRIPTOR_LABELS[check['metric']]} {check['operator']} {check['threshold']}{unit} | {value} | {state} |")
     if rounded_at_threshold:
         lines.append("显示值舍入后与阈值相同，检查采用未舍入的计算值。")
     if unknown:

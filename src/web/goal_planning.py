@@ -433,6 +433,9 @@ class _GoalRun:
         if self.numeric_condition:
             if condition is None:
                 raise ValueError('需要先确认本轮的筛选条件。')
+            if any(s.tool_name not in ('property_calculator', 'drug_likeness_assessment')
+                   and s.tool_name not in self.required_checks for s in steps):
+                raise ValueError('筛选步骤包含本轮未要求的额外检查。')
             properties = [s for s in steps if s.tool_name == 'property_calculator']
             rules = [s for s in steps if s.tool_name == 'drug_likeness_assessment']
             if len(properties) != 1 or properties[0].arguments['smiles'] != list(condition.smiles):
@@ -498,7 +501,7 @@ class _GoalRun:
         if failed:
             steps.extend(s for s in failed.values() if s.key not in {step.key for step in steps})
             completed = False
-        from .property_constraints import property_constraint_report
+        from .property_constraints import DESCRIPTOR_LABELS, property_constraint_report
         rows = [dict(smiles=row['smiles'], properties=row, raw_properties=row.get('raw_properties'))
                 for step in steps if step.tool_name == 'property_calculator'
                 for row in self.observations.get(step.key, {}).get('facts', ())
@@ -509,7 +512,7 @@ class _GoalRun:
             selected = condition.selected([row['properties'] for row in rows])
             if selected is not None:
                 unit = '' if condition.unit in ('dimensionless', 'count') else ' ' + condition.unit
-                criterion = f'{condition.metric} {condition.operator} {condition.threshold:g}{unit}'
+                criterion = f'{DESCRIPTOR_LABELS[condition.metric]} {condition.operator} {condition.threshold:g}{unit}'
                 outcome = '符合条件的候选：' + '、'.join(selected) if selected else '没有符合条件的候选，已跳过后续检查'
                 notice = '\n'.join(filter(None, (f'{criterion}：{outcome}。', notice)))
         if bounds and bounds[1]:
