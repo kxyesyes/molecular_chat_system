@@ -6,6 +6,40 @@ import pytest
 from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, cookie_for, result_of
 
 
+def test_conditional_card_uses_confirmed_row_and_rejects_revoked_view(actual_app):
+    from tests.agent.test_web_decision_runtime_references import historical_source, pointer, reference_post
+
+    async def scenario():
+        async def decide(payload):
+            request = json.loads(payload['messages'][-1]['content'])
+            if not request['observations']:
+                assert request['referenced_smiles'] == ['CCN']
+                return dict(version='1', action='tool', tool_name='plan_goal', purpose='筛选已选候选',
+                            arguments=dict(steps=[dict(tool_name='property_calculator', arguments=dict(smiles=['CCN']))],
+                                           condition=dict(metric='molecular_weight', operator='>', threshold=500,
+                                                          unit='Da', action='drug_likeness_assessment')))
+            return dict(version='1', action='finish', response_kind='scientific', text='完成',
+                        evidence_ids=[r['id'] for r in request['observations']])
+        async with actual_app(ordinary_policy=None, respond=decide) as bundle:
+            cookie = await cookie_for(bundle.app)
+            async with ActualSocket(bundle.app, cookie) as ws:
+                await ws.ready()
+                _, event = historical_source(bundle)
+                assert (await reference_post(bundle.app, cookie, 'confirm', event['reference'])).status_code == 200
+                query = dict(message='计算所选分子的分子量，超过 500 Da 才做 Lipinski。',
+                             reference=pointer(event), selection={'ordinal': 2})
+                frames = await ws.turn(query)
+                result = result_of(frames)
+                assert result['status'] == 'completed' and '跳过' in result['final_answer'], result
+                assert 'CCN' in result['final_answer'] and 'CCO' not in result['final_answer']
+                assert [f['tool'] for f in frames if f.get('phase') == 'running'] == ['property_calculator']
+                bundle.app.agent_state_store.update_run_status('trace', 'failed')
+                frames = await ws.turn(query)
+                assert result_of(frames)['status'] == 'rejected'
+                assert not any(f.get('phase') == 'running' for f in frames)
+    asyncio.run(scenario())
+
+
 def test_chat_threshold_reuses_rdkit_and_preserves_preview_vs_execution(actual_app):
     async def scenario():
         async def decide(payload):

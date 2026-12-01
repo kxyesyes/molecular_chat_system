@@ -14,14 +14,14 @@ _METRICS = {
     'hbd': (r'HBD|氢键供体', 'count'),
 }
 _COMPARATORS = {
-    '>=': r'>=|≥|至少|不低于|不小于|大于等于|大于或等于|at least',
+    '>=': r'>=|≥|至少|达到|不低于|不小于|大于等于|大于或等于|at least',
     '<=': r'<=|≤|至多|不超过|不高于|不大于|小于等于|小于或等于|at most',
     '>': r'>|大于|高于|超过|greater than|above|over',
     '<': r'<|小于|低于|less than|below|under',
 }
 _COMPARISON = re.compile('(?:' + '|'.join(f'(?P<op{i}>{expr})'
-                         for i, expr in enumerate(_COMPARATORS.values())) + r')\s*', re.I)
-_NUMBER = re.compile(r'(?<![\w.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?![\d.])', re.ASCII)
+                         for i, expr in enumerate(_COMPARATORS.values())) + r')\s*(?:为\s*)?', re.I)
+_NUMBER = re.compile(r'(?<![\w.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?!\d|\.\d)', re.ASCII)
 _UNIT = re.compile(r'\s*([A-Za-zÅμµ]+(?:/[A-Za-z]+|[²2])?)')
 _ALLOWED_UNITS = {'Da': {'da', 'g/mol'}, 'Å²': {'å²', 'a2'}, 'count': set(), 'dimensionless': set()}
 EXISTING_ONLY = re.compile(r'(?:只|仅)(?:根据|用|使用|看)(?:已有|现有|刚才|上轮)|'

@@ -42,6 +42,18 @@ def test_subjects_come_from_the_server_and_model_echo_must_match(echo, expected)
             GoalCondition.bind(proposal, query, ['CCO'])
 
 
+@pytest.mark.parametrize('query', [
+    '只对氢键受体数至少为 1 的候选做 Lipinski 检查。',
+    'Run the Lipinski check only if the HBA count is at least 1.',
+])
+def test_count_filter_uses_verified_counts_and_order(query):
+    proposed = condition(metric='hba', operator='>=', threshold=1, unit='count', smiles=['CO', 'C', 'CCN'])
+    predicate = GoalCondition.bind(proposed, query, proposed['smiles'])
+    rows = [dict(smiles=s, hba=count) for s, count in [('CO', 1), ('C', 0), ('CCN', 1)]]
+    assert predicate.selected(rows) == ['CO', 'CCN']
+    assert predicate.selected(list(reversed(rows))) is None
+
+
 def test_preview_only_carries_a_named_operation_for_an_explicit_execution_continuation():
     first = GoalCondition.bind(condition(threshold=500), 'CCO 分子量若大于 500 Da 就查 Lipinski。', ['CCO'])
     preview = GoalCondition.bind(condition(action='select'), '改成 40 Da，会选中谁？', ['CCO'], first)

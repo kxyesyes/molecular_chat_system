@@ -17,6 +17,7 @@ except ImportError:
 
 from .base_tool import BaseMolecularTool
 from .molecular_input import parse_molecular_smiles
+from src.agent.property_constraints import lipinski_checks
 
 logger = logging.getLogger(__name__)
 
@@ -184,17 +185,9 @@ class DrugLikenessAssessment(BaseMolecularTool):
 
     def _assess_lipinski_violations(self, mw: float, logp: float, hba: int, hbd: int) -> Dict[str, Any]:
         """评估Lipinski五规则违反情况"""
-        violations = []
-        details = {
-            'molecular_weight': {'value': mw, 'limit': 500, 'pass': mw <= 500},
-            'logp': {'value': logp, 'limit': 5, 'pass': logp <= 5},
-            'hba': {'value': hba, 'limit': 10, 'pass': hba <= 10},
-            'hbd': {'value': hbd, 'limit': 5, 'pass': hbd <= 5}
-        }
-
-        for param, info in details.items():
-            if not info['pass']:
-                violations.append(param)
+        checks = lipinski_checks(dict(molecular_weight=mw, logp=logp, hba=hba, hbd=hbd))
+        details = {c['metric']: {'value': c['value'], 'limit': c['threshold'], 'pass': c['satisfied']} for c in checks}
+        violations = [c['metric'] for c in checks if not c['satisfied']]
 
         return {
             'violations': violations,
