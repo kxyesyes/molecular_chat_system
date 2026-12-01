@@ -2114,8 +2114,11 @@ class WebTurnProjection:
                         'research_lookup_pmid': pmid, 'source_research_question': self.query}
             return {'content': f'第 {index} 篇的摘要不可用，尚未生成研究结论。', 'status': 'partial'}
         title = html.escape(candidate['title']).replace('[', '［').replace(']', '］').replace('`', r'\`')
-        heading = f'第 {index} 篇：{title}（PMID {pmid}）。\n\n'
-        return {'content': heading + research_abstract_message(sources[0], self.query), 'status': 'partial',
+        heading = f'第 {index} 篇：{title}（PMID {pmid}）。'
+        excerpt = ' '.join(sources[0]['abstract'].split()[:25])[:250]
+        safe = html.escape(excerpt).replace('[', '［').replace(']', '］').replace('`', r'\`')
+        return {'content': heading + '\n\n摘要原文摘录：' + safe, 'status': 'partial',
+                'summary_source': sources[0], 'summary_heading': heading,
                 'research_summary_source': sources[0], 'source_research_question': self.query}
 
     def _retain_activity_selection(self):
