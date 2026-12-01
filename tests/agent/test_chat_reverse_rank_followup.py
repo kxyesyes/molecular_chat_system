@@ -179,6 +179,21 @@ def test_first_rank_followup_uses_provider_and_cannot_invoke_docking(ranked, mon
     assert not any(frame['type'] == 'docking_consent' for frame in frames)
 
 
+def test_repeat_rank_read_uses_same_verified_structure_record(ranked, monkeypatch):
+    import src.web.ranked_target_structures as module
+    from tests.agent.test_result_readback import ReadModel, read
+    handler, history = make_handler(ranked), []
+    turn(handler, FIRST, history)
+    http = Http()
+    monkeypatch.setattr(module, 'BoundedJsonClient', lambda: http)
+    original, _ = turn(handler, FOLLOWUP, history)
+    assert '1ABC' in original['content'] and http.closed == 1
+    decision = ReadModel(read('ranked_targets', 'structures'))
+    monkeypatch.setattr(handler.model, 'decide', decision.decide)
+    repeated, _ = turn(handler, '我想看看排第一的那个靶点有哪些结构。', history)
+    assert '1ABC' in repeated['content'] and http.closed == 1
+
+
 @pytest.mark.parametrize('mode', ['fresh', 'foreign', 'prose_only', 'intervening', 'retired', 'changed_pointer'])
 def test_rank_followup_requires_last_current_owned_evidence(ranked, monkeypatch, mode):
     handler, history = make_handler(ranked), []

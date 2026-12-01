@@ -700,19 +700,7 @@ class WebTurnProjection:
             r'\s*(?:刚才|上一轮)的\s*log\s*p\s*是实验测得的吗[？?]\s*'
             r'这两个数值是怎么得到的[？?。]?\s*', self.query, re.I)
         if origin_question:
-            previous = self.history[-1] if self.history else {}
-            evidence = previous.get('property_evidence')
-            if (previous.get('agent_used') is not True or not isinstance(evidence, dict)
-                    or not self.session_id or evidence.get('session_id') != self.session_id
-                    or not evidence.get('trace_id') or not evidence.get('evidence_id')
-                    or any(type(evidence.get(key)) not in (int, float)
-                           or not math.isfinite(evidence[key]) for key in ('molecular_weight', 'logp'))):
-                return {'content': '无法核对上一轮的性质计算记录，请重新计算后查看来源。', 'status': 'partial'}
-            self.entry['property_evidence'] = deepcopy(evidence)
-            return {'content': (f"上一轮分子量为 {evidence['molecular_weight']:.2f} Da，"
-                    f"logP 为 {evidence['logp']:.2f}。两者由 RDKit 根据输入结构计算；"
-                    'logP 是结构估算值，不是实验测得的分配系数。本轮未重新计算。'),
-                    'status': 'completed'}
+            return self.property_origin()
         from src.agent.pdb_origin import answer_pdb_origin
         pdb_origin = answer_pdb_origin(self.query, enable_tools=enable_tools,
                                        history=self.history, session_id=self.session_id)
@@ -965,26 +953,9 @@ class WebTurnProjection:
             r'\s*(?:请)?第([一二三四五六七八九十1-9]|10)篇(?:论文|文献)?的摘要'
             r'(?:说了什么|讲了什么|是什么|研究了什么)[？?。]?\s*', self.query)
         if research_ordinal:
-            evidence = self.history[-1].get('literature_research') if self.history else None
-            if not isinstance(evidence, dict) or not self.session_id or evidence.get('session_id') != self.session_id:
-                return {'content': '缺少本会话可核对的文献列表，请先检索文献。', 'status': 'partial'}
-            candidates = evidence.get('candidates', [])
             ordinal = research_ordinal[1]
             index = int(ordinal) if ordinal.isdigit() else '一二三四五六七八九十'.index(ordinal) + 1
-            if not isinstance(candidates, list) or not 1 <= index <= len(candidates):
-                return {'content': '上一轮没有对应序号的文献，请检查列表。', 'status': 'partial'}
-            candidate = candidates[index - 1]
-            pmid = candidate['pmid']
-            from src.literature.summary_evidence import prepare_abstract
-            sources = [source for attempt in evidence.get('attempts', []) for source in attempt.get('sources', [])
-                       if source.get('pmid') == pmid and prepare_abstract(source) == source]
-            if not sources:
-                return {'content': f'第 {index} 篇的摘要不可用，尚未生成研究结论。', 'status': 'partial'}
-            self.entry['literature_research'] = deepcopy(evidence)
-            title = html.escape(candidate['title']).replace('[', '［').replace(']', '］').replace('`', r'\`')
-            heading = f'第 {index} 篇：{title}（PMID {pmid}）。\n\n'
-            return {'content': heading + research_abstract_message(sources[0], self.query), 'status': 'partial',
-                    'research_summary_source': sources[0], 'source_research_question': self.query}
+            return self.paper_abstract(index)
         literature_followup = re.fullmatch(
             r'\s*第([一二三四五1-5])篇(?:是什么类型的文章|是什么类型)[？?]'
             r'\s*它的摘要研究了什么[？?。]?\s*', self.query)
@@ -2080,6 +2051,8 @@ class WebTurnProjection:
                 session_id=self.session_id, enable_tools=enable_tools, boundary=self.reverse_boundary)
             if view.get('context') is not None:
                 self.entry['reverse_target_evidence'] = view['context']
+            if view.get('record') is not None:
+                self.entry['ranked_structure_record'] = view['record']
             return {'content': view['content'],
                     'status': 'completed' if view['status'] == 'succeeded' else view['status']}
         view = evidence_followup.named_activity_readback(self.query, activity_history, self.session_id)
@@ -2107,6 +2080,40 @@ class WebTurnProjection:
             else:
                 self.entry['needs_target_list'] = self.session_id
         return batch_reply
+
+    def property_origin(self):
+        evidence = property_comparison.descriptor_context(self.history, self.session_id).get('property_evidence')
+        if (not isinstance(evidence, dict)
+                or not self.session_id or evidence.get('session_id') != self.session_id
+                or not evidence.get('trace_id') or not evidence.get('evidence_id')
+                or any(type(evidence.get(key)) not in (int, float)
+                       or not math.isfinite(evidence[key]) for key in ('molecular_weight', 'logp'))):
+            return {'content': '无法核对上一轮的性质计算记录，请重新计算后查看来源。', 'status': 'partial'}
+        self.entry['property_evidence'] = deepcopy(evidence)
+        return {'content': (f"上一轮分子量为 {evidence['molecular_weight']:.2f} Da，"
+                f"logP 为 {evidence['logp']:.2f}。两者由 RDKit 根据输入结构计算；"
+                'logP 是结构估算值，不是实验测得的分配系数。本轮未重新计算。'),
+                'status': 'completed'}
+
+    def paper_abstract(self, index):
+        evidence = self.history[-1].get('literature_research') if self.history else None
+        if not isinstance(evidence, dict) or not self.session_id or evidence.get('session_id') != self.session_id:
+            return {'content': '缺少本会话可核对的文献列表，请先检索文献。', 'status': 'partial'}
+        candidates = evidence.get('candidates', [])
+        if not isinstance(candidates, list) or not 1 <= index <= len(candidates):
+            return {'content': '上一轮没有对应序号的文献，请检查列表。', 'status': 'partial'}
+        candidate = candidates[index - 1]
+        pmid = candidate['pmid']
+        from src.literature.summary_evidence import prepare_abstract
+        sources = [source for attempt in evidence.get('attempts', []) for source in attempt.get('sources', [])
+                   if source.get('pmid') == pmid and prepare_abstract(source) == source]
+        if not sources:
+            return {'content': f'第 {index} 篇的摘要不可用，尚未生成研究结论。', 'status': 'partial'}
+        self.entry['literature_research'] = deepcopy(evidence)
+        title = html.escape(candidate['title']).replace('[', '［').replace(']', '］').replace('`', r'\`')
+        heading = f'第 {index} 篇：{title}（PMID {pmid}）。\n\n'
+        return {'content': heading + research_abstract_message(sources[0], self.query), 'status': 'partial',
+                'research_summary_source': sources[0], 'source_research_question': self.query}
 
     def _retain_activity_selection(self):
         previous = self.history[-1]

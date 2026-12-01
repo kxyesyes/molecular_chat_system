@@ -1720,6 +1720,21 @@ class WebDecisionRuntime:
                         activity_history=activity_history,
                         resolve_selection=resolve_selection if envelope.selection is not None else None),
                     worker_owner=turn.worker_owner)
+            if followup is None and envelope.selection is None and envelope.reference is None:
+                from .result_readback import available_reads, propose_read, read_result
+                catalog = available_reads(projection)
+                if catalog:
+                    await self.application._refresh_llm_config_from_env()
+                    read = await self._literature_model_request(handler, turn, propose_read, envelope.query,
+                        catalog, timeout_seconds=30, max_tokens=400)
+                    if read:
+                        followup = await settle_owned_call(lambda: read_result(projection, read,
+                            enable_tools=envelope.enable_tools and not turn.tool_free_consultation),
+                            worker_owner=turn.worker_owner)
+                        if read['remaining'] and not turn.tool_free_consultation:
+                            projection.mixed_history_view = followup
+                            projection.mixed_execution_query = read['remaining']
+                            followup = None
             if turn.cancel_event.is_set():
                 raise asyncio.CancelledError()
             if followup is not None:
