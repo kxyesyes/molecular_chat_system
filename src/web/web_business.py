@@ -580,6 +580,22 @@ class WebTurnProjection:
         rows = record.get('candidates')
         return record, rows if isinstance(rows, list) else []
 
+    def read_admet(self, operation, endpoints, positions, *, quoted_values=None):
+        from src.agent.admet_readback import read_admet_evidence
+        evidence, rows = self._prior_candidate_rows()
+        focus = evidence.get('read_focus', {})
+        if not endpoints:
+            endpoints = focus.get('endpoints', [])
+        if not positions and operation != 'compare':
+            positions = focus.get('positions', [])
+        answer = read_admet_evidence(evidence, self.session_id, operation=operation,
+                                     endpoints=endpoints, positions=positions, quoted_values=quoted_values)
+        if answer.pop('reused_evidence', None) is not None:
+            record = deepcopy(evidence)
+            record['read_focus'] = {'positions': positions or list(range(1, len(rows) + 1)), 'endpoints': endpoints}
+            self.entry['candidate_evidence'] = record
+        return answer
+
     def followup(self, *, enable_tools, enable_rag=False, resolve_selection=None, activity_history=None):
         if self.mixed_activity_discussion:
             return None
@@ -1224,36 +1240,10 @@ class WebTurnProjection:
             r'(?:\s*(?P<dili>[+-]?(?:\d+(?:\.\d+)?|\.\d+)))?\s*分别代表什么[？?]\s*'
             r'(?:能否将它们|这些能)当作实验值或人体发生肝损伤的概率(?:吗)?[？?。]?\s*', self.query.strip(), re.I)
         if endpoint_explanation:
-            evidence, rows = self._prior_candidate_rows()
-            if (not self.session_id or len(rows) != 1 or not isinstance(rows[0], dict)
-                    or not any(source.get('tool_name') == 'admet_predictor' and source.get('evidence_id')
-                               for source in rows[0].get('sources', []) if isinstance(source, dict))):
-                return {'content': '无法核对上一轮唯一分子的 ADMET 预测记录；未重新预测。', 'status': 'not_calculated'}
-            row = rows[0]
-            endpoints = row.get('admet', {}).get('endpoints', {})
-            lines = [f"上一轮 `{row['canonical_smiles']}` 的模型结果："]
-            incomplete = False
-            for name, group, task, unit in (
-                    ('Solubility_AqSolDB', 'sol', 'regression', 'log(mol/L)'),
-                    ('DILI', 'dili', 'classification', '-')):
-                endpoint = endpoints.get(name)
-                if (not isinstance(endpoint, dict) or endpoint.get('task_type') != task
-                        or endpoint.get('unit') != unit or type(endpoint.get('value')) not in (int, float)
-                        or not math.isfinite(endpoint['value'])):
-                    lines.append(f'{name} 未返回可核对的预测值。')
-                    incomplete = True
-                    continue
-                display = f"{endpoint['value']:.4g}"
-                if endpoint_explanation.group(group) is not None and float(endpoint_explanation.group(group)) != float(display):
-                    lines.append(f'{name} 的引用数值与上一轮显示值 {display} 不一致，请核对。')
-                    incomplete = True
-                elif name == 'Solubility_AqSolDB':
-                    lines.append(f'{name} 为 {display} log(mol/L)，是水溶解度的对数尺度回归预测，不能当作实验测量值。')
-                else:
-                    lines.append(f'DILI 为 {display}，是药物性肝损伤端点的模型分类分数，不能直接当作人体发生肝损伤的概率或实验结论。')
-            lines.append('预测受模型误差和适用域影响，应结合合适的实验与暴露证据验证；本轮未重新预测。')
-            self.entry['candidate_evidence'] = deepcopy(evidence)
-            return {'content': ' '.join(lines), 'status': 'partial' if incomplete else 'completed'}
+            quoted = {name: float(endpoint_explanation.group(group))
+                      for name, group in (('Solubility_AqSolDB', 'sol'), ('DILI', 'dili'))
+                      if endpoint_explanation.group(group) is not None}
+            return self.read_admet('explain', ['Solubility_AqSolDB', 'DILI'], [], quoted_values=quoted)
         endpoint_question = re.fullmatch(
             r'(?:上一轮|刚才|上次)(?:的)?(?:ADMET\s*)?结果中\s*'
             r'(?P<names>(?:水?溶解度|肝毒性|DILI|hERG)'
@@ -1261,36 +1251,11 @@ class WebTurnProjection:
             r'\s*分别是多少[？?](?:\s*哪些指标缺失[？?])?'
             r'(?:\s*(?:不要|无需|不用)重新预测[。.!！]?)?\s*', self.query, re.I)
         if endpoint_question:
-            evidence, rows = self._prior_candidate_rows()
-            if (not self.session_id or len(rows) != 1 or not isinstance(rows[0], dict)
-                    or not isinstance(rows[0].get('canonical_smiles'), str)
-                    or not any(isinstance(source, dict) and source.get('tool_name') == 'admet_predictor'
-                               and source.get('evidence_id') for source in rows[0].get('sources', []))):
-                return {'content': '无法确认上一轮唯一分子的 ADMET 记录；未重新预测。', 'status': 'not_calculated'}
-            row = rows[0]
-            endpoints = row.get('admet', {}).get('endpoints', {})
             aliases = {'溶解度': 'Solubility_AqSolDB', '水溶解度': 'Solubility_AqSolDB',
                        '肝毒性': 'DILI', 'dili': 'DILI', 'herg': 'hERG'}
-            requested = list(dict.fromkeys(aliases[token.casefold()] for token in
-                re.findall(r'水?溶解度|肝毒性|DILI|hERG', endpoint_question.group('names'), re.I)))
-            lines = [f"上一轮 `{row['canonical_smiles']}` 的模型预测："]
-            missing = []
-            for name in requested:
-                detail = endpoints.get(name)
-                if (not isinstance(detail, dict) or type(detail.get('value')) not in (int, float)
-                        or not math.isfinite(detail['value']) or not isinstance(detail.get('unit'), str)
-                        or detail.get('task_type') not in {'regression', 'classification'}):
-                    missing.append(name)
-                    continue
-                kind = '回归' if detail['task_type'] == 'regression' else '分类'
-                lines.append(f"{name}：{detail['value']:.4g} {detail['unit']}（{kind}）。")
-            if missing:
-                lines.append('未返回：' + '、'.join(missing) + '。')
-            else:
-                lines.append('所请求的端点均已返回。')
-            lines.append('这些是模型预测，不能直接作为实验结果或人体安全性结论。未重新预测。')
-            self.entry['candidate_evidence'] = deepcopy(evidence)
-            return {'content': ' '.join(lines), 'status': 'partial' if missing else 'completed'}
+            requested = [aliases[token.casefold()] for token in
+                         re.findall(r'水?溶解度|肝毒性|DILI|hERG', endpoint_question.group('names'), re.I)]
+            return self.read_admet('value', requested, [])
         optimization_followup = re.fullmatch(
             r'(?:基于|根据)(?:刚才|上一轮)的结果[，,]\s*(?:这个|该)分子'
             r'(?:在)?(?:后续)?优化中(?:应|应该)?优先关注哪些性质[？?]'
