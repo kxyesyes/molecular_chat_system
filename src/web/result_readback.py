@@ -21,7 +21,9 @@ def available_reads(projection):
     from src.agent.admet_readback import admet_read_catalog
     candidate = previous.get('candidate_evidence')
     admet = admet_read_catalog(candidate, projection.session_id)
-    if admet:
+    # Established consultation turns already call Pi with the accepted facts.
+    # They can propose this read in their existing response without another request.
+    if admet and not projection.readback_contexts.get('prior_candidate_context'):
         focus = candidate.get('read_focus', {})
         catalog['admet'] = {**admet, 'fields': ['value', 'compare', 'explain'], 'focus': focus}
     # These are domains with live evidence, not complete question templates.

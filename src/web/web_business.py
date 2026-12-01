@@ -513,7 +513,12 @@ class WebTurnProjection:
                     'invalid_endpoints': [name for name in admet.get('invalid_endpoints', [])
                                           if not requested or name.casefold() in requested]}
             rows.append(row)
-        return {'scope': 'last_candidate_observations', 'candidates': rows}
+        context = {'scope': 'last_candidate_observations', 'candidates': rows}
+        from src.agent.admet_readback import admet_read_catalog
+        catalog = admet_read_catalog(evidence, self.session_id)
+        if catalog:
+            context['admet_reads'] = {'endpoints': catalog['endpoints'], 'focus': evidence.get('read_focus', {})}
+        return context
 
     def model_activity_context(self, *, implicit=False):
         """Keep accepted activity scope and disagreements attached to their rows."""
@@ -582,14 +587,24 @@ class WebTurnProjection:
 
     def read_admet(self, operation, endpoints, positions, *, quoted_values=None):
         from src.agent.admet_readback import read_admet_evidence
+        from src.agent.contracts.displayed_row import descriptor_positions
         evidence, rows = self._prior_candidate_rows()
         focus = evidence.get('read_focus', {})
+        try:
+            named_positions = descriptor_positions(self.query, len(rows))
+        except ValueError:
+            return {'content': '请确认要读取的候选编号。', 'status': 'needs_clarification'}
+        if named_positions and (operation != 'compare' or len(named_positions) > 1):
+            positions = named_positions
         if not endpoints:
             endpoints = focus.get('endpoints', [])
         if not positions and operation != 'compare':
             positions = focus.get('positions', [])
+        full_precision = re.search(r'完整(?:精度|原值|数值)|(?:不要|无需|不)(?:四舍五入|舍入)|'
+                                   r'\b(?:full|original)\s+precision\b|\bunrounded\b', self.query, re.I)
         answer = read_admet_evidence(evidence, self.session_id, operation=operation,
-                                     endpoints=endpoints, positions=positions, quoted_values=quoted_values)
+                                     endpoints=endpoints, positions=positions, quoted_values=quoted_values,
+                                     full_precision=bool(full_precision))
         if answer.pop('reused_evidence', None) is not None:
             record = deepcopy(evidence)
             record['read_focus'] = {'positions': positions or list(range(1, len(rows) + 1)), 'endpoints': endpoints}
@@ -2364,6 +2379,21 @@ class WebTurnProjection:
             if getattr(context, 'metadata', {}).get('prior_candidate_context') is not None:
                 answer = (view or {}).get('final_answer', result.final_answer)
                 displayed = answer
+                if context.metadata['prior_candidate_context'].get('admet_reads') and answer.lstrip().startswith('{'):
+                    from src.agent.contracts.decision import DecisionProtocolError, decode_protocol_json
+                    try:
+                        read = decode_protocol_json(answer, max_bytes=4096, max_depth=3)
+                    except DecisionProtocolError:
+                        read = None
+                    if isinstance(read, dict) and read.get('source') == 'admet':
+                        if set(read) == {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'} and (
+                                read['scope'] in ('current', 'existing') and read['remaining'] == ''):
+                            reply = self.read_admet(read['field'], read['endpoints'], read['positions'])
+                        else:
+                            reply = {'content': '请确认要读取的候选和端点。', 'status': 'partial'}
+                        return {'final_answer': reply['content'], 'summary_answer': reply['content'],
+                                'status': reply['status'], 'partial': reply['status'] != 'completed',
+                                'success': reply['status'] == 'completed', 'suppress_raw_answer': True}
                 if not re.search(
                         r'完整(?:精度|原值|数值)|原始(?:精度|数值)|(?:不要|不|无需)(?:四舍五入|舍入)|'
                         r'保留(?:所有|全部)小数|(?:保留|精确到)\s*[一二三四五六七八九十\d]+位|'

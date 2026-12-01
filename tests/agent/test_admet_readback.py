@@ -99,6 +99,14 @@ def test_why_keeps_the_previous_endpoint_and_candidate_only_in_this_batch(eviden
     assert replacement.read_admet('explain', [], [])['status'] == 'needs_clarification'
 
 
+def test_explicit_ordinal_wins_over_incorrect_model_row_and_honors_full_precision(evidence):
+    from src.web.web_business import WebTurnProjection
+    evidence['candidates'][1]['admet']['endpoints']['DILI']['value'] = .4000712345678912
+    turn = WebTurnProjection('第二个的 DILI 是多少？保留完整精度。', 'owner', [{'candidate_evidence': evidence}])
+    answer = turn.read_admet('value', ['DILI'], [1])
+    assert '.4000712345678912' in answer['content'] and 'CCO' not in answer['content']
+
+
 def test_comparison_does_not_sort_predictions_with_different_units_or_versions(evidence):
     from src.agent.admet_readback import read_admet_evidence
     evidence['candidates'][0]['admet']['model_version'] = 'older-fixture'

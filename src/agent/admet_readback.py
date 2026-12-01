@@ -60,7 +60,8 @@ def _endpoint_value(name, detail):
     return value
 
 
-def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions, quoted_values=None):
+def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions, quoted_values=None,
+                        full_precision=False):
     """Render trusted endpoint values. Arguments describe what to read; they carry no measurements."""
     rows = _rows(evidence, session_id)
     if not rows or not any(_prediction(row) for row in rows):
@@ -98,7 +99,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
             else:
                 kind, unit = detail['task_type'], detail['unit']
                 values.append((value, subject, (kind, unit, version)))
-                display = f'{value:.4g}' if quoted_values else f'{value:.8g}'
+                display = str(value) if full_precision else format(value, '.4g' if quoted_values else '.8g')
                 if quoted_values and key in quoted_values and float(display) != quoted_values[key]:
                     lines.append(f'{key} 的引用数值与上一轮显示值 {display} 不一致。')
                     missing = True
