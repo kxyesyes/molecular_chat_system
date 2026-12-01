@@ -56,7 +56,7 @@ def test_paraphrased_paper_reference_uses_display_order_without_search(tmp_path)
     assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
-def test_keyword_paper_search_uses_same_order_and_full_abstract_for_ordinal_reads(monkeypatch):
+def test_keyword_paper_search_uses_same_order_and_full_abstract_for_ordinal_reads(monkeypatch, tmp_path):
     from src.literature.europe_pmc import EuropePMCClient
     from src.web.result_readback import available_reads
     from src.web.web_business import WebTurnProjection
@@ -79,6 +79,24 @@ def test_keyword_paper_search_uses_same_order_and_full_abstract_for_ordinal_read
     foreign = WebTurnProjection(second.query, 'other', [first.entry])
     assert 'papers' not in available_reads(foreign)
     assert foreign.followup(enable_tools=True)['status'] == 'partial'
+    history = []
+    model = ReadModel(read('papers', 'abstract', 2), {})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'keywords.sqlite'), model)
+    run_web_turn(handler, first.query, history, 'owner')
+    paraphrase, _ = run_web_turn(handler, '把列表里排第二的论文摘要给我讲讲。', history, 'owner')
+    assert 'Second result' in paraphrase['content'] and '101' in paraphrase['content']
+
+    unresolved = ReadModel({}, {})
+    other_handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'unresolved.sqlite'), unresolved)
+    saved = [first.entry]
+    clarified, _ = run_web_turn(other_handler, '把列表里排第二的论文摘要给我讲讲。', saved, 'owner')
+    assert clarified['status'] == 'partial' and '2 篇' in clarified['content']
+    assert '101' in clarified['content'] and '202' in clarified['content']
+    assert saved[-1].get('literature_evidence') == first.entry['literature_evidence']
+    assert len(unresolved.calls) == 1 and requested == ['EGFR kinase', 'EGFR kinase']
+    confirmed, _ = run_web_turn(other_handler, '总结 PMID 101 的摘要', saved, 'owner')
+    assert '101' in confirmed['content'] and '202' not in confirmed['content']
+    assert requested == ['EGFR kinase', 'EGFR kinase']
 
 
 def test_mixed_read_and_new_execution_keep_both_parts(tmp_path):

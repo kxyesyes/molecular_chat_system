@@ -1740,8 +1740,8 @@ class WebDecisionRuntime:
                     worker_owner=turn.worker_owner)
             read = None
             if followup is None:
-                from .result_readback import (available_reads, independent_read_clause, previous_batch_requested,
-                                              prior_catalog_projection, propose_read, read_result)
+                from .result_readback import (available_reads, clarify_paper_reference, independent_read_clause,
+                                              previous_batch_requested, prior_catalog_projection, propose_read, read_result)
                 card = envelope.selection is not None or envelope.reference is not None
                 read_question, next_action = independent_read_clause(envelope.query)
                 historical = not card and previous_batch_requested(read_question)
@@ -1762,6 +1762,10 @@ class WebDecisionRuntime:
                             resolve_selection=resolve_selection if card else None,
                             enable_tools=envelope.enable_tools and not historical and not turn.tool_free_consultation),
                             worker_owner=turn.worker_owner)
+                    elif not next_action:
+                        followup = clarify_paper_reference(read_question, catalog)
+                        if followup:
+                            projection._retain_acknowledged_results()
                 elif historical and available_reads(projection):
                     projection._retain_acknowledged_results()
                     followup = {'content': '没有可核对的上一批记录。', 'status': 'partial'}
