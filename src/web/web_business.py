@@ -629,9 +629,11 @@ class WebTurnProjection:
             positions = focus.get('positions', [])
         full_precision = re.search(r'完整(?:精度|原值|数值)|(?:不要|无需|不)(?:四舍五入|舍入)|'
                                    r'\b(?:full|original)\s+precision\b|\bunrounded\b', self.query, re.I)
+        values_only = re.search(r'(?:只|仅)(?:列出?|显示|给出?|要)\s*(?:[\w-]+\s*)?(?:数值|原值|数表)|'
+                                r'(?:不要|无需|不用)比较|\bvalues only\b', self.query, re.I)
         answer = read_admet_evidence(evidence, self.session_id, operation=operation,
                                      endpoints=endpoints, positions=positions, quoted_values=quoted_values,
-                                     full_precision=bool(full_precision))
+                                     full_precision=bool(full_precision), values_only=bool(values_only))
         if answer.pop('reused_evidence', None) is not None:
             record = deepcopy(evidence)
             record['read_focus'] = {'positions': positions or list(range(1, len(rows) + 1)), 'endpoints': endpoints}
@@ -2176,7 +2178,7 @@ class WebTurnProjection:
             facts['descriptor_carry'] = descriptors
         for key, fields in (
             ('activity_evidence', ('session_id', 'trace_id', 'query', 'smiles', 'observations')),
-            ('candidate_evidence', ('session_id', 'trace_id', 'query', 'candidates')),
+            ('candidate_evidence', ('session_id', 'trace_id', 'query', 'candidates', 'read_focus')),
         ):
             record = previous.get(key)
             if isinstance(record, dict) and record.get('session_id') == session_id:

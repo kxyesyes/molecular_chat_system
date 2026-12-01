@@ -11,6 +11,7 @@ READ_INSTRUCTION = (
     '{"source":"admet","field":"value|compare|explain","positions":[],"endpoints":[],'
     '"scope":"existing","remaining":""}. Return the matching field, exact endpoint IDs and '
     '1-based candidate positions in requested order; the server supplies the values. '
+    'Use compare when asking about a difference, relative magnitude or order, even if values are also requested. '
     'Reuse focus for omitted subjects and endpoints. Include all positions for the whole batch. '
     'Leave ambiguous singular references empty. Never turn a rerun or a new molecule into a read.')
 
@@ -80,7 +81,7 @@ def _endpoint_value(name, detail):
 
 
 def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions, quoted_values=None,
-                        full_precision=False):
+                        full_precision=False, values_only=False):
     """Render trusted endpoint values. Arguments describe what to read; they carry no measurements."""
     rows = _rows(evidence, session_id)
     if not rows or not any(_prediction(row) for row in rows):
@@ -133,7 +134,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                         explanations['calibration'] = '该端点记录未提供概率校准证据，不能由此推断人体事件发生概率。'
                     else:
                         explanations[key] = f'{name}的回归值是模型对该端点的数值估计，实验测量需要单独核实。'
-    if operation == 'compare':
+    if operation != 'explain' and len(positions) > 1 and not values_only:
         for key, values in scores.items():
             if len(values) != len(positions):
                 continue

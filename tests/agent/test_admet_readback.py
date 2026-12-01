@@ -99,6 +99,17 @@ def test_why_keeps_the_previous_endpoint_and_candidate_only_in_this_batch(eviden
     assert replacement.read_admet('explain', [], [])['status'] == 'needs_clarification'
 
 
+def test_acknowledgement_carries_admet_focus_only_for_its_owner(evidence):
+    from src.web.web_business import WebTurnProjection
+    selected = WebTurnProjection('候选二的 DILI 分数', 'owner', [{'candidate_evidence': evidence}])
+    selected.read_admet('value', ['DILI'], [2])
+    social = WebTurnProjection.readback_facts([selected.entry], 'owner')
+    resumed = WebTurnProjection('那个分数说明什么？', 'owner', [social])
+    answer = resumed.read_admet('explain', [], [])
+    assert answer['status'] == 'completed' and '0.40007' in answer['content']
+    assert 'candidate_evidence' not in WebTurnProjection.readback_facts([selected.entry], 'other')
+
+
 def test_explicit_ordinal_wins_over_incorrect_model_row_and_honors_full_precision(evidence):
     from src.web.web_business import WebTurnProjection
     evidence['candidates'][1]['admet']['endpoints']['DILI']['value'] = .4000712345678912
@@ -154,13 +165,22 @@ def test_admet_row_comparison_from_existing_batch_avoids_generated_card_resolver
     from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
     from tests.agent.pi_web_support import make_web_handler, run_web_turn
     from tests.agent.test_result_readback import ReadModel
-    model = ReadModel(dict(source='admet', field='compare', endpoints=['Solubility_AqSolDB'], positions=[2, 1],
+    model = ReadModel(dict(source='admet', field='value', endpoints=['Solubility_AqSolDB'], positions=[2, 1],
                            scope='existing', remaining=''))
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'compare.sqlite'), model)
     query = '按照第二个、第一个的顺序，把它们的水溶性估计摆在一起，哪个数字大？'
     answer, frames = run_web_turn(handler, query, [{'candidate_evidence': evidence}], 'owner')
     assert answer['status'] == 'completed' and '记录值相同' in answer['content']
     assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+def test_explicit_values_only_format_omits_comparison(evidence):
+    from src.web.web_business import WebTurnProjection
+    turn = WebTurnProjection('按第二个、第一个的顺序，只列 DILI 数值，不要比较。', 'owner',
+                             [{'candidate_evidence': evidence}])
+    answer = turn.read_admet('compare', ['DILI'], [2, 1])
+    assert all(term in answer['content'] for term in ('0.40007', '0.40008'))
+    assert not any(term in answer['content'] for term in ('最高', '最低'))
 
 
 def test_comparison_does_not_sort_predictions_with_different_units_or_versions(evidence):
