@@ -64,7 +64,7 @@ def test_mixed_read_and_new_execution_keep_both_parts(tmp_path):
             if not self.calls:
                 return await super().decide(messages, **kwargs)
             return await PlannedWebModel().decide(messages, **kwargs)
-    model = MixedModel(read('properties', 'origin', remaining='计算 CO 的分子量。'))
+    model = MixedModel(read('properties', 'origin'))
     handler = make_web_handler([PropertyCalculator()], SQLiteAgentStateStore(tmp_path / 'mixed.sqlite'), model)
     complete, frames = run_web_turn(handler, '上面的数值是实测的吗？再计算 CO 的分子量。', descriptor_history(), 'owner')
     assert 'RDKit' in complete['content'] and '32.04' in complete['content']
@@ -97,6 +97,16 @@ def test_paper_refresh_updates_one_row_without_replacing_list(monkeypatch, tmp_p
     assert [row['pmid'] for row in retained['candidates']] == ['456', '123']
     saved = [s for attempt in retained['attempts'] for s in attempt['sources']]
     assert set(s['abstract_sha256'] for s in saved) == {first['abstract_sha256'], prepare_abstract(latest)['abstract_sha256']}
+
+
+def test_numbered_paper_interpretation_is_grounded_in_selected_abstract():
+    from src.literature.summary_evidence import prepare_abstract
+    from src.web.web_business import WebTurnProjection
+    source = prepare_abstract({'pmid':'222', 'abstract':'This study measured enzyme binding in vitro.',
+        'url':'https://pubmed.ncbi.nlm.nih.gov/222/'})
+    prior = {'session_id':'owner', 'attempts':[{'sources':[source]}], 'candidates':[{'pmid':'222','title':'Paper'}]}
+    view = WebTurnProjection('第一篇论文的摘要说了什么？','owner',[{'literature_research':prior}]).followup(enable_tools=True)
+    assert view.get('summary_source') == source and 'PMID 222' in view['summary_heading']
 
 
 def test_social_acknowledgement_keeps_only_owned_paper_list(tmp_path):
@@ -139,3 +149,92 @@ def test_explicit_current_card_cannot_read_logp_origin_of_another_card():
                                    'owner', descriptor_history())
     answer = projection.followup(enable_tools=True, resolve_selection=lambda q: SimpleNamespace(canonical_smiles='CCN'))
     assert answer['status'] == 'partial' and '46.07' not in answer['content']
+
+
+def test_ambiguous_molecular_row_requires_table_source_without_execution(tmp_path):
+    from src.web.docking_preflight import LigandPreflight
+    from tests.agent.pi_web_support import WebSocket
+    from src.web.decision_runtime import _Sender
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'ambiguous.sqlite'), ReadModel())
+    history = [{'agent_used': True, 'batch_property_evidence': {'session_id': 'owner', 'trace_id': 't',
+        'evidence_id': 'e', 'rows': [{'smiles': 'CCO'}, {'smiles': 'CCN'}]}}]
+    sender = _Sender(WebSocket('owner'))
+    sender._runtime = handler.decision_runtime
+    sender.scientific_memory = history
+    sender._ligand_preflight = LigandPreflight('owner', '6SAM', ('CO','C'),
+        [(1,'CO',{'ok': True,'canonical_smiles':'CO'}), (2,'C',{'ok': True,'canonical_smiles':'C'})])
+    handler.web_senders.append((history, 'owner', sender))
+    clarification, frames = run_web_turn(handler, '第二个的 SMILES 是什么？', history, 'owner')
+    assert '性质表' in clarification['content'] and '预检' in clarification['content']
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+    chosen, _ = run_web_turn(handler, '预检那份', history, 'owner')
+    assert '第 2 项' in chosen['content'] and 'SMILES：C。' in chosen['content']
+    assert 'CCN' not in chosen['content'] and not handler.model.calls
+
+
+def test_previous_descriptor_read_leaves_new_batch_active(tmp_path):
+    from copy import deepcopy
+    original = descriptor_history()[0]
+    current = deepcopy(original)
+    current['property_evidence'].update(trace_id='new', evidence_id='other', canonical_smiles='CO',
+                                        molecular_weight=32.042, logp=-.3915)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'previous.sqlite'),
+        ReadModel(read('properties', 'origin')))
+    history = [original, current]
+    older, _ = run_web_turn(handler, '想问上一批的 logP，当时是实测的吗？', history, 'owner')
+    assert '46.07' in older['content'] and '32.04' not in older['content']
+    latest, _ = run_web_turn(handler, '刚才的 LogP 是实验测得的吗？这两个数值是怎么得到的？', history, 'owner')
+    assert '32.04' in latest['content'] and '46.07' not in latest['content']
+
+
+def test_model_interprets_only_the_read_in_an_explicit_sequence(tmp_path):
+    from tests.agent.pi_web_support import PlannedWebModel
+    from src.agent.tools.property_calculator import PropertyCalculator
+    class SequenceModel(ReadModel):
+        async def decide(self, messages, **kwargs):
+            if 'Resolve a reference' in messages[0].get('content',''):
+                question = json.loads(messages[-1]['content'])['question']
+                assert '计算 CO' not in question, 'new task incorrectly changes the subject of the read'
+                return await super().decide(messages, **kwargs)
+            return await PlannedWebModel().decide(messages, **kwargs)
+    handler = make_web_handler([PropertyCalculator()], SQLiteAgentStateStore(tmp_path / 'seq.sqlite'),
+        SequenceModel(read('properties','origin')))
+    complete, _ = run_web_turn(handler, '这些数值是怎么测出来的？接着计算 CO 的分子量。',
+        descriptor_history(), 'owner', result_format='summary_details_v1')
+    assert 'RDKit' in complete['content'] and '32.04' in complete['content']
+
+
+def test_card_table_and_preflight_share_ordinals_but_never_selection_authority(tmp_path):
+    from src.web.docking_preflight import LigandPreflight
+    from src.web.molecular_row_readback import read_molecular_row
+    from src.web.scientific_references import ScientificReferenceService, view_reference
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_scientific_reference_store import seed, publish, acknowledge
+    store = SQLiteAgentStateStore(tmp_path / 'three.sqlite')
+    candidates = publish(store, seed(store))
+    assert acknowledge(store, candidates)
+    pointer = view_reference(candidates)
+    pointer.pop('ordered_keys')
+    references = ScientificReferenceService(store)
+    preflight = LigandPreflight('session','6SAM',('CO','C'),
+        [(1,'CO',{'ok': True,'canonical_smiles':'CO'}), (2,'C',{'ok': True,'canonical_smiles':'C'})])
+    history = [{'agent_used': True, 'batch_property_evidence': {'session_id': 'session', 'trace_id': 'mass',
+        'evidence_id':'owned', 'rows':[{'smiles':'CCCO'},{'smiles':'CCCC'}]}}]
+    def turn(query, old, *, owner='session', ref=pointer):
+        p = WebTurnProjection(query,owner,old)
+        return read_molecular_row(p,preflight,references,ref),p.entry
+    ask, pending = turn('第二个的 SMILES 是什么？', history)
+    assert all(label in ask['content'] for label in ('生成卡片','性质表','预检清单'))
+    assert turn('生成卡片那份',[pending],ref=None)[0]['content'].endswith('SMILES：CCN。')
+    assert turn('性质表',[pending],ref=None)[0]['content'].endswith('SMILES：CCCC。')
+    assert turn('预检那份',[pending],ref=None)[0]['content'].endswith('SMILES：C。')
+    assert turn('生成卡片那份',[pending],owner='another',ref=None)[0] is None
+    cancelled, cleared = turn('取消',[pending])
+    assert cancelled and '取消' in cancelled['content'] and 'row_read_pending' not in cleared
+    assert turn('预检那份',[cleared],ref=None)[0] is None
+    assert turn('生成一份新候选',[pending],ref=None)[0] is None
+    changed = LigandPreflight('session','6SAM',('CCCl','C'),
+        [(1,'CCCl',{'ok':True,'canonical_smiles':'CCCl'}), (2,'C',{'ok': True,'canonical_smiles':'C'})])
+    p = WebTurnProjection('预检那份','session',[pending])
+    answer = read_molecular_row(p,changed,references,pointer)
+    assert '变化' in answer['content'] and 'SMILES：C。' not in answer['content']

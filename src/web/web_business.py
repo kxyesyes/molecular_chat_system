@@ -585,20 +585,21 @@ class WebTurnProjection:
         rows = record.get('candidates')
         return record, rows if isinstance(rows, list) else []
 
-    def read_admet(self, operation, endpoints, positions, *, quoted_values=None):
+    def read_admet(self, operation, endpoints, positions, *, quoted_values=None, query=None):
         from src.agent.admet_readback import admet_read_catalog, read_admet_evidence
         from src.agent.contracts.displayed_row import descriptor_positions
         from src.agent.planning.request_parsing import positive_intent_text
         from .default_tool_selection import selection_subjects
         from .decision_request import DecisionAdmissionError
         evidence, rows = self._prior_candidate_rows()
-        positive = positive_intent_text(self.query)
+        query = self.query if query is None else query
+        positive = positive_intent_text(query)
         if re.search(r'(?:重新|再做|重跑|重做|再)\s*(?:一次)?\s*(?:预测|评估)|'
                      r'\b(?:rerun|repredict|predict again)\b', positive, re.I):
             return {'content': '当前操作只能读取已有预测，本次尚未执行新的预测。', 'status': 'not_calculated'}
         focus = evidence.get('read_focus', {})
         try:
-            named_positions = descriptor_positions(self.query, len(rows))
+            named_positions = descriptor_positions(query, len(rows))
             named = [subject for key, subject in selection_subjects(positive).items() if key.startswith('smiles:')]
         except (ValueError, DecisionAdmissionError):
             return {'content': '请确认要读取的候选编号。', 'status': 'needs_clarification'}
@@ -628,9 +629,9 @@ class WebTurnProjection:
         if not positions and operation != 'compare':
             positions = focus.get('positions', [])
         full_precision = re.search(r'完整(?:精度|原值|数值)|(?:不要|无需|不)(?:四舍五入|舍入)|'
-                                   r'\b(?:full|original)\s+precision\b|\bunrounded\b', self.query, re.I)
+                                   r'\b(?:full|original)\s+precision\b|\bunrounded\b', query, re.I)
         values_only = re.search(r'(?:只|仅)(?:列出?|显示|给出?|要)\s*(?:[\w-]+\s*)?(?:数值|原值|数表)|'
-                                r'(?:不要|无需|不用)比较|\bvalues only\b', self.query, re.I)
+                                r'(?:不要|无需|不用)比较|\bvalues only\b', query, re.I)
         answer = read_admet_evidence(evidence, self.session_id, operation=operation,
                                      endpoints=endpoints, positions=positions, quoted_values=quoted_values,
                                      full_precision=bool(full_precision), values_only=bool(values_only))
@@ -2123,8 +2124,11 @@ class WebTurnProjection:
                         'research_lookup_pmid': pmid, 'source_research_question': self.query}
             return {'content': f'第 {index} 篇的摘要不可用，尚未生成研究结论。', 'status': 'partial'}
         title = html.escape(candidate['title']).replace('[', '［').replace(']', '］').replace('`', r'\`')
-        heading = f'第 {index} 篇：{title}（PMID {pmid}）。\n\n'
-        return {'content': heading + research_abstract_message(sources[0], self.query), 'status': 'partial',
+        heading = f'第 {index} 篇：{title}（PMID {pmid}）。'
+        excerpt = ' '.join(sources[0]['abstract'].split()[:25])[:250]
+        safe = html.escape(excerpt).replace('[', '［').replace(']', '］').replace('`', r'\`')
+        return {'content': heading + '\n\n摘要原文摘录：' + safe, 'status': 'partial',
+                'summary_source': sources[0], 'summary_heading': heading,
                 'research_summary_source': sources[0], 'source_research_question': self.query}
 
     def _retain_activity_selection(self):

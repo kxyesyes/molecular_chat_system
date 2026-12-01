@@ -1710,11 +1710,14 @@ class WebDecisionRuntime:
             # only be consulted by a readback explicitly scoped to a named batch.
             activity_history = (sender.scientific_memory[:-1]
                                 if envelope.reference is None and envelope.selection is None else None)
-            followup = None
-            if (envelope.reference is None and envelope.selection is None
+            from .molecular_row_readback import read_molecular_row
+            followup = (None if envelope.selection is not None else await settle_owned_call(
+                lambda: read_molecular_row(projection, getattr(sender, '_ligand_preflight', None),
+                    self.references, envelope.reference), worker_owner=turn.worker_owner))
+            if (followup is None and envelope.reference is None and envelope.selection is None
                     and selected_activity_values_requested(envelope.query)):
                 followup = await settle_owned_call(projection.selected_activity_values, worker_owner=turn.worker_owner)
-            elif not turn.tool_free_consultation:
+            elif followup is None and not turn.tool_free_consultation:
                 followup = await settle_owned_call(
                     lambda: projection.followup(enable_tools=envelope.enable_tools, enable_rag=envelope.enable_rag,
                         activity_history=activity_history,
@@ -1722,20 +1725,31 @@ class WebDecisionRuntime:
                     worker_owner=turn.worker_owner)
             read = None
             if followup is None:
-                from .result_readback import available_reads, propose_read, read_result
-                catalog = available_reads(projection)
+                from .result_readback import (available_reads, independent_read_clause, previous_batch_requested,
+                                              prior_catalog_projection, propose_read, read_result)
                 card = envelope.selection is not None or envelope.reference is not None
+                read_question, next_action = independent_read_clause(envelope.query)
+                historical = not card and previous_batch_requested(read_question)
+                read_projection = prior_catalog_projection(projection, activity_history) if historical else projection
+                catalog = available_reads(read_projection)
                 if card:
                     catalog = {key: record for key, record in catalog.items() if key == 'properties'}
                 if catalog:
                     await self.application._refresh_llm_config_from_env()
-                    read = await self._literature_model_request(handler, turn, propose_read, envelope.query,
+                    read = await self._literature_model_request(handler, turn, propose_read, read_question,
                         catalog, timeout_seconds=30, max_tokens=400)
                     if read:
-                        followup = await settle_owned_call(lambda: read_result(projection, read,
+                        if next_action:
+                            read['remaining'] = next_action
+                        if historical:
+                            projection._retain_acknowledged_results()
+                        followup = await settle_owned_call(lambda: read_result(read_projection, read,
                             resolve_selection=resolve_selection if card else None,
-                            enable_tools=envelope.enable_tools and not turn.tool_free_consultation),
+                            enable_tools=envelope.enable_tools and not historical and not turn.tool_free_consultation),
                             worker_owner=turn.worker_owner)
+                elif historical and available_reads(projection):
+                    projection._retain_acknowledged_results()
+                    followup = {'content': '没有可核对的上一批记录。', 'status': 'partial'}
             if turn.cancel_event.is_set():
                 raise asyncio.CancelledError()
             if followup is not None:
@@ -1967,7 +1981,7 @@ class WebDecisionRuntime:
                                 title = html.escape(title).replace('[', '［').replace(']', '］').replace('`', r'\`')
                                 followup['content'] = f'{title}\n\n' + followup['content']
                             followup['content'] += f'\n\nDOI：{doi or "来源未返回可核验的 DOI"}。'
-                if followup.get('research_summary_source'):
+                if followup.get('research_summary_source') and not followup.get('summary_source'):
                     from src.literature.research import request_research_synthesis
                     await self.application._refresh_llm_config_from_env()
                     self._credit(turn)
@@ -1989,6 +2003,8 @@ class WebDecisionRuntime:
                         handler, turn, request_abstract_interpretation, followup['summary_source'])
                     if interpretation:
                         followup['content'] = followup['summary_heading'] + '\n\n' + interpretation
+                        if followup.get('research_summary_source'):
+                            followup['status'] = 'completed'
                     else:
                         followup['content'] += ' 模型摘要不可用，以上仅为来源摘录。'
                 if read and read['remaining'] and not turn.tool_free_consultation:
