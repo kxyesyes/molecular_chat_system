@@ -98,7 +98,8 @@ _PROMPT = (
     'Return {} for a topic change, another task, or an ambiguous table. '
     'positions is the number of selectable rows in displayed order; position is the requested 1-based row. '
     'properties.origin means calculated vs experimentally measured descriptors of the catalog molecule. '
-    'papers.abstract is the abstract of the referenced paper. ranked_targets.structures is a read of '
+    'papers describes the published paper list, in order; it is already available without asking the user '
+    'to paste it. Select papers.abstract for a requested row of this list. ranked_targets.structures is a read of '
     'structure metadata for the top ranked target in its original species. No new molecule or species. '
     'If the source, identity, or intent is unclear or the user asks for something else, return {}. '
     'For a separate additional action after the read, copy the entire action as a verbatim final substring '
@@ -185,6 +186,19 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         if named and list(named.values()) != [source.get('smiles')]:
             return None
     return read
+
+
+def clarify_paper_reference(question, catalog):
+    """Keep a known displayed list available when a proposed reference cannot be bound."""
+    from src.agent.scientific_session.web_requirements import external_operation_requested
+    papers = catalog.get('papers')
+    if (not papers or not re.search(r'摘要|\babstract\b', question, re.I)
+            or not re.search(r'第\s*' + ORDINAL + r'|列表|\b(?:list|PMID)\b', question, re.I)
+            or _CONDITION.search(question) or _NEXT_ACTION.search(question) or external_operation_requested(question)):
+        return None
+    rows = '、'.join(f'{index}. PMID {pmid}' for index, pmid in enumerate(papers['pmids'], 1))
+    return {'content': f"这份列表有 {len(papers['pmids'])} 篇：{rows}。请回复“总结 PMID 编号的摘要”。",
+            'status': 'partial'}
 
 
 def read_result(projection, read, *, enable_tools, resolve_selection=None):
