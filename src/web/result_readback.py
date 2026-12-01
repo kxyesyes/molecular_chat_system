@@ -3,12 +3,35 @@ import json
 import re
 
 from src.agent.contracts.decision import DecisionProtocolError, FinishDecision, decode_protocol_json
-from src.agent.contracts.displayed_row import ORDINAL, ordinal_number
+from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, ordinal_number
 from src.agent.pi_runtime.provider import ModelProviderAdapter
 from src.system.redaction import contains_secret_material
 from .decision_request import SOCIAL_TURN
 from .property_comparison import descriptor_context
 from .ranked_target_structures import read_first_rank_structures
+
+_NEXT_ACTION = re.compile(r'[？?。!！；;，,]\s*(?:然后|接着|另外|同时|再|并且?|and then|then|also)\s*'
+                          r'(?P<new>(?:请)?\s*(?:计算|预测|评估|检查|查询|检索|查找|生成|保存|训练|对接|'
+                          r'提交|运行|启动|calculate|predict|evaluate|check|search|generate|run|submit).*)$',
+                          re.I | re.S)
+_CONDITION = re.compile(r'条件|如果|假设|假如|只有|若|\b(?:if|unless|assuming)\b', re.I)
+_EXISTING = re.compile(r'(?:只|仅)(?:根据|用|使用|看|读|基于|依据)?(?:已有|现有|缓存|记录)|'
+                       r'(?:请勿|不要|别|不必|不用|无需|禁止|不得|不)(?:再|重新|额外)?(?:联网|查|刷新|搜|检索|请求)|'
+                       r'\b(?:only (?:use |using )?(?:existing|cached)|without (?:fetching|refreshing|searching)|'
+                       r"(?:do not|don't|no) (?:fetch|refresh|search|look up|retriev))", re.I)
+_PREVIOUS_BATCH = re.compile(r'上一批|上批|上一个列表|previous (?:batch|list)', re.I)
+
+
+def previous_batch_requested(question):
+    return bool(_PREVIOUS_BATCH.search(question))
+
+
+def independent_read_clause(question):
+    """Separate two explicit imperatives before presenting the read subject to Pi."""
+    match = _NEXT_ACTION.search(question)
+    if match and not _CONDITION.search(question[:match.start()]):
+        return question[:match.start()], match['new']
+    return question, ''
 
 
 def available_reads(projection):
@@ -27,7 +50,8 @@ def available_reads(projection):
     if (isinstance(papers, dict) and papers.get('session_id') == projection.session_id
             and isinstance(papers.get('candidates'), list) and papers['candidates']
             and re.search(r'摘要|论文|文献|篇|abstract|paper|article', question, re.I)):
-        catalog['papers'] = {'field': 'abstract', 'positions': len(papers['candidates'])}
+        catalog['papers'] = {'field': 'abstract', 'positions': len(papers['candidates']),
+                             'pmids': [row['pmid'] for row in papers['candidates']]}
     rank = previous.get('reverse_target_evidence')
     if (isinstance(rank, dict) and rank.get('session_id') == projection.session_id
             and projection.reverse_boundary is not None
@@ -83,21 +107,33 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         # Never drop a modifier from the start of an executable clause.
         prefix = question[:-len(remaining)]
         if (not re.search(r'[？?！!。；;，,]\s*(?:然后|接着|再|并且?|and then|then)?\s*$', prefix, re.I)
-                or re.search(r'如果|假如|假设|条件|只有|\b(?:if|unless|assuming)\b', prefix, re.I)):
+                or _CONDITION.search(prefix)):
             return None
         read_part = prefix
-    elif re.search(r'(?:然后|接着|然后再|并且?|再|\bthen\b)\s*(?:请)?\s*'
+    elif _NEXT_ACTION.search(question) or re.search(r'(?:然后|接着|然后再|并且?|再|\bthen\b)\s*(?:请)?\s*'
                    r'(?:计算|评估|训练|保存|启动|对接|提交|运行|预测|生成|calculate|execute|predict)', question, re.I):
         return None
-    ordinal = re.search(r'(?P<back>倒数)?第\s*(?P<n>' + ORDINAL + r')', read_part)
-    if ordinal:
+    positions = []
+    for ordinal in re.finditer(r'(?P<back>倒数)?第\s*(?P<n>' + ORDINAL + r')', read_part):
         position = ordinal_number(ordinal['n'])
         if ordinal['back']:
             position = source['positions'] + 1 - position
-        if position != read['position']:
-            return None
-    if read['scope'] == 'refresh' and not re.search(r'重新|刷新|重查|再查|最新|refresh|again|latest', read_part, re.I):
+        positions.append(position)
+    try:
+        positions.extend(descriptor_positions(read_part, source['positions']))
+    except ValueError:
         return None
+    if positions and set(positions) != {read['position']}:
+        return None
+    if _EXISTING.search(read_part):
+        read['scope'] = 'existing'
+    elif read['scope'] == 'refresh' and not re.search(r'重新|刷新|重查|再查|最新|refresh|again|latest', read_part, re.I):
+        return None
+    if read['source'] == 'papers':
+        ids = re.findall(r'\bPMID\s*[:：#]?\s*(\d+)', read_part, re.I | re.ASCII)
+        pmids = source.get('pmids', [])
+        if ids and (read['position'] > len(pmids) or set(ids) != {pmids[read['position'] - 1]}):
+            return None
     if read['source'] == 'properties':
         from .default_tool_selection import selection_subjects
         named = selection_subjects(read_part)
@@ -115,6 +151,22 @@ def read_result(projection, read, *, enable_tools, resolve_selection=None):
         return {'content': '当前记录没有该序号，请核对原列表。', 'status': 'partial'}
     if source == 'properties':
         return projection.property_origin(resolve_selection)
+    from src.target_search.remote_clients import _is_uniprot_accession
+    from src.agent.contracts.target_request import UNSUPPORTED_TARGET_SPECIES
+    query, _ = independent_read_clause(projection.query)
+    identifiers = {token.upper() for token in re.findall(r'[A-Za-z0-9]+', query) if _is_uniprot_accession(token.upper())}
+    taxa = {organism for organism, pattern in (
+        ('homo sapiens', r'人源|人类|\bhuman\b|\bhomo sapiens\b|\b9606\b'),
+        ('mus musculus', r'小鼠|鼠源|\bmouse\b|\bmus musculus\b|\b10090\b')) if re.search(pattern, query, re.I)}
+    if re.search(r'(?<![a-z])(?:' + UNSUPPORTED_TARGET_SPECIES + r')(?![a-z])', query, re.I):
+        return {'content': '请核对排名记录中的原始物种。', 'status': 'partial'}
+    if identifiers or taxa:
+        ranked = projection.reverse_boundary.resolve(projection.history[-1].get('reverse_target_evidence'),
+                                                      session_id=projection.session_id, rank=1)
+        row = ranked['record'] if ranked else {}
+        if ((taxa and taxa != {str(row.get('organism')).casefold()})
+                or identifiers - {row.get('target_uniprot_id'), row.get('target_identifier')}):
+            return {'content': '指定的物种或 UniProt 编号与排名记录不一致，请明确要看的靶点。', 'status': 'partial'}
     view = read_first_rank_structures(projection.history, session_id=projection.session_id,
         enable_tools=enable_tools and read['scope'] != 'existing', boundary=projection.reverse_boundary,
         refresh=read['scope'] == 'refresh')
@@ -123,3 +175,32 @@ def read_result(projection, read, *, enable_tools, resolve_selection=None):
     if view.get('record'):
         projection.entry['ranked_structure_record'] = view['record']
     return {'content': view['content'], 'status': 'completed' if view['status'] == 'succeeded' else view['status']}
+
+
+def prior_catalog_projection(projection, history):
+    """Present the previous distinct owned table for each readable source."""
+    from .web_business import WebTurnProjection
+    owner = projection.session_id
+    def identity(key, data):
+        if not isinstance(data, dict) or data.get('session_id') != owner:
+            return None
+        if key == 'property_evidence':
+            return (data['trace_id'], data['evidence_id'])
+        if key == 'literature_research':
+            return tuple(row['pmid'] for row in data.get('candidates', [])) or None
+        return data.get('result_digest')
+    latest, prior = {}, {}
+    for entry in reversed(history):
+        descriptor = descriptor_context([entry], owner)
+        records = dict(property_evidence=descriptor.get('property_evidence'),
+                       literature_research=entry.get('literature_research'),
+                       reverse_target_evidence=entry.get('reverse_target_evidence'))
+        for key, data in records.items():
+            if key in prior:
+                continue
+            batch = identity(key, data)
+            if batch and batch != latest.setdefault(key, batch):
+                prior[key] = data
+                if key == 'reverse_target_evidence' and 'ranked_structure_record' in entry:
+                    prior['ranked_structure_record'] = entry['ranked_structure_record']
+    return WebTurnProjection(projection.query, owner, [prior], reverse_boundary=projection.reverse_boundary)
