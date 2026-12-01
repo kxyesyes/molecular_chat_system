@@ -56,6 +56,31 @@ def test_paraphrased_paper_reference_uses_display_order_without_search(tmp_path)
     assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
+def test_keyword_paper_search_uses_same_order_and_full_abstract_for_ordinal_reads(monkeypatch):
+    from src.literature.europe_pmc import EuropePMCClient
+    from src.web.result_readback import available_reads
+    from src.web.web_business import WebTurnProjection
+    requested = []
+    def search(client, query):
+        requested.append(query)
+        return {'hit_count': 2, 'articles': [
+            {'pmid': pmid, 'title': title, 'year': '2020', 'publication_types': ['Journal Article'],
+             'url': f'https://pubmed.ncbi.nlm.nih.gov/{pmid}/', 'abstract': f'This study examined {title}.'}
+            for pmid, title in [('202', 'First result'), ('101', 'Second result')]]}
+    monkeypatch.setattr(EuropePMCClient, 'search', search)
+    first = WebTurnProjection('检索文献：EGFR kinase', 'owner', [])
+    assert 'First result' in first.followup(enable_tools=True)['content']
+    second = WebTurnProjection('第二篇论文的摘要说了什么？', 'owner', [first.entry])
+    assert available_reads(second)['papers']['pmids'] == ['202', '101']
+    result = second.followup(enable_tools=True)
+    assert result['summary_source']['abstract'] == 'This study examined Second result.'
+    assert '101' in result['content'] and '202' not in result['content']
+    assert requested == ['EGFR kinase']
+    foreign = WebTurnProjection(second.query, 'other', [first.entry])
+    assert 'papers' not in available_reads(foreign)
+    assert foreign.followup(enable_tools=True)['status'] == 'partial'
+
+
 def test_mixed_read_and_new_execution_keep_both_parts(tmp_path):
     from src.agent.tools.property_calculator import PropertyCalculator
     from tests.agent.pi_web_support import PlannedWebModel

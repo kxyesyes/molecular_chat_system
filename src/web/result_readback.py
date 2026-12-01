@@ -34,6 +34,21 @@ def independent_read_clause(question):
     return question, ''
 
 
+def displayed_papers(previous, owner):
+    """Expose the articles from either published search route in displayed order."""
+    if not owner:
+        return None
+    research = previous.get('literature_research')
+    if isinstance(research, dict) and research.get('session_id') == owner:
+        return research
+    result = previous.get('literature_evidence')
+    if not isinstance(result, dict) or result.get('session_id') != owner:
+        return None
+    rows = result.get('articles', [])
+    return {'session_id': owner, 'candidates': [{'pmid': row['pmid'], 'title': row['title']} for row in rows],
+            'attempts': [{'sources': [row['summary_source'] for row in rows if row.get('summary_source')]}]}
+
+
 def available_reads(projection):
     if (not projection.session_id or not projection.history or projection.acknowledgement
             or SOCIAL_TURN.fullmatch(projection.query) or projection.mixed_execution_query):
@@ -62,9 +77,8 @@ def available_reads(projection):
     if descriptor and re.search(r'测|来源|出处|实验|怎么算|怎么得|origin|measur|experiment|derived', question, re.I):
         catalog['properties'] = {'field': 'origin', 'positions': 1,
                                  'smiles': descriptor.get('canonical_smiles')}
-    papers = previous.get('literature_research')
-    if (isinstance(papers, dict) and papers.get('session_id') == projection.session_id
-            and isinstance(papers.get('candidates'), list) and papers['candidates']
+    papers = displayed_papers(previous, projection.session_id)
+    if (papers and isinstance(papers.get('candidates'), list) and papers['candidates']
             and re.search(r'摘要|论文|文献|篇|abstract|paper|article', question, re.I)):
         catalog['papers'] = {'field': 'abstract', 'positions': len(papers['candidates']),
                              'pmids': [row['pmid'] for row in papers['candidates']]}
@@ -232,8 +246,9 @@ def prior_catalog_projection(projection, history):
     latest, prior = {}, {}
     for entry in reversed(history):
         descriptor = descriptor_context([entry], owner)
-        records = dict(property_evidence=descriptor.get('property_evidence'), candidate_evidence=entry.get('candidate_evidence'),
-                       literature_research=entry.get('literature_research'),
+        records = dict(property_evidence=descriptor.get('property_evidence'),
+                       candidate_evidence=entry.get('candidate_evidence'),
+                       literature_research=displayed_papers(entry, owner),
                        reverse_target_evidence=entry.get('reverse_target_evidence'))
         for key, data in records.items():
             if key in prior:
