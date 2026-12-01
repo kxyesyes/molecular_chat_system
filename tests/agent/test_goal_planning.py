@@ -200,6 +200,23 @@ def test_difference_metric_binds_to_the_requested_measurement():
     assert difference_metric('列出分子量，并计算两者的 logP 差值') == 'logp'
     assert difference_metric('Show logP and the difference in molecular weight for CCO and CCN.') == 'molecular_weight'
     assert difference_metric('Show molecular weight and the difference in their logP.') == 'logp'
+    assert difference_metric('列出分子量，不要计算分子量差值。') is None
+    assert difference_metric('请计算 logP 差值，不要计算分子量差值。') == 'logp'
+
+
+def test_negated_difference_is_not_required_and_cannot_be_added_to_the_plan():
+    batch = (PROPERTY[0], {'smiles': ['CCO', 'CCN']})
+    tools = Tools()
+    async def decide(payload, n):
+        if n <= 2:
+            proposed = plan(batch)
+            if n == 1:
+                proposed.arguments['mass_difference'] = dict(subject=1, reference=2)
+            return proposed
+        return finish('r1')
+    answer = asyncio.run(run(GoalState('列出 CCO 和 CCN 的分子量，不要计算分子量差值。'), Model(decide), tools))
+    assert answer['status'] == 'completed' and tools.calls == [batch]
+    assert '相差' not in answer['text']
 
 
 def test_logp_selectors_must_resolve_to_two_different_rows():

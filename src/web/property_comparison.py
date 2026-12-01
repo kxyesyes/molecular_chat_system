@@ -103,6 +103,7 @@ def referenced_descriptor_row(query, context):
 
 
 def difference_metric(query, *, unspecified=None):
+    query = positive_intent_text(query)
     delta = re.search(r'(?:轻|重|相差|差了?)多少|差值|差异是多少|\b(?:difference|how much (?:lighter|heavier))\b', query, re.I)
     if not delta:
         return None

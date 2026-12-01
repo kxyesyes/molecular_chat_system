@@ -11,6 +11,7 @@ from src.agent.contracts.decision import ClarifyDecision, FinishDecision, ToolDe
 from src.agent.contracts.displayed_row import displayed_row_position
 from src.agent.pi_runtime.bridge import PiRuntimeBridge
 from src.agent.pi_runtime.provider import ModelProviderAdapter, decision_tool_call, tool_definitions
+from src.agent.planning.request_parsing import positive_intent_text
 from src.agent.runtime.allocation import AllocationStopped, begin_tool_dispatch
 from src.agent.scientific_session.decision_execution import settle_owned_call
 from src.agent.scientific_session.decision_policy import schema_correction
@@ -152,6 +153,8 @@ def _bind_plan(decision, tools, user_texts, max_steps, query):
     difference = decision.arguments.get(key)
     batches = [step for step in steps if step.tool_name == 'property_calculator']
     if key in decision.arguments:
+        if positive_intent_text(query) != query and not difference_metric(query, unspecified='molecular_weight'):
+            raise ValueError
         if len(batches) != 1 or type(difference) is not dict or set(difference) != {'subject', 'reference'}:
             raise ValueError
         difference = {k: v['position'] if type(v) is dict and set(v) == {'position'} and type(v['position']) is int
@@ -517,7 +520,6 @@ class _GoalRun:
             observations=list(self.observations.values()), feedback=self.feedback,
             requested_checks=self.required_checks)
         if self.state.rule_dependency and self.rule_goal != self.state.goal.strip():
-            from src.agent.planning.request_parsing import positive_intent_text
             from .default_tool_selection import selection_subjects
             previous_rows = (self.rule_dependency['smiles'] if self.rule_dependency else
                              [v for k, v in self.rule_subjects.items() if k.startswith('smiles:')])
