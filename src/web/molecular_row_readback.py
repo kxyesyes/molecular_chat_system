@@ -29,13 +29,25 @@ def row_read_requested(question, pending=None):
     return not external_operation_requested(question)
 
 
-def read_molecular_row(projection, preflight, references, pointer):
+def pending_table_catalog(question, pending, owner):
+    """Offer only the row and table names awaiting clarification, never new actions."""
+    from src.agent.scientific_session.web_requirements import external_operation_requested
+    if (not isinstance(pending, dict) or pending.get('session_id') != owner or _CANCEL.fullmatch(question)
+            or re.search(r'换批|新的一批|(?:生成|设计)(?:一个|一份|一批|一些)?新|\b(?:generate|design) new\b', question, re.I)
+            or _ACTION.search(question) or external_operation_requested(question)):
+        return {}
+    return {key: {'field': 'identity', 'positions': pending['position'],
+                  'pending_position': pending['position'], 'table_name': TABLES[key]}
+            for key in pending['identities']}
+
+
+def read_molecular_row(projection, preflight, references, pointer, *, selected_table=None):
     question, owner = projection.query, projection.session_id
     previous = projection.history[-1] if projection.history else {}
     pending = previous.get('row_read_pending')
     if not isinstance(pending, dict) or pending.get('session_id') != owner:
         pending = None
-    if not row_read_requested(question, pending):
+    if not (pending and selected_table in pending['identities']) and not row_read_requested(question, pending):
         return None
     if pending and _CANCEL.fullmatch(question):
         projection._retain_acknowledged_results()
@@ -57,7 +69,8 @@ def read_molecular_row(projection, preflight, references, pointer):
         rows['preflight'] = [(item.get('canonical_smiles') or raw, item['ok'])
                              for _, raw, item in preflight.rows]
         batches['preflight'] = (preflight.pdb, tuple(preflight.inputs))
-    sources = [key for key, pattern in _SOURCE.items() if re.search(pattern, question, re.I)]
+    sources = [selected_table] if selected_table else [
+        key for key, pattern in _SOURCE.items() if re.search(pattern, question, re.I)]
     if not pending and len(rows) < 2 and not (sources and sources[0] in rows):
         return None
     projection._retain_acknowledged_results()
