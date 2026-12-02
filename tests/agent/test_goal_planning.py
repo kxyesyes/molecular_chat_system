@@ -825,6 +825,40 @@ def test_goal_verifies_the_rule_subjects_from_the_request_and_observed_batch(sco
         assert answer["status"] == "partial" and tools.calls == [batch, only_ccn]
 
 
+@pytest.mark.parametrize('revision', ['missing_dependency', 'early_finish', 'wrong_order', 'wrong_winner'])
+def test_native_rank_goal_can_measure_before_binding_the_followup(revision):
+    state = GoalState('请先比较 CCO 和 CCN 的分子量，只对实算较轻的那个检查 Lipinski，告诉我检查的是谁。')
+    batch = (PROPERTY[0], {'smiles': ['CCO', 'CCN']})
+    rules = (RULES[0], {'smiles': ['CCN']})
+    tools = Tools()
+    rows = [{'smiles': 'CCO', 'molecular_weight': 46.069}, {'smiles': 'CCN', 'molecular_weight': 45.085}]
+    tools.execute_hook = lambda step: dict(ok=True, message='verified',
+        facts=rows if step.tool_name == PROPERTY[0] else [{'smiles': 'CCN', 'lipinski_violations': 0}])
+
+    async def decide(payload, n):
+        if n == 1:
+            proposal = plan(batch)
+            proposal.arguments['mass_difference'] = {'subject': 'min', 'reference': 'max'}
+            return proposal
+        if n == 4:
+            return finish('r1', 'r2')
+        assert tools.calls == [batch] and payload['observations'][0]['facts'] == rows
+        if n == 2 and revision == 'early_finish':
+            return finish('r1')
+        if n == 3:
+            assert payload['feedback']
+        proposal = plan((RULES[0], {'smiles': ['CCO']}) if n == 2 and revision == 'wrong_winner' else rules)
+        if n != 2 or revision != 'missing_dependency':
+            proposal.arguments['dependency'] = {'field': 'molecular_weight',
+                'order': 'max' if n == 2 and revision == 'wrong_order' else 'min',
+                'subject_ids': ['smiles:1', 'smiles:2']}
+        return proposal
+
+    answer = asyncio.run(run(state, Model(decide), tools, calls=4))
+    assert (answer['status'], tools.calls) == ('completed', [batch, rules]), answer
+    assert [r['id'] for r in state.completed_observations.values()] == ['r1', 'r2']
+
+
 def test_goal_uses_the_replacement_batch_when_the_plan_requests_a_comparison():
     state, tools = GoalState("计算 CCO、CCN 的分子量，相差多少 Da？"), Tools()
     batch = (PROPERTY[0], {"smiles": ["CCO", "CCN"]})

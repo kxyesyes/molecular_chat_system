@@ -100,6 +100,8 @@ If review_rule_subjects is present, bind the user's current ranking request to t
 arguments as steps include dependency: {"field":"molecular_weight" or "logp","order":"min" or "max",
 "subject_ids":[all offered smiles IDs in supplied order]}, or null for an independent new goal.
 Use only these subjects. After the revision is accepted, submit ordinary steps again.
+A first plan may measure the complete requested property batch before declaring the ranking.
+Once its observation is available, include the dependency with the requested rule on the winning row.
 The server executes just the first missing step per proposal. Each time an observation arrives, reconsider
 the remaining work. You may propose just the next steps. Verified steps from the current plan are kept
 in the report and must also be cited at finish. After a change of goal include only relevant steps.
@@ -548,7 +550,12 @@ class _GoalRun:
                 raise ValueError('类药检查的候选与本轮筛选结果或请求的操作不一致。')
             return steps
         if self._review_rule_scope():
-            raise ValueError('请明确新目标的比较条件及要检查的候选。')
+            subjects = [v for k, v in self.review_subjects.items() if k.startswith('smiles:')]
+            if (not finishing and self.state.revision == 1 and not self._current_steps()
+                    and len(steps) == 1 and steps[0].tool_name == 'property_calculator'
+                    and steps[0].arguments['smiles'] == self.required_checks.get('property_calculator') == subjects):
+                return steps
+            raise ValueError('请在 plan_goal 中用 dependency 绑定原问题的性质、方向和全部候选，再按已核验结果选择规则检查对象。')
         dependency = self.rule_dependency
         rules = [s for s in steps if s.tool_name == 'drug_likeness_assessment']
         if not dependency:
@@ -673,6 +680,13 @@ class _GoalRun:
     def _review_rule_scope(self):
         return (self.rule_goal != self.state.goal.strip()
                 and (self.state.rule_dependency is not None or self.rule_subjects is not None))
+
+    def _revise_rank_plan(self, notice):
+        if self.rejected_plan_revision == self.state.revision or self.state.model_requests >= self.model_budget:
+            return self._stop(notice)
+        self.rejected_plan_revision = self.state.revision
+        self.feedback = notice
+        return {'content': json.dumps({'revision': self.state.revision, 'feedback': notice})}
 
     def _plan_messages(self, payload):
         plan = []
@@ -879,6 +893,8 @@ class _GoalRun:
             return self._stop(question or notice)
         elif isinstance(decision, FinishDecision):
             steps = self._current_steps()
+            if self._review_rule_scope():
+                return self._revise_rank_plan('请在 plan_goal 中按原问题绑定 dependency 的性质、方向和全部候选，再完成规则检查。')
             try:
                 self._bind_ranked_rules(steps, finishing=True)
             except ValueError as exc:
@@ -894,18 +910,16 @@ class _GoalRun:
             else:
                 self.feedback = 'Finish rejected: replan missing checks; cite exactly the current matching receipts.'
         elif isinstance(decision, ToolDecision):
-            if self._review_rule_scope():
+            if self._review_rule_scope() and decision.tool_name == 'plan_goal' and 'dependency' in decision.arguments:
                 from .default_tool_selection import bind_rule_dependency, requests_ranked_rule_check
                 args = dict(decision.arguments)
-                if decision.tool_name != 'plan_goal' or 'dependency' not in args:
-                    return self._stop('请明确新目标的比较条件及要检查的候选。')
                 try:
-                    self.rule_dependency = bind_rule_dependency(args.pop('dependency'), self.review_subjects,
-                                                                self.review_query)
-                    if self.rule_dependency is None and requests_ranked_rule_check(self.review_query):
+                    dependency = bind_rule_dependency(args.pop('dependency'), self.review_subjects, self.review_query)
+                    if dependency is None and requests_ranked_rule_check(self.review_query):
                         raise ValueError('请选择比较的性质和方向，再对符合条件的候选检查规则。')
                 except ValueError as exc:
-                    return self._stop(str(exc))
+                    return self._revise_rank_plan(str(exc))
+                self.rule_dependency = dependency
                 self.rule_goal = self.state.goal.strip()
                 self.rule_subjects = self.review_subjects
                 decision = decision.model_copy(update={'arguments': args})
@@ -991,14 +1005,16 @@ class _GoalRun:
                     self.feedback += (' To inspect waiting rows use one candidate_view step. For an explicit new batch '
                                       'set replace_candidate_batch:true alongside steps using the new user inputs.')
             else:
-                self.rejected_plan_revision = 0
                 # A proposal can name only the remaining work. Bind its dependencies and
                 # final report against the verified steps of this same user revision.
                 steps = self._with_verified_steps(steps, difference)
                 try:
                     steps = self._bind_ranked_rules(steps)
                 except ValueError as exc:
+                    if self.rule_dependency or self._review_rule_scope():
+                        return self._revise_rank_plan(str(exc))
                     return self._stop(str(exc))
+                self.rejected_plan_revision = 0
                 self.candidate_records = {}
                 self.difference = difference
                 await self._advance(revision, steps)
