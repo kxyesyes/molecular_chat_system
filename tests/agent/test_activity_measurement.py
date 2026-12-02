@@ -43,6 +43,8 @@ def test_unbound_changed_or_ambiguous_measurements_cannot_yield_a_number(query, 
     ('IC50 为 0 nM', '0 nM', 'IC50', 'pIC50', '大于零'),
     ('IC50 为 -2 nM', '-2 nM', 'IC50', 'pIC50', '大于零'),
     ('IC50 报为 25，想得到 pIC50', '25', 'IC50', 'pIC50', '单位'),
+    ('这份记录只写 IC50 为 25，折合成 pIC50 是多少？', 'IC50 为 25', 'IC50', 'pIC50', '摩尔浓度单位'),
+    ('这份记录只写 IC50 为 25，折合成 pIC50 是多少？', 'IC50 = 25', 'IC50', 'pIC50', '摩尔浓度单位'),
     ('从 IC50 的定义算 pIC50', '50', 'pIC50', 'nM', '核对'),
     ('C1CCCC1 的 pIC50 对应多少 nM', '1', 'pIC50', 'nM', '核对'),
     ('实验 pIC50 为 1000，对应多少 nM', '1000', 'pIC50', 'nM', '范围'),
@@ -85,3 +87,31 @@ def test_proposal_cannot_replace_the_requested_unit(query, reading, quantity, ou
 def test_target_unit_accepts_canonical_equivalents_and_default_molar(query, output, expected):
     text, status = convert(query, '7', output, 'pIC50')
     assert status == 'completed' and expected in text
+
+
+@pytest.mark.parametrize('reading', ['>25 nM', 'IC50 > 25 nM', 'IC50>25nM', '>25.0 nmol/L'])
+def test_semantically_equal_extraction_uses_the_original_inequality(reading):
+    text, status = convert('半数抑制浓度大于 25 nM，计算 pIC50。', reading)
+    assert status == 'completed' and 'pIC50 < 7.6021' in text
+
+
+@pytest.mark.parametrize('reading', ['<25 nM', 'IC50≥25nM', 'IC50>25μM', 'pIC50>25nM',
+                                     '>25.0000000000000001nM', 'IC50>5 nM'])
+def test_normalized_extraction_cannot_change_the_raw_measurement(reading):
+    _, status = convert('IC50 大于 25 nM，计算 pIC50。', reading)
+    assert status != 'completed'
+
+
+def test_unicode_negative_concentration_cannot_be_read_as_positive():
+    text, status = convert('测得 IC50 为 −25 nM，求 pIC50。', '-25 nM')
+    assert status == 'rejected' and '大于零' in text
+    _, status = convert('测得 IC50 为 −25 nM，求 pIC50。', '25 nM')
+    assert status != 'completed'
+
+
+def test_unicode_minus_in_exponent_binds_the_entire_scientific_notation():
+    query = 'IC50 为 2.5e−8 M，求 pIC50。'
+    text, status = convert(query, '2.5e-8 M')
+    assert status == 'completed' and '7.6021' in text
+    _, status = convert(query, '8 M')
+    assert status != 'completed'

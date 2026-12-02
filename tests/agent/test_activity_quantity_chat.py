@@ -77,3 +77,49 @@ def test_finish_cannot_supply_an_unverified_endpoint_result(tmp_path, query):
     handler = make_web_handler([activity], SQLiteAgentStateStore(tmp_path / 'claim.sqlite'), model=model)
     response, _ = run_web_turn(handler, query)
     assert '9.987' not in response['content'] and not activity.calls
+
+@pytest.mark.parametrize('entry', ['ordinary', 'goal'])
+@pytest.mark.parametrize('repeat_error', [False, True])
+def test_quantity_repairs_a_malformed_native_decision_once_before_any_tool(entry, repeat_error):
+    import asyncio
+    from src.agent.contracts import AgentErrorCode, AgentExecutionError
+    from src.agent.tooling.factory import build_tool_registry
+    from src.web.activity_quantity import request_activity_intent
+    from src.web.decision_request import DecisionAdmissionError
+    from src.web.goal_planning import GoalState
+    from src.web.goal_tools import GoalTools
+    from tests.agent.test_goal_planning import run
+
+    class Provider:
+        calls = 0
+
+        async def decide(self, messages, **kwargs):
+            self.calls += 1
+            if self.calls == 2:
+                assert 'invalid_decision_json' in str(messages)
+                assert MEASURED in str(messages)
+                if not repeat_error:
+                    return DecisionResponse(interpret(measurement=dict(quantity='IC50', reading='25 nM', output='pIC50')),
+                                            None, 'fixed', {})
+            error = AgentExecutionError(AgentErrorCode.INVALID_OUTPUT, 'invalid json', {'reason': 'invalid_decision_json'})
+            return DecisionResponse(None, error, None, {'mode': 'native', 'native_response_shape': {
+                'call_count': 1, 'content_present': False, 'function_name_valid': True, 'call_id_valid': True}})
+
+    provider = Provider()
+    activity = SyntheticActivity([])
+    if entry == 'ordinary':
+        request = request_activity_intent(provider, 'native', MEASURED, timeout_seconds=3, max_tokens=1200,
+                                          input_budget=dict(max_chars=20000, history_max_chars=0, history=[]))
+        if repeat_error:
+            with pytest.raises(DecisionAdmissionError):
+                asyncio.run(request)
+        else:
+            assert '7.6021' in asyncio.run(request).text
+    else:
+        registry = build_tool_registry([activity])
+        try:
+            answer = asyncio.run(run(GoalState(MEASURED), provider, GoalTools(registry)))
+        finally:
+            registry.close()
+        assert ('7.6021' in answer['text']) is (not repeat_error)
+    assert provider.calls == 2 and not activity.calls

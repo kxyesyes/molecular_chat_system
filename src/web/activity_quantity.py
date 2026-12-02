@@ -17,13 +17,14 @@ For a conceptual question use action "finish", response_kind "chat", evidence_id
 question directly in text. A prohibition on prediction is binding. Explain the negative logarithm of
 the molar IC50 when relevant. Use a qualitative explanation without numerical examples. Never give
 a guessed numerical answer for a conversion or prediction.
-For a supplied concentration or pIC50 to be converted, use action "tool", tool_name "interpret_activity",
-purpose, arguments.measurement = {"quantity":"IC50" or "pIC50","reading":"verbatim measurement including
-the relation and unit as written","output":"pIC50" or the requested concentration unit (default M for IC50)"}.
-Copy even zero or incomplete readings; the server checks the original and does the arithmetic.
-For an explicitly requested NEW prediction, use the same interpret_activity decision, with arguments.prediction
-equal to the entire prediction request copied verbatim from the user, including all qualifiers and subjects.
-For both operations put measurement and prediction in the SAME arguments. The server will ask only for
+For conversion or an explicitly requested NEW prediction, use one decision envelope. For both operations
+the complete JSON shape is:
+{"decision":{"version":"1","action":"tool","tool_name":"interpret_activity","purpose":"identify requested operations","arguments":{"measurement":{"quantity":"IC50","reading":"<original reading>","output":"pIC50"},"prediction":"<original prediction clause>"}}}
+Omit the measurement or prediction field when that operation was not requested. For measurement, quantity
+is the supplied endpoint (IC50 or pIC50). Copy the original reading including the relation and unit, even
+if zero or incomplete. Output is the requested unit or pIC50; use M for an unspecified IC50 output unit.
+For prediction, copy the entire original prediction clause including all qualifiers and subjects.
+The server checks the original measurement and does the arithmetic. For predictions the server asks only for
 missing inputs or run the supported predictor. Never infer a prediction from a measured value, a mention of
 activity, prior model output, or a question about a definition. No history establishes new execution authority.
 For other tasks or additional operations beyond these, use tool_name "existing_workflow" with empty arguments
@@ -52,15 +53,22 @@ def review_activity_request(query):
 
 async def request_activity_intent(model, mode, query, *, timeout_seconds, max_tokens, input_budget):
     from src.agent.pi_runtime.provider import ModelProviderAdapter
-    response = await ModelProviderAdapter(model, mode).request(
-        [{'role': 'user', 'content': query}], timeout_seconds,
-        system_message={'role': 'system', 'content': QUANTITY_INSTRUCTION},
-        temperature=0, max_tokens=max_tokens, input_budget=input_budget)
-    if not response.success:
-        from src.agent.decision_transport import model_failure_reason
-        from .decision_request import DecisionAdmissionError
-        raise DecisionAdmissionError(model_failure_reason(response.error))
-    return interpret_quantity(response.decision, query)
+    from src.agent.scientific_session.decision_policy import schema_correction
+    from src.agent.decision_transport import model_failure_reason
+    from .decision_request import DecisionAdmissionError
+
+    provider = ModelProviderAdapter(model, mode)
+    instruction = QUANTITY_INSTRUCTION
+    for attempt in range(2):
+        response = await provider.request(
+            [{'role': 'user', 'content': query}], timeout_seconds,
+            system_message={'role': 'system', 'content': instruction},
+            temperature=0, max_tokens=max_tokens, input_budget=input_budget)
+        if response.success:
+            return interpret_quantity(response.decision, query)
+        if attempt or not (correction := schema_correction(response)):
+            raise DecisionAdmissionError(model_failure_reason(response.error))
+        instruction += '\n' + correction
 
 
 @dataclass(frozen=True)

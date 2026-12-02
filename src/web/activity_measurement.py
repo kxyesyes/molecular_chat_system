@@ -1,4 +1,5 @@
 """Convert an assay reading quoted from the current user message."""
+from decimal import Decimal, InvalidOperation
 import math
 import re
 
@@ -11,8 +12,8 @@ _UNITS.update({'µM': 'μM', 'uM': 'μM', 'mol/L': 'M', 'mmol/L': 'mM',
 _UNIT = '|'.join(map(re.escape, sorted(_UNITS, key=len, reverse=True)))
 _OUTPUT_UNIT = re.compile(rf'(?<![A-Za-z0-9_/µμ])(?:{_UNIT})(?![A-Za-z0-9_/·µμ])')
 _NUMBER = rf'[+-]?(?:\d+(?:\.\d+|\.(?=\s*(?:{_UNIT}|[,，])))?|\.\d+)(?:[eE][+-]?\d+)?'
-_READING = re.compile(rf'(?<![A-Za-z0-9_+.\-])(?P<number>{_NUMBER})'
-                      rf'(?:\s*(?P<unit>{_UNIT}))?(?![A-Za-z0-9_/·μµ]|\.[0-9])')
+_VALUE_UNIT = rf'(?P<number>{_NUMBER})(?:\s*(?P<unit>{_UNIT}))?'
+_READING = re.compile(rf'(?<![A-Za-z0-9_+.\-]){_VALUE_UNIT}(?![A-Za-z0-9_/·μµ]|\.[0-9])')
 _RELATIONS = {
     '>=': '≥', '≥': '≥', '大于等于': '≥', '不小于': '≥', '不低于': '≥', '至少': '≥', 'at least': '≥',
     '<=': '≤', '≤': '≤', '小于等于': '≤', '不大于': '≤', '不高于': '≤', '不超过': '≤', 'at most': '≤',
@@ -20,7 +21,9 @@ _RELATIONS = {
     '<': '<', '小于': '<', '低于': '<', 'less than': '<', 'below': '<',
     '=': '=', '＝': '=', '等于': '=', '为': '=', '是': '=', ':': '=', '：': '=', '≈': '≈', '约为': '≈', '约': '≈',
 }
-_BEFORE_NUMBER = re.compile('(' + '|'.join(map(re.escape, sorted(_RELATIONS, key=len, reverse=True))) + r')\s*$', re.I)
+_OPERATOR = '|'.join(map(re.escape, sorted(_RELATIONS, key=len, reverse=True)))
+_BEFORE_NUMBER = re.compile(rf'({_OPERATOR})\s*$', re.I)
+_QUOTED_READING = re.compile(rf'(?P<label>(?i:p?IC50))?\s*(?P<op>(?i:{_OPERATOR}))?\s*{_VALUE_UNIT}')
 _ENDPOINT = re.compile(r'(?<![A-Za-z0-9_])(?:pIC50|IC50|EC50|Ki|Kd)(?![A-Za-z0-9_])', re.I)
 _REVERSE = {'>': '<', '<': '>', '≥': '≤', '≤': '≥', '=': '=', '≈': '≈'}
 _CHECK = '请核对要换算的实验读数，包括原始数值、单位和不等号。'
@@ -28,22 +31,32 @@ _RANGE = '换算结果超出当前数值表示范围，请核对原始读数。'
 
 
 def has_concentration_reading(query: str) -> bool:
-    return any(match['unit'] for match in _READING.finditer(query))
+    return any(match['unit'] for match in _READING.finditer(query.replace('−', '-')))
 
 
 def convert_measurement(query: str, *, quantity: str, reading: str, output: str) -> tuple[str, str]:
     """Bind the entire number and unit before using the model's requested conversion."""
     if not all(isinstance(field, str) for field in (query, quantity, reading, output)):
         return _CHECK, 'partial'
-    reading = reading.strip()
+    query = query.replace('−', '-')
+    proposal = _QUOTED_READING.fullmatch(reading.strip().replace('−', '-'))
+    label = 'pic50' if quantity == 'pIC50' else 'ic50'
+    if not proposal or proposal['label'] and proposal['label'].lower() != label:
+        return _CHECK, 'partial'
     candidates = list(_READING.finditer(query))
     quoted = []
     for match in candidates:
         before = query[:match.start()]
         relation = _BEFORE_NUMBER.search(before)
-        full = query[relation.start():match.end()] if relation else match[0]
-        if reading not in (match[0], full):
+        op = _RELATIONS[relation[1].lower()] if relation else '='
+        if (_UNITS.get(proposal['unit']) != _UNITS.get(match['unit'])
+                or proposal['op'] and _RELATIONS[proposal['op'].lower()] != op):
             continue
+        try:
+            if Decimal(proposal['number']) != Decimal(match['number']):
+                continue
+        except InvalidOperation:
+            return _RANGE, 'partial'
         if re.search(r'[0-9]\s*[,，–—~～至到-]\s*$', before) or re.match(
                 r'\s*(?:[,，]\d|[–—~～至到-]\s*[0-9])', query[match.end():]):
             continue
@@ -51,7 +64,6 @@ def convert_measurement(query: str, *, quantity: str, reading: str, output: str)
         # Keep a single unambiguous measured operand for this operation.
         if sum(bool(item['unit']) for item in candidates) > 1:
             return '有多个浓度读数，请明确要换算的是哪一项 IC50。', 'partial'
-        op = _RELATIONS[relation[1].lower()] if relation else '='
         quoted.append((match, op))
     if len(quoted) != 1:
         return _CHECK, 'partial'

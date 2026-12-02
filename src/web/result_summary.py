@@ -102,6 +102,27 @@ def _status(result):
     return 'completed' if result.success else 'partial' if result.partial else 'failed'
 
 
+def _activity_needs_only_review(acceptance, observed):
+    """Separate completed, disagreeing stages from an unfulfilled activity step."""
+    checks = [check for check in acceptance.get('checks', ()) if isinstance(check, dict)
+              and check.get('tool_name') == 'activity_predictor' and check.get('passed') is False]
+    review_ids = set()
+    for block in observed or ():
+        if not isinstance(block, dict) or block.get('tool') != 'activity_predictor':
+            continue
+        rows = block.get('data')
+        if (isinstance(rows, list) and rows
+                and all(isinstance(row, dict) and row.get('execution_status') == 'passed'
+                        and row.get('activity_probability') is not None
+                        and row.get('predicted_pIC50') is not None for row in rows)
+                and any(row.get('classification_regression_consistent') is False for row in rows)):
+            review_ids.add(block.get('evidence_id'))
+    return bool(checks) and all(
+        check.get('evidence_ids') and all(identity in review_ids for identity in check['evidence_ids'])
+        and set(check.get('reason_codes', ())) <= {'incomplete_activity_batch', 'observation_not_usable'}
+        for check in checks)
+
+
 def prepare_summary(handler, result, *, business_view=None):
     """Build a small public envelope and detached full details before storage."""
     from .agent_result_presentation import partial_projection
@@ -294,7 +315,8 @@ def prepare_summary(handler, result, *, business_view=None):
             issues.append(reason)
         acceptance = result.metadata.get('task_acceptance') or {}
         missing_tools = [TOOL_LABELS[name] for name in acceptance.get('missing_required_tools', ())
-                         if name in TOOL_LABELS]
+                         if name in TOOL_LABELS and not (name == 'activity_predictor'
+                             and _activity_needs_only_review(acceptance, observed))]
         if missing_tools:
             issues.append('尚缺' + '、'.join(missing_tools) + '。')
         if (any(item.tool_name == 'reverse_target_predictor' and item.success and item.data == []

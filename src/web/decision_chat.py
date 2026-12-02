@@ -398,6 +398,8 @@ def _activity_display_answer(data, *, concise=False):
         lines.append(f'模型物种范围：{species_name}' + ('；不能视为人源特异预测。' if species == 'mixed' else '。'))
         if row.get('predicted_pIC50') is not None:
             lines.append(f"预测 pIC50：{_display_prediction_value(row.get('predicted_pIC50'))}")
+        elif row.get('family_id') and row.get('execution_status') == 'partial':
+            lines.append('缺少回归阶段的 pIC50 预测值。')
         if row.get('activity_probability') is not None:
             lines.append(f"活性概率：{_display_prediction_value(row.get('activity_probability'))}")
         if row.get('activity_class') is not None:

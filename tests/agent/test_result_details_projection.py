@@ -7,6 +7,7 @@ import json
 import pytest
 
 from src.agent.contracts import AgentErrorCode, AgentResult, ObservationStatus, RunOutcome, ToolProvenance, ToolResult
+from tests.agent.pi_web_support import cleanup_web_handlers
 
 
 def projection_module():
@@ -703,3 +704,70 @@ def test_warning_capacity_cannot_hide_invalid_aggregate_values(invalid, index):
     with pytest.raises(ValueError) as error:
         summary_frames(result)
     assert str(error.value) != 'result_details_too_large'
+
+
+def synthetic_activity_stage_result(regression):
+    from tests.agent.test_browser_evidence_followup import SyntheticActivity, prediction
+    row = prediction('CCN', regression, consistent=False)
+    row['activity_probability'] = 0.42255655
+    if regression is None:
+        row.update(execution_status='partial', classification_regression_consistent=None,
+                   errors={'regression': 'regression_failed_or_invalid_output'})
+    return SyntheticActivity([row])
+
+
+@pytest.mark.parametrize('mixed,regression', [(False, 5.00758934), (True, 5.00758934), (False, None)])
+def test_activity_stage_summary_retains_each_available_prediction(tmp_path, mixed, regression):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_activity_quantity_chat import QuantityModel, interpret
+
+    clause = '预测 CCN 对 BuChE 的 pIC50'
+    query = clause
+    arguments = {'prediction': clause}
+    if mixed:
+        query = '实验 IC50 是 25 nM，请换成 pIC50；同时' + clause
+        arguments['measurement'] = dict(quantity='IC50', reading='25 nM', output='pIC50')
+    activity = synthetic_activity_stage_result(regression)
+    handler = make_web_handler([activity], SQLiteAgentStateStore(tmp_path / 'summary.sqlite'),
+                               model=QuantityModel([interpret(**arguments)]))
+    complete, _ = run_web_turn(handler, query, result_format='summary_details_v1')
+    text = complete['content']
+    assert complete['status'] == 'partial' and len(activity.calls) == 1
+    assert '活性概率：0.4226' in text
+    if regression is None:
+        assert '缺少回归阶段的 pIC50' in text and '不一致' not in text
+    else:
+        assert all(value in text for value in ('5.008', '需复核'))
+        assert '尚缺活性预测' not in text, text
+    if mixed:
+        assert '7.6021' in text
+
+
+@pytest.mark.parametrize('regression', [5.00758934, None])
+def test_goal_activity_stage_summary_retains_each_available_prediction(regression):
+    import asyncio
+    from src.agent.tooling.factory import build_tool_registry
+    from src.web.goal_planning import GoalState
+    from src.web.goal_tools import GoalTools
+    from tests.agent.test_activity_quantity_chat import interpret
+    from tests.agent.test_goal_planning import Model, run
+
+    clause = '预测 CCN 对 BuChE 的 pIC50'
+    activity = synthetic_activity_stage_result(regression)
+    registry = build_tool_registry([activity])
+
+    async def decide(request, index):
+        return interpret(prediction=clause)
+
+    try:
+        answer = asyncio.run(run(GoalState(clause), Model(decide), GoalTools(registry)))
+        assert answer['status'] == 'partial' and len(activity.calls) == 1
+        text = answer['text']
+        assert '活性概率：0.4226' in text
+        if regression is None:
+            assert '缺少回归阶段的 pIC50' in text and '不一致' not in text, text
+        else:
+            assert '5.008' in text and '需复核' in text and '尚缺活性预测' not in text
+    finally:
+        registry.close()

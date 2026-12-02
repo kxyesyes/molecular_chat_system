@@ -549,7 +549,7 @@ class _GoalRun:
         self.decision = None
         if self.resolve_quantity:
             from .activity_quantity import QUANTITY_INSTRUCTION
-            instruction = QUANTITY_INSTRUCTION
+            instruction = '\n'.join(filter(None, (QUANTITY_INSTRUCTION, self.feedback)))
             messages = [{'role': 'user', 'content': json.dumps({
                 'query': self.state.goal, 'prediction_available': self.tools.activity_available
             }, ensure_ascii=False)}]
