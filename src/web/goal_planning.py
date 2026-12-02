@@ -154,7 +154,7 @@ def _requested_batch_change(text, smiles):
     return bool(re.search(rf'(?:^|[，,。；;！？!?\n])\s*(?:请|现在|先)?\s*{command}\s*(?:$|[，,。；;！!\n])', text, re.I))
 
 
-def _bind_plan(decision, tools, user_texts, max_steps, query):
+def _bind_plan(decision, tools, user_texts, max_steps, query, *, verified_batch=None, previous_difference=None):
     if decision.tool_name != 'plan_goal' or set(decision.arguments) - {'steps', 'mass_difference', 'logp_difference'}:
         raise ValueError
     items = decision.arguments.get('steps')
@@ -187,16 +187,20 @@ def _bind_plan(decision, tools, user_texts, max_steps, query):
     key = 'logp_difference' if is_logp else 'mass_difference'
     difference = decision.arguments.get(key)
     batches = [step for step in steps if step.tool_name == 'property_calculator']
+    if not batches and verified_batch is not None:
+        batches = [verified_batch]
+        if key not in decision.arguments and previous_difference:
+            return steps, previous_difference
     if key in decision.arguments:
         if positive_intent_text(query) != query and not difference_metric(query, unspecified='molecular_weight'):
             raise ValueError
         if len(batches) != 1 or type(difference) is not dict or set(difference) != {'subject', 'reference'}:
-            raise ValueError
+            raise ValueError('请指定同一份本轮性质表，以及差值的两项候选。')
         difference = {k: v['position'] if type(v) is dict and set(v) == {'position'} and type(v['position']) is int
                       else v for k, v in difference.items()}
         if not all((type(value) is int and 1 <= value <= len(batches[0].arguments['smiles']))
                    or value in ('min', 'max') for value in difference.values()):
-            raise ValueError
+            raise ValueError('差值的两项候选须引用这份性质表内的序号或最大、最小值。')
     elif is_logp and len(batches) == 1 and len(batches[0].arguments['smiles']) == 2:
         difference = {'subject': 1, 'reference': 2}
     if difference and is_logp:
@@ -493,6 +497,17 @@ class _GoalRun:
             carried.append(step)
         return carried + proposed
 
+    def _current_difference_batch(self):
+        batches = [s for s in self._current_steps() if s.tool_name == 'property_calculator']
+        if len(batches) == 1:
+            batch, = batches
+            record = self.observations.get(batch.key)
+            if (record and record['ok'] and record['revision'] == self.state.revision
+                    and record['arguments'] == batch.arguments
+                    and [row.get('smiles') for row in record['facts']] == batch.arguments['smiles']):
+                return batch
+        return None
+
     def _missing_requirements(self, steps, difference):
         """Check the current user revision independently of the model's last plan."""
         gaps = []
@@ -685,8 +700,8 @@ class _GoalRun:
         if self.rejected_plan_revision == self.state.revision or self.state.model_requests >= self.model_budget:
             return self._stop(notice)
         self.rejected_plan_revision = self.state.revision
-        self.feedback = notice
-        return {'content': json.dumps({'revision': self.state.revision, 'feedback': notice})}
+        self.feedback = 'Plan rejected: ' + notice
+        return {'content': json.dumps({'revision': self.state.revision, 'feedback': self.feedback})}
 
     def _plan_messages(self, payload):
         plan = []
@@ -965,7 +980,10 @@ class _GoalRun:
                     args = dict(decision.arguments)
                     del args['replace_candidate_batch']
                     decision = decision.model_copy(update={'arguments': args})
-                steps, difference = _bind_plan(decision, self.tools, self.binding_inputs, self.tool_budget, self.state.goal)
+                carries_difference = self.difference or {'mass_difference', 'logp_difference'} & decision.arguments.keys()
+                steps, difference = _bind_plan(decision, self.tools, self.binding_inputs, self.tool_budget,
+                    self.state.goal, verified_batch=self._current_difference_batch() if carries_difference else None,
+                    previous_difference=self.difference)
                 if (revision == 1 and self._review_rule_scope() and len(steps) == 1
                         and steps[0].tool_name == 'drug_likeness_assessment' and len(steps[0].arguments['smiles']) == 1):
                     from .default_tool_selection import bind_rule_dependency
@@ -1015,6 +1033,8 @@ class _GoalRun:
                         return self._stop(notice)
                     self.rejected_plan_revision = revision
                     self.feedback = notice + ' ' + str(exc)
+                elif {'mass_difference', 'logp_difference'} & decision.arguments.keys():
+                    return self._revise_rank_plan(str(exc) or '请用本轮已核验的性质表核对差值指标和两个候选。')
                 elif self.rule_dependency:
                     if self.rejected_plan_revision == revision:
                         return self._stop('连续两次未能生成可执行的比较步骤，请确认要比较的候选和后续规则检查。')

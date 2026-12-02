@@ -872,7 +872,7 @@ def test_goal_verifies_the_rule_subjects_from_the_request_and_observed_batch(sco
         assert answer["status"] == "partial" and tools.calls == [batch, only_ccn]
 
 
-@pytest.mark.parametrize('revision', ['direct', 'early_finish', 'wrong_order', 'wrong_winner'])
+@pytest.mark.parametrize('revision', ['direct', 'echo_difference', 'early_finish', 'wrong_order', 'wrong_winner'])
 def test_native_rank_goal_can_measure_before_binding_the_followup(revision):
     state = GoalState('请先比较 CCO 和 CCN 的分子量，只对实算较轻的那个检查 Lipinski，告诉我检查的是谁。')
     batch = (PROPERTY[0], {'smiles': ['CCO', 'CCN']})
@@ -887,11 +887,15 @@ def test_native_rank_goal_can_measure_before_binding_the_followup(revision):
             proposal = plan(batch)
             proposal.arguments['mass_difference'] = {'subject': 'min', 'reference': 'max'}
             return proposal
-        if n == 4 or n == 3 and revision == 'direct':
+        if n == 4 or n == 3 and revision in ('direct', 'echo_difference'):
             return finish('r1', 'r2')
         assert tools.calls == [batch] and payload['observations'][0]['facts'] == rows
         if revision == 'direct':
             return plan(rules)
+        if revision == 'echo_difference':
+            proposal = plan(rules)
+            proposal.arguments['mass_difference'] = {'subject': 'min', 'reference': 'max'}
+            return proposal
         if n == 2 and revision == 'early_finish':
             return finish('r1')
         if n == 3:
@@ -905,6 +909,30 @@ def test_native_rank_goal_can_measure_before_binding_the_followup(revision):
     answer = asyncio.run(run(state, Model(decide), tools, calls=4))
     assert (answer['status'], tools.calls) == ('completed', [batch, rules]), answer
     assert [r['id'] for r in state.completed_observations.values()] == ['r1', 'r2']
+    assert '0.984 Da' in answer['text']
+
+
+@pytest.mark.parametrize('fault', ['invalid_position', 'version_change', 'other_revision'])
+def test_followup_difference_needs_a_current_batch_and_bounded_repair(fault):
+    query = '比较 CCO 和 CCN 的分子量，给较轻的那个查 Lipinski。'
+    batch = (PROPERTY[0], {'smiles': ['CCO', 'CCN']})
+    state, tools = GoalState(query), Tools()
+    rows = [{'smiles': 'CCO', 'molecular_weight': 46.069}, {'smiles': 'CCN', 'molecular_weight': 45.085}]
+    tools.execute_hook = lambda step: dict(ok=True, message='checked', facts=rows)
+    async def decide(payload, n):
+        if n == 1:
+            return plan(batch)
+        if n == 2 and fault == 'version_change':
+            tools.version += 1
+        proposal = plan((RULES[0], {'smiles': ['CCN']}))
+        proposal.arguments['mass_difference'] = {'subject': 3 if fault == 'invalid_position' else 1, 'reference': 2}
+        return proposal
+    async def progress(revision, phase, *args):
+        if revision == 1 and phase == 'observed' and fault == 'other_revision':
+            state.revise(query + ' 再说明比较结果。')
+    answer = asyncio.run(run(state, Model(decide), tools, progress, calls=16))
+    assert answer['status'] != 'completed' and tools.calls == [batch]
+    assert state.model_requests <= 3
 
 
 @pytest.mark.parametrize('case', ['lighter', 'heavier', 'wrong_row', 'tie', 'stale', 'wrong_order', 'ambiguous'])
