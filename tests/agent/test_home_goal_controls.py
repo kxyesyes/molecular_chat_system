@@ -55,6 +55,10 @@ def test_candidate_question_is_consumed_only_by_a_selection_on_its_socket(actual
         pending_goal = "只查我选中的分子的类药规则，先让我选择"
         async def respond(payload):
             current = json.loads(payload["messages"][-1]["content"])
+            if reply := current.get("pending_candidate_reply"):
+                replacing = reply.startswith(("换一批", "先不选了，请用"))
+                return dict(version="1", action="finish", response_kind="chat", evidence_ids=[],
+                            text=json.dumps(dict(action="replace" if replacing else "inspect", request_ref=reply)))
             goal = current["goal"]
             if current.get("review_descriptor_refresh"):
                 assert current["verified_smiles"] == ["CO", "CCO"] and "重新计算分子量" in goal

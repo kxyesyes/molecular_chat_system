@@ -75,17 +75,34 @@ async def execute_chat_goal(runtime, handler, sender, turn, destination, *, refe
 
 
 def is_pending_chat_choice(sender, payload):
-    from .goal_planning import _candidate_position
-    if not (isinstance(sender.pending_goal_candidate, tuple) and sender.scientific_memory
+    return bool(isinstance(sender.pending_goal_candidate, tuple) and sender.scientific_memory
             and sender.scientific_memory[-1].get('chat_goal_waiting')
             and isinstance(payload.get('message'), str) and payload.get('enable_tools', True) is True
-            and not (payload.get('reference') or payload.get('selection'))):
-        return False
-    key, _ = sender.pending_goal_candidate
-    rows = sender.completed_goal[key]['arguments']['smiles']
-    reply = payload['message'].strip()
-    return (reply.rstrip('。.!！').casefold() in ('取消', '取消选择', '取消这次选择', 'cancel')
-            or _candidate_position(reply.removeprefix('我选').strip(), rows) is not None)
+            and not (payload.get('reference') or payload.get('selection')))
+
+
+async def interpret_waiting_choice(runtime, handler, turn):
+    from .pending_candidate import CandidateReply, propose_reply, short_reply
+    state = turn.goal
+    if not (state and state.revision == 1 and isinstance(state.pending_candidate, tuple)):
+        return
+    key, pending_goal = state.pending_candidate
+    if record := state.previous.get(key):
+        rows = record['arguments']['smiles']
+        if short_reply(state.goal, rows) is not None:
+            return
+        await runtime.application._refresh_llm_config_from_env()
+        state.model_requests += 1
+        interpretation = await runtime._literature_model_request(
+            handler, turn, propose_reply, state.goal, pending_goal, rows, timeout_seconds=25, max_tokens=500)
+        if state.revision != 1:
+            return
+        state.candidate_reply = interpretation or CandidateReply('clarify')
+        if state.candidate_reply.action == 'other':
+            state.pending_candidate, state.previous = None, {}
+            if turn.payload.get('type', 'chat') == 'chat':
+                turn.selection_model_requests += state.model_requests
+                turn.goal = None
 
 
 async def execute_goal(runtime, handler, sender, turn, destination, *, model_held=False):
@@ -166,7 +183,7 @@ async def execute_goal(runtime, handler, sender, turn, destination, *, model_hel
                 from .property_rows import table_record
                 batch, = batches
                 turn.scientific_update[0]['batch_property_evidence'] = table_record(batch, owner, trace)
-        if from_chat and state.next_candidate_question:
+        if isinstance(state.next_candidate_question, tuple):
             turn.scientific_update[0]['chat_goal_waiting'] = True
         for frame in (dict(type='agent_result', final_answer=answer['text'], display_answer=answer['text'], metadata={}),
                       dict(type='complete', content=answer['text'])):

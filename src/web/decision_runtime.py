@@ -1739,6 +1739,9 @@ class WebDecisionRuntime:
     async def _execute_segment(self, handler, sender, turn, *, allocation_sender=None):
         """The lease and all physical settlement stay inside the supervised child."""
         self._credit(turn)
+        if self.full_web and turn.goal is not None:
+            from .goal_delivery import interpret_waiting_choice
+            await interpret_waiting_choice(self, handler, turn)
         if turn.goal is not None:
             from .goal_delivery import execute_goal
             if (self.full_web and turn.payload.get('type') == 'goal_start' and turn.goal.revision == 1

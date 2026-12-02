@@ -9,7 +9,6 @@ import time
 from uuid import uuid4
 
 from src.agent.contracts.decision import ClarifyDecision, FinishDecision, ToolDecision
-from src.agent.contracts.displayed_row import displayed_row_position
 from src.agent.pi_runtime.bridge import PiRuntimeBridge
 from src.agent.pi_runtime.provider import ModelProviderAdapter, decision_tool_call, tool_definitions
 from src.agent.planning.request_parsing import positive_intent_text
@@ -18,6 +17,7 @@ from src.agent.scientific_session.decision_execution import settle_owned_call
 from src.agent.scientific_session.decision_policy import schema_correction
 from .result_summary import TOOL_LABELS
 from .property_comparison import difference_metric, raw_descriptor_values
+from .pending_candidate import candidate_position, short_reply
 from .goal_condition import EXISTING_ONLY, GoalCondition, preview_requested, threshold_request
 
 
@@ -41,6 +41,7 @@ class GoalState:
         self.previous = previous or {}
         self.completed_observations = {}
         self.pending_candidate = pending_candidate
+        self.candidate_reply = None
         self.next_candidate_question = None
 
     @property
@@ -161,12 +162,6 @@ When the user requests an immediate replacement, propose plan_goal, with replace
 with property_calculator, arguments.smiles containing all literal new rows in the user's order.
 Include arguments.refresh_request only for an explicit request to calculate again, quoting their wording.
 If unclear, clarify. Return one version 1 MedChat decision. Never execute an old pending action."""
-
-
-def _candidate_position(value, rows):
-    if value in rows:
-        return rows.index(value) + 1 if rows.count(value) == 1 else 0
-    return displayed_row_position(value, count=len(rows))
 
 
 def _bind_plan(decision, tools, user_texts, max_steps, query, *, verified_batch=None, previous_difference=None):
@@ -425,24 +420,28 @@ class _GoalRun:
 
     def _resolve_candidate(self, key, goal):
         reply = self.state.goal.strip()
-        if reply.rstrip('。.!！').casefold() in ('取消', '取消选择', '取消这次选择', 'cancel'):
+        record = self.observations.get(key)
+        if record is None:
+            self.observations = {}
+            self.previous_inputs.clear()
+            return
+        rows = record['arguments']['smiles']
+        intent = self.state.candidate_reply or short_reply(reply, rows)
+        if intent and intent.action == 'cancel':
             self.state.sealed = True
             self.answer = {'status': 'cancelled', 'text': '已取消本次候选选择。'}
             return
-        if key in self.observations:
-            rows = self.observations[key]['arguments']['smiles']
-            value = reply.removeprefix('我选').strip()
-            position = _candidate_position(value, rows)
-            if position is not None:
-                if 1 <= position <= len(rows):
-                    self.selection = dict(goal=goal, position=position, smiles=rows[position-1])
-                    self.observations[key]['selected_position'] = position
-                else:
-                    self._ask_candidate(key, goal, self.observations)
-                return
-            # The planner may inspect the displayed batch. A new goal can bind
-            # scientific steps only to its own inputs, never to these rows.
-            self.candidate_records = self.observations
+        if intent and intent.action in ('clarify', 'select'):
+            position = intent.position
+            if intent.action == 'select' and 1 <= position <= len(rows):
+                self.selection = dict(goal=goal, position=position, smiles=rows[position-1])
+                record['selected_position'] = position
+            else:
+                self._ask_candidate(key, goal, self.observations, intent.notice)
+            return
+        # Unselected rows are available for inspection only; unrelated scientific steps
+        # still require the new goal's own inputs.
+        self.candidate_records = self.observations
         self.observations = {}
         self.previous_inputs.clear()
 
@@ -455,7 +454,7 @@ class _GoalRun:
         batch = self.candidate_records[key]
         rows = batch['facts']
         if show in batch['arguments']['smiles']:
-            show = _candidate_position(show, batch['arguments']['smiles'])
+            show = candidate_position(show, batch['arguments']['smiles'])
         single = type(show) is int and 1 <= show <= len(rows)
         if not isinstance(field, str) or field not in labels or (not single and show not in ('min', 'max', 'all')):
             raise ValueError
@@ -726,7 +725,8 @@ class _GoalRun:
         return steps
 
     def _stop(self, notice='', *, completed=False):
-        if self.review_candidate_change and self.candidate_records and self.state.revision == 1:
+        if (self.candidate_records and self.state.revision == 1 and
+                (self.review_candidate_change or self.state.candidate_reply and self.state.candidate_reply.action == 'inspect')):
             return self._ask_candidate(*self.state.pending_candidate, self.candidate_records, notice)
         steps = self._current_steps()
         if not completed and self.proposal_revision == self.state.revision:
@@ -890,7 +890,9 @@ class _GoalRun:
             self._check_cancel()
             if self.state.revision != 1:
                 self.activity_target_reply = None
-            self.resolve_quantity = self.activity_target_reply is not None or quantity_scope(self.state.goal)
+            waiting_read = (self.candidate_records and self.state.revision == 1 and self.state.candidate_reply
+                            and self.state.candidate_reply.action == 'inspect')
+            self.resolve_quantity = not waiting_read and (self.activity_target_reply is not None or quantity_scope(self.state.goal))
             self.activity_review = ActivityRequestReview() if self.resolve_quantity else None
             self.required_checks, self.forbidden_checks = {}, set()
             if not self.resolve_quantity:
@@ -1133,6 +1135,8 @@ class _GoalRun:
                         case {'steps': [{'tool_name': 'candidate_view', 'arguments': view, **step_extra}],
                               **extra} if not (step_extra or extra):
                             return self._view_candidates(view)
+                    if self.state.candidate_reply and self.state.candidate_reply.action == 'inspect':
+                        raise ValueError
                 waiting = self.candidate_records and revision == 1
                 change = decision.arguments.get('replace_candidate_batch')
                 replacing = waiting and (change is True or isinstance(change, dict))
