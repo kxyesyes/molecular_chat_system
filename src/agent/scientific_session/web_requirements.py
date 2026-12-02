@@ -51,6 +51,34 @@ def named_analysis_tools(positive):
                               else positive, re.I))
 
 
+_CONTROLLED_ACTION = re.compile(r'训练|保存|写入|删除|上传|下载|确认单|'
+                                r'\b(?:retrain|training|train|save|persist|delete|upload|download)\b', re.I)
+
+
+def readonly_operation_text(query):
+    """Keep independent affirmative work; a general prohibition stays outside read-only selection."""
+    from src.agent.contracts.consultation_request import tool_free_consultation_requested
+    from src.agent.contracts.displayed_row import prediction_operation_text
+    from src.agent.contracts.docking_intent import explicit_docking_action
+    from src.agent.planning.request_parsing import request_clauses
+    operation = prediction_operation_text(query)
+    if not operation or tool_free_consultation_requested(query):
+        return None
+    positive = positive_intent_text(operation)
+    if (_CONTROLLED_ACTION.search(positive) or external_operation_requested(query)
+            or explicit_docking_action(positive)):
+        return None
+    if positive != operation:
+        for clause in request_clauses(operation):
+            if positive_intent_text(clause) == clause:
+                continue
+            tail = re.split(_NEGATION, clause, maxsplit=1, flags=re.I)[-1]
+            if not (named_analysis_tools(tail) or _CONTROLLED_ACTION.search(tail)
+                    or explicit_docking_action(tail) or external_operation_requested(tail)):
+                return None
+    return positive.strip() or None
+
+
 def _ordinary_knowledge_lookup(query):
     # A whole request for explanatory material, not a prefix that can mask
     # another operation. Domain/tool coverage still runs independently.
@@ -101,22 +129,56 @@ def workflow_steps(requirements):
     return steps
 
 
-def _forbidden(query):
+def _separate_descriptor_subjects(positive, denied_clauses):
+    """Release a global conflict only for literal, disjoint operands of this tool."""
+    from src.agent.tools.base_tool import BaseMolecularTool
+    from src.system.molecular_input_parser import parse_molecular_inputs
+    parser = BaseMolecularTool('descriptor_scope', '')
+    try:
+        subjects = {r.canonical_smiles for r in parse_molecular_inputs(positive, parser)}
+        for tail in denied_clauses:
+            # The prohibited descriptor must belong specifically to a complete
+            # structure. A general ban with an example is still a general ban.
+            descriptor = _PATTERNS['property_calculator']
+            bound = re.fullmatch(r'\s*(?:计算|评估|分析)?\s*([!-~]+?)\s*的\s*(?:' + descriptor + r')\s*', tail, re.I)
+            if not bound:
+                bound = re.fullmatch(r'\s*(?:calculate|compute|assess)\s+(?:' + descriptor +
+                                     r')\s+(?:of|for)\s+([!-~]+)\s*', tail, re.I)
+            if not bound:
+                return False
+            excluded = parse_molecular_inputs('SMILES: ' + bound[1], parser)
+            if len(excluded) != 1 or excluded[0].canonical_smiles in subjects:
+                return False
+    except ValueError:
+        return False
+    return bool(subjects and denied_clauses)
+
+
+def forbidden_analysis_tools(query, *, positive_descriptor_inputs=False):
     # Reuse the routing/planning negation scope, not substring removal from an
     # arbitrary positive query. A prohibited default endpoint is never granted.
     positive = positive_intent_text(query)
     denied = set()
+    descriptor_clauses = []
     for clause in re.split(r'[;；。\n,，]', query):
         if positive_intent_text(clause).strip() == clause.strip():
             continue
         tail = re.split(_NEGATION, clause, maxsplit=1, flags=re.I)
         if len(tail) == 2:
-            denied.update(name for name, pattern in _PATTERNS.items() if re.search(pattern, tail[1], re.I))
+            for name, pattern in _PATTERNS.items():
+                if re.search(pattern, tail[1], re.I):
+                    denied.add(name)
+                    if name == 'property_calculator':
+                        descriptor_clauses.append(tail[1])
     if property_calculation_forbidden(query):
         denied.add('property_calculator')
     # Explicit simultaneous positive/negative endpoint demands need clarification.
-    for name in denied:
+    for name in tuple(denied):
         if re.search(_PATTERNS[name], positive, re.I):
+            if (name == 'property_calculator' and positive_descriptor_inputs
+                    and _separate_descriptor_subjects(positive, descriptor_clauses)):
+                denied.remove(name)
+                continue
             if name == 'property_calculator' and 'llm_molecular_generator' not in denied:
                 from src.agent.contracts.generation_request import has_generation_intent
                 if has_generation_intent(positive):
@@ -304,11 +366,12 @@ def _prediction_plan(context, tool, selected=None):
     operation = prediction_operation_text(query)
     if operation is None:
         raise ValueError('prediction_row_clarification_required')
-    if positive_intent_text(operation) != operation or re.search(r'训练|保存|\b(?:retrain|train|save|persist)\b', query, re.I):
+    scoped_operation = readonly_operation_text(query)
+    if scoped_operation is None or (not selected and positive_intent_text(operation) != operation):
         raise ValueError('request_clarification_required')
     parser = BaseMolecularTool('web-input', '')
     reference = effective_molecule(context)
-    molecular_query = query
+    molecular_query = positive_intent_text(query) if selected else query
     if selected and 'rows' in selected:
         rows = selected['rows']
         if reference or type(rows) is not dict or not rows:
@@ -317,7 +380,7 @@ def _prediction_plan(context, tool, selected=None):
         count = selected['row_count'] if 'row_count' in selected else max(map(int, rows))
         if type(count) is not int or not 1 <= count <= 100 or set(rows) != {str(i) for i in descriptor_positions(query, count)}:
             raise ValueError('molecular_input_required')
-        molecular_query = bind_descriptor_ordinals(query, rows, count)
+        molecular_query = bind_descriptor_ordinals(molecular_query, rows, count)
     if tool == 'activity_predictor':
         from src.agent.tools.activity_input import parse_activity_input, requested_activity_endpoint
         source = {'query': query, 'smiles': [reference.canonical_smiles]} if reference else molecular_query
@@ -396,6 +459,13 @@ def compile_web_requirements(context, *, allowed_tools):
         routing_query = reverse_rank_routing_query(routing_query)
         decision = SkillRouter(catalog).decide(routing_query, llm=None)
         policy = catalog.get(decision.selected_skill) if decision.selected_skill else None
+        from src.agent.contracts.descriptor_request import descriptor_topic_without_action
+        if (not context.resolved_molecule and (policy is None or policy.name == 'admet_assessment')
+                and set(named_analysis_tools(routing_query)) <= {'property_calculator', 'drug_likeness_assessment'}
+                and not external_operation_requested(routing_query) and descriptor_topic_without_action(routing_query)):
+            # A workflow suggestion inferred from a topic cannot itself authorize any tool.
+            # An ordinary chat with bound subjects can now ask Pi what the user actually wants.
+            policy, explanation = None, True
         if policy is not None and policy.name == 'activity_prediction':
             from src.agent.contracts.generation_request import has_generation_intent
             molecular_input = InputValidator().analyze_molecular_input(routing_query)
@@ -407,7 +477,7 @@ def compile_web_requirements(context, *, allowed_tools):
         if decision.requires_confirmation:
             if 'target_clarification_required' in decision.reasons:
                 raise ValueError('target_clarification_required')
-        if (policy is None and decision.requires_confirmation
+        if (policy is None and not explanation and decision.requires_confirmation
                 and decision.reasons != ['Routing confidence is below the execution threshold']):
             raise ValueError('request_clarification_required')
         if policy is None and _ordinary_knowledge_lookup(context.query):
@@ -420,7 +490,10 @@ def compile_web_requirements(context, *, allowed_tools):
             if (not molecular_input.blocks_execution
                     and molecular_input.valid_smiles == (context.query.strip(),)):
                 policy = catalog.require('rag_search')
-    forbidden = WEB_TOOLS if consultation else _forbidden(context.query)
+    positive_descriptors = (not context.active_skill and not context.resolved_molecule and policy is not None
+                            and policy.name == 'admet_assessment' and selected is None)
+    forbidden = WEB_TOOLS if consultation else forbidden_analysis_tools(
+        context.query, positive_descriptor_inputs=positive_descriptors)
     if (not context.active_skill and policy is not None and policy.name == 'target_driven_design'
             and {'activity_predictor', 'admet_predictor'} <= forbidden
             and re.match(r'\s*(?:请\s*)?(?:仅|只)\s*(?:生成|设计)', context.query)):
@@ -453,7 +526,10 @@ def compile_web_requirements(context, *, allowed_tools):
             tool = next(name for name, skill in PREDICTION_SKILLS.items() if skill == policy.name)
             plan = _prediction_plan(context, tool)
         else:
-            plan = TaskPlanner().plan(replace(context, active_skill=policy.name))
+            work_query = context.query
+            if not context.active_skill and policy.name == 'admet_assessment':
+                work_query = positive_intent_text(context.query)
+            plan = TaskPlanner().plan(replace(context, active_skill=policy.name, query=work_query))
         repeated_evaluation = (policy.name == 'comprehensive_evaluation'
                                and bool(context.metadata.get('repeat_evaluation')))
         if repeated_evaluation:

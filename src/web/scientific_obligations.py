@@ -21,6 +21,10 @@ from pydantic import (
 )
 
 from src.agent.orchestrators.base import WorkflowStep
+from src.agent.contracts.descriptor_request import (
+    DRUG_LIKENESS_REQUEST as _DRUG_LIKENESS_REQUEST, PREDICT_ACTION as _PREDICT_ACTION,
+    PROFILE_ACTION as _PROFILE_ACTION, PROPERTY_REQUEST as _PROPERTY_REQUEST, descriptor_topic_without_action,
+)
 from src.agent.planning.request_parsing import positive_intent_text, without_past_result_actions
 from src.agent.tools.base_tool import BaseMolecularTool
 from src.agent.tools.molecular_input import (
@@ -415,27 +419,9 @@ _METRIC_PATTERNS: tuple[tuple[Metric, tuple[re.Pattern[str], ...]], ...] = (
         ),
     ),
 )
-_PROPERTY_REQUEST = re.compile(
-    r"分子(?:的)?(?:理化)?(?:性质|属性)|理化性质|描述符|"
-    r"molecular\s+(?:properties?|descriptors?)|"
-    r"\b(?:properties?|descriptors?|property_calculator)\b",
-    re.I,
-)
 _NAMED_MOLECULE_HINT = re.compile(
     r"[\u4e00-\u9fff]{2,32}的(?:分子|理化|类药|成药|LogP|TPSA|QED|分子量)|"
     r"\b(?:of|for)\s+[A-Za-z][A-Za-z0-9 -]{1,40}(?=$|[,.!?;，。；])",
-    re.I,
-)
-_DRUG_LIKENESS_REQUEST = re.compile(
-    r"类药性|成药性|药物相似性|drug[-\s]?likeness|druglike|"
-    r"lipinski|rule\s+of\s+five|五规则",
-    re.I,
-)
-_PREDICT_ACTION = r"预测(?!\s*(?:值|数值|结果|分数|概率\s*分(?:组|箱)))"
-_PROFILE_ACTION = re.compile(
-    rf"计算|分析|评估|{_PREDICT_ACTION}|返回|"
-    r"(?<!写进|写入|放进|纳入|用于)报告|给出|展示|显示|比较|对比|"
-    r"\b(?:calculate|compute|evaluate|predict|analy[sz]e|report|return|show|compare)\b",
     re.I,
 )
 _UNREVIEWED_METRICS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -1177,7 +1163,7 @@ class ScientificObligationCompiler:
             # Candidate selection uses positive intent, never prohibited names.
             query = positive
         if _PROPERTY_REQUEST.search(query) or _DRUG_LIKENESS_REQUEST.search(query):
-            return True
+            return not descriptor_topic_without_action(query)
         if _activity_agent_request(query) and not _explicit_admet_request(query):
             # Activity/pIC50 requests are owned by the full-Web activity
             # workflow.  Keep this profile scoped to property/ADMET work so

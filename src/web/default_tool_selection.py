@@ -4,14 +4,14 @@ import json
 import re
 
 from src.agent.contracts.concept_request import is_concept_explanation
-from src.agent.contracts.consultation_request import tool_free_consultation_requested
 from src.agent.contracts.decision import ClarifyDecision, DecisionProtocolError, FinishDecision, ToolDecision
 from src.agent.contracts.displayed_row import has_prediction_row
-from src.agent.contracts.docking_intent import explicit_docking_action
 from src.agent.evidence_followup import MAX_CANDIDATES
 from src.agent.pi_runtime.provider import ModelProviderAdapter
 from src.agent.planning.request_parsing import positive_intent_text
-from src.agent.scientific_session.web_requirements import PREDICTION_SKILLS, external_operation_requested
+from src.agent.scientific_session.web_requirements import (
+    PREDICTION_SKILLS, forbidden_analysis_tools, readonly_operation_text,
+)
 from src.agent.tools.base_tool import BaseMolecularTool
 from src.agent.tools.molecular_input import MolecularInputMissing, _MARKER, parse_molecular_smiles
 from src.target_search.remote_clients import _is_uniprot_accession
@@ -29,9 +29,6 @@ def chat_tool_catalog(registry):
 
 _IDENTIFIER = re.compile(r"(?<![A-Za-z0-9_./-])(?:UniProt(?:\s+ID)?\s*[:：=]?\s*)?"
                          r"([A-Za-z0-9]{6,10})(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])", re.I)
-_RESERVED = re.compile(
-    r"训练|保存|写入|删除|上传|下载|确认单|只(?:解释|解读)|不(?:要)?计算"
-    r"|\b(?:train(?:ing)?|save|persist|delete|upload|download)\b", re.I)
 _WEIGHT_RANK = re.compile(r"(?:较|更|最)(轻|重)|\b(light(?:er|est)|heav(?:ier|iest))\b", re.I)
 _ONLY_BY_LOGP = re.compile(r"(?:只|仅)(?:对|看|给|查)?\s*log\s*p\s*(?:较|更|最)(高|低)"
                            r"|\bonly\b[^,;.!?\n]*?\b(high(?:er|est)|low(?:er|est))\s+log\s*p\b", re.I)
@@ -54,18 +51,16 @@ def requests_ranked_rule_check(query):
 
 
 def eligible_default_question(query):
-    from src.agent.contracts.displayed_row import prediction_operation_text
-    operation = prediction_operation_text(query)
-    return bool(operation and operation.strip() and not _RESERVED.search(operation) and not external_operation_requested(query)
-                and not explicit_docking_action(query)
-                and not is_concept_explanation(query) and not tool_free_consultation_requested(query)
-                and positive_intent_text(operation) == operation)
+    operation = readonly_operation_text(query)
+    return bool(operation and not re.search(r'只(?:解释|解读)|不(?:要)?计算', operation)
+                and not is_concept_explanation(query))
 
 
 def selection_subjects(query, *, referenced_smiles=()):
     """Explicit, whole user inputs take priority over already verified socket references."""
     if not eligible_default_question(query):
         return {}
+    query = positive_intent_text(query)
     accessions = []
     ambiguous = set()
     markers = {marker.end() for marker in _MARKER.finditer(query)}
@@ -213,6 +208,11 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
     available = {name: {"description": entry["description"]} for name, entry in catalog.items()
         if (name in GOAL_TOOL_NAMES or name in PREDICTION_SKILLS) and any(key.startswith(
                      "uniprot:" if name == "target_database_search" else "smiles:") for key in subjects)}
+    try:
+        for name in forbidden_analysis_tools(query, positive_descriptor_inputs=True):
+            available.pop(name, None)
+    except ValueError:
+        return unavailable
     if "target_database_search" in available:
         available["target_database_search"]["description"] += " " + WEB_TARGET_FUNCTION
     if "property_calculator" in available:

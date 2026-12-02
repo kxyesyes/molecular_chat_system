@@ -48,6 +48,62 @@ def test_reserved_actions_do_not_open_default_tool_selection(query):
     assert selection.selection_subjects(query) == {}
 
 
+@pytest.mark.parametrize('query', ['为什么在课堂上用 CCO 来讲分子性质？',
+                                   'CCO 的类药性是一条规则的名称吗？'])
+def test_a_descriptor_topic_offers_a_model_proposal_without_admitting_a_scientific_workflow(query):
+    from src.web.scientific_obligations import ScientificObligationCompiler
+    from src.web.web_request import prepare_web_request
+    assert not ScientificObligationCompiler.is_profile_candidate(query)
+    prepared = prepare_web_request({'message': query, 'enable_rag': False}, session_id='owner', trace_id='new')
+    assert prepared.request_kind == 'chat' and not prepared.allowed_tools
+    assert selection.selection_subjects(query) == {'smiles:1': 'CCO'}
+
+
+@pytest.mark.parametrize('query', [
+    '请不要保存结果；我想知道 CCO 在脂质环境中亲不亲和。',
+    '先不要计算 CCN 的分子量。仅检查 CCO 是否符合 Lipinski。',
+])
+def test_prohibited_operation_does_not_hide_an_independent_read_or_add_its_subject(query):
+    assert selection.selection_subjects(query) == {'smiles:1': 'CCO'}
+
+
+def test_compiled_likeness_check_does_not_receive_the_excluded_descriptor_subject():
+    from src.web.web_request import prepare_web_request
+    from src.agent.scientific_session.web_requirements import workflow_steps
+    query = '先不要计算 CCN 的分子量。仅检查 CCO 是否符合 Lipinski。'
+    prepared = prepare_web_request({'message': query, 'enable_rag': False}, session_id='owner', trace_id='new')
+    assert prepared.context.query == query
+    step, = workflow_steps(prepared.requirements)
+    assert step.tool_name == 'drug_likeness_assessment' and 'CCN' not in str(step.input_data)
+
+
+def test_selected_prediction_uses_the_affirmative_subject_and_keeps_the_original_controls():
+    from src.web.web_request import prepare_web_request
+    from src.agent.scientific_session.web_requirements import workflow_steps
+    query = '先不要计算 CCN 的分子量。想了解 CCO 的血脑屏障通透性。'
+    prepared = prepare_web_request({'message': query, 'enable_rag': False}, session_id='owner', trace_id='new',
+                                   prediction_tool='admet_predictor', prediction_smiles=['CCO'])
+    assert prepared.context.query == query and prepared.required_tools == {'admet_predictor'}
+    step, = workflow_steps(prepared.requirements)
+    assert step.input_data == 'CCO' and 'property_calculator' in prepared.requirements.forbidden_tools
+
+
+@pytest.mark.parametrize('excluded,conflict', [('CCN', False), ('OCC', True), ('', True)])
+def test_scoped_descriptor_prohibition_cannot_be_overridden_for_an_equivalent_or_unbound_structure(excluded, conflict):
+    from src.web.decision_request import DecisionAdmissionError
+    from src.web.web_request import prepare_web_request
+    from src.agent.scientific_session.web_requirements import workflow_steps
+    query = f'不需要计算 {excluded} 的 logP；请给出 CCO 的分子量。'
+    if conflict:
+        with pytest.raises(DecisionAdmissionError):
+            prepare_web_request({'message': query}, session_id='owner', trace_id='new')
+        return
+    prepared = prepare_web_request({'message': query}, session_id='owner', trace_id='new')
+    step, = workflow_steps(prepared.requirements)
+    assert step.tool_name == 'property_calculator' and 'CCO' in step.input_data and 'CCN' not in step.input_data
+    assert prepared.context.query == query
+
+
 def run_proposal(decision, *, timeout=6, subjects=None, catalog=None, query=None, **extra):
     class MainModel:
         async def decide(self, messages, **opts):
