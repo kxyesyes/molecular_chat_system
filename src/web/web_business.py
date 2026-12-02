@@ -1465,7 +1465,7 @@ class WebTurnProjection:
             r'(?:那|那么)?\s*在\s*pH\s*\d{1,2}(?:\.\d{1,2})?\s*下'
             r'(?:它们|这两个分子|这些分子)的\s*log\s*d\s*(?:呢|是多少)[？?。]?',
             self.query.strip(), re.I)
-        if enable_tools and (batch_logd_question or batch_logd_value):
+        if batch_logd_question or batch_logd_value:
             evidence, rows = self._prior_candidate_rows()
             if (rows
                     and all(isinstance(row, dict) and isinstance(row.get('canonical_smiles'), str)
@@ -1484,7 +1484,7 @@ class WebTurnProjection:
                         '仅凭这些 logP 结果不能确定其数值。'), 'status': 'completed'}
             return {'content': '无法确认上一轮的 logP 记录；请提供结构并重新计算。',
                     'status': 'not_calculated'}
-        if enable_tools and logd_question:
+        if logd_question:
             evidence, rows = self._prior_candidate_rows()
             if (len(rows) == 1
                     and isinstance(rows[0].get('canonical_smiles'), str)

@@ -1890,6 +1890,9 @@ class WebDecisionRuntime:
                     read_deadline = time.monotonic() + 30
                     read = await self._literature_model_request(handler, turn, propose_read, read_question,
                         catalog, timeout_seconds=30, max_tokens=400)
+                    new_work = bool(read and read['source'] == 'new_work')
+                    if new_work:
+                        read = None
                     if not read or read['source'] != 'admet' or read['remaining']:
                         turn.reading_current_admet = False
                     if read:
@@ -1913,10 +1916,19 @@ class WebDecisionRuntime:
                             resolve_selection=resolve_selection if card else None,
                             enable_tools=envelope.enable_tools and not historical and not turn.tool_free_consultation),
                             worker_owner=turn.worker_owner)
-                    elif not next_action:
+                    elif not next_action and not new_work:
                         followup = clarify_paper_reference(read_question, catalog)
                         if followup:
                             projection._retain_acknowledged_results()
+                        elif model_first and not (competing or historical or turn.tool_free_consultation):
+                            # A provider may not implement this read proposal. Only a single table's
+                            # verified, local display is eligible here. No lookup or new calculation.
+                            from .displayed_science import FRESH
+                            from src.agent.planning.request_parsing import positive_intent_text
+                            if not FRESH.search(positive_intent_text(read_question)):
+                                followup = await settle_owned_call(
+                                    lambda: projection.followup(enable_tools=False, activity_history=activity_history),
+                                    worker_owner=turn.worker_owner)
                 elif historical and available_reads(projection):
                     projection._retain_acknowledged_results()
                     followup = {'content': '没有可核对的上一批记录。', 'status': 'partial'}

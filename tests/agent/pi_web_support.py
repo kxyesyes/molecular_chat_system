@@ -42,6 +42,12 @@ class PlannedWebModel:
         self.messages.append(deepcopy(messages))
         try:
             prompt = messages[0]['content']
+            if prompt.startswith('Resolve a reference to a previously displayed result.'):
+                # This fixture scripts compiled obligations. A structured read it did not
+                # select is an abstention, rather than a malformed scientific protocol.
+                decision = FinishDecision(version='1', action='finish', response_kind='chat',
+                                          text='{}', evidence_ids=[])
+                return DecisionResponse(decision, None, 'read-' + str(len(self.messages)), {})
             marker = '. Immutable result requirements (not a tool sequence): '
             requirements, _ = json.JSONDecoder().raw_decode(prompt.split(marker, 1)[1])
             assert requirements['profile'] == 'medchat-web-v1'

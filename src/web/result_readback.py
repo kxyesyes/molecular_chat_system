@@ -226,6 +226,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
     if read is None:
         return None
+    if read == {'route': 'new_work'} and displayed_science.SOURCES.intersection(catalog):
+        return {'source': 'new_work', 'remaining': ''}
     source = catalog.get(read['source']) if isinstance(read.get('source'), str) else None
     if source and read['source'] == 'admet':
         # This projection has no capability to fetch or execute. An absent

@@ -26,7 +26,9 @@ INSTRUCTION = (
     'For target_batch include the requested positions and fields function and/or experimental. '
     'In an activity or descriptor table an absent selection is not permission to choose a row. '
     'For implicit positional wording quote the exact row reference in row_ref, or leave positions empty. '
-    'For a different action entirely, return {}. Never select a losing or winning candidate on a user\'s behalf.'
+    'For an independent new computation, refresh, different target, external search or a change of goal, '
+    'return {"route":"new_work"}. This only defers to the ordinary admission path; it cannot authorize a tool. '
+    'Return {} for an unsupported local read. Never select a losing or winning candidate on a user\'s behalf.'
 )
 
 
