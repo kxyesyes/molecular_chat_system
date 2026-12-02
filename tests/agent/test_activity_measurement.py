@@ -28,6 +28,48 @@ def test_unit_conversion_preserves_bounds_while_inverse_log_reverses_them():
     assert status == 'completed' and 'IC50 ≤' in text and '100 nM' in text
 
 
+@pytest.mark.parametrize('operator,normalized', [('<', '>'), ('>=', '≤'), ('≤', '≥')])
+def test_operand_order_preserves_the_same_measurement_for_bare_or_normalized_quotes(operator, normalized):
+    left = f'25 nM {operator} IC50'
+    right = f'IC50 {normalized} 25 nM'
+    expected, status = convert(right + '，换成 pIC50。', '25 nM')
+    assert status == 'completed'
+    for quote in ('25 nM', normalized + '25 nM', left):
+        assert convert(left + '，换成 pIC50。', quote) == (expected, status)
+
+
+def test_postfix_endpoint_also_binds_inverse_conversion_and_units():
+    text, status = convert('7 < pIC50，改用 nM 表示 IC50。', '7', 'nM', 'pIC50')
+    assert status == 'completed' and 'IC50 < 100 nM' in text
+    text, status = convert('500 pM ≤ IC50，折合多少 nM？', '≥500 pM', 'nM')
+    assert status == 'completed' and 'IC50 ≥ 0.5 nM' in text
+
+
+@pytest.mark.parametrize('expression', [
+    'IC50 ≠ 25 nM', 'IC50 != 25 nM', '25 nM ≪ IC50', '25 nM < Ki',
+    'IC50 在 25 nM 以下', 'IC50 不足 25 nM',
+])
+def test_unverified_relation_cannot_turn_a_bound_into_a_point_estimate(expression):
+    text, status = convert(expression + '，求 pIC50。', '25 nM')
+    assert status != 'completed' or ('限值' in text and 'IC50 = 25' not in text)
+
+
+def test_inconsistent_quoted_relation_is_rejected_in_both_orientations():
+    for quote in ('<25 nM', '25 nM > IC50', '25 nM < Ki'):
+        _, status = convert('25 nM < IC50，换成 pIC50。', quote)
+        assert status != 'completed'
+
+
+@pytest.mark.parametrize('query', ['10 < IC50 < 25 nM', '25 nM < IC50 < 100'])
+def test_a_chained_interval_cannot_be_reduced_to_a_single_bound(query):
+    assert convert(query + '，换成 pIC50。', '25 nM')[1] != 'completed'
+
+
+def test_bound_keeps_the_original_endpoint_and_dimension():
+    for expr in ('pIC50 > 25 nM', '25 nM < pIC50'):
+        assert convert(expr + '，换成 pIC50。', '25 nM')[1] != 'completed'
+
+
 @pytest.mark.parametrize('query,reading', [
     ('IC50 为 125 nM', '25 nM'), ('IC50 为 25 nM', '25 µM'),
     ('IC50 为 0.25 nM', '25 nM'), ('IC50 为 25 nM/kg', '25 nM'),
@@ -122,6 +164,7 @@ def test_unicode_minus_in_exponent_binds_the_entire_scientific_notation():
     ('我的检测记录是 IC50 < 100 nM。放到负对数标度上，应该报哪一边的界限？', 'pIC50 > 7.0000'),
     ('这份实验把半数抑制浓度记成 25 nM，换成 pIC50 写多少？', '7.6021'),
     ('实验 IC50 大于 25 nM，换算成 pIC50', 'pIC50 < 7.6021'),
+    ('实验记录里写的是 25 nM < IC50。对应的 pIC50 边界怎么写？', 'pIC50 < 7.6021'),
 ])
 def test_recovers_a_single_measured_scalar_or_bound(query, expected):
     from src.web.activity_measurement import recover_single_conversion

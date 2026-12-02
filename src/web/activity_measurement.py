@@ -2,6 +2,7 @@
 from decimal import Decimal, InvalidOperation
 import math
 import re
+import unicodedata
 
 
 _POWERS = {'M': 0, 'mM': -3, 'μM': -6, 'nM': -9, 'pM': -12}
@@ -18,20 +19,37 @@ _RELATIONS = {
     '>=': '≥', '≥': '≥', '大于等于': '≥', '不小于': '≥', '不低于': '≥', '至少': '≥', 'at least': '≥',
     '<=': '≤', '≤': '≤', '小于等于': '≤', '不大于': '≤', '不高于': '≤', '不超过': '≤', 'at most': '≤',
     '>': '>', '大于': '>', '高于': '>', '超过': '>', 'greater than': '>', 'above': '>',
-    '<': '<', '小于': '<', '低于': '<', 'less than': '<', 'below': '<',
-    '=': '=', '＝': '=', '等于': '=', '为': '=', '是': '=', ':': '=', '：': '=', '≈': '≈', '约为': '≈', '约': '≈',
+    '<': '<', '小于': '<', '低于': '<', '不足': '<', 'less than': '<', 'below': '<',
+    '=': '=', '＝': '=', '等于': '=', '为': '=', '是': '=', '记成': '=', 'is': '=', 'was': '=',
+    ':': '=', '：': '=', '≈': '≈', '约为': '≈', '约': '≈',
 }
 _OPERATOR = '|'.join(map(re.escape, sorted(_RELATIONS, key=len, reverse=True)))
 _BEFORE_NUMBER = re.compile(rf'({_OPERATOR})\s*$', re.I)
 _QUOTED_READING = re.compile(rf'(?P<label>(?i:p?IC50))?\s*(?P<op>(?i:{_OPERATOR}))?\s*{_VALUE_UNIT}')
 _ENDPOINT = re.compile(r'(?<![A-Za-z0-9_])(?:pIC50|IC50|EC50|Ki|Kd)(?![A-Za-z0-9_])', re.I)
 _REVERSE = {'>': '<', '<': '>', '≥': '≤', '≤': '≥', '=': '=', '≈': '≈'}
+_NUMBER_FIRST = re.compile(
+    rf'(?P<reading>{_READING.pattern})\s*(?P<op>(?i:{_OPERATOR}))\s*(?P<label>(?i:{_ENDPOINT.pattern}))')
+_NEXT_BOUND = re.compile(rf'\s*(?:{_OPERATOR})\s*{_NUMBER}', re.I)
 _CHECK = '请核对要换算的实验读数，包括原始数值、单位和不等号。'
 _RANGE = '换算结果超出当前数值表示范围，请核对原始读数。'
 
 
 def has_concentration_reading(query: str) -> bool:
     return any(match['unit'] for match in _READING.finditer(query.replace('−', '-')))
+
+
+def _endpoint_first(text):
+    """Normalize a numerical comparator by operand identity before binding its value."""
+    reverse = _NUMBER_FIRST.search(text)
+    if not reverse:
+        return text
+    before, after = text[:reverse.start()], text[reverse.end():]
+    prior = _BEFORE_NUMBER.search(before)
+    if (_NEXT_BOUND.match(after) or prior and _RELATIONS[prior[1].lower()] in ('>', '<', '≤', '≥')):
+        return None  # A single reading cannot represent a chained interval.
+    relation = _REVERSE[_RELATIONS[reverse['op'].lower()]]
+    return f'{before}{reverse["label"]} {relation} {reverse["reading"]}{after}'
 
 
 _SOURCE_IC50 = re.compile(r'(?<![A-Za-z0-9_])IC(?:50|₅₀)(?![A-Za-z0-9_])|半数抑制浓度', re.I)
@@ -81,7 +99,9 @@ def recover_single_conversion(query: str, proposed_text: str) -> tuple[str, str]
 
     if len(_PROPOSED_PIC50.findall(proposed_text.replace('−', '-'))) != 1:
         return None
-    query = query.strip().replace('−', '-')
+    query = _endpoint_first(query.strip().replace('−', '-'))
+    if query is None:
+        return None
     readings = list(_READING.finditer(query))
     if len(readings) != 1 or not readings[0]['unit'] or positive_intent_text(query) != query:
         return None
@@ -112,8 +132,11 @@ def convert_measurement(query: str, *, quantity: str, reading: str, output: str)
     """Bind the entire number and unit before using the model's requested conversion."""
     if not all(isinstance(field, str) for field in (query, quantity, reading, output)):
         return _CHECK, 'partial'
-    query = query.replace('−', '-')
-    proposal = _QUOTED_READING.fullmatch(reading.strip().replace('−', '-'))
+    query = _endpoint_first(query.replace('−', '-'))
+    reading = _endpoint_first(reading.strip().replace('−', '-'))
+    if query is None or reading is None:
+        return _CHECK, 'partial'
+    proposal = _QUOTED_READING.fullmatch(reading)
     label = 'pic50' if quantity == 'pIC50' else 'ic50'
     if not proposal or proposal['label'] and proposal['label'].lower() != label:
         return _CHECK, 'partial'
@@ -122,6 +145,18 @@ def convert_measurement(query: str, *, quantity: str, reading: str, output: str)
     for match in candidates:
         before = query[:match.start()]
         relation = _BEFORE_NUMBER.search(before)
+        # Unknown comparisons must not silently become scalar observations.
+        # A point value can be supplied bare or with an explicit assignment.
+        left = (before[:relation.start()] if relation else before).rstrip()
+        right = query[match.end():].lstrip()
+        if ((left and (unicodedata.category(left[-1]) == 'Sm' or left.endswith(('!', '不', '未'))))
+                or (right and (unicodedata.category(right[0]) == 'Sm' or right.startswith(('以上', '以下', '!='))))):
+            continue
+        if not relation:
+            clause = re.split(r'[，,；;。!?！？\n]', before)[-1]
+            labels = list(_ENDPOINT.finditer(clause))
+            if labels and clause[labels[-1].end():].strip():
+                continue
         op = _RELATIONS[relation[1].lower()] if relation else '='
         if (_UNITS.get(proposal['unit']) != _UNITS.get(match['unit'])
                 or proposal['op'] and _RELATIONS[proposal['op'].lower()] != op):
@@ -149,6 +184,8 @@ def convert_measurement(query: str, *, quantity: str, reading: str, output: str)
     if label_after := _ENDPOINT.match(query[match.end():].lstrip()):
         labels.append(label_after[0])
     endpoint = labels[-1].lower() if labels else ''
+    if endpoint == 'pic50' and source is not None:
+        return 'pIC50 没有浓度单位，请核对原始指标。', 'partial'
     if endpoint in ('ec50', 'ki', 'kd'):
         return f'该读数标为 {labels[-1]}。换算 pIC50 需要 IC50 测量值和浓度单位。', 'partial'
     if quantity == 'pIC50':
