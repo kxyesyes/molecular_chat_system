@@ -1818,7 +1818,8 @@ class WebDecisionRuntime:
             read = None
             if followup is None:
                 from .result_readback import (available_reads, clarify_paper_reference, independent_read_clause,
-                                              previous_batch_requested, prior_catalog_projection, propose_read, read_result)
+                    previous_batch_requested, prior_catalog_projection, propose_read, read_result,
+                    repair_admet_refs, unbound_admet_fields)
                 card = envelope.selection is not None or envelope.reference is not None
                 read_question, next_action = independent_read_clause(envelope.query)
                 historical = not card and previous_batch_requested(read_question)
@@ -1832,11 +1833,24 @@ class WebDecisionRuntime:
                         and not (card or next_action or historical or turn.waiting or sender.waiting
                                  or turn.goal or table_question))
                     await self.application._refresh_llm_config_from_env()
+                    read_deadline = time.monotonic() + 30
                     read = await self._literature_model_request(handler, turn, propose_read, read_question,
                         catalog, timeout_seconds=30, max_tokens=400)
                     if not read or read['source'] != 'admet' or read['remaining']:
                         turn.reading_current_admet = False
                     if read:
+                        if read['source'] == 'admet':
+                            turn.selection_model_requests += 1
+                            basis = read_question.removesuffix(read['remaining']) if read['remaining'] else read_question
+                            endpoints = catalog['admet']['endpoints']
+                            gaps = unbound_admet_fields(basis, read, endpoints)
+                            seconds = read_deadline - time.monotonic()
+                            if gaps and seconds > 0 and turn.selection_model_requests < self.max_model_requests:
+                                turn.selection_model_requests += 1
+                                repaired = await self._literature_model_request(handler, turn, repair_admet_refs,
+                                    basis, read, endpoints, gaps, timeout_seconds=seconds, max_tokens=300)
+                                if repaired:
+                                    read = repaired
                         if next_action:
                             read['remaining'] = next_action
                         if historical:

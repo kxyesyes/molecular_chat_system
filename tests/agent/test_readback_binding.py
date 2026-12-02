@@ -16,6 +16,24 @@ def paper(pmid):
     return {'pmid': pmid, 'title': 'Paper ' + pmid}
 
 
+def test_admet_read_repair_can_only_supply_evidence_for_unbound_table_fields():
+    query = '先考虑穿越脑部屏障的能力，再比较肝损伤。'
+    read = dict(source='admet', field='assess_priority', positions=[2, 1], endpoints=['BBB', 'DILI'],
+                scope='existing', remaining='', directions=['higher', 'lower'])
+    catalog = ['BBB_Martins', 'DILI', 'hERG']
+    gaps = result_readback.unbound_admet_fields(query, read, catalog)
+    assert gaps == {'BBB': 'BBB_Martins'}
+    for quoted, expected in [
+        ({'BBB': '穿越脑部屏障的能力'}, {'BBB': '穿越脑部屏障的能力'}),
+        ({'BBB': '肝损伤'}, {}),
+        ({'BBB': '未提到的词'}, {}),
+        ({'BBB': '肝损伤', 'hERG': '肝损伤'}, {}),
+    ]:
+        merged = asyncio.run(result_readback.repair_admet_refs(ReadModel({'endpoint_refs': quoted}),
+            'native', query, read, catalog, gaps, max_tokens=200, timeout_seconds=5, input_budget=None))
+        assert merged == ({**read, 'endpoint_refs': expected} if expected else read)
+
+
 def papers(*ids, owner='owner'):
     return {'literature_research': {'session_id': owner, 'attempts': [],
                                     'candidates': [paper(i) for i in ids]}}

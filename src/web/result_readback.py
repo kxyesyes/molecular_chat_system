@@ -155,15 +155,9 @@ _PROMPT = (
     'or refresh only when explicitly asked to fetch a paper abstract or structure metadata again.')
 
 
-async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget):
-    if contains_secret_material(question):
-        return None
-    prompt = _PROMPT
-    if 'admet' in catalog:
-        from src.agent.admet_readback import READ_INSTRUCTION
-        prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
+async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_tokens, input_budget):
     response = await ModelProviderAdapter(model, mode).request(
-        [{'role': 'user', 'content': json.dumps({'question': question, 'catalog': catalog}, ensure_ascii=False)}],
+        [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
         timeout_seconds, system_message={'role': 'system', 'content': prompt},
         max_tokens=max_tokens, temperature=0, input_budget=input_budget)
     decision = response.decision
@@ -175,6 +169,59 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     except DecisionProtocolError:
         return None
     if not isinstance(read, dict):
+        return None
+    return read
+
+
+def unbound_admet_fields(question, read, catalog):
+    from src.agent.admet_readback import ENDPOINT_ALIASES, bind_admet_endpoints, valid_admet_read
+    from src.agent.planning.request_parsing import positive_intent_text
+    if not valid_admet_read(read):
+        return {}
+    _, missing, _ = bind_admet_endpoints(catalog, read['endpoints'], question, positive_intent_text(question),
+        read.get('endpoint_refs', {}), read.get('judgment'), read.get('directions'))
+    names = {**ENDPOINT_ALIASES, **{key.casefold(): key for key in catalog}}
+    return {key: names[key.casefold()] for key in read['endpoints']
+            if names.get(key.casefold()) in missing and names[key.casefold()] in catalog}
+
+
+async def repair_admet_refs(model, mode, question, read, catalog, gaps, **limits):
+    from src.agent.admet_readback import bind_admet_endpoints
+    from src.agent.planning.request_parsing import positive_intent_text
+    prompt = ('The read of an existing table is already selected. For each unbound column, quote only '
+              'the exact words in the question that ask for that criterion. If it is not requested, omit it. '
+              'Never quote a different criterion, a preference direction alone or the outcome being judged. '
+              'Return a finish decision with response_kind chat, empty evidence_ids, and text containing '
+              'only {"endpoint_refs":{"<unbound key>":"<verbatim words>"}}. Do not return rows or operations.')
+    reply = await _read_decision(model, mode, prompt, {'question': question, 'unbound_columns': gaps}, **limits)
+    if not reply or set(reply) != {'endpoint_refs'}:
+        return read
+    refs = reply['endpoint_refs']
+    if not isinstance(refs, dict) or not refs.keys() <= gaps.keys():
+        return read
+    basis = positive_intent_text(question)
+    if read.get('judgment'):
+        basis = basis.replace(read['judgment'], '')
+    checked = dict(read.get('endpoint_refs', {}))
+    for key, phrase in refs.items():
+        if not isinstance(phrase, str) or not 0 < len(phrase.strip()) <= 180 or phrase not in basis:
+            continue
+        named, _, _ = bind_admet_endpoints(catalog, [], phrase, phrase, {}, None, None)
+        if all(field == gaps[key] for field in named) and list(refs.values()).count(phrase) == 1:
+            checked[key] = phrase
+    return {**read, 'endpoint_refs': checked} if checked else read
+
+
+async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget):
+    if contains_secret_material(question):
+        return None
+    prompt = _PROMPT
+    if 'admet' in catalog:
+        from src.agent.admet_readback import READ_INSTRUCTION
+        prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
+    read = await _read_decision(model, mode, prompt, {'question': question, 'catalog': catalog},
+        timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+    if read is None:
         return None
     source = catalog.get(read['source']) if isinstance(read.get('source'), str) else None
     if source and read['source'] == 'admet':

@@ -439,6 +439,52 @@ def test_restored_admet_pair_subtraction_uses_operand_order_and_no_tools(actual_
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('refs,budget,complete', [
+    ({'BBB_Martins': '穿过脑部屏障的倾向'}, 2, True),
+    ({'BBB_Martins': '问题中没有的依据'}, 2, False),
+    ({'Solubility_AqSolDB': '穿过脑部屏障的倾向'}, 2, False),
+    ({'BBB_Martins': '穿过脑部屏障的倾向'}, 1, False),
+])
+def test_home_repairs_only_missing_admet_endpoint_references(actual_app, evidence, refs, budget, complete):
+    for row, value in zip(evidence['candidates'], (.61, .32)):
+        endpoints = row['admet']['endpoints']
+        endpoints['BBB_Martins'] = {**endpoints['DILI'], 'value': value}
+        endpoints.update({f'additional_{i}': endpoints['DILI'] for i in range(45)})
+    question = '用这批预测安排验证顺序。先看穿过脑部屏障的倾向，越高越靠前，再看肝损伤风险，越低越靠前。'
+    first = dict(source='admet', field='assess_priority', positions=[1, 2], endpoints=['BBB_Martins', 'DILI'],
+                 directions=['higher', 'lower'], scope='existing', remaining='')
+    proposals = iter([first, {'endpoint_refs': refs}])
+
+    async def run():
+        async def respond(payload):
+            return chat_decision(json.dumps(next(proposals), ensure_ascii=False))
+
+        async with actual_app(mode='pi', ordinary_policy='medchat-web-v1', respond=respond) as bundle:
+            bundle.app.decision_runtime.max_model_requests = budget
+            cookie = await cookie_for(bundle.app)
+            owner = bundle.app.app.state.agent_session_store.resolve_and_touch(cookie)
+            evidence['session_id'] = owner
+            pointer = bundle.app.agent_state_store.save_research_readback(owner, {'candidate_evidence': evidence})
+            async with ActualSocket(bundle.app, cookie) as socket:
+                await socket.ready()
+                await socket.send({'type': 'restore_research_context', 'pointer': pointer})
+                assert (await socket.receive())['available']
+                frames = await socket.turn({'message': question, 'enable_tools': True, 'enable_rag': False})
+            answer = frames[-1]
+            assert len(bundle.calls) == budget
+            assert not any(frame.get('tool_result_sequence') or frame.get('event', {}).get('event') == 'tool_started'
+                           for frame in frames)
+            assert all(term in answer['content'] for term in ('DILI', '0.40007', '0.40008'))
+            if complete:
+                assert answer['status'] == 'completed'
+                for term in ('BBB', '0.61', '0.32', '候选 1 CCO → 候选 2 CCN'):
+                    assert term in answer['content'], answer['content']
+            else:
+                assert answer['status'] == 'partial' and ' → ' not in answer['content']
+
+    asyncio.run(run())
+
+
 def test_read_interpretation_uses_classification_and_regression_with_recorded_units(evidence):
     from src.agent.admet_readback import read_admet_evidence
     result = read_admet_evidence(evidence, 'owner', operation='explain', positions=[2],
