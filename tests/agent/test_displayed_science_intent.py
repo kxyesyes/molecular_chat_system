@@ -104,6 +104,31 @@ def test_rank_uses_raw_logp_and_reports_recorded_ties():
     assert all(s in answer()['content'] for s in ('CCO','CCN'))
 
 
+@pytest.mark.parametrize('review,complete', [('max', True), ('min', False), (None, False)])
+def test_conditional_descriptor_choice_checks_intent_then_ranks_raw_rows(tmp_path, review, complete):
+    from src.agent.contracts.decision import ToolDecision
+    from src.agent.decision_transport import DecisionResponse
+    query = '如果要挑更疏水的那个，按原始记录应该是哪一行？'
+    class Reviewer(ReadModel):
+        async def decide(self, messages, **kwargs):
+            if 'review_descriptor_display' not in messages[0]['content']:
+                return await super().decide(messages, **kwargs)
+            self.calls.append(messages)
+            extrema = [{'clause': 0, 'field': 'logp', 'order': review}] if review else []
+            return DecisionResponse(ToolDecision(version='1', action='tool', tool_name='review_descriptor_display',
+                arguments={'extrema': extrema}, purpose='核对比较准则'), None, 'review', {})
+    model = Reviewer(saved('descriptors', 'highest', field='logp'), {})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'precision.sqlite'), model)
+    record = descriptor_table()
+    for row, raw in zip(record['batch_property_evidence']['rows'], (1.83972, 1.83980)):
+        row.update(logp=1.84, raw_properties={'logp': raw})
+    result, frames = run_web_turn(handler, query, [record], 'owner')
+    assert result['status'] == ('completed' if complete else 'partial'), result
+    assert ('第 2 项 CCN（1.8398）' in result['content']) is complete
+    assert '第 1 项' not in result['content'] and len(model.calls) == 2
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
 def test_normal_chat_dispatches_an_overlapping_descriptor_batch_to_goal_executor(monkeypatch, tmp_path):
     from src.agent.tools.property_calculator import PropertyCalculator
     from src.web import goal_delivery

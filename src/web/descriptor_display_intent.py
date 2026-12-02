@@ -49,12 +49,17 @@ async def verify_extrema(model, mode, question, requests, *, reserve, timeout_se
     if timeout_seconds <= 0 or contains_secret_material(question) or (reserve is not None and not reserve()):
         return False
     clauses = list(dict.fromkeys(r['request_ref'] for r in requests))
-    prompt = ('Independently read the entire user question and the cited clauses. For each requested winner of '
-              'a molecular descriptor, return its zero-based clause index, field ID, and min or max. '
-              'For a table/list of values, a difference, an illustration, or excluded or ambiguous ranking, '
-              'supply no winner. Never guess a molecule, measurement or tool call. Return a finish/chat '
-              'decision with empty evidence_ids and JSON text {"extrema":[{"clause":0,"field":"logp",'
-              '"order":"min"}]} or {"extrema":[]}. Molecular weight uses field molecular_weight.')
+    from .displayed_science import FIELDS
+    prompt = ('Independently interpret the original question. Choose action "tool", tool_name '
+              '"review_descriptor_display", with a short purpose and arguments containing only "extrema", an array. '
+              'Each requested comparison identifying a winner contributes one object with exactly three keys: '
+              '"clause" (zero-based index in clauses), "field" (one of ' + ', '.join(FIELDS) + '), and '
+              '"order" ("max" for the greatest value or "min" for the least). This is an intent review; '
+              'never return a molecule, row, measurement, or scientific answer. An if-clause can state the '
+              'criterion for selecting a row: include it when the question asks which candidate meets that '
+              'criterion. A hypothetical statement about a candidate does not itself ask for a winner. '
+              'For calculated logP, more hydrophobic means higher logP and less hydrophobic means lower logP. '
+              'For a list, difference, illustration, or an excluded or ambiguous ranking return an empty array.')
     content = json.dumps({'question': question, 'clauses': clauses}, ensure_ascii=False)
     try:
         response = await asyncio.wait_for(ModelProviderAdapter(model, mode).request(
