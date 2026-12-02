@@ -15,6 +15,13 @@ class CandidateReply:
     notice: str = ''
 
 
+@dataclass(frozen=True)
+class PendingCandidateCheck:
+    """A server-validated operation whose sole missing input is the user's row."""
+    tool_name: str
+    query: str
+
+
 def candidate_position(value, rows):
     if value in rows:
         return rows.index(value) + 1 if rows.count(value) == 1 else 0

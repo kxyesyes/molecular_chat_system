@@ -17,7 +17,7 @@ from src.agent.scientific_session.decision_execution import settle_owned_call
 from src.agent.scientific_session.decision_policy import schema_correction
 from .result_summary import TOOL_LABELS
 from .property_comparison import difference_metric, raw_descriptor_values
-from .pending_candidate import candidate_position, short_reply
+from .pending_candidate import PendingCandidateCheck, candidate_position, short_reply
 from .goal_condition import EXISTING_ONLY, GoalCondition, preview_requested, threshold_request
 
 
@@ -435,7 +435,8 @@ class _GoalRun:
         if intent and intent.action in ('clarify', 'select'):
             position = intent.position
             if intent.action == 'select' and 1 <= position <= len(rows):
-                self.selection = dict(goal=goal, position=position, smiles=rows[position-1])
+                self.selection = dict(goal=goal.query if isinstance(goal, PendingCandidateCheck) else goal,
+                                      position=position, smiles=rows[position-1])
                 record['selected_position'] = position
             else:
                 self._ask_candidate(key, goal, self.observations, intent.notice)
@@ -759,8 +760,9 @@ class _GoalRun:
         partial = any(record.get('ok') or record.get('facts') for step in steps
                       if (record := self.observations.get(step.key)))
         status = 'completed' if completed else 'partial' if partial else 'not_calculated'
+        query = self.selection['goal'] if self.selection and self.state.revision == 1 else self.state.goal
         self.answer = _checked_report(steps, self.observations, notice=notice, status=status,
-                                      difference=self.difference, query=self.state.goal, rank=self.rule_dependency)
+                                      difference=self.difference, query=query, rank=self.rule_dependency)
         status = self.answer['status']
         if bounds:
             self.answer['text'] = '\n\n'.join(filter(None, (self.answer['text'], bounds[0])))
@@ -963,11 +965,11 @@ class _GoalRun:
         self._check_cancel()
         proposal = self.decision
         if (not self.resolve_quantity and isinstance(proposal, ToolDecision)
-                and proposal.tool_name in self.tools.catalog and self._current_steps()
-                and self.proposal_revision == self.state.revision
-                and any(self.observations.get(step.key, {}).get('ok') for step in self._current_steps())):
-            # A direct catalog call after an observation proposes one next step.
-            # It passes through the same plan binding, budget and dispatch guard.
+                and proposal.tool_name in self.tools.catalog and self.proposal_revision == self.state.revision
+                and (self.selection and self.state.revision == 1 or
+                     any(self.observations.get(step.key, {}).get('ok') for step in self._current_steps()))):
+            # A direct catalog call is a one-step proposal. The chosen-row guard still
+            # applies before any scientific dispatch, including on legacy pending goals.
             self.decision = proposal = proposal.model_copy(update={'tool_name': 'plan_goal', 'arguments': {
                 'steps': [{'tool_name': proposal.tool_name, 'arguments': proposal.arguments}]}})
         operations = ('interpret_activity', 'existing_workflow') if self.resolve_quantity else ('plan_goal',)
@@ -1379,6 +1381,21 @@ async def run_goal(state, *, model, mode, tools, progress, cancelled, input_limi
                    max_model_requests, max_tool_attempts, worker_owner, deadline)
     if run.answer is not None:
         return run.answer
+    if run.selection and state.revision == 1 and isinstance(state.pending_candidate[1], PendingCandidateCheck):
+        pending = state.pending_candidate[1]
+        smiles = run.selection['smiles']
+        run.proposal_revision = 1
+        try:
+            step = tools.bind(pending.tool_name, {'smiles': [smiles]}, user_texts=[smiles])
+        except ValueError:
+            run._stop('已选候选，但原先请求的检查当前不可用。')
+            return run.answer
+        await run._advance(1, [step])
+        if state.revision == 1:
+            if run.answer is None:
+                record = run.observations.get(step.key)
+                run._stop(completed=bool(record and record['ok']))
+            return run.answer
     if state.choice_after_table and state.revision == 1:
         table, pending_goal = state.choice_after_table
         values = table.smiles.splitlines()

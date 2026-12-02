@@ -69,6 +69,7 @@ def test_semantic_selection_binds_the_original_literal_or_a_display_relation(tex
 def test_spoken_middle_choice_binds_only_a_unique_displayed_row(actual_app, rows, expected):
     reply = '那就请用排在中间那条'
     async def scenario():
+        followup_proposals = []
         def step(tool, values):
             return dict(version='1', action='tool', tool_name='plan_goal', purpose='核对输入',
                         arguments={'steps': [dict(tool_name=tool, arguments={'smiles': values})]})
@@ -85,6 +86,7 @@ def test_spoken_middle_choice_binds_only_a_unique_displayed_row(actual_app, rows
             if 'subjects' in msg:
                 return dict(version='1', action='tool', tool_name='plan_goal', arguments={}, purpose='分步检查')
             if choice := msg.get('candidate_selection'):
+                followup_proposals.append(choice)
                 assert choice['position'] == 2 and choice['smiles'] == 'CCN'
                 assert 'available_rule_subjects' not in msg and 'review_rule_subjects' not in msg
                 assert msg['requested_checks'] == {'drug_likeness_assessment': ['CCN']}
@@ -92,7 +94,8 @@ def test_spoken_middle_choice_binds_only_a_unique_displayed_row(actual_app, rows
                 if checks:
                     return dict(version='1', action='finish', response_kind='scientific',
                                 text='完成', evidence_ids=[checks[0]['id']])
-                return step('drug_likeness_assessment', ['CCN'])
+                return dict(version='1', action='tool', tool_name='drug_likeness_assessment',
+                            arguments={'smiles': ['CCN']}, purpose='执行已确认的规则检查')
             if msg.get('observations'):
                 return dict(version='1', action='clarify', question='选择哪一项？', missing_fields=['candidate'])
             return step('property_calculator', rows)
@@ -112,7 +115,15 @@ def test_spoken_middle_choice_binds_only_a_unique_displayed_row(actual_app, rows
                 assert calls == (['drug_likeness_assessment'] if expected else [])
                 if not expected:
                     assert '第 2' in result_of(frames)['final_answer'] and '第 3' in result_of(frames)['final_answer']
-                    assert result_of(await ws.turn({'message': '第二个'}))['status'] == 'completed'
+                    frames = await ws.turn({'message': '第二个'})
+                    assert result_of(frames)['status'] == 'completed'
+                from src.agent.evidence import EvidenceLedger
+                result = result_of(frames)
+                receipt, = bundle.app.agent_state_store.get_run(result['trace_id'])['metadata']['goal_receipts']
+                assert receipt['provenance']['input_digest'] == EvidenceLedger.output_digest(
+                    ['drug_likeness_assessment', receipt['tool_version'], {'query':'CCN'}])
+                assert not followup_proposals
+                assert 'Lipinski' in result['display_answer'] and 'Veber' not in result['display_answer']
     asyncio.run(scenario())
 
 
@@ -131,7 +142,9 @@ def test_retry_invalid_chat_choice_does_not_drop_the_connection_or_batch(actual_
                 if checks:
                     return dict(version='1', action='finish', response_kind='scientific',
                                 text='完成', evidence_ids=[checks[0]['id']])
-                return plan([dict(tool_name='drug_likeness_assessment', arguments={'smiles': ['CCO']})])
+                values = ['CCO'] if msg['feedback'] else ['CCCO']
+                return dict(version='1', action='tool', tool_name='drug_likeness_assessment',
+                            arguments={'smiles': values}, purpose='只检查用户选中的结构')
             if msg['observations']:
                 return dict(version='1', action='clarify', question='选择哪一项？', missing_fields=['candidate'])
             return plan([dict(tool_name='property_calculator', arguments={'smiles': ['CCCO', 'CCO']})])
@@ -146,5 +159,9 @@ def test_retry_invalid_chat_choice_does_not_drop_the_connection_or_batch(actual_
                 reply = await ws.turn({'message': '第二个'})
                 assert result_of(reply)['status'] == 'completed'
                 assert [f['tool'] for f in reply if f.get('phase') == 'running'] == ['drug_likeness_assessment']
+                from src.agent.evidence import EvidenceLedger
+                receipt, = bundle.app.agent_state_store.get_run(result_of(reply)['trace_id'])['metadata']['goal_receipts']
+                assert receipt['provenance']['input_digest'] == EvidenceLedger.output_digest(
+                    ['drug_likeness_assessment', receipt['tool_version'], {'query':'CCO'}])
 
     asyncio.run(scenario())

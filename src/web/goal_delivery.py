@@ -107,7 +107,7 @@ async def interpret_waiting_choice(runtime, handler, turn):
 
 async def bind_candidate_workflow(runtime, handler, turn, query):
     """Hand a clause-verified, user-selected dependency to the goal loop."""
-    from .pending_candidate import candidate_workflow_clauses, propose_candidate_workflow
+    from .pending_candidate import PendingCandidateCheck, candidate_workflow_clauses, propose_candidate_workflow
     from .goal_planning import GoalState
     scope = candidate_workflow_clauses(query)
     if scope is None:
@@ -127,7 +127,7 @@ async def bind_candidate_workflow(runtime, handler, turn, query):
     if turn.goal is None:
         turn.goal = GoalState(query)
         turn.goal.model_requests = turn.selection_model_requests
-    turn.goal.choice_after_table = (table, clauses[-1])
+    turn.goal.choice_after_table = (table, PendingCandidateCheck('drug_likeness_assessment', clauses[-1]))
     return True
 
 
