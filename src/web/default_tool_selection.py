@@ -151,7 +151,8 @@ structures or a new accession. For absorption, distribution, metabolism, excreti
 about a supplied structure, use admet_predictor. For activity against an explicitly named target use
 activity_predictor. For discovering possible targets of ONE molecule use reverse_target_predictor.
 Keep the requested species, endpoints and other constraints in the original question, never invent them.
-Use "plan_goal" for a combination of descriptors, drug-likeness and UniProt lookups only.
+Use "plan_goal" to combine operations listed in goal_tools, or when one of those operations depends
+on another's result. Only these tools have receipt validation in the goal planner.
 When the rules check is limited to the molecule chosen by comparing a descriptor, declare its dependency:
 {"dependency":{"field":"molecular_weight" or "logp","order":"min" or "max","subject_ids":["smiles:1",...]}}.
 Specify the direction selecting the molecule for the RULES check, and ALL the original molecule IDs in
@@ -219,7 +220,8 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
         raise DecisionAdmissionError('task_deadline_exceeded')
     if max_tokens <= 0:
         raise DecisionAdmissionError('model_budget_exhausted')
-    request = {"query": query, "catalog": available, "subjects": subjects}
+    request = {"query": query, "catalog": available, "subjects": subjects,
+               "goal_tools": [name for name in available if name in GOAL_TOOL_NAMES]}
     instruction = _INSTRUCTION
     if rank_then_check:
         request['required_decision'] = 'rank_then_check'

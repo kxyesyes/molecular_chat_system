@@ -87,6 +87,14 @@ def test_single_structured_call_preserves_original_request_and_binds_order():
     assert set(prompt["catalog"]) == {"drug_likeness_assessment"}
 
 
+def test_plan_catalog_only_marks_tools_with_goal_receipt_validation():
+    catalog = {name: {"description": name} for name in
+               ("property_calculator", "admet_predictor", "reverse_target_predictor")}
+    model, _ = run_proposal(proposal("plan_goal", {}), catalog=catalog)
+    request = json.loads(model.messages[-1]["content"])
+    assert request['goal_tools'] == ['property_calculator', 'admet_predictor']
+
+
 @pytest.mark.parametrize("decision", [
     proposal("molecular_docking", {"subject_ids": ["smiles:1"]}),
     proposal("property_calculator", {"subject_ids": ["smiles:1"]}),
