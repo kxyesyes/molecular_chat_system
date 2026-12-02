@@ -92,13 +92,20 @@ def available_reads(projection, *, separate_action=False):
     # They can propose this read in their existing response without another request.
     if admet:
         from src.agent.contracts.concept_request import is_concept_explanation
+        from .decision_chat import ADMET_PREVIEW_ENDPOINTS
+        from .molecular_row_readback import table_action_requested
         try:
             multiple_rows = len(descriptor_positions(question, len(admet['rows']))) > 1
         except ValueError:
             multiple_rows = False
         needs_table = separate_action or previous_batch_requested(question) or multiple_rows or bool(admet['focus'])
-        if ((needs_table and not is_concept_explanation(question))
-                or not projection.readback_contexts.get('prior_candidate_context')):
+        previous_context = projection.readback_contexts.get('prior_candidate_context')
+        # Select fields before considering an entire multi-endpoint model result for consultation.
+        has_detail_table = previous_context and any(
+            len(row.get('admet', {}).get('endpoints', {})) > ADMET_PREVIEW_ENDPOINTS
+            for row in previous_context.get('candidates', ()))
+        if (not previous_context or (needs_table and not is_concept_explanation(question))
+                or has_detail_table and not table_action_requested(question)):
             catalog['admet'] = {**admet, 'fields': list(READ_FIELDS)}
     # These are domains with live evidence, not complete question templates.
     descriptor = descriptor_context(projection.history, projection.session_id).get('property_evidence')

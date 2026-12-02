@@ -20,6 +20,7 @@ from src.agent.tools.target_observation import resolution_preview, target_resolu
 
 
 MAX_PENDING_EVENTS = 128
+ADMET_PREVIEW_ENDPOINTS = 8
 SEND_TIMEOUT_SECONDS = 30
 _DISPLAY_WARNING = '部分显示内容已脱敏或省略，请查阅授权证据记录。'
 _TERMINAL_EVENTS = frozenset({'task_completed', 'task_partial', 'task_failed',
@@ -272,7 +273,7 @@ def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_en
         endpoint_ids.sort(key=lambda name: (name.casefold() not in requested, name not in risk_ids))
         lines.extend(['', '| 端点 | ' + ' | '.join(f"`{_display_cell(row.get('smiles'))}`" for row, _, _ in rows) + ' |',
                       '|---|' + '---|' * len(rows)])
-        for endpoint_id in endpoint_ids[:max(8, len(requested_endpoints))]:
+        for endpoint_id in endpoint_ids[:max(ADMET_PREVIEW_ENDPOINTS, len(requested_endpoints))]:
             values = []
             for _, admet, endpoints in rows:
                 if not admet:
@@ -291,7 +292,7 @@ def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_en
                               f"({_display_cell(endpoint.get('unit'))}, {kind}{source})")
             label = '血脑屏障通透性' if endpoint_id == 'BBB_Martins' and endpoint_id.casefold() in requested else endpoint_id
             lines.append('| ' + _display_cell(label) + ' | ' + ' | '.join(values) + ' |')
-        if len(endpoint_ids) > max(8, len(requested_endpoints)):
+        if len(endpoint_ids) > max(ADMET_PREVIEW_ENDPOINTS, len(requested_endpoints)):
             lines.extend(['', '完整端点请展开“查看明细”。'])
     for row, admet, endpoints in rows:
         if not admet:
@@ -345,7 +346,7 @@ def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_en
         ])
         shown = 0
         for endpoint_id, endpoint in endpoint_rows:
-            if concise and shown == max(8, len(requested_endpoints)):
+            if concise and shown == max(ADMET_PREVIEW_ENDPOINTS, len(requested_endpoints)):
                 break
             label = ('血脑屏障通透性' if concise and endpoint_id == 'BBB_Martins'
                      and endpoint_id.casefold() in requested else endpoint_id)

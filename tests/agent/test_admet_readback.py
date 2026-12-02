@@ -10,6 +10,19 @@ from tests.agent.test_candidate_evidence_followup import observation
 from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, chat_decision, cookie_for
 
 
+def test_large_accepted_table_offers_a_field_catalog_for_an_outcome_question(evidence):
+    from src.web.result_readback import available_reads
+    from src.web.web_business import WebTurnProjection
+
+    for row in evidence['candidates']:
+        endpoints = row['admet']['endpoints']
+        endpoints.update({f'additional_{i}': endpoints['DILI'] for i in range(12)})
+    question = '这些水溶性数值能证明哪一个口服后效果会更好吗？'
+    view = WebTurnProjection(question, 'owner', [{'candidate_evidence': evidence}])
+    assert 'admet' in available_reads(view)
+    assert 'admet' not in available_reads(WebTurnProjection(question, 'other', view.history))
+
+
 @pytest.fixture
 def evidence():
     rows = []
