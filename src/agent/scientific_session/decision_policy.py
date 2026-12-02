@@ -274,6 +274,10 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
         and requirement_payload.get('request', {}).get('metadata', {}).get('prior_candidate_context') is not None
         else '')
     if (candidate_context_guidance
+            and requirement_payload['request']['metadata']['prior_candidate_context'].get('admet_reads')):
+        from src.agent.admet_readback import READ_INSTRUCTION
+        candidate_context_guidance += READ_INSTRUCTION + ' For a broader consultation answer the complete request. '
+    if (candidate_context_guidance
             and requirement_payload['request']['metadata']['prior_candidate_context'].get('scope') == 'selected_descriptor'):
         candidate_context_guidance = (
             'Summarize the selected_smiles and its recorded properties from prior_candidate_context. '

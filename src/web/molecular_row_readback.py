@@ -1,0 +1,92 @@
+"""Bind a read-only row identity to the numbered table the user is viewing."""
+import re
+from html import escape
+
+from src.agent.contracts.displayed_row import ORDINAL, ordinal_number
+from .property_comparison import descriptor_context
+
+
+TABLES = {'properties': '性质表', 'cards': '生成卡片', 'preflight': '对接预检清单'}
+_SOURCE = {'properties': r'性质表|性质清单|性质那份|property table',
+           'cards': r'(?:生成)?卡片|生成|cards?', 'preflight': r'(?:对接)?预检(?:清单)?|preflight'}
+_ORDINAL = re.compile(r'第\s*(' + ORDINAL + r')')
+_ACTION = re.compile(r'计算|预测|运行|执行|提交|开始|保存|重算|对接(?!预检)|calculate|predict|submit', re.I)
+_CANCEL = re.compile(r'\s*(?:取消|算了|不用了|cancel)[。.!！]?\s*', re.I)
+
+
+def row_read_requested(question, pending=None):
+    if pending and _CANCEL.fullmatch(question):
+        return True
+    if _ACTION.search(question):
+        return False
+    if pending and any(re.fullmatch(r'\s*(?:我指的是|我是说|就看|用)?(?:' + pattern +
+                                    r')(?:那份|那一份|里的|的)?[。.!！]?\s*', question, re.I)
+                       for pattern in _SOURCE.values()):
+        return True
+    if not (_ORDINAL.search(question) and re.search(r'SMILES|结构式|哪个分子|哪种分子', question, re.I)):
+        return False
+    from src.agent.scientific_session.web_requirements import external_operation_requested
+    return not external_operation_requested(question)
+
+
+def pending_table_catalog(question, pending, owner):
+    """Offer only the row and table names awaiting clarification, never new actions."""
+    from src.agent.scientific_session.web_requirements import external_operation_requested
+    if (not isinstance(pending, dict) or pending.get('session_id') != owner or _CANCEL.fullmatch(question)
+            or re.search(r'换批|新的一批|(?:生成|设计)(?:一个|一份|一批|一些)?新|\b(?:generate|design) new\b', question, re.I)
+            or _ACTION.search(question) or external_operation_requested(question)):
+        return {}
+    return {key: {'field': 'identity', 'positions': pending['position'],
+                  'pending_position': pending['position'], 'table_name': TABLES[key]}
+            for key in pending['identities']}
+
+
+def read_molecular_row(projection, preflight, references, pointer, *, selected_table=None):
+    question, owner = projection.query, projection.session_id
+    previous = projection.history[-1] if projection.history else {}
+    pending = previous.get('row_read_pending')
+    if not isinstance(pending, dict) or pending.get('session_id') != owner:
+        pending = None
+    if not (pending and selected_table in pending['identities']) and not row_read_requested(question, pending):
+        return None
+    if pending and _CANCEL.fullmatch(question):
+        projection._retain_acknowledged_results()
+        return {'status': 'completed', 'content': '已取消这次序号选择。'}
+    ordinal = _ORDINAL.search(question)
+    position = ordinal_number(ordinal[1]) if ordinal else pending['position']
+    rows, batches = {}, {}
+    batch = descriptor_context(projection.history, owner).get('batch_property_evidence')
+    if batch:
+        rows['properties'] = [(row['smiles'], True) for row in batch['rows']]
+        batches['properties'] = batch['evidence_id']
+    pointer = pointer or (pending and pending['pointer'])
+    if pointer and references:
+        view = references.get(pointer, session_id=owner)
+        if view:
+            rows['cards'] = [(r['candidate']['canonical_smiles'], True) for r in view['ordered_candidates']]
+            batches['cards'] = pointer['revision']
+    if preflight and preflight.owner == owner and preflight.rows:
+        rows['preflight'] = [(item.get('canonical_smiles') or raw, item['ok'])
+                             for _, raw, item in preflight.rows]
+        batches['preflight'] = (preflight.pdb, tuple(preflight.inputs))
+    sources = [selected_table] if selected_table else [
+        key for key, pattern in _SOURCE.items() if re.search(pattern, question, re.I)]
+    if not pending and len(rows) < 2 and not (sources and sources[0] in rows):
+        return None
+    projection._retain_acknowledged_results()
+    identities = {key: values[position - 1] for key, values in rows.items() if 0 < position <= len(values)}
+    if pending and not ordinal and (batches != pending['batches'] or identities != pending['identities']):
+        return {'status': 'partial', 'content': '清单已经变化，请按当前列表重新指定序号。'}
+    if not sources and len(identities) == 1:
+        sources = list(identities)
+    if not identities or len(sources) == 1 and sources[0] not in identities:
+        return {'status': 'partial', 'content': '清单里没有对应的序号，请核对原编号。'}
+    if len(sources) != 1:
+        projection.entry['row_read_pending'] = dict(session_id=owner, position=position,
+            identities=identities, batches=batches, pointer=pointer)
+        return {'status': 'partial', 'content': f'第 {position} 项是指' + '、'.join(TABLES[k] for k in identities) + '中的哪一份？'}
+    smiles, valid = identities[sources[0]]
+    smiles = escape(smiles).replace('`', r'\`')
+    label = 'SMILES' if valid else '未通过预检的原始输入'
+    return {'status': 'completed' if valid else 'partial',
+            'content': f'{TABLES[sources[0]]}第 {position} 项的{label}：{smiles}。'}

@@ -1,0 +1,516 @@
+"""Read requests resolved against a single accepted ADMET batch (synthetic values)."""
+import asyncio
+import json
+from copy import deepcopy
+
+import pytest
+
+from src.agent.candidate_evidence_followup import accepted_candidate_evidence
+from tests.agent.test_candidate_evidence_followup import observation
+from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, chat_decision, cookie_for
+
+
+@pytest.fixture
+def evidence():
+    rows = []
+    for smiles, dili in [('CCO', 0.40008), ('CCN', 0.40007)]:
+        endpoints = {
+            'DILI': dict(value=dili, unit='-', task_type='classification'),
+            'Solubility_AqSolDB': dict(value=-1.234, unit='log(mol/L)', task_type='regression'),
+            'Half_Life_Obach': dict(value=-1, unit='hr', task_type='regression', validity='out_of_range'),
+        }
+        for endpoint in endpoints.values():
+            endpoint['source'] = 'admet_ai_model'
+        rows.append(dict(smiles=smiles, admet=dict(endpoints=endpoints, model_version='v-fixture',
+            risk_count=0, total_endpoints=1, risk_threshold=.5, risk_endpoint_ids=[])))
+    return accepted_candidate_evidence(dict(trace_id='qa-trace',
+        tool_result_sequence=[observation('admet_predictor', rows, 'accepted')]), 'predict ADMET', 'owner')
+
+
+def test_compare_read_keeps_requested_order_and_compares_recorded_precision(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    original = deepcopy(evidence)
+    result = read_admet_evidence(evidence, 'owner', operation='compare', positions=[2, 1], endpoints=['DILI'])
+    assert result['status'] == 'completed'
+    content = result['content']
+    assert content.index('CCN') < content.index('CCO')
+    assert all(term in content for term in ('0.40007', '0.40008', '最高', 'CCO', '最低', 'CCN'))
+    assert evidence == original
+
+
+def test_signed_difference_operands_are_independent_of_display_order(evidence):
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    turn = WebTurnProjection('先列 CCN，再列 CCO。把前者作为起点，后者为终点；DILI 从起点到终点变化多少？',
+                             'owner', [{'candidate_evidence': evidence}])
+    read = dict(source='admet', field='subtract', endpoints=['DILI'], positions=[2, 1], scope='existing',
+                remaining='', minuend=1, subtrahend=2)
+    answer = read_result(turn, read, enable_tools=False)
+    assert answer['status'] == 'completed'
+    assert answer['content'].index('CCN') < answer['content'].index('CCO')
+    assert '第 1 项 − 第 2 项） = 0.00001' in answer['content']
+    focus = turn.entry['candidate_evidence']['read_focus']
+    assert focus['positions'] == [2, 1] and (focus['minuend'], focus['subtrahend']) == (1, 2)
+
+
+@pytest.mark.parametrize('field,roles,query,numeric', [
+    ('subtract', {'minuend': 1, 'subtrahend': 2}, 'CCN 为起点、CCO 为终点，DILI 的终点减起点是多少？', '第 1 项 − 第 2 项） = 0.00001'),
+    ('subtract', {'minuend': 2, 'subtrahend': 1}, '反过来，告诉我 DILI 的有符号变化。', '第 2 项 − 第 1 项） = -0.00001'),
+    ('absolute_difference', {}, '这两者的 DILI 相差多少？', '绝对差 = 0.00001')])
+def test_unique_pair_read_with_no_display_order_uses_original_table_order(evidence, field, roles, query, numeric):
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    turn = WebTurnProjection(query, 'owner', [{'candidate_evidence': evidence}])
+    read = dict(source='admet', field=field, endpoints=['DILI'], positions=[], scope='existing', remaining='', **roles)
+    answer = read_result(turn, read, enable_tools=False)
+    assert answer['status'] == 'completed', answer
+    assert numeric in answer['content']
+    assert answer['content'].index('CCO') < answer['content'].index('CCN')
+    assert turn.entry['candidate_evidence']['read_focus']['positions'] == [1, 2]
+
+
+def test_unordered_pair_cannot_discard_an_explicit_conflicting_subject(evidence):
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    third = deepcopy(evidence['candidates'][0])
+    third['canonical_smiles'] = 'CO'
+    evidence['candidates'].append(third)
+    read = dict(source='admet', field='subtract', endpoints=['DILI'], positions=[], scope='existing', remaining='',
+                minuend=1, subtrahend=2)
+    turn = WebTurnProjection('以 CO 为起点、CCN 为终点，DILI 有符号差是多少？', 'owner', [{'candidate_evidence': evidence}])
+    assert read_result(turn, read, enable_tools=False)['status'] == 'partial'
+    unspecified = WebTurnProjection('它们的 DILI 差多少？', 'owner', [{'candidate_evidence': evidence}])
+    read = {key: value for key, value in read.items() if key not in ('minuend', 'subtrahend')}
+    assert read_result(unspecified, {**read, 'field': 'absolute_difference'}, enable_tools=False)['status'] == 'partial'
+
+
+def test_signed_difference_does_not_infer_direction_from_display_order(evidence):
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    turn = WebTurnProjection('对这两项算一下改变量。', 'owner', [{'candidate_evidence': evidence}])
+    read = dict(source='admet', field='subtract', endpoints=['DILI'], positions=[2, 1], scope='existing', remaining='')
+    for roles in ({}, {'minuend': 1, 'subtrahend': 1}, {'minuend': 1, 'subtrahend': 3},
+                  {'minuend': True, 'subtrahend': 2}):
+        answer = read_result(turn, {**read, **roles}, enable_tools=False)
+        assert answer['status'] == 'partial'
+        assert '0.400' not in answer['content']
+
+
+def test_catalog_separates_referents_from_previous_arithmetic_when_ranking_is_requested(evidence):
+    from src.web.result_readback import available_reads
+    from src.web.web_business import WebTurnProjection
+    evidence['read_focus'] = dict(positions=[2, 1], endpoints=['DILI'], field='subtract', minuend=1, subtrahend=2)
+    turn = WebTurnProjection('按第二个、第一个的顺序比较，只问哪个分数更高。', 'owner', [{'candidate_evidence': evidence}])
+    catalog = available_reads(turn)['admet']
+    assert catalog['focus'] == {'positions': [2, 1], 'endpoints': ['DILI']}
+    assert catalog['previous_operation'] == {'field': 'subtract', 'minuend': 1, 'subtrahend': 2}
+
+
+@pytest.mark.parametrize('query,proposed_order,expected_order,expected_delta', [
+    ('先列第2项，再列第1项。求第2项减第1项的 DILI。', [1, 2], ['CCN', 'CCO'], '-0.00001'),
+    ('先列出 CCO、CCN 的 DILI，再用第2项减第1项。', [1, 2], ['CCO', 'CCN'], '-0.00001'),
+    ('List CCN and CCO; calculate DILI for row 1 minus row 2.', [2, 1], ['CCN', 'CCO'], '0.00001'),
+    ('按第2项、第1项展示 DILI，再给出第1项 − 第2项。', [2, 1], ['CCN', 'CCO'], '0.00001')])
+def test_literal_row_expression_binds_operands_separately_from_display(evidence, query, proposed_order,
+                                                                       expected_order, expected_delta):
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    proposed_roles = [1, 2] if expected_delta.startswith('-') else [2, 1]
+    read = dict(source='admet', field='subtract', endpoints=['DILI'], positions=proposed_order, scope='existing',
+                remaining='', minuend=proposed_roles[0], subtrahend=proposed_roles[1])
+    answer = read_result(WebTurnProjection(query, 'owner', [{'candidate_evidence': evidence}]), read, enable_tools=False)
+    assert answer['status'] == 'completed'
+    assert answer['content'].index(expected_order[0]) < answer['content'].index(expected_order[1])
+    assert f'= {expected_delta}。' in answer['content']
+
+
+def test_unresolved_read_reports_additional_operation_and_carries_current_table(evidence, tmp_path):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    read = dict(source='admet', field='subtract', endpoints=['DILI'], positions=[2, 1], scope='existing', remaining='')
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'mixed-delta.sqlite'), ReadModel(read))
+    history = [{'candidate_evidence': evidence}]
+    question = '这两项 DILI 的有符号差？接着计算 CO 的分子量。'
+    result, frames = run_web_turn(handler, question, history, 'owner')
+    assert result['status'] == 'partial' and '尚未执行' in result['content'] and '减' in result['content']
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+    assert history[-1]['candidate_evidence']['trace_id'] == evidence['trace_id']
+
+
+def test_conflicting_endpoint_directions_require_separate_comparisons(evidence):
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    query = 'DILI 用第2项减第1项，水溶性用第1项减第2项。'
+    read = dict(source='admet', field='subtract', endpoints=['DILI', 'Solubility_AqSolDB'], positions=[2, 1],
+                scope='existing', remaining='', minuend=2, subtrahend=1)
+    answer = read_result(WebTurnProjection(query, 'owner', [{'candidate_evidence': evidence}]), read, enable_tools=False)
+    assert answer['status'] == 'partial' and '方向' in answer['content']
+    assert '记录值差' not in answer['content']
+
+
+def test_read_request_can_deliver_a_gap_a_winner_and_what_the_estimates_mean(evidence):
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    evidence['candidates'][1]['admet']['endpoints']['Solubility_AqSolDB']['value'] = -2.500
+    turn = WebTurnProjection('两者水溶性预测相差多远，哪一个更高，凭这个结果能知道成因吗？',
+                             'owner', [{'candidate_evidence': evidence}])
+    read = dict(source='admet', field='absolute_difference', endpoints=['Solubility_AqSolDB'],
+                positions=[1, 2], include_explanation=True, scope='existing', remaining='')
+    answer = read_result(turn, read, enable_tools=False)
+    assert answer['status'] == 'completed'
+    assert all(term in answer['content'] for term in ('1.266 log(mol/L)', '最高为 CCO', '回归值', '单凭', '成因'))
+    plain = read_result(turn, {**read, 'include_explanation': False}, enable_tools=False)
+    assert '单凭' not in plain['content'] and '回归值' not in plain['content']
+
+
+def test_unrecognized_admet_read_preserves_table_for_corrected_question(evidence, tmp_path):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    read = dict(source='admet', endpoints=['DILI'], positions=[2, 1], scope='existing', remaining='')
+    model = ReadModel({**read, 'field': 'unknown_read'}, {**read, 'field': 'compare'})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'repair.sqlite'), model)
+    history = [{'candidate_evidence': evidence}]
+    for question, status in [('按第二个、第一个看 DILI，哪个更高？', 'partial'), ('那就比较第二个和第一个的 DILI。', 'completed')]:
+        result, frames = run_web_turn(handler, question, history, 'owner')
+        assert result['status'] == status
+        assert not any(frame.get('tool_result_sequence') for frame in frames)
+        assert history[-1]['candidate_evidence']['trace_id'] == evidence['trace_id']
+    assert '最高为 CCO' in result['content'] and len(model.calls) == 2
+
+
+@pytest.mark.parametrize('operation,positions,expected', [
+    ('subtract', [2, 1], '-0.00001'), ('subtract', [1, 2], '0.00001'),
+    ('absolute_difference', [2, 1], '0.00001')])
+def test_admet_difference_uses_order_and_recorded_scores(evidence, operation, positions, expected):
+    from src.agent.admet_readback import read_admet_evidence
+    roles = {'minuend': positions[0], 'subtrahend': positions[1]} if operation == 'subtract' else {}
+    view = read_admet_evidence(evidence, 'owner', operation=operation, positions=positions, endpoints=['DILI'], **roles)
+    assert view['status'] == 'completed'
+    line = next(line for line in view['content'].splitlines() if '差' in line)
+    assert f'= {expected}。' in line
+    assert ('第 2 项 − 第 1 项' in line) == (operation == 'subtract' and positions == [2, 1])
+    assert '最高为 CCO' in view['content']
+
+
+def test_readback_delivers_each_requested_endpoint_difference_and_keeps_its_unit(evidence, tmp_path):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    evidence['candidates'][1]['admet']['endpoints']['Solubility_AqSolDB']['value'] = -2.7891234567
+    model = ReadModel(dict(source='admet', field='subtract', endpoints=['DILI', 'Solubility_AqSolDB'],
+                           positions=[2, 1], minuend=2, subtrahend=1, scope='existing', remaining=''))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'delta.sqlite'), model)
+    history = [{'candidate_evidence': evidence}]
+    result, frames = run_web_turn(handler, '对 DILI 和水溶解度，分别给出第二个减第一个的差，以及谁更高。', history, 'owner')
+    assert result['status'] == 'completed', result
+    for expected in ('-0.00001', '-1.5551235 log(mol/L)', '最高为 CCO'):
+        assert expected in result['content']
+    assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+    assert history[-1]['candidate_evidence']['read_focus']['field'] == 'subtract'
+
+
+def test_difference_requires_two_known_compatible_operands(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    for positions in ([], [1], [1, 1], [1, 3]):
+        assert read_admet_evidence(evidence, 'owner', operation='subtract', positions=positions,
+                                   endpoints=['DILI'])['status'] == 'needs_clarification'
+    evidence['candidates'][0]['admet'].pop('model_version')
+    result = read_admet_evidence(evidence, 'owner', operation='subtract', positions=[1, 2], endpoints=['DILI'],
+                                 minuend=1, subtrahend=2)
+    assert result['status'] == 'partial' and '模型版本' in result['content'] and '0.00001' not in result['content']
+
+
+def test_legacy_summary_without_numeric_endpoint_cannot_supply_a_difference(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    prior = evidence['candidates'][0]['admet']
+    del prior['endpoints']['DILI']
+    prior['dili_risk'] = {'value': 0.40, 'threshold': .5, 'hit': False}
+    result = read_admet_evidence(evidence, 'owner', operation='absolute_difference', positions=[1, 2],
+                                 endpoints=['DILI', 'Solubility_AqSolDB'])
+    assert result['status'] == 'partial'
+    assert 'DILI 未返回' in result['content'] and 'DILI 记录值的绝对差' not in result['content']
+    assert 'Solubility_AqSolDB 记录值的绝对差 = 0 log(mol/L)' in result['content']
+
+
+def test_differences_of_close_values_use_recorded_precision_and_never_render_negative_zero(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    values = [row['admet']['endpoints']['Solubility_AqSolDB'] for row in evidence['candidates']]
+    values[0]['value'], values[1]['value'] = -1.234567891, -1.234567892
+    def difference():
+        return read_admet_evidence(evidence, 'owner', operation='subtract', positions=[2, 1],
+                                   endpoints=['Solubility_AqSolDB'], minuend=2, subtrahend=1)['content']
+    assert '-1e-9 log(mol/l)' in difference().lower()
+    values[0]['value'], values[1]['value'] = 0.0, -0.0
+    assert '= 0 log(mol/L)' in difference()
+
+
+def test_numeric_difference_without_winner_still_answers_the_requested_operation(evidence):
+    from src.web.web_business import WebTurnProjection
+    turn = WebTurnProjection('只给数值：第2个减第1个 DILI 是多少，不用比较谁高。',
+                             'owner', [{'candidate_evidence': evidence}])
+    result = turn.read_admet('subtract', ['DILI'], [2, 1], minuend=2, subtrahend=1)
+    assert result['status'] == 'completed'
+    assert '= -0.00001。' in result['content']
+    assert '最高' not in result['content'] and '最低' not in result['content']
+
+
+def test_disputed_quoted_operand_cannot_support_a_difference_or_ranking(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    result = read_admet_evidence(evidence, 'owner', operation='subtract', positions=[2, 1],
+                                 endpoints=['DILI'], minuend=2, subtrahend=1, quoted_values={'DILI': 0.8})
+    assert result['status'] == 'partial' and '引用数值' in result['content']
+    assert '记录值差' not in result['content'] and '最高' not in result['content']
+
+
+def test_restored_admet_pair_subtraction_uses_operand_order_and_no_tools(actual_app, evidence):
+    async def run():
+        async def respond(payload):
+            proposal = dict(source='admet', field='subtract', endpoints=['DILI'], positions=[1, 2],
+                            minuend=2, subtrahend=1, scope='existing', remaining='')
+            return chat_decision(json.dumps(proposal))
+
+        async with actual_app(mode='pi', ordinary_policy='medchat-web-v1', respond=respond) as bundle:
+            cookie = await cookie_for(bundle.app)
+            owner = bundle.app.app.state.agent_session_store.resolve_and_touch(cookie)
+            evidence['session_id'] = owner
+            pointer = bundle.app.agent_state_store.save_research_readback(owner, {'candidate_evidence': evidence})
+            restore = {'type': 'restore_research_context', 'pointer': pointer}
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as foreign:
+                await foreign.ready()
+                await foreign.send(restore)
+                assert (await foreign.receive())['available'] is False
+            async with ActualSocket(bundle.app, cookie) as socket:
+                await socket.ready()
+                await socket.send(restore)
+                assert (await socket.receive())['available'] is True
+                frames = await socket.turn({'message': '按第一项、第二项列出 DILI 分数，计算从前者到后者的改变量。谁高？',
+                                            'enable_tools': True, 'enable_rag': False})
+                assert frames[-1]['status'] == 'completed'
+                assert all(term in frames[-1]['content'] for term in ('第 2 项 − 第 1 项', '-0.00001', '最高为 CCO'))
+                assert frames[-1]['content'].index('CCO') < frames[-1]['content'].index('CCN')
+                assert not any(frame.get('tool_result_sequence') or frame.get('event', {}).get('event') == 'tool_started'
+                               for frame in frames)
+                assert len(bundle.calls) == 1
+
+    asyncio.run(run())
+
+
+def test_read_interpretation_uses_classification_and_regression_with_recorded_units(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    result = read_admet_evidence(evidence, 'owner', operation='explain', positions=[2],
+                                 endpoints=['DILI', 'Solubility_AqSolDB'])
+    assert result['status'] == 'completed'
+    content = result['content']
+    assert all(term in content for term in ('CCN', '分类', '校准', '概率', '回归', 'log(mol/L)', '实验'))
+    assert 'CCO' not in content
+
+
+def test_missing_out_of_range_and_unverified_row_are_never_filled(evidence):
+    from src.agent.admet_readback import admet_read_catalog, read_admet_evidence
+    del evidence['candidates'][1]['admet']['endpoints']['DILI']
+    result = read_admet_evidence(evidence, 'owner', operation='value', positions=[2],
+                                 endpoints=['DILI', 'Half_Life_Obach', 'Solubility_AqSolDB'])
+    assert result['status'] == 'partial'
+    assert all(term in result['content'] for term in ('未返回', '超出物理范围', '-1.234'))
+    assert '0.40008' not in result['content']
+    evidence['candidates'][0]['sources'] = []
+    catalog = admet_read_catalog(evidence, 'owner')
+    assert catalog['rows'] == [{'position': 1, 'smiles': 'CCO'}, {'position': 2, 'smiles': 'CCN'}]
+    result = read_admet_evidence(evidence, 'owner', operation='compare', positions=[2, 1], endpoints=['DILI'])
+    assert result['status'] == 'partial'
+    assert '最高' not in result['content'] and '0.40008' not in result['content']
+
+
+@pytest.mark.parametrize('owner,positions', [('foreign', [1]), ('owner', [0]), ('owner', [3]), ('owner', [True])])
+def test_reads_reject_foreign_and_invalid_positions(evidence, owner, positions):
+    from src.agent.admet_readback import read_admet_evidence
+    result = read_admet_evidence(evidence, owner, operation='value', positions=positions, endpoints=['DILI'])
+    assert result['status'] != 'completed' and '0.400' not in result['content']
+
+
+def test_no_implicit_singleton_in_batch(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    result = read_admet_evidence(evidence, 'owner', operation='value', positions=[], endpoints=['DILI'])
+    assert result['status'] == 'needs_clarification'
+    assert '0.400' not in result['content']
+
+
+def test_home_shortcut_clarifies_with_the_original_table_for_a_followup_selection(evidence, tmp_path):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    read = dict(source='admet', field='value', endpoints=['DILI'], positions=[2], scope='existing', remaining='')
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'short-read.sqlite'), ReadModel(read))
+    history = [{'candidate_evidence': evidence}]
+    first, _ = run_web_turn(handler, '上一轮结果中溶解度、肝毒性分别是多少？哪些指标缺失？', history, 'owner')
+    assert first['status'] == 'partial' and '哪个候选' in first['content']
+    second, frames = run_web_turn(handler, '请读第二个候选的 DILI。', history, 'owner')
+    assert second['status'] == 'completed' and '0.40007' in second['content']
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+def test_home_value_read_skips_out_of_range_legacy_classification(evidence):
+    from src.web.web_business import WebTurnProjection
+    evidence['candidates'] = evidence['candidates'][:1]
+    evidence['candidates'][0]['admet']['endpoints']['DILI']['value'] = 1.317
+    question = '上一轮结果中溶解度、肝毒性分别是多少？哪些指标缺失？'
+    result = WebTurnProjection(question, 'owner', [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    assert result['status'] == 'partial'
+    assert '-1.234' in result['content'] and '1.317' not in result['content']
+
+
+def test_why_keeps_the_previous_endpoint_and_candidate_only_in_this_batch(evidence):
+    from src.web.web_business import WebTurnProjection
+    projection = WebTurnProjection('第二个的肝毒性打分读一下', 'owner', [{'candidate_evidence': evidence}])
+    view = projection.read_admet('value', ['DILI'], [2])
+    assert '0.40007' in view['content'] and '0.40008' not in view['content']
+    next_turn = WebTurnProjection('为什么？', 'owner', [projection.entry])
+    view = next_turn.read_admet('explain', [], [])
+    assert all(term in view['content'] for term in ('CCN', 'DILI', '校准', 'ADMET-AI', 'v-fixture'))
+    assert 'CCO' not in view['content']
+    assert 'read_focus' not in evidence
+    replacement = WebTurnProjection('为什么？', 'owner', [{'candidate_evidence': evidence}])
+    assert replacement.read_admet('explain', [], [])['status'] == 'partial'
+
+
+def test_acknowledgement_carries_admet_focus_only_for_its_owner(evidence):
+    from src.web.web_business import WebTurnProjection
+    selected = WebTurnProjection('候选二的 DILI 分数', 'owner', [{'candidate_evidence': evidence}])
+    selected.read_admet('value', ['DILI'], [2])
+    social = WebTurnProjection.readback_facts([selected.entry], 'owner')
+    resumed = WebTurnProjection('那个分数说明什么？', 'owner', [social])
+    answer = resumed.read_admet('explain', [], [])
+    assert answer['status'] == 'completed' and '0.40007' in answer['content']
+    assert 'candidate_evidence' not in WebTurnProjection.readback_facts([selected.entry], 'other')
+
+
+def test_explicit_ordinal_wins_over_incorrect_model_row_and_honors_full_precision(evidence):
+    from src.web.web_business import WebTurnProjection
+    evidence['candidates'][1]['admet']['endpoints']['DILI']['value'] = .4000712345678912
+    turn = WebTurnProjection('第二个的 DILI 是多少？保留完整精度。', 'owner', [{'candidate_evidence': evidence}])
+    answer = turn.read_admet('value', ['DILI'], [1])
+    assert '.4000712345678912' in answer['content'] and 'CCO' not in answer['content']
+
+
+def test_legacy_probability_unit_is_retained_without_claiming_calibration(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    evidence['candidates'][0]['admet']['endpoints']['DILI']['unit'] = 'probability'
+    answer = read_admet_evidence(evidence, 'owner', operation='explain', endpoints=['DILI'], positions=[1])
+    assert answer['status'] == 'completed'
+    assert all(term in answer['content'] for term in ('probability', '0.40008', '未提供概率校准'))
+
+
+def test_supplied_calibration_remains_sample_scoped_with_admet_already_in_session(evidence):
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_supplied_calibration import QUESTION
+    history = [{'candidate_evidence': evidence}]
+    report = WebTurnProjection(QUESTION, 'owner', history).followup(enable_tools=True)
+    assert report['supplied_calibration'] and report['status'] == 'completed'
+    assert all(term in report['content'] for term in ('0.04', '0.25', '样本'))
+    assert 'DILI' not in report['content']
+    history[-1]['assistant'] = report['content']
+    turn = WebTurnProjection('那第二个候选的肝毒性分数有临床校准吗？', 'owner', history)
+    answer = turn.read_admet('explain', ['DILI'], [2])
+    assert '该端点记录未提供概率校准' in answer['content']
+    assert not any(term in answer['content'] for term in ('0.04', '0.25', 'Brier'))
+
+
+def test_explicit_structure_endpoint_and_new_execution_take_precedence_over_wrong_proposal(evidence):
+    from src.web.web_business import WebTurnProjection
+    history = [{'candidate_evidence': evidence}]
+    requested = WebTurnProjection('告诉我 CCN 的 DILI 数值。', 'owner', history)
+    answer = requested.read_admet('value', ['Solubility_AqSolDB'], [1])
+    assert 'CCN' in answer['content'] and '0.40007' in answer['content']
+    assert 'CCO' not in answer['content'] and 'Solubility' not in answer['content']
+    for query in ('换成 CCF，重新预测肝毒性。', '不要读旧结果，重新预测 CCN 的 DILI。', '那 CCF 的 DILI 呢？'):
+        rejected = WebTurnProjection(query, 'owner', history).read_admet('value', ['DILI'], [1])
+        assert rejected['status'] != 'completed' and '0.400' not in rejected['content']
+
+
+def test_missing_model_version_cannot_authorize_a_cross_candidate_ordering(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    for row in evidence['candidates']:
+        del row['admet']['model_version']
+    result = read_admet_evidence(evidence, 'owner', operation='compare', endpoints=['DILI'], positions=[2, 1])
+    assert result['status'] == 'partial' and '最高' not in result['content']
+
+
+def test_admet_row_comparison_from_existing_batch_avoids_generated_card_resolver(evidence, tmp_path):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    model = ReadModel(dict(source='admet', field='value', endpoints=['Solubility_AqSolDB'], positions=[2, 1],
+                           scope='existing', remaining=''))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'compare.sqlite'), model)
+    query = '按照第二个、第一个的顺序，把它们的水溶性估计摆在一起，哪个数字大？'
+    answer, frames = run_web_turn(handler, query, [{'candidate_evidence': evidence}], 'owner')
+    assert answer['status'] == 'completed' and '记录值相同' in answer['content']
+    assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+def test_explicit_values_only_format_omits_comparison(evidence):
+    from src.web.web_business import WebTurnProjection
+    turn = WebTurnProjection('按第二个、第一个的顺序，只列 DILI 数值，不要比较。', 'owner',
+                             [{'candidate_evidence': evidence}])
+    answer = turn.read_admet('compare', ['DILI'], [2, 1])
+    assert all(term in answer['content'] for term in ('0.40007', '0.40008'))
+    assert not any(term in answer['content'] for term in ('最高', '最低'))
+
+
+def test_explicit_previous_batch_reads_previous_admet_without_replacing_current(evidence):
+    from src.web.result_readback import available_reads, prior_catalog_projection, read_result
+    from src.web.web_business import WebTurnProjection
+    current = deepcopy(evidence)
+    current.update(trace_id='later', candidates=[current['candidates'][1]])
+    history = [{'candidate_evidence': evidence}, {'candidate_evidence': current}]
+    turn = WebTurnProjection('回看上一批第一个候选的 DILI。', 'owner', history)
+    past = prior_catalog_projection(turn, history)
+    assert 'admet' in available_reads(past)
+    read = dict(source='admet', field='value', endpoints=['DILI'], positions=[1], remaining='')
+    assert '0.40008' in read_result(past, read, enable_tools=False)['content']
+    assert current['trace_id'] == 'later' and 'read_focus' not in current
+
+
+def test_home_first_report_includes_both_identifiers_and_translated_endpoint_names():
+    from src.web.decision_chat import _requested_admet_endpoints
+    query = '请预测 CCO 和 CCN 的 ADMET，重点关注 DILI、hERG 和水溶解度。'
+    assert _requested_admet_endpoints(query) == ('DILI', 'hERG', 'Solubility_AqSolDB')
+
+
+def test_comparison_does_not_sort_predictions_with_different_units_or_versions(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    evidence['candidates'][0]['admet']['model_version'] = 'older-fixture'
+    view = read_admet_evidence(evidence, 'owner', operation='compare', positions=[], endpoints=['DILI'])
+    assert view['status'] == 'partial' and '模型版本' in view['content'] and '最高' not in view['content']
+
+
+def test_all_requested_endpoint_meanings_and_ties(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    evidence['candidates'][0]['admet']['endpoints']['hERG'] = {'value': .023, 'unit': '-', 'task_type': 'classification'}
+    view = read_admet_evidence(evidence, 'owner', operation='explain', positions=[1], endpoints=['DILI', 'hERG'])
+    assert all(term in view['content'] for term in ('药物性肝损伤', '通道阻断'))
+    tie = read_admet_evidence(evidence, 'owner', operation='compare', positions=[], endpoints=['Solubility_AqSolDB'])
+    assert '记录值相同' in tie['content']
+
+
+def test_home_semantic_read_and_ellipsis_share_candidate_and_endpoint(evidence, tmp_path):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    def proposal(field, endpoints, positions):
+        return dict(source='admet', field=field, positions=positions, endpoints=endpoints, scope='existing', remaining='')
+    model = ReadModel(proposal('value', ['DILI'], [2]), proposal('explain', [], []),
+                      proposal('compare', ['DILI'], [2, 1]))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'reads.sqlite'), model)
+    history = [{'candidate_evidence': evidence}]
+    for question, expected in [('列表后面那个，肝损伤一项给了几分？', ['CCN', '0.40007']),
+                               ('这个数字什么意思？', ['CCN', '药物性肝损伤', '校准']),
+                               ('顺序反过来并排看看刚才这个指标。', ['CCN', 'CCO', '最高'])]:
+        answer, frames = run_web_turn(handler, question, history, 'owner')
+        assert answer['status'] == 'completed', answer
+        assert all(term in answer['content'] for term in expected)
+        assert not any(frame.get('tool_result_sequence') for frame in frames)
+    assert len(model.calls) == 3

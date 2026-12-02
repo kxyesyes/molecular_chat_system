@@ -1766,16 +1766,65 @@ class WebDecisionRuntime:
             # only be consulted by a readback explicitly scoped to a named batch.
             activity_history = (sender.scientific_memory[:-1]
                                 if envelope.reference is None and envelope.selection is None else None)
+            from .molecular_row_readback import pending_table_catalog, read_molecular_row, row_read_requested
+            table_question = projection.history[-1].get('row_read_pending') if projection.history else None
             followup = None
-            if (envelope.reference is None and envelope.selection is None
+            if envelope.selection is None:
+                def read_table(selected_table=None):
+                    return read_molecular_row(projection, getattr(sender, '_ligand_preflight', None),
+                        self.references, envelope.reference, selected_table=selected_table)
+                if row_read_requested(envelope.query, table_question):
+                    followup = await settle_owned_call(read_table, worker_owner=turn.worker_owner)
+                elif table_question:
+                    catalog = pending_table_catalog(envelope.query, table_question, envelope.session_id)
+                    if catalog:
+                        from .result_readback import propose_read
+                        await self.application._refresh_llm_config_from_env()
+                        choice = await self._literature_model_request(handler, turn, propose_read, envelope.query,
+                            catalog, timeout_seconds=30, max_tokens=400)
+                        if (choice and choice['position'] == table_question['position'] and not choice['remaining']
+                                and choice['scope'] == 'current'):
+                            followup = await settle_owned_call(lambda: read_table(choice['source']), worker_owner=turn.worker_owner)
+            if (followup is None and envelope.reference is None and envelope.selection is None
                     and selected_activity_values_requested(envelope.query)):
                 followup = await settle_owned_call(projection.selected_activity_values, worker_owner=turn.worker_owner)
-            elif not turn.tool_free_consultation:
+            elif followup is None and not turn.tool_free_consultation:
                 followup = await settle_owned_call(
                     lambda: projection.followup(enable_tools=envelope.enable_tools, enable_rag=envelope.enable_rag,
                         activity_history=activity_history,
                         resolve_selection=resolve_selection if envelope.selection is not None else None),
                     worker_owner=turn.worker_owner)
+            read = None
+            if followup is None:
+                from .result_readback import (available_reads, clarify_paper_reference, independent_read_clause,
+                                              previous_batch_requested, prior_catalog_projection, propose_read, read_result)
+                card = envelope.selection is not None or envelope.reference is not None
+                read_question, next_action = independent_read_clause(envelope.query)
+                historical = not card and previous_batch_requested(read_question)
+                read_projection = prior_catalog_projection(projection, activity_history) if historical else projection
+                catalog = available_reads(read_projection, separate_action=bool(next_action))
+                if card:
+                    catalog = {key: record for key, record in catalog.items() if key == 'properties'}
+                if catalog:
+                    await self.application._refresh_llm_config_from_env()
+                    read = await self._literature_model_request(handler, turn, propose_read, read_question,
+                        catalog, timeout_seconds=30, max_tokens=400)
+                    if read:
+                        if next_action:
+                            read['remaining'] = next_action
+                        if historical:
+                            projection._retain_acknowledged_results()
+                        followup = await settle_owned_call(lambda: read_result(read_projection, read,
+                            resolve_selection=resolve_selection if card else None,
+                            enable_tools=envelope.enable_tools and not historical and not turn.tool_free_consultation),
+                            worker_owner=turn.worker_owner)
+                    elif not next_action:
+                        followup = clarify_paper_reference(read_question, catalog)
+                        if followup:
+                            projection._retain_acknowledged_results()
+                elif historical and available_reads(projection):
+                    projection._retain_acknowledged_results()
+                    followup = {'content': '没有可核对的上一批记录。', 'status': 'partial'}
             from .activity_quantity import request_activity_intent, review_activity_request
             if (followup is None and envelope.reference is None and envelope.selection is None
                     and not turn.tool_free_consultation and not projection.mixed_execution_query
@@ -1999,9 +2048,17 @@ class WebDecisionRuntime:
                         if source is None:
                             followup['content'] = f'未找到 PMID {pmid} 的可用摘要，无法核对研究结论。'
                         else:
-                            projection.entry['literature_research'] = {'session_id': envelope.session_id,
-                                'attempts': [{'search_query': f'EXT_ID:{pmid} AND SRC:MED',
-                                              'sources': [deepcopy(source)]}]}
+                            research = projection.entry.setdefault('literature_research',
+                                {'session_id': envelope.session_id, 'attempts': []})
+                            replaced = False
+                            for attempt in research['attempts']:
+                                for index, old in enumerate(attempt['sources']):
+                                    if old['pmid'] == pmid:
+                                        attempt['sources'][index] = source
+                                        replaced = True
+                            if not replaced:
+                                research['attempts'].append({'search_query': f'EXT_ID:{pmid} AND SRC:MED',
+                                                             'sources': [source]})
                             followup['research_summary_source'] = source
                             followup['content'] = research_abstract_message(source, followup['source_research_question'])
                             if isinstance(article.get('title'), str) and not contains_secret_material(article['title']):
@@ -2019,7 +2076,7 @@ class WebDecisionRuntime:
                                 title = html.escape(title).replace('[', '［').replace(']', '］').replace('`', r'\`')
                                 followup['content'] = f'{title}\n\n' + followup['content']
                             followup['content'] += f'\n\nDOI：{doi or "来源未返回可核验的 DOI"}。'
-                if followup.get('research_summary_source'):
+                if followup.get('research_summary_source') and not followup.get('summary_source'):
                     from src.literature.research import request_research_synthesis
                     await self.application._refresh_llm_config_from_env()
                     self._credit(turn)
@@ -2028,6 +2085,11 @@ class WebDecisionRuntime:
                         [followup['research_summary_source']])
                     if interpretation:
                         followup['content'] = followup['content'] + '\n\n' + interpretation
+                    else:
+                        abstract = followup['research_summary_source']['abstract']
+                        excerpt = ' '.join(abstract.split()[:25])[:250]
+                        safe = html.escape(excerpt).replace('[', '［').replace(']', '］').replace('`', r'\`')
+                        followup['content'] += '\n\n摘要原文摘录：' + safe
                 if followup.get('summary_source'):
                     from src.literature.summary_evidence import request_abstract_interpretation
                     await self.application._refresh_llm_config_from_env()
@@ -2036,59 +2098,71 @@ class WebDecisionRuntime:
                         handler, turn, request_abstract_interpretation, followup['summary_source'])
                     if interpretation:
                         followup['content'] = followup['summary_heading'] + '\n\n' + interpretation
+                        if followup.get('research_summary_source'):
+                            followup['status'] = 'completed'
                     else:
                         followup['content'] += ' 模型摘要不可用，以上仅为来源摘录。'
-                # A read-only view does not replace the last accepted molecule
-                # observations. Keep them distinct from newly retrieved prose;
-                # an explicitly updated candidate snapshot takes precedence.
-                for evidence_key in ('candidate_evidence', 'activity_evidence'):
-                    prior_evidence = (projection.history[-1].get(evidence_key)
-                                      if projection.history else None)
-                    if (followup['status'] in {'completed', 'partial'}
-                            and evidence_key not in projection.entry and isinstance(prior_evidence, dict)
-                            and prior_evidence.get('session_id') == envelope.session_id
-                            and prior_evidence.get('trace_id')):
-                        projection.entry[evidence_key] = deepcopy(prior_evidence)
-                # Read-only projections may return either the historical
-                # ``content`` field or the newer ``final_answer`` field. Do
-                # not evaluate a missing dict default eagerly: a valid
-                # evidence view must never fall into provider-unavailable.
-                content = followup.get('summary_content') if turn.result_format == 'summary_details_v1' else None
-                if content is None:
-                    content = followup.get('content') or followup.get('final_answer')
-                if not isinstance(content, str) or not content:
-                    raise ValueError('read-only follow-up content missing')
-                # Read-only evidence views still need a result before completion
-                # for the browser's turn state machine. They do not represent a
-                # new scientific execution or mint a second evidence snapshot.
-                outcome = RunOutcome(followup['status'])
-                result = AgentResult(turn.trace_id, outcome == RunOutcome.COMPLETED, content,
-                    final_answer=content, outcome=outcome, partial=outcome == RunOutcome.PARTIAL,
-                    metadata={'binding_profile': 'medchat-web-v1'})
-                if turn.result_format == 'summary_details_v1':
-                    frames = await _prepare_result_frames(handler, result, False,
-                        websocket=destination, store=self.store)
+                if read and read['remaining'] and not turn.tool_free_consultation and not followup.get('awaiting_admet_clarification'):
+                    projection.mixed_history_view = followup
+                    projection.mixed_execution_query = read['remaining']
                 else:
-                    # Preserve the existing deterministic follow-up text. The
-                    # legacy general-answer sanitizer mistakes public URLs for
-                    # local paths; this public-science boundary does not.
-                    from src.system.scientific_public_data import public_scientific_data
-                    public, changed = public_scientific_data(result.to_legacy_dict())
-                    public.update(type='agent_result', trace_id=turn.trace_id, display_answer=public['final_answer'],
-                                  display_redacted_or_truncated=changed)
-                    complete = dict(type='complete', trace_id=turn.trace_id,
-                        content=public['final_answer'], status=followup['status'])
-                    frames = [json.dumps(frame, ensure_ascii=False, allow_nan=False,
-                        separators=(',', ':')) for frame in (public, complete)]
-                if turn.cancel_event.is_set():
-                    raise asyncio.CancelledError()
-                for frame in frames:
-                    await destination.send_text(frame)
-                if followup.get('supplied_calibration') and turn.displayed_answer:
-                    turn.history_update = retain_history_pair(sender.memory, user=envelope.query,
-                        assistant=turn.displayed_answer, request_kind='chat', outcome=outcome,
-                        safely_displayed=True)
-                return
+                    if read and read['remaining']:
+                        if followup.get('awaiting_admet_clarification'):
+                            followup['content'] += '\n\n请先明确要读的结果，追加的操作尚未执行。'
+                        else:
+                            followup['content'] += '\n\n本轮要求只读，追加的操作尚未执行。'
+                        followup['status'] = 'partial'
+                    # A read-only view does not replace the last accepted molecule
+                    # observations. Keep them distinct from newly retrieved prose;
+                    # an explicitly updated candidate snapshot takes precedence.
+                    for evidence_key in ('candidate_evidence', 'activity_evidence'):
+                        prior_evidence = (projection.history[-1].get(evidence_key)
+                                          if projection.history else None)
+                        if (followup['status'] in {'completed', 'partial'}
+                                and evidence_key not in projection.entry and isinstance(prior_evidence, dict)
+                                and prior_evidence.get('session_id') == envelope.session_id
+                                and prior_evidence.get('trace_id')):
+                            projection.entry[evidence_key] = deepcopy(prior_evidence)
+                    # Read-only projections may return either the historical
+                    # ``content`` field or the newer ``final_answer`` field. Do
+                    # not evaluate a missing dict default eagerly: a valid
+                    # evidence view must never fall into provider-unavailable.
+                    content = followup.get('summary_content') if turn.result_format == 'summary_details_v1' else None
+                    if content is None:
+                        content = followup.get('content') or followup.get('final_answer')
+                    if not isinstance(content, str) or not content:
+                        raise ValueError('read-only follow-up content missing')
+                    # Read-only evidence views still need a result before completion
+                    # for the browser's turn state machine. They do not represent a
+                    # new scientific execution or mint a second evidence snapshot.
+                    outcome = RunOutcome(followup['status'])
+                    result = AgentResult(turn.trace_id, outcome == RunOutcome.COMPLETED, content,
+                        final_answer=content, outcome=outcome, partial=outcome == RunOutcome.PARTIAL,
+                        metadata={'binding_profile': 'medchat-web-v1'})
+                    if turn.result_format == 'summary_details_v1':
+                        frames = await _prepare_result_frames(handler, result, False,
+                            websocket=destination, store=self.store)
+                    else:
+                        # Preserve the existing deterministic follow-up text. The
+                        # legacy general-answer sanitizer mistakes public URLs for
+                        # local paths; this public-science boundary does not.
+                        from src.system.scientific_public_data import public_scientific_data
+                        public, changed = public_scientific_data(result.to_legacy_dict())
+                        public.update(type='agent_result', trace_id=turn.trace_id, display_answer=public['final_answer'],
+                                      display_redacted_or_truncated=changed)
+                        complete = dict(type='complete', trace_id=turn.trace_id,
+                            content=public['final_answer'], status=followup['status'])
+                        frames = [json.dumps(frame, ensure_ascii=False, allow_nan=False,
+                            separators=(',', ':')) for frame in (public, complete)]
+                    if turn.cancel_event.is_set():
+                        raise asyncio.CancelledError()
+                    for frame in frames:
+                        await destination.send_text(frame)
+                    if followup.get('supplied_calibration') and turn.displayed_answer:
+                        turn.history_update = retain_history_pair(sender.memory, user=envelope.query,
+                            assistant=turn.displayed_answer, request_kind='chat', outcome=outcome,
+                            safely_displayed=True)
+                    return
             compile_query = envelope.query if turn.tool_free_consultation else projection.execution_query()
             if not quantity_prediction and not turn.tool_free_consultation and (_should_compile_scientific_plan(envelope)
                     or ((projection.contextual_property or projection.property_bound_question or projection.concept_calculation is not None or projection.property_explanation is not None
