@@ -66,7 +66,8 @@ class GoalTools:
             entry['description'] = ' '.join(filter(None, (adapter.spec.description, entry.get('description'))))
             if name == 'admet_predictor':
                 from src.admet.backend import prediction_endpoint_ids
-                entry['endpoint_ids'] = prediction_endpoint_ids(getattr(adapter.tool, 'backend', None))
+                tool = getattr(adapter, 'tool', None)
+                entry['endpoint_ids'] = prediction_endpoint_ids(getattr(tool, 'backend', None)) if tool else []
             available[name] = entry
         return available
 
