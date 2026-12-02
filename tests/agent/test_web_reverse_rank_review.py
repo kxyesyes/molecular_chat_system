@@ -244,6 +244,21 @@ def test_fresh_routing_view_preserves_molecule_and_negation_but_execution_keeps_
     assert reverse_rank_routing_query(message) == '对 CCO.CCN 做反向寻靶，列出候选靶点，不要对接'
 
 
+@pytest.mark.parametrize(('message', 'offered'), [
+    ('对 CCN 做反向寻靶，列出排名第一的候选靶点', False),
+    ('Reverse target prediction for CCN and show top 1 target', False),
+    ('按原表顺序，把榜单开头三位及其支持来源列给我。', True),
+    ('请列出刚才排名前 5 个候选靶点及其支持证据。', True),
+])
+def test_prior_rank_catalog_separates_fresh_execution_from_list_readback(message, offered):
+    from src.web.result_readback import available_reads
+    from src.web.web_business import WebTurnProjection
+    history = [{'reverse_target_evidence': {'session_id': 'owner-session'}}]
+    projection = WebTurnProjection(message, 'owner-session', history, reverse_boundary=object())
+    assert rank_followup_kind(message) is None
+    assert ('rank_list' in available_reads(projection)) is offered
+
+
 @pytest.mark.parametrize('message', [
     '对 CC(C)(( 做反向寻靶，列出排名第一的候选靶点',
     'Reverse target SMILES: CC(C)(( and show rank 1 target',

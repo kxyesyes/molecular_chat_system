@@ -141,13 +141,16 @@ def resolve_ranked_structures(boundary, context, *, session_id, http=None):
 def rank_followup_kind(message):
     if _fresh_molecule_reverse_request(message):
         return None
+    ranked_row = re.search(r'排名第|排行第|第[一二三四五六七八九十0-9]+(?:名|个).*?靶点|'
+                           r'\brank(?:ed)?\s*(?:one|first|1)\b|\btop\s*1\b', message, re.I)
     if (re.search(r'反向寻靶|反向靶点预测|reverse.target', message, re.I)
-            and not re.search(r'排名第|排行第|第[一二三四五六七八九十0-9]+(?:名|个).*?靶点|\brank(?:ed)?\s*(?:one|first|1)\b|\btop\s*1\b', message, re.I)):
+            and not ranked_row):
         # A fresh ranking request still goes through the normal molecular-input
         # and negation/routing checks. Merely saying "排名" is not a reference.
         return None
-    if not (re.search(r'排名|排行|第(?:一|1)名|\brank(?:ed)?\b|\btop\s*1\b', message, re.I)
-            and re.search(r'结构|受体|对接|structure|receptor|dock', message, re.I)):
+    ranked_structure = (re.search(r'排名|排行|第(?:一|1)名|\brank(?:ed)?\b|\btop\s*1\b', message, re.I)
+                        and re.search(r'结构|受体|对接|structure|receptor|dock', message, re.I))
+    if not ranked_structure and not (ranked_row and re.search(r'靶点|target', message, re.I)):
         return None
     compact = re.sub(r'\s+', '', message)
     if re.fullmatch(r'(?:请)?(?:查找|查询|搜索)(?:排名第[一1]|第[一1]名)的靶点结构'

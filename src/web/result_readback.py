@@ -5,6 +5,7 @@ import re
 from src.agent.contracts.decision import DecisionProtocolError, FinishDecision, decode_protocol_json
 from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, ordinal_number
 from src.agent.pi_runtime.provider import ModelProviderAdapter
+from src.agent.routing.reverse_request import _fresh_molecule_reverse_request
 from src.system.redaction import contains_secret_material
 from .decision_request import SOCIAL_TURN
 from .property_comparison import descriptor_context
@@ -110,7 +111,8 @@ def available_reads(projection, *, separate_action=False):
         catalog['papers'] = {'field': 'abstract', 'positions': len(papers['candidates']),
                              'pmids': [row['pmid'] for row in papers['candidates']]}
     rank = previous.get('reverse_target_evidence')
-    if isinstance(rank, dict) and rank.get('session_id') == projection.session_id and projection.reverse_boundary:
+    if (isinstance(rank, dict) and rank.get('session_id') == projection.session_id and projection.reverse_boundary
+            and not _fresh_molecule_reverse_request(question)):
         from .molecular_row_readback import table_action_requested
         from src.agent.planning.request_parsing import positive_intent_text
         if separate_action or not table_action_requested(positive_intent_text(question)):
