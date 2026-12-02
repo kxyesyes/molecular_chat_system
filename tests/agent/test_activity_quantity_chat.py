@@ -76,12 +76,13 @@ def test_ordinary_conversion_and_an_independent_prediction_are_both_delivered(tm
     assert '4.8' not in str(model.intent_calls[-1])
 
 
-@pytest.mark.parametrize('available,measurement_first', [(True, True), (False, True), (True, False)],
-                         ids=['available', 'unavailable', 'prediction-first'])
-def test_valid_mixed_proposal_executes_once_without_requesting_a_second_decision(tmp_path, available, measurement_first):
+@pytest.mark.parametrize('available,measurement_first,labelled', [(True, True, False), (False, True, False),
+    (True, False, False), (True, True, True)], ids=['available', 'unavailable', 'prediction-first', 'labelled'])
+def test_valid_mixed_proposal_executes_once_without_requesting_a_second_decision(tmp_path, available, measurement_first, labelled):
     from src.agent.tools.activity_input import parse_activity_input
     from src.agent.tools.base_tool import BaseMolecularTool
-    prediction_clause = '用活性模型预测 CCN 对 BuChE 的 pIC50'
+    prediction_clause = ('让模型估一下乙胺（SMILES：CCN）对 BuChE 的 pIC50'
+                         if labelled else '用活性模型预测 CCN 对 BuChE 的 pIC50')
     measurement = '实验 IC50 为 25 nM，请换成 pIC50'
     ordered = (measurement, prediction_clause) if measurement_first else (prediction_clause, measurement)
     query = '；同时'.join(ordered) + '。'

@@ -191,7 +191,7 @@ async def run(state, model, tools, progress=None, **budget):
         max_model_requests=budget.get("calls", 8), max_tool_attempts=budget.get("tools", 5))
 
 
-@pytest.mark.parametrize('kind', ['concept', 'measurement', 'mixed', 'prediction'])
+@pytest.mark.parametrize('kind', ['concept', 'measurement', 'mixed', 'prediction', 'labelled_mixed'])
 def test_goal_activity_intent_precedes_domain_dispatch(kind):
     from src.agent.tooling.factory import build_tool_registry
     from src.web.goal_tools import GoalTools
@@ -199,6 +199,9 @@ def test_goal_activity_intent_precedes_domain_dispatch(kind):
 
     measurement = '实验记录的 IC50 是 25 nM，换成 pIC50'
     prediction_clause = '预测 CCO 对 BuChE 的活性'
+    if kind == 'labelled_mixed':
+        kind = 'mixed'
+        prediction_clause = '用模型估一下乙醇（SMILES 为 CCO）对 BuChE 的 pIC50'
     concept = '不要做预测，只解释 pIC50 与浓度变化方向相反的原因'
     query = {'concept': concept, 'measurement': measurement, 'prediction': prediction_clause,
              'mixed': measurement + '；同时' + prediction_clause}[kind]
@@ -224,6 +227,10 @@ def test_goal_activity_intent_precedes_domain_dispatch(kind):
         assert len(activity.calls) == (1 if kind in ('prediction', 'mixed') else 0)
         assert [r['tool_name'] for r in state.receipts] == [activity.name] * len(activity.calls)
         if kind in ('prediction', 'mixed'):
+            from src.agent.tools.activity_input import parse_activity_input
+            from src.agent.tools.base_tool import BaseMolecularTool
+            _, values, target = parse_activity_input(activity.calls[0], BaseMolecularTool('test', ''))
+            assert values == ['CCO'] and target == 'BuChE'
             assert '4.3' in answer['text'] and 'BuChE' in answer['text'] and '预测' in answer['text']
         if kind in ('measurement', 'mixed'):
             assert '7.6021' in answer['text'] and '25' in answer['text']

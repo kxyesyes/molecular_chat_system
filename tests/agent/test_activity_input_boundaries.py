@@ -17,6 +17,25 @@ def test_labeled_activity_field_followed_by_separated_target(smiles):
     assert values == [smiles] and target == '丁酰胆碱酯酶'
 
 
+@pytest.mark.parametrize('label,smiles', [('SMILES 为', 'CCO'), ('SMILES：', 'CC(C)(O)C'),
+    ('SMILES=', '[NH3+]C[C@@H](O)C.[Cl-]')])
+def test_parenthesized_labeled_activity_field_keeps_the_complete_structure(label, smiles, boundary):
+    tool, calls, _ = boundary
+    result = execute_tool_compat(tool, f'打算用模型看看这个分子（{label} {smiles}）对 BuChE 的 pIC50。')
+    assert result.success
+    assert calls == [([smiles], 'BuChE')]
+
+
+@pytest.mark.parametrize('value', ['CCO$bad', 'CC(C', '[Na+]..[Cl-]', 'CCO 的 错误字段',
+                                   'CCO后缀', 'CCO）invalid'])
+def test_parenthesized_activity_field_does_not_repair_an_invalid_value(value):
+    from src.agent.tools.activity_input import parse_activity_input
+    from src.agent.tools.base_tool import BaseMolecularTool
+    query = f'估计这个分子（SMILES 为 {value}）对 BuChE 的 pIC50。'
+    with pytest.raises(ValueError, match='SMILES'):
+        parse_activity_input(query, BaseMolecularTool('test', ''))
+
+
 def test_activity_target_reference_does_not_hide_new_explicit_target():
     from src.agent.tools.activity_input import parse_activity_input
     from src.agent.tools.base_tool import BaseMolecularTool
