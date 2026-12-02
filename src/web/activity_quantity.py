@@ -45,7 +45,10 @@ COVERAGE_REVIEW = ('Compare the remaining source with the original request and t
                    'bound prediction. Return interpret_activity with the remaining operation. If no '
                    'operation was requested for those spans, return only "background" with their exact '
                    'source strings in order. If a prediction quote contains a measurement, narrow it '
-                   'to the original prediction clause. Clarify if their relationship is ambiguous.')
+                   'to the original prediction clause. If the measurement failed, consider its actual '
+                   'failure: only an expressly separate prediction may proceed. For that case return '
+                   'only independent_prediction with the complete, verbatim independent instruction '
+                   'including its coordinating words. Otherwise clarify or quote the unmet condition.')
 
 
 def quantity_scope(query):
@@ -119,6 +122,8 @@ class UncoveredActivityRequest:
                     bound_prediction=self.view.prediction or self.view.pending_prediction)
 
     def incomplete(self):
+        if self.missing == 'independent_prediction':
+            return _unmet_measurement(self.view.text)
         notice = ('尚未确认是否需要对其余分子或靶点执行预测。' if self.missing == 'prediction'
                   else '原问题中的实验读数尚未完成换算。')
         return ActivityIntent('\n\n'.join(filter(None, (self.view.text, notice))), 'partial')
@@ -127,6 +132,11 @@ class UncoveredActivityRequest:
         if not isinstance(decision, ToolDecision) or decision.tool_name != 'interpret_activity':
             return self.incomplete()
         args = decision.arguments
+        if self.missing == 'independent_prediction':
+            if set(args) != {'independent_prediction'}:
+                return self.incomplete()
+            return interpret_quantity(self.accepted, query, verified_measurement=self.view,
+                                     independent_source=args['independent_prediction'])
         if args == {'background': list(self.sources)}:
             from .decision_request import _RISK_SCAN
             from .activity_measurement import _PIC50_SCALE, has_concentration_reading
@@ -155,11 +165,19 @@ class ActivityRequestReview:
     def accept(self, decision, query, *, can_revise) -> ActivityIntent | str:
         if self.outstanding:
             return self.outstanding.resolve(decision, query)
-        self.outstanding = uncovered_activity_request(decision, query)
+        measurement = None
+        if (isinstance(decision, ToolDecision) and decision.tool_name == 'interpret_activity'
+                and set(decision.arguments) == {'measurement', 'prediction'}):
+            measurement = interpret_quantity(decision.model_copy(update={
+                'arguments': {'measurement': decision.arguments['measurement']}}), query)
+            if measurement.status != 'completed':
+                self.outstanding = UncoveredActivityRequest('independent_prediction', (query,), decision, measurement)
+        else:
+            self.outstanding = uncovered_activity_request(decision, query)
         if self.outstanding:
             return COVERAGE_REVIEW if can_revise else self.outstanding.incomplete()
         correction = quantity_decision_correction(decision, query) if can_revise else None
-        return correction or interpret_quantity(decision, query)
+        return correction or interpret_quantity(decision, query, verified_measurement=measurement)
 
 
 def uncovered_activity_request(decision, query):
@@ -275,7 +293,35 @@ def _unbound_prediction_inputs(positive_query, clause, smiles, *, measured):
                     yield part.strip(), name
 
 
-def interpret_quantity(decision, query, *, verified_measurement=None):
+def _unmet_measurement(text):
+    return ActivityIntent('\n\n'.join(filter(None, (text, '换算未完成，尚未确认可独立执行预测。'))), 'partial')
+
+
+def _has_independent_scope(query, source, prediction):
+    """Require the source of a separate instruction, including its original opening.
+
+    A span starting inside a condition may look indistinguishable from a command.
+    Commas therefore do not establish a new independent sentence here.
+    """
+    from .decision_request import _RISK_SCAN
+    if not isinstance(source, str) or not isinstance(prediction, str):
+        return False
+    source = source.strip().rstrip('。.!！?？；;')
+    sentences = re.split(r'[。!?！？;；\n]|\.(?=\s|$)', query)
+    clause = prediction.strip(' 。.!！?？；;')
+    if not source or not clause or not source.endswith(clause) or source not in [part.strip() for part in sentences]:
+        return False
+    action = next((token for token in _RISK_SCAN.finditer(source.casefold()) if token.lastgroup == 'action'), None)
+    if not action or re.search(r'[,，]', source):
+        return False
+    # Only coordinating or politeness markers can precede the affirmative action.
+    # The model establishes independence; the quotation cannot drop an antecedent.
+    return re.fullmatch(r'(?:另[外请]?|单独|独立|请|也|同时|\s|'
+                        r'\b(?:separately|independently|also|additionally|please)\b)*',
+                        source[:action.start()], re.I) is not None
+
+
+def interpret_quantity(decision, query, *, verified_measurement=None, independent_source=None):
     unclear = ActivityIntent('请明确要解释的概念、要换算的实验读数，或要预测的分子和靶点。', 'partial')
     if isinstance(decision, (FinishDecision, ClarifyDecision)):
         from src.agent.scientific_session.ordinary_chat_policy import scan_claim_risks
@@ -325,6 +371,10 @@ def interpret_quantity(decision, query, *, verified_measurement=None):
         notice = '预测的前置条件尚未核验，未执行预测。'
         return ActivityIntent('\n\n'.join(filter(None, (text, notice))), 'partial')
     clause = args['prediction']
+    if 'measurement' in args and status != 'completed':
+        if not _has_independent_scope(query, independent_source, clause):
+            return _unmet_measurement(text)
+        status = 'partial'
     positive_query = positive_intent_text(query)
     if isinstance(clause, str) and clause in query and clause not in positive_query:
         # A quoted operation can end with a prohibition on invented values.
@@ -356,7 +406,7 @@ def interpret_quantity(decision, query, *, verified_measurement=None):
                 smiles = []
             missing = (['完整的分子 SMILES'] if not smiles else []) + (['预测靶点（PDE 或 BuChE）'] if not target else [])
             omitted = list(dict.fromkeys(name for _, name in _unbound_prediction_inputs(
-                positive_query, clause, smiles, measured='measurement' in args and status == 'completed')))
+                positive_query, clause, smiles, measured='measurement' in args)))
             if omitted:
                 message = '请确认其余分子或靶点（' + '、'.join(omitted) + '）与本次预测的对应关系。'
             elif smiles and not target:

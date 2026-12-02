@@ -123,3 +123,37 @@ def test_repeated_prediction_does_not_execute_while_a_prerequisite_is_unresolved
     status, _, proposals, calls = execute('chat', tmp_path, query,
         [interpret(**PREDICTION), interpret(**PREDICTION)])
     assert status == 'partial' and len(proposals) == 2 and not calls
+
+
+@pytest.mark.parametrize('entry', ['chat', 'goal'])
+@pytest.mark.parametrize('scope,independent', [
+    ('如果换算成功，才请预测 CCN 对 BuChE 的 pIC50', False),
+    ('另外请独立预测 CCN 对 BuChE 的 pIC50', True),
+])
+def test_a_failed_reading_requires_review_before_prediction(entry, tmp_path, scope, independent):
+    clause = '预测 CCN 对 BuChE 的 pIC50'
+    query = 'CCO 对 PDE 的实验 IC50 是 0 nM，请换算成 pIC50。' + scope + '。'
+    reading = dict(quantity='IC50', reading='0 nM', output='pIC50')
+    # Even a reviewer quoting the whole conditional as if it were an independent
+    # instruction cannot grant authority over the failed prerequisite.
+    status, text, proposals, calls = execute(entry, tmp_path, query, [
+        interpret(measurement=reading, prediction=clause), interpret(independent_prediction=scope)])
+    assert len(proposals) == 2 and 'IC50 必须大于零' in str(proposals[-1])
+    assert status == 'partial' and '必须大于零' in text
+    assert len(calls) == int(independent)
+    assert ('4.8' in text) == independent
+    if calls:
+        from src.agent.tools.activity_input import parse_activity_input
+        from src.agent.tools.base_tool import BaseMolecularTool
+        _, smiles, target = parse_activity_input(calls[0], BaseMolecularTool('inspect_input', ''))
+        assert smiles == ['CCN'] and target == 'BuChE'
+
+
+def test_a_late_measurement_failure_cannot_release_a_dependent_prediction(tmp_path):
+    scope = '转换无误才请预测 CCN 对 BuChE 的 pIC50'
+    query = '实验 IC50 是 0 nM，请换算成 pIC50。' + scope + '。'
+    status, text, proposals, calls = execute('chat', tmp_path, query, [
+        interpret(prediction='预测 CCN 对 BuChE 的 pIC50'),
+        interpret(measurement=dict(quantity='IC50', reading='0 nM', output='pIC50'))])
+    assert len(proposals) == 2 and status == 'partial'
+    assert '必须大于零' in text and not calls
