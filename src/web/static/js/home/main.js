@@ -418,16 +418,14 @@
     } else if (goalModeButton && !goalModeButton.hidden && goalModeButton.getAttribute("aria-pressed") === "true") {
       payload = {type: "goal_start", message, enable_tools: toolsEnabled};
     } else {
-      const request = /^\s*请?重复执行\s*([23])\s*次\s*[A-Za-z0-9@+\-\[\]()=#\\/.:%]+\s*的综合评价[，,]\s*比较每次调用的工具顺序[、，,]事件流和最终结论是否一致[。.!！?？]?\s*$/.exec(message);
       const config = HomeAdvancedOptions.getConfig();
       payload = {type: "chat", message, enable_rag: ragEnabled, enable_tools: toolsEnabled,
-        rag_count: config.ragCount, temperature: config.temperature, mol_count: config.molCount, ...format};
-      if (request) repeat = {payload, count: Number(request[1]), runs: []};
-      else Object.assign(payload, scientificReferences?.outgoing());
+        rag_count: config.ragCount, temperature: config.temperature, mol_count: config.molCount,
+        ...format, ...scientificReferences?.outgoing()};
     }
     if (!sendDecisionControl(payload)) return;
     decisionTurn = {socket: ws, phase: "pending", turnId: null, traceId: null, requestText: message,
-      resume: resume ? decisionWaiting : null, cancelSent: false, result: null, repeat, events: [],
+      resume: resume ? decisionWaiting : null, cancelSent: false, result: null, payload, repeat, events: [],
       goalRevision: payload.type === "goal_start" ? 0 : null};
     scientificReferences?.startRequest();
     moleculeCandidateLifecycle.startRequest();
@@ -540,7 +538,9 @@
     if (strict) return !turn.result; // existing strict DTOs never receive a turn_id
     if (message.type === "agent_event") {
       if (turn.result || message.event?.trace_id !== turn.traceId) return true;
-      if (turn.repeat) turn.events.push([message.event.event, message.event.tool || ""]);
+      if (message.repeat_evaluation === true || turn.repeat) {
+        turn.events.push([message.event.event, message.event.tool || ""]);
+      }
       removeTypingIndicator();
       return false;
     }
@@ -673,13 +673,19 @@
       if (turn.statusElement) turn.statusElement.hidden = status === "completed" && !projectionFailed &&
         !turn.result.retrievalNotice;
       let finalText = text;
-      const repeat = turn.repeat;
+      const reviewed = message.metadata?.repeat_evaluation;
+      let repeat = turn.repeat;
+      if (!repeat && turn.payload.type === "chat" && reviewed?.run === 1 &&
+          [2, 3].includes(reviewed.count) && reviewed.series === turn.traceId) {
+        repeat = turn.repeat = {payload: {...turn.payload}, count: reviewed.count, series: reviewed.series, runs: []};
+      }
       const authorizationStopped = metadata.stop_reason === "tool_not_authorized";
       const comparablePartial = status === "partial" && (
         (!metadata.stop_reason && !message.error) ||
         ["model_finished", "prediction_needs_review", "task_requirements_unfulfilled",
           "reverse_target_no_matches"].includes(metadata.stop_reason));
-      const continueRepeat = repeat && !projectionFailed && !turn.cancelSent &&
+      const continueRepeat = repeat && reviewed?.series === repeat.series && reviewed.count === repeat.count &&
+        reviewed.run === repeat.runs.length + 1 && message.model_generation && !projectionFailed && !turn.cancelSent &&
         (status === "completed" || comparablePartial);
       if (continueRepeat) {
         repeat.runs.push({events: turn.events, tools: turn.events.filter(e => e[0] === "tool_started").map(e => e[1]),
@@ -760,6 +766,7 @@
       }
       updateDecisionControls();
       if (continueRepeat && repeat.runs.length < repeat.count) {
+        repeat.payload.repeat_of = turn.traceId;
         if (repeat.runs.length === 1 && message.model_generation) {
           repeat.payload.expected_model_generation = message.model_generation;
         }

@@ -26,6 +26,7 @@ _HANDLERS = []
 
 class PlannedWebModel:
     """Propose each immutable compiled step once; Pi still owns the loop."""
+    accepts_repeat = False
     def __init__(self):
         self.messages = []
         self.errors = []
@@ -34,6 +35,10 @@ class PlannedWebModel:
         pytest.fail('scientific presentation must not invoke model prose generation')
 
     async def decide(self, messages, **kwargs):
+        if 'offered_count' in (messages[-1].get('content') or ''):
+            return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                text='repeat' if self.accepts_repeat else 'other', evidence_ids=[]), None, 'repeat-review',
+                {'model': 'offline-business-protocol', 'request_attempts': 1})
         self.messages.append(deepcopy(messages))
         try:
             prompt = messages[0]['content']

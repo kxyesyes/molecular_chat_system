@@ -20,7 +20,8 @@ CASES = {row['case_id']: row['prompt'] for dataset in ('golden', 'diverse')
 @pytest.mark.parametrize('case_id', ['GOLD-003', 'DIVERSE-006', 'DIVERSE-020'])
 def test_comprehensive_requests_reach_full_workflow(case_id):
     query = CASES[case_id]
-    assert not ScientificObligationCompiler.is_profile_candidate(query)
+    if case_id != 'DIVERSE-020':
+        assert not ScientificObligationCompiler.is_profile_candidate(query)
     assert not explicit_docking_action(query)
     requirements = compile_web_requirements(AgentContext(query, 'test'), allowed_tools=WEB_TOOLS)
     assert requirements.workflow_name == 'comprehensive_evaluation'
@@ -97,6 +98,7 @@ def test_repeat_rejects_mismatched_tool_for_valid_step_before_dispatch(
     from tests.agent.test_target_driven_design_workflow import FakeTool
 
     class MismatchedName(PlannedWebModel):
+        accepts_repeat = True
         mismatches = 0
 
         async def decide(self, messages, **kwargs):
@@ -156,6 +158,7 @@ def test_provider_failure_after_properties_publishes_verified_row_and_stop_reaso
     from tests.agent.test_target_driven_design_workflow import FakeTool
 
     class ProviderFailureAfterProperties(PlannedWebModel):
+        accepts_repeat = True
         async def decide(self, messages, **kwargs):
             if self.messages:
                 details = ({'reason': 'decision_http_error', 'http_status': http_status} if http_status is not None

@@ -217,7 +217,7 @@ def external_operation_requested(query):
         r'\b(?:email|send|delete|download|upload|export|shell|execute\s+code)\b', external_operations, re.I))
 
 
-def _coverage(query, steps, workflow):
+def _coverage(query, steps, workflow, *, repeated_evaluation=False):
     """Check all explicit operation families; no ignored trailing demands.
 
     This does not claim general natural-language understanding. Unknown action
@@ -272,6 +272,10 @@ def _coverage(query, steps, workflow):
     for clause in re.split(boundary, positive, flags=re.I):
         clause = clause.strip()
         if not clause:
+            continue
+        if repeated_evaluation and clause == positive.strip():
+            # The whole operation was already interpreted and checked against this
+            # read-only workflow. Independent trailing imperatives still need coverage.
             continue
         if re.search(r'生成|设计|优化|全面|综合|降低|提高|改善|\b(?:generat\w*|design|optimi[sz]\w*|comprehensive|lower|higher)\b', clause, re.I):
             continue
@@ -450,6 +454,19 @@ def compile_web_requirements(context, *, allowed_tools):
             plan = _prediction_plan(context, tool)
         else:
             plan = TaskPlanner().plan(replace(context, active_skill=policy.name))
+        repeated_evaluation = (policy.name == 'comprehensive_evaluation'
+                               and bool(context.metadata.get('repeat_evaluation')))
+        if repeated_evaluation:
+            reference = context.resolved_molecule
+            values = ((reference.canonical_smiles,) if reference
+                      else InputValidator().analyze_molecular_input(context.query).valid_smiles)
+            if len(values) != 1:
+                raise ValueError('molecular_input_required')
+            # Keep the whole request for coverage and downstream target options.
+            # Every direct calculation must use the same verified structure.
+            plan.steps = [replace(step, input_data=(
+                {'smiles': values[0], 'query': context.query} if step.tool_name == 'activity_predictor' else values[0]))
+                if not (step.input_from or step.input_binding) else step for step in plan.steps]
         if not plan.steps:
             raise ValueError(plan.metadata.get('reason', 'request_clarification_required'))
         positive = positive_intent_text(context.query)
@@ -548,7 +565,7 @@ def compile_web_requirements(context, *, allowed_tools):
                 if (molecular_input.blocks_execution or (not molecular_input.valid_smiles
                         and context.metadata.get('allow_molecular_clarification') is not True)):
                     raise ValueError('molecular_input_required')
-        _coverage(context.query, plan.steps, plan.workflow_name)
+        _coverage(context.query, plan.steps, plan.workflow_name, repeated_evaluation=repeated_evaluation)
         planned_tools = {s.tool_name for s in plan.steps}
         if 'rag_search' in planned_tools and not caps.get('rag', True):
             raise ValueError('rag_disabled')

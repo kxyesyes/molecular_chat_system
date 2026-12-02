@@ -324,7 +324,7 @@ def prepare_summary(handler, result, *, business_view=None):
                 and plan.get('workflow_name') == 'comprehensive_evaluation'
                 and not any(item.tool_name == 'target_database_search' for item in result.tool_results)):
             issues.append('当前相似度阈值下没有匹配靶点，已跳过后续结构检索。')
-        if re.search(r'重复执行\s*\d+\s*次', str(plan.get('request', {}).get('query', ''))):
+        if plan.get('request', {}).get('metadata', {}).get('repeat_evaluation'):
             issues.append('本轮只执行了一次工作流，尚未完成多轮一致性比较。')
         for step in diagnostic['failed_steps']:
             name = TOOL_LABELS.get(step.get('tool_name'), '计算步骤')

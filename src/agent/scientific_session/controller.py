@@ -553,11 +553,7 @@ class ScientificSession:
                 resolver = await owned(lambda: policy.resolver(session=session, requirements=requirements,
                     original_context=journal.context(0), adapters=adapters, input_journal=journal))
                 if policy.is_web and requirements.workflow_name == 'comprehensive_evaluation':
-                    query = requirements.request['query']
-                    if re.search(r'重复执行\s*\d+\s*次', query):
-                        # Admission already bounded this request. Validate its full molecule on the worker.
-                        repeat_evaluation = await owned(lambda: has_valid_molecular_input(
-                            query, required_tools, max_bytes=None))
+                    repeat_evaluation = bool(context.metadata.get('repeat_evaluation'))
             except DecisionBoundaryError as exc:
                 return AgentResult(context.trace_id, False, 'Binding admission rejected',
                     error=AgentExecutionError(AgentErrorCode.INVALID_INPUT, 'Binding admission rejected'),

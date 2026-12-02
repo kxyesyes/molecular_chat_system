@@ -40,7 +40,7 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
                         prior_candidate_context=None, prior_activity_context=None, tool_free_consultation=False,
                         implicit_records=None,
                         descriptor_repeat_of=None, prediction_tool=None, prediction_smiles=(), prediction_rows=None,
-                        prediction_row_count=None, target_accessions=None):
+                        prediction_row_count=None, target_accessions=None, repeat_evaluation=None):
     envelope = validate_request_envelope(payload, session_id=session_id, trace_id=trace_id,
                                         config_generation=config_generation)
     from src.agent.contracts.activity_training_request import requests_activity_training
@@ -82,7 +82,8 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
             if references is not None and not missing_subject:
                 try:
                     selected = references.resolve(query, envelope.reference, envelope.selection,
-                        session_id=session_id, enable_tools=envelope.enable_tools)
+                        session_id=session_id, enable_tools=envelope.enable_tools,
+                        **({'conditional_goal': True} if repeat_evaluation else {}))
                     query = references.continuation_query(query, selected, session_id=session_id)
                 except ValueError:
                     raise DecisionAdmissionError('scientific_reference_unavailable') from None
@@ -97,6 +98,10 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
                       'decision_output_limit': max_output_tokens,
                       'decision_input_max_chars': input_max_chars,
                       'decision_history_max_chars': history_max_chars})
+        if repeat_evaluation is not None:
+            repeat_evaluation.validate(envelope, molecular_input, selected)
+            context.active_skill = 'comprehensive_evaluation'
+            context.metadata['repeat_evaluation'] = repeat_evaluation.metadata()
         if descriptor_repeat_of is not None and selected is not None:
             # A requested recomputation has its own reference claim. Retrying that
             # same calculation still uses the same prior trace and claim.

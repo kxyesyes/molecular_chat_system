@@ -48,11 +48,16 @@ def test_home_repeat_correction_matrix(faults, actual_app, strict_source_factory
 
     async def exercise():
         model = PlannedWebModel()
+        model.accepts_repeat = True
         remaining = 0
+        reviews = 0
 
         async def decide(messages, **kwargs):
-            nonlocal remaining
+            nonlocal remaining, reviews
             response = await model.decide(messages, **kwargs)
+            if 'offered_count' in (messages[-1].get('content') or ''):
+                reviews += 1
+                return response
             if remaining:
                 decision = response.decision
                 assert decision.tool_name == 'property_calculator'
@@ -76,8 +81,19 @@ def test_home_repeat_correction_matrix(faults, actual_app, strict_source_factory
                     remaining = count
                     before = calculate.call_count
                     first_request = len(model.messages)
+                    repeat = (dict(repeat_of=rounds[-1][-1]['trace_id'],
+                                   expected_model_generation=rounds[0][-1]['model_generation']) if rounds else {})
+                    if len(rounds) == 1:
+                        await socket.send(dict(type='chat', message=query.replace('CCO', 'CCN'),
+                            enable_rag=False, enable_tools=True, result_format='summary_details_v1', **repeat))
+                        assert (await socket.receive())['code'] == 'invalid_control'
+                        async with ActualSocket(server.app, await cookie_for(server.app)) as other:
+                            await other.ready()
+                            await other.send(dict(type='chat', message=query, enable_rag=False, enable_tools=True,
+                                result_format='summary_details_v1', **repeat))
+                            assert (await other.receive())['code'] == 'invalid_control'
                     frames = await socket.turn(dict(type='chat', message=query, enable_tools=True,
-                        enable_rag=False, result_format='summary_details_v1'))
+                        enable_rag=False, result_format='summary_details_v1', **repeat))
                     result = result_of(frames)
                     trace = result['trace_id']
                     events = [f['event'] for f in frames if f['type'] == 'agent_event']
@@ -127,6 +143,11 @@ def test_home_repeat_correction_matrix(faults, actual_app, strict_source_factory
                     assert payload['trace_id'] == trace
                     assert [r['tool_name'] for r in payload['tool_result_sequence']] == expected_tools
                     details[url] = response.text
+                assert reviews == 1
+                await socket.send(dict(type='chat', message=query, enable_rag=False, enable_tools=True,
+                    result_format='summary_details_v1', repeat_of=rounds[-1][-1]['trace_id'],
+                    expected_model_generation=rounds[0][-1]['model_generation']))
+                assert (await socket.receive())['code'] == 'invalid_control'
         # Check the catalog actually sent to the model, including on decisions
         # after the first two observations when ADMET is the next compiled step.
         for messages in model.messages:

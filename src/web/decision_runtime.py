@@ -293,6 +293,8 @@ class _Turn:
     scientific_projection: object = None
     scientific_plan: ScientificPlan | None = None
     expected_model_generation: str | None = None
+    repeat_evaluation: object = None
+    repeatable_result: bool = False
     model_generation: str | None = None
     tool_free_consultation: bool = False
     selection_model_requests: int = 0
@@ -322,6 +324,7 @@ class _Sender:
         self.scientific_memory = []
         self.completed_goal = {}
         self.pending_goal_candidate = None
+        self.next_evaluation = None
         self.waiting = None
         self.close_attempted = False
         self.close_delivered = False
@@ -546,11 +549,19 @@ class _TurnSender:
                                         'BBB', frame[key], flags=re.I)
         if frame['type'] in {'agent_event', 'agent_result', 'complete'}:
             frame['turn_id'] = self.turn.turn_id
+            if frame['type'] == 'agent_event' and getattr(self.turn, 'repeat_evaluation', None):
+                frame['repeat_evaluation'] = True
         elif frame['type'] in {'agent_status', 'rag_info'} or (
                 frame['type'] == 'status' and frame.get('stage') == 'retrieval_cards'):
             frame.update(turn_id=self.turn.turn_id, trace_id=self.turn.trace_id)
         if frame['type'] == 'agent_result':
             self.turn.result_started = True
+            if getattr(self.turn, 'repeat_evaluation', None):
+                stop = frame.get('metadata', {}).get('stop_reason')
+                self.turn.repeatable_result = (frame.get('status') == 'completed' or
+                    frame.get('status') == 'partial' and (stop in {
+                        'model_finished', 'prediction_needs_review', 'task_requirements_unfulfilled',
+                        'reverse_target_no_matches'} or not stop and not frame.get('error')))
             plan = getattr(self.turn, 'scientific_plan', None)
             if (self.result_format == 'summary_details_v1' and frame.get('status') in {'failed', 'rejected'}
                     and plan is not None and plan.status == 'clarification' and plan.missing_fields == ('smiles',)):
@@ -1742,6 +1753,23 @@ class WebDecisionRuntime:
             except InputBudgetExceeded:
                 raise DecisionAdmissionError('input_budget_exceeded') from None
 
+            if envelope.enable_tools and turn.repeat_evaluation is None:
+                from .repeat_evaluation import RepeatEvaluation, repeat_count, review_repeat
+                count = repeat_count(envelope.query)
+                if count:
+                    await self.application._refresh_llm_config_from_env()
+                    turn.selection_model_requests += 1
+                    accepted = await self._literature_model_request(handler, turn, review_repeat,
+                        envelope.query, count, timeout_seconds=25, max_tokens=150)
+                    if accepted:
+                        turn.repeat_evaluation = RepeatEvaluation(count, turn.trace_id)
+            if turn.repeat_evaluation:
+                projection = WebTurnProjection(envelope.query, envelope.session_id, [],
+                    reverse_boundary=handler._ranked_reverse_evidence())
+                turn.scientific_projection = projection
+
+        if self.full_web and turn.waiting is None and not turn.repeat_evaluation:
+
             def resolve_selection(query, **options):
                 if self.references is None:
                     raise DecisionAdmissionError('scientific_reference_unavailable')
@@ -2374,6 +2402,7 @@ class WebDecisionRuntime:
                                 'max_output_tokens': handler._model_max_tokens(model),
                                 'tool_free_consultation': turn.tool_free_consultation,
                                 'descriptor_repeat_of': projection.descriptor_repeat_of,
+                                'repeat_evaluation': turn.repeat_evaluation,
                                 'allow_molecular_clarification': _resumable_scientific_clarification(turn.scientific_plan),
                                 'input_max_chars': handler._input_limit(),
                                 'scientific_input_max_chars': scientific_character_limit(
@@ -2683,6 +2712,9 @@ class WebDecisionRuntime:
                                          'history_evicted_pairs': turn.history_update.evicted_pairs}
                 if handoff:
                     frame.setdefault('metadata', {})['structure_handoff_pending'] = True
+                series = turn.repeat_evaluation
+                if series and turn.model_generation:
+                    frame.setdefault('metadata', {})['repeat_evaluation'] = series.metadata()
                 if (self.full_web and turn.result_format == 'summary_details_v1' and turn.scientific_update
                         and (terminal_status in {'completed', 'partial'} or retained_table)):
                     from .web_business import WebTurnProjection
@@ -2709,6 +2741,11 @@ class WebDecisionRuntime:
                     # disconnect cleared this socket's server-only state.
                     if sender.writable and not self.closing:
                         capture_delivered = terminal_status == 'completed'
+                        if (series and series.run < series.count and turn.model_generation and turn.repeatable_result
+                                and not turn.cancel_event.is_set()
+                                and terminal_status in {'completed', 'partial'}):
+                            sender.next_evaluation = (turn.trace_id, turn.payload, turn.model_generation, turn.result_format,
+                                                      replace(series, run=series.run + 1))
                         if terminal_status in {'completed', 'partial'} and turn.goal is not None:
                             sender.completed_goal = turn.goal.completed_observations
                         elif terminal_status == 'waiting_for_input' and turn.goal is not None and turn.goal.next_candidate_question:
@@ -2806,6 +2843,12 @@ class WebDecisionRuntime:
                            for name in ('enable_tools', 'enable_rag')):
                         raise DecisionProtocolError('invalid_frame')
                     expected_generation = None
+                    repeat_of = None
+                    if 'repeat_of' in payload:
+                        repeat_of = payload.pop('repeat_of')
+                        if (payload.get('type') != 'chat' or type(repeat_of) is not str
+                                or not re.fullmatch(r'[a-f0-9]{32}', repeat_of)):
+                            raise DecisionProtocolError('invalid_frame')
                     if 'expected_model_generation' in payload:
                         expected_generation = payload.pop('expected_model_generation')
                         if (payload.get('type', 'chat') != 'chat' or type(expected_generation) is not str
@@ -2912,10 +2955,18 @@ class WebDecisionRuntime:
                     continue
                 if turn is not None and turn.task.done():
                     turn.task.result()
+                next_evaluation = None
+                if repeat_of is not None:
+                    offered = sender.next_evaluation
+                    if offered is None or (repeat_of, payload, expected_generation, result_format) != offered[:4]:
+                        await sender.send({'type': 'error', 'code': 'invalid_control'})
+                        continue
+                    next_evaluation = offered[4]
+                sender.next_evaluation = None
                 if controller is not None:
                     # C must not bypass normal envelope validation, nor allocate
                     # an A2 turn/trace before the controller accepts its own root.
-                    if kind == 'chat':
+                    if kind == 'chat' and next_evaluation is None:
                         try:
                             validate_request_envelope(payload,
                                 session_id=sender.scope['agent_session_id'],
@@ -2978,6 +3029,7 @@ class WebDecisionRuntime:
                         await sender.send({'type': 'error', 'code': 'invalid_frame'})
                         continue
                 turn = next_turn
+                turn.repeat_evaluation = next_evaluation
                 turn.result_format = result_format
                 turn.expected_model_generation = expected_generation
                 if kind == 'goal_start' or pending_choice:
