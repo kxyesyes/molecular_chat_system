@@ -2550,8 +2550,11 @@ class WebDecisionRuntime:
                         and (turn.scientific_plan is None or turn.scientific_plan.status in ('rejected', 'clarification'))
                         and callable(getattr(model, 'propose_ordinary_intent', None))):
                     from src.agent.contracts.consultation_request import unbound_molecular_question
+                    from src.agent.contracts.displayed_row import has_prediction_row
                     records = projection.readback_contexts
                     if (not mentions_assay_concentration(envelope.query)
+                            # The ordinary selector binds numbered inputs against this session's table.
+                            and not (initial_catalog.get('descriptors') and has_prediction_row(envelope.query))
                             and not asks_about_given_information(envelope.query,
                                 prior_activity_context=records.get('prior_activity_context'),
                                 prior_candidate_context=records.get('prior_candidate_context'))
