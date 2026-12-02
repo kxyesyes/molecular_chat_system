@@ -2544,7 +2544,8 @@ class WebDecisionRuntime:
                             sender, turn, model, generation, handler._input_limit(), rejection=None):
                         turn.tool_free_consultation = True
                         turn.scientific_plan = None
-                elif (self.full_web and turn.waiting is None and envelope.reference is None and envelope.selection is None
+                elif (self.full_web and turn.waiting is None and not turn.repeat_evaluation
+                        and envelope.reference is None and envelope.selection is None
                         and not quantity_prediction and not projection.concept_history and not projection.mixed_execution_query
                         and execution_payload['message'] == envelope.query and not is_concept_explanation(envelope.query)
                         and (turn.scientific_plan is None or turn.scientific_plan.status in ('rejected', 'clarification'))

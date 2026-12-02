@@ -94,6 +94,9 @@ def test_home_repeat_correction_matrix(faults, actual_app, strict_source_factory
     async def exercise():
         model = PlannedWebModel()
         model.accepts_repeat = True
+        async def review_concept(*args, **kwargs):
+            raise AssertionError('A confirmed evaluation already has a bound operation and molecule')
+        model.propose_ordinary_intent = review_concept
         remaining = 0
         reviews = 0
 
