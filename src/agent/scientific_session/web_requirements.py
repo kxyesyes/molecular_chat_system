@@ -218,6 +218,10 @@ def _reverse_display_ranking_covered(query, tools, workflow):
         _PATTERNS['candidate_ranker'] + r'|\bcandidate_ranker\b', remaining, re.I)
 
 
+class UnroutedDocking(ValueError):
+    """Only the docking controller can prepare a task. Ordinary chat may still explain it."""
+
+
 class UnroutedPrediction(ValueError):
     """One recognized prediction obligation, with no compiled step to execute it."""
     def __init__(self, tool_name):
@@ -297,7 +301,7 @@ def _coverage(query, steps, workflow, *, repeated_evaluation=False):
         raise ValueError('unsupported_scientific_request')
     from src.agent.contracts.docking_intent import explicit_docking_action
     if explicit_docking_action(positive):
-        raise ValueError('docking_consent_required')
+        raise UnroutedDocking('docking_consent_required')
     target_lookup_annotation = target_lookup_result_annotation(query)
     generation_requested = (
         (has_generation_intent(query) and not target_lookup_annotation)
@@ -505,7 +509,7 @@ def compile_web_requirements(context, *, allowed_tools):
         dependencies = {}
     else:
         if policy.name == 'docking_simulation':
-            raise ValueError('docking_consent_required')
+            raise UnroutedDocking('docking_consent_required')
         if policy.name in PREDICTION_SKILLS.values():
             _validate_prediction_controls(context.query, policy.name)
         from src.agent.contracts.generation_request import preflight_generation_request

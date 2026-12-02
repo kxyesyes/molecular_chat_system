@@ -59,8 +59,10 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
         if tool_free_consultation:
             from src.agent.contracts.consultation_request import (
                 asks_about_given_information, mentions_assay_concentration, tool_free_consultation_requested)
+            from src.agent.contracts.docking_intent import explicit_docking_action
             if (tool_free_consultation is not True
                     or not (tool_free_consultation_requested(query) or mentions_assay_concentration(query)
+                            or explicit_docking_action(query)
                             or asks_about_given_information(query, prior_activity_context=prior_activity_context,
                                                             prior_candidate_context=prior_candidate_context))
                     or envelope.reference is not None or envelope.selection is not None):
@@ -186,9 +188,9 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
     except DecisionAdmissionError:
         raise
     except (ValueError, TypeError) as exc:
-        from src.agent.scientific_session.web_requirements import UnroutedPrediction
-        if isinstance(exc, UnroutedPrediction):
-            # Only the closed tool name is available to the server-side selector.
+        from src.agent.scientific_session.web_requirements import UnroutedDocking, UnroutedPrediction
+        if isinstance(exc, (UnroutedPrediction, UnroutedDocking)):
+            # The compiler reason lets the runtime review intent without granting a tool.
             raise DecisionAdmissionError('request_clarification_required') from exc
         if exc.args == ('decision_input_budget_exceeded',):
             raise DecisionAdmissionError('decision_input_budget_exceeded') from None

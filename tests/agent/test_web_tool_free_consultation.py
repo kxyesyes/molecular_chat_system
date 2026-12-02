@@ -27,6 +27,35 @@ NEIGHBOR_QUESTION = ('假设这个新骨架与训练集最近邻的 ECFP4 Tanimo
                      '仅据这些信息，我能在组会上说它一定域外，或者这个分子的预测一定可靠吗？请用三句话回答。')
 
 
+@pytest.mark.parametrize('extra,kind', [('', 'general_knowledge'), ('讲完就实际运行对接。', 'mixed')])
+def test_docking_example_after_controller_fallback_only_permits_discussion(actual_app, monkeypatch, extra, kind):
+    question = '用一段示例说明为什么选择 PDB 6SAM 和配体 CCO 进行分子对接。' + extra
+    explanation = '可以把 6SAM 当作受体示例、CCO 当作配体示例，演示如何提出可检验的结合姿势假设。'
+    async def scenario():
+        async def respond(payload):
+            if any(tool['function']['name'] == 'ordinary_intent' for tool in payload.get('tools', [])):
+                assert payload['messages'][-1]['content'] == question
+                return intent_http_response(kind, unresolved=bool(extra))
+            return chat_decision(explanation)
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async def defer(prompt, **kwargs):
+                assert json.loads(prompt.split('\n')[-1])['question'] == question
+                return 'other'
+            monkeypatch.setattr(bundle.model, 'generate', defer)
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message': question}))
+                assert result['status'] == ('rejected' if extra else 'completed')
+                if not extra:
+                    assert explanation == result['final_answer']
+                assert not bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+                assert not result['tool_result_sequence']
+                controller = bundle.app.chat_handler.docking_controller
+                if controller:
+                    assert not controller.coordinator._roots
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('extra,kind', [('', 'general_knowledge'), ('再计算 CCO 和 CCN 的相似度。', 'mixed')])
 def test_interpretation_of_given_information_after_compiler_rejection(actual_app, extra, kind):
     query = NEIGHBOR_QUESTION + extra

@@ -2532,7 +2532,7 @@ class WebDecisionRuntime:
                                     handler.config, bool(getattr(handler.model, 'provider_name', None))),
                                 'history_max_chars': character_limit(handler.config, section='history')}
                                if self.full_web else {}))
-                        from src.agent.scientific_session.web_requirements import UnroutedPrediction
+                        from src.agent.scientific_session.web_requirements import UnroutedDocking, UnroutedPrediction
                         if quantity_prediction and quantity_prediction.prediction:
                             options.update(prediction_tool='activity_predictor',
                                            prediction_smiles=quantity_prediction.prediction_smiles)
@@ -2549,7 +2549,8 @@ class WebDecisionRuntime:
                             if envelope.enable_tools and isinstance(exc.__cause__, UnroutedPrediction):
                                 only_prediction = exc.__cause__.tool_name
                                 prepared = None
-                            elif (exc.code == 'activity_target_conflict_or_unknown' and mentions_assay_concentration(envelope.query)
+                            elif (isinstance(exc.__cause__, UnroutedDocking)
+                                  or exc.code == 'activity_target_conflict_or_unknown' and mentions_assay_concentration(envelope.query)
                                   or exc.code == 'scientific_reference_unavailable' and asks_about_given_information(
                                       envelope.query, prior_candidate_context=projection.readback_contexts.get('prior_candidate_context'))
                                   or exc.code == 'molecular_input_required' and projection.readback_contexts.get(
