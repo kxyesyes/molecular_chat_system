@@ -651,16 +651,18 @@ class WebTurnProjection:
                 return self._clarify_admet_read('请核对要相减的两个候选及其顺序。')
         elif explicit_rows and (named or operation != 'compare' or len(explicit_rows) > 1):
             positions = explicit_rows
-        if not endpoints:
-            endpoints = focus.get('endpoints', [])
         unresolved = []
         catalog = admet_read_catalog(evidence, self.session_id)
+        if catalog and operation == 'assess_outcome' and judgment is None:
+            explicit, _, _ = bind_admet_endpoints(catalog['endpoints'], [], query, positive, {}, '', None)
+            if not endpoints and len(explicit) == 1:
+                endpoints = explicit
+            chosen = {ENDPOINT_ALIASES.get(name.casefold(), name).casefold() for name in endpoints or ()}
+            if not explicit or chosen != {name.casefold() for name in explicit}:
+                return self._clarify_admet_read('请确认用于判断实际效果的预测指标。')
+        if not endpoints:
+            endpoints = focus.get('endpoints', [])
         if catalog:
-            if operation == 'assess_outcome' and judgment is None:
-                explicit, _, _ = bind_admet_endpoints(catalog['endpoints'], [], query, positive, {}, '', None)
-                chosen = {ENDPOINT_ALIASES.get(name.casefold(), name).casefold() for name in endpoints}
-                if not explicit or chosen != {name.casefold() for name in explicit}:
-                    return self._clarify_admet_read('请确认用于判断实际效果的预测指标。')
             endpoints, unresolved, directions = bind_admet_endpoints(
                 catalog['endpoints'], endpoints, query, positive, endpoint_refs or {}, judgment, directions)
             if operation == 'assess_outcome' and judgment is None:

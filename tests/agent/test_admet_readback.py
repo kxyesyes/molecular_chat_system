@@ -35,6 +35,9 @@ def test_compact_outcome_proposal_reads_only_fields_grounded_in_the_question(evi
     assert read and read['scope'] == 'existing'
     answer = read_result(view, read, enable_tools=False)
     assert answer['status'] == 'completed' and all(s in answer['content'] for s in ('口服','不能','-1.234'))
+    from_query = read_result(view, {**read, 'positions': [], 'endpoints': []}, enable_tools=False)
+    assert from_query['status'] == 'completed'
+    assert all(s in from_query['content'] for s in ('CCO', 'CCN', '-1.234', '口服'))
     assert read_result(view, {**read, 'endpoints':['DILI']}, enable_tools=False)['status'] == 'partial'
 
 
