@@ -580,6 +580,79 @@ def test_goal_keeps_a_verified_original_step_when_model_replans_only_remaining_w
     assert all("verified " + name in answer["text"] for name, _ in tools.calls)
 
 
+@pytest.mark.parametrize("goal,second", [
+    ("先给我 CCO 的相对质量，再按口服小分子常用的五项限制过一遍。", RULES),
+    ("计算 CCO、CCN 的分子量，按原顺序逐项报告。", (PROPERTY[0], {"smiles": ["CCN"]})),
+])
+def test_goal_replans_remaining_work_and_cites_each_verified_subject(goal, second):
+    state, tools = GoalState(goal), Tools()
+    tools.execute_hook = lambda step: {"ok": True, "facts": [],
+        "message": f"verified {step.tool_name} for {step.arguments['smiles'][0]}"}
+
+    async def decide(payload, n):
+        if n == 1:
+            return plan(PROPERTY, second)
+        if n == 2:
+            assert [r["arguments"] for r in payload["observations"]] == [PROPERTY[1]]
+            return plan(second)
+        if n == 3:
+            return finish("r2")
+        assert "r1" in payload["feedback"]
+        return finish("r1", "r2")
+
+    answer = asyncio.run(run(state, Model(decide), tools, calls=4))
+    assert answer["status"] == "completed"
+    assert tools.calls == [PROPERTY, second]
+    assert [r["arguments"] for r in state.completed_observations.values()] == [PROPERTY[1], second[1]]
+    messages = [f"verified {name} for {args['smiles'][0]}" for name, args in tools.calls]
+    assert answer["text"].index(messages[0]) < answer["text"].index(messages[1])
+
+
+@pytest.mark.parametrize("chosen,valid", [("CCO", True), ("CCCO", False)])
+def test_replan_can_propose_only_the_rule_for_the_observed_lighter_subject(chosen, valid):
+    batch = (PROPERTY[0], {"smiles": ["CCCO", "CCO"]})
+    rule = (RULES[0], {"smiles": [chosen]})
+    state = GoalState("比较 CCCO 和 CCO，较轻的那个查 Lipinski。")
+    state.rule_dependency = {"field": "molecular_weight", "order": "min", "smiles": batch[1]["smiles"]}
+    tools = Tools()
+    tools.execute_hook = lambda step: {"ok": True, "message": "verified", "facts": (
+        [{"smiles": "CCCO", "molecular_weight": 60.1}, {"smiles": "CCO", "molecular_weight": 46.07}]
+        if step.tool_name == PROPERTY[0] else [{"smiles": chosen, "lipinski_violations": 0}])}
+
+    async def decide(payload, n):
+        if n == 1:
+            return plan(batch)
+        if n == 2:
+            assert payload["observations"][0]["facts"][1]["smiles"] == "CCO"
+            return plan(rule)
+        return finish("r1", "r2")
+
+    answer = asyncio.run(run(state, Model(decide), tools, calls=3))
+    assert tools.calls == ([batch, rule] if valid else [batch])
+    assert (answer["status"] == "completed") == valid
+
+
+def test_goal_uses_the_replacement_batch_when_the_plan_requests_a_comparison():
+    state, tools = GoalState("计算 CCO、CCN 的分子量，相差多少 Da？"), Tools()
+    batch = (PROPERTY[0], {"smiles": ["CCO", "CCN"]})
+    weights = {"CCO": 46.07, "CCN": 45.08}
+    tools.execute_hook = lambda step: {"ok": True, "message": "verified", "facts": [
+        {"smiles": s, "molecular_weight": weights[s]} for s in step.arguments["smiles"]]}
+
+    async def decide(payload, n):
+        if n == 1:
+            return plan(PROPERTY)
+        if n == 2:
+            proposal = plan(batch)
+            proposal.arguments["mass_difference"] = {"subject": 1, "reference": 2}
+            return proposal
+        return finish("r2")
+
+    answer = asyncio.run(run(state, Model(decide), tools, calls=3))
+    assert answer["status"] == "completed" and "0.99 Da" in answer["text"]
+    assert [r["arguments"] for r in state.completed_observations.values()] == [batch[1]]
+
+
 def test_goal_binds_each_requested_operation_and_rejects_excluded_checks():
     from src.web.default_tool_selection import requested_goal_checks
     query = "计算 CCO、CCN 的性质，只检查 CCN 的 Lipinski。"

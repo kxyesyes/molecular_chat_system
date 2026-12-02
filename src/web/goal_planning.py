@@ -83,12 +83,12 @@ When numeric_condition is true, your first plan_goal arguments must also declare
 "action" ("drug_likeness_assessment" for a requested check, "select" for a hypothetical selection).
 If preview_only is true, use "select" and plan only the property measurement needed for the preview.
 The server binds the subjects. Use an array of literal ordered SMILES in property_calculator.arguments.smiles.
-Keep this property step in the plan. verified_selection, when present, is the server's comparison of
+Once verified the property step stays in this plan. verified_selection, when present, is the server's comparison of
 the bound rows; use exactly those SMILES in order for an authorized rule check. An empty list or a request
 to preview needs only the property receipt. When the user authorizes execution after a preview, keep the
 previous_condition metric, operator, threshold and unit and change action to drug_likeness_assessment.
-If rule_dependency is present, include property_calculator for its complete ordered SMILES batch. After its
-verified observation arrives, retain that step and include drug_likeness_assessment for the single row
+If rule_dependency is present, first request property_calculator for its complete ordered SMILES batch. After its
+verified observation arrives, propose drug_likeness_assessment for the single row
 selected by its field and min/max order. Compare raw_properties when available; only a tie at the available
 precision requires asking which molecule to use. Send just steps
 while this dependency remains bound. If you repeat dependency, keep its field, order and ordered subjects unchanged.
@@ -97,8 +97,8 @@ arguments as steps include dependency: {"field":"molecular_weight" or "logp","or
 "subject_ids":[all offered smiles IDs in supplied order]}, or null for an independent new goal.
 Use only these subjects. After the revision is accepted, submit ordinary steps again.
 The server executes just the first missing step per proposal. Each time an observation arrives, reconsider
-the entire plan. Keep needed already-checked steps in the list in the desired report order. Keep every
-still-relevant outstanding step. Drop steps no longer justified, e.g. when the user changes the goal.
+the remaining work. You may propose just the next steps. Verified steps from the current plan are kept
+in the report and must also be cited at finish. After a change of goal include only relevant steps.
 After a revision you must first submit plan_goal even if the evidence already covers the new goal.
 An ok=false attempt has no scientific evidence. Do not retry it unchanged. If it blocks the goal, clarify;
 if independent work remains, plan it and preserve awareness of what could not be established.
@@ -414,6 +414,23 @@ class _GoalRun:
             if step.key == matched.key:
                 valid.append(step)
         return valid
+
+    def _with_verified_steps(self, proposed, difference):
+        carried = []
+        for step in self._current_steps():
+            if not self.observations.get(step.key, {}).get('ok'):
+                continue
+            replacements = [other for other in proposed if other.tool_name == step.tool_name]
+            if any(other.key == step.key for other in replacements):
+                continue
+            # A difference is bound to the one property batch in this proposal.
+            if replacements and difference and step.tool_name == 'property_calculator':
+                continue
+            rows = step.arguments.get('smiles')
+            if rows and any(set(rows).issubset(other.arguments['smiles']) for other in replacements):
+                continue  # The proposed batch already reports these subjects.
+            carried.append(step)
+        return carried + proposed
 
     def _missing_requirements(self, steps, difference):
         """Check the current user revision independently of the model's last plan."""
@@ -774,8 +791,10 @@ class _GoalRun:
             missing = self._missing_requirements(steps, self.difference)
             if missing:
                 self.feedback = 'Finish rejected. Cover the original request: ' + ', '.join(key for key, _ in missing)
-            elif steps and len(ids) == len(self.steps) and set(ids) == set(decision.evidence_ids):
-                return self._stop(completed=True)
+            elif steps and len(ids) == len(self.steps):
+                if set(ids) == set(decision.evidence_ids):
+                    return self._stop(completed=True)
+                self.feedback = 'Finish rejected. Cite exactly the verified results of this plan: ' + ', '.join(ids)
             else:
                 self.feedback = 'Finish rejected: replan missing checks; cite exactly the current matching receipts.'
         elif isinstance(decision, ToolDecision):
@@ -875,6 +894,9 @@ class _GoalRun:
                                       'set replace_candidate_batch:true alongside steps using the new user inputs.')
             else:
                 self.rejected_plan_revision = 0
+                # A proposal can name only the remaining work. Bind its dependencies and
+                # final report against the verified steps of this same user revision.
+                steps = self._with_verified_steps(steps, difference)
                 try:
                     steps = self._bind_ranked_rules(steps)
                 except ValueError as exc:
@@ -889,13 +911,6 @@ class _GoalRun:
         return {'content': json.dumps({'revision': self.state.revision, 'feedback': self.feedback})}
 
     async def _advance(self, revision, steps):
-        if self.plan_revision == revision:
-            proposed_names = {s.tool_name for s in steps}
-            # Models often propose only the remaining work. Keep already checked
-            # operations of this same goal so reports and evidence IDs stay complete.
-            steps = [s for s in self._current_steps()
-                     if s.tool_name in self.required_checks and s.tool_name not in proposed_names
-                     and self.observations.get(s.key, {}).get('ok')] + steps
         changed = self.plan_revision != revision or [s.key for s in steps] != [s.key for s in self.steps]
         self.steps, self.plan_revision = steps, revision
         self.feedback = ''
