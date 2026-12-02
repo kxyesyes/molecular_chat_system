@@ -554,6 +554,55 @@ def raw_descriptor_values(rows, key):
     return None
 
 
+def bind_display_extrema(requests, query):
+    from src.agent.contracts.comparison_presentation import without_comparison_presentation
+    from src.agent.planning.request_parsing import request_clauses
+    if type(requests) is not list or len(requests) > 4:
+        raise ValueError
+    punctuation = ' \t\n\r，,。.!！?？；;'
+    clauses = {c.strip(punctuation) for c in request_clauses(positive_intent_text(query))}
+    seen = set()
+    for request in requests:
+        if type(request) is not dict or set(request) != {'field', 'order', 'request_ref'}:
+            raise ValueError
+        field, order, ref = request['field'], request['order'], request['request_ref']
+        if (field not in ('molecular_weight', 'logp') or order not in ('min', 'max') or (field, order) in seen
+                or type(ref) is not str or ref.strip(punctuation) not in clauses
+                or not without_comparison_presentation(ref.strip(punctuation)).strip()):
+            raise ValueError
+        seen.add((field, order))
+    return requests
+
+
+def descriptor_extrema(rows, requests):
+    """Compare at verified precision; a shared rounded display alone cannot establish a tie."""
+    labels = {'molecular_weight': ('分子量', '小', '大'), 'logp': (' logP ', '低', '高')}
+    lines = []
+    complete = True
+    for request in requests:
+        field, order = request['field'], request['order']
+        label, low, high = labels[field]
+        raw = raw_descriptor_values(rows, field)
+        shown = [r['properties'].get(field) for r in rows]
+        if not all(finite_number(value) for value in shown):
+            lines.append(f'{label.strip()} 的记录不全，无法确定极值。')
+            complete = False
+            continue
+        values = raw or shown
+        extreme = (max if order == 'max' else min)(values)
+        winners = [r['smiles'] for r, value in zip(rows, values) if value == extreme]
+        if len(winners) > 1 and raw is None:
+            lines.append('、'.join(winners) + f' 的{label.strip()}显示值相同，现有精度无法确认高低。')
+            complete = False
+            continue
+        conclusion = '、'.join(winners) + ('并列' if len(winners) > 1 else '') + '计算' + label
+        conclusion += '最' + (high if order == 'max' else low)
+        if raw and len(set(shown)) < len(set(raw)):
+            conclusion += f'（按原始值 {extreme:.12g}）'
+        lines.append(conclusion + '。')
+    return lines, complete
+
+
 def batch_logp_followup(query, history, session_id):
     """Compare stored logP values in the original display order."""
     ordinal = rf'第\s*{ORDINAL}\s*(?:项|个|行)(?:分子)?'

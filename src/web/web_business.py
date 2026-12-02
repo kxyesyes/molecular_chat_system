@@ -258,6 +258,7 @@ class WebTurnProjection:
         self.property_calculation_query = None
         self.descriptor_repeat_of = None
         self.repeated_batch = None
+        self.display_extrema = ()
         self.property_bound_question = False
         pka_partial = re.fullmatch(
             r'(.+?)[，,]\s*并预测(?:它|其|该分子)的\s*pKa\s*(?:和|及|与)\s*'
@@ -2191,6 +2192,7 @@ class WebTurnProjection:
                      and view.get('status') == 'completed' and not view.get('warnings'))):
             observation = result.tool_results[0]
             if observation.tool_name == selected_tool and observation.quality.get('evidence_id'):
+                complete = True
                 if selected_tool == 'drug_likeness_assessment':
                     from .goal_tools import molecular_facts
                     _, answer = molecular_facts(selected_tool, observation.data)
@@ -2201,16 +2203,12 @@ class WebTurnProjection:
                     answer = scientific_display_answer([observation], concise=True, metrics=metrics or None)
                     if answer and re.search(r'g\s*/\s*mol|每摩尔|摩尔质量', self.query, re.I):
                         answer = answer.replace('分子量 (Da)', '摩尔质量 (g/mol)')
-                    if answer and len(observation.data) > 1:
-                        for metric, field, conclusion in (('mw', 'molecular_weight', '计算分子量最大'),
-                                ('logp', 'logp', '计算 logP 最高，亲油性最强')):
-                            if metrics and metric not in metrics:
-                                continue
-                            values = [r['properties'][field] for r in observation.data]
-                            leaders = [r['smiles'] for r, value in zip(observation.data, values) if value == max(values)]
-                            answer += '\n\n' + '、'.join(leaders) + ('并列' if len(leaders) > 1 else '') + conclusion + '。'
+                    if answer and self.display_extrema and len(observation.data) > 1:
+                        conclusions, complete = property_comparison.descriptor_extrema(observation.data, self.display_extrema)
+                        answer = '\n\n'.join([answer, *conclusions])
                 if answer:
-                    view = dict(final_answer=answer, summary_answer=answer, status='completed', suppress_raw_answer=True)
+                    view = dict(final_answer=answer, summary_answer=answer,
+                                status='completed' if complete else 'partial', suppress_raw_answer=True)
         if self.repeated_batch and result.outcome == RunOutcome.COMPLETED and 'property_evidence' in self.entry:
             current = self.entry['property_evidence']
             if any(row['smiles'] == current['canonical_smiles'] for row in self.repeated_batch['rows']):

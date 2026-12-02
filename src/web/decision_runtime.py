@@ -1622,6 +1622,7 @@ class WebDecisionRuntime:
             return prepare_web_request(turn.payload, target_accessions=proposal.arguments['uniprot_ids'], **options)
         inputs = dict(proposal.arguments)
         metrics = inputs.pop('metrics', ())
+        projection.display_extrema = inputs.pop('display_extrema', ())
         bound = GoalTools(self.registry).bind(proposal.tool_name, inputs, user_texts=tuple(subjects.values()))
         smiles = bound.arguments['smiles']
         if smiles != [value for key, value in subjects.items() if key.startswith('smiles:')]:

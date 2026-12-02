@@ -151,6 +151,31 @@ def test_plan_catalog_only_marks_tools_with_goal_receipt_validation():
     assert request['goal_tools'] == ['property_calculator', 'admet_predictor']
 
 
+@pytest.mark.parametrize('modification', [
+    {'value': 'CCN'}, {'field': 'toxicity'}, {'order': 'sort'}, {'request_ref': '强行凭空补充'},
+    {'request_ref': '指出谁更亲脂'},
+])
+def test_unbound_display_cannot_add_metrics_or_guessed_winners(modification):
+    display = dict(field='logp', order='max', request_ref='谁更重')
+    display.update(modification)
+    _, result = run_proposal(proposal('property_calculator', {
+        'subject_ids': ['smiles:1','smiles:2'], 'display_extrema': [display]}),
+        catalog={'property_calculator': {'description':'Descriptors'}},
+        query='给出 CCO 和 CCN 的数值，谁更重？不要指出谁更亲脂。')
+    assert isinstance(result, ClarifyDecision)
+
+
+def test_legacy_display_matches_cannot_confirm_a_tie_without_raw_values():
+    from src.web.property_comparison import descriptor_extrema
+    rows = [dict(smiles=s, properties={'logp': 1.84}) for s in ('CO', 'CCO')]
+    text, complete = descriptor_extrema(rows, [dict(field='logp', order='max')])
+    assert not complete and '现有精度无法确认高低' in text[0]
+    for row in rows:
+        row['raw_properties'] = {'logp': 1.839723}
+    text, complete = descriptor_extrema(rows, [dict(field='logp', order='max')])
+    assert complete and 'CO、CCO并列' in text[0]
+
+
 @pytest.mark.parametrize("decision", [
     proposal("molecular_docking", {"subject_ids": ["smiles:1"]}),
     proposal("property_calculator", {"subject_ids": ["smiles:1"]}),

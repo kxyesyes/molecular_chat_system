@@ -202,7 +202,9 @@ def test_colloquial_comparison_displays_units_then_reads_the_recorded_difference
                 return dict(version='1', action='tool', tool_name='compare_recorded_values', purpose='比较旧记录',
                             arguments={'field': 'molecular_weight', 'rows': [1, 2], 'unit': 'Da'})
             return dict(version='1', action='tool', tool_name='property_calculator', purpose='比较质量与亲油性',
-                        arguments={'subject_ids': ['smiles:1', 'smiles:2']})
+                        arguments={'subject_ids': ['smiles:1', 'smiles:2'], 'display_extrema': [
+                            dict(field='molecular_weight', order='max', request_ref='谁更重'),
+                            dict(field='logp', order='max', request_ref='谁更亲油')]})
         async with actual_app(ordinary_policy=None, respond=respond) as bundle:
             async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
                 await socket.ready()
@@ -214,6 +216,37 @@ def test_colloquial_comparison_displays_units_then_reads_the_recorded_difference
                 assert '14.03 g/mol' in answer['final_answer'] and 'CCCO' in answer['final_answer']
                 assert not bundle.app.agent_state_store.get_tool_executions(answer['trace_id'])
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('direction', [None, 'min', 'max'])
+def test_only_requested_extremum_uses_the_verified_precision(actual_app, direction):
+    rows = ['Cc1cc(O)cc(F)c1', 'CCc1cc(N)cc(OC)c1']
+    criterion = {'min': '哪一个更喜欢水相', 'max': '谁更偏爱油相'}.get(direction)
+    query = '这里有两种结构，' + ' 和 '.join(rows) + '。请把各自的数值列出来。'
+    if criterion:
+        query += criterion + '？'
+    async def scenario():
+        async def respond(payload):
+            prompt = json.loads(payload['messages'][-1]['content'])
+            args = {'subject_ids': list(prompt['subjects'])}
+            if criterion:
+                args['display_extrema'] = [dict(field='logp', order=direction, request_ref=criterion)]
+            return dict(version='1', action='tool', purpose='核对性质', tool_name='property_calculator', arguments=args)
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message': query}))
+                assert result['status'] == 'completed', result['final_answer']
+                assert [r['tool_name'] for r in result['tool_result_sequence']] == ['property_calculator']
+                text = result['display_answer']
+                assert all(row in text for row in rows) and '分子量最大' not in text
+                if direction:
+                    winner = rows[0 if direction == 'min' else 1]
+                    assert winner + '计算 logP 最' + ('低' if direction == 'min' else '高') in text
+                    assert '并列' not in text
+                else:
+                    assert 'logP 最高' not in text and 'logP 最低' not in text
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('question', ['第二个和第一个的 logP 差多少？', '沿用上面的数值，这两种结构的 logP 相差多少？'])

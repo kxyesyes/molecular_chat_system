@@ -19,7 +19,7 @@ from src.target_search.exact_pdb import has_pdb_constraint
 from src.target_identifiers import MAX_TARGET_LOOKUPS
 from .decision_request import DecisionAdmissionError
 from .goal_tools import GOAL_TOOL_NAMES, GoalTools, WEB_TARGET_FUNCTION
-from .property_comparison import difference_metric
+from .property_comparison import bind_display_extrema, difference_metric
 
 
 def chat_tool_catalog(registry):
@@ -142,8 +142,12 @@ and arguments {"subject_ids":["<supplied ID>", ...]} in the requested order. For
 call target_database_search ONCE with every requested UniProt slot in order, e.g. {"subject_ids":["uniprot:1","uniprot:2"]}.
 Clarify if only a subset is intended. For a molecular computation choose the requested SMILES IDs. Do not supply literal
 structures or a new accession. For absorption, distribution, metabolism, excretion or toxicity questions
-about a supplied structure, use admet_predictor. For activity against an explicitly named target use
-activity_predictor. For discovering possible targets of ONE molecule use reverse_target_predictor.
+about a supplied structure, use admet_predictor. For property_calculator, a list or table of values is the default.
+Only if the user requests a winner for molecular weight or logP, add display_extrema alongside subject_ids:
+[{"field":"molecular_weight" or "logp","order":"max" or "min","request_ref":"complete original comparison clause"}].
+Include only the requested fields/directions. Do not supply a winner, numeric value, explanation or extra metric.
+For activity against an explicitly named target use activity_predictor. For discovering possible targets of
+ONE molecule use reverse_target_predictor.
 Keep the requested species, endpoints and other constraints in the original question, never invent them.
 Use "plan_goal" to combine operations listed in goal_tools, or when one of those operations depends
 on another's result. Only these tools have receipt validation in the goal planner.
@@ -307,19 +311,27 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
                        or type(table_rows[i-1].get(field)) not in (int, float) for i in rows)):
             return unavailable
         return decision
+    args = dict(decision.arguments)
     metrics = None
-    allowed_keys = {"subject_ids"}
-    if decision.tool_name == 'property_calculator' and decision.tool_name in available and 'metrics' in decision.arguments:
+    extrema = ()
+    if decision.tool_name == 'property_calculator' and decision.tool_name in available and 'metrics' in args:
         from .scientific_obligations import requested_descriptor_metrics
-        metrics = decision.arguments['metrics']
+        metrics = args.pop('metrics')
         permitted = available[decision.tool_name]['metrics']
         if (not isinstance(metrics, list) or not 1 <= len(metrics) <= len(permitted)
                 or any(type(m) is not str or m not in permitted for m in metrics)
                 or len(set(metrics)) != len(metrics)
                 or set(requested_descriptor_metrics(query)) - set(metrics)):
             return unavailable
-        allowed_keys.add('metrics')
-    if decision.tool_name not in available or set(decision.arguments) != allowed_keys:
+    if decision.tool_name == 'property_calculator' and 'display_extrema' in args:
+        try:
+            extrema = bind_display_extrema(args.pop('display_extrema'), query)
+        except ValueError:
+            return unavailable
+        metric_for = {'molecular_weight': 'mw', 'logp': 'logp'}
+        if metrics and any(metric_for[item['field']] not in metrics for item in extrema):
+            return unavailable
+    if decision.tool_name not in available or set(args) != {"subject_ids"}:
         return unavailable
     ids = decision.arguments["subject_ids"]
     target = decision.tool_name == "target_database_search"
@@ -341,7 +353,11 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
                    or not key.startswith("smiles:") for key in ids)
             or len(set(ids)) != len(ids)):
         return unavailable
+    if extrema and len(ids) < 2:
+        return unavailable
     inputs = {"smiles": [subjects[key] for key in ids]}
     if metrics:
         inputs['metrics'] = metrics
+    if extrema:
+        inputs['display_extrema'] = extrema
     return decision.model_copy(update={"arguments": inputs})
