@@ -2,7 +2,7 @@
 import json
 import re
 
-from src.agent.contracts.decision import DecisionProtocolError, FinishDecision, decode_protocol_json
+from src.agent.contracts.decision import DecisionProtocolError, FinishDecision, ToolDecision, decode_protocol_json
 from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, ordinal_number
 from src.agent.pi_runtime.provider import ModelProviderAdapter
 from src.agent.routing.reverse_request import _fresh_molecule_reverse_request
@@ -155,17 +155,25 @@ _PROMPT = (
     'or refresh only when explicitly asked to fetch a paper abstract or structure metadata again.')
 
 
-async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_tokens, input_budget):
+async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_tokens, input_budget, local_view=False):
     response = await ModelProviderAdapter(model, mode).request(
         [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
         timeout_seconds, system_message={'role': 'system', 'content': prompt},
         max_tokens=max_tokens, temperature=0, input_budget=input_budget)
     decision = response.decision
-    if (not response.success or not isinstance(decision, FinishDecision) or decision.response_kind != 'chat'
-            or decision.evidence_ids):
+    if not response.success:
+        return None
+    if local_view and isinstance(decision, ToolDecision) and decision.tool_name == 'read_displayed_result':
+        source = decision.arguments.get('source')
+        if set(decision.arguments) != {'route'} and (not isinstance(source, str) or source not in displayed_science.SOURCES):
+            return None
+        content = json.dumps(decision.arguments, ensure_ascii=False)
+    elif isinstance(decision, FinishDecision) and decision.response_kind == 'chat' and not decision.evidence_ids:
+        content = decision.text
+    else:
         return None
     try:
-        read = decode_protocol_json(decision.text, max_bytes=4096, max_depth=3)
+        read = decode_protocol_json(content, max_bytes=4096, max_depth=3)
     except DecisionProtocolError:
         return None
     if not isinstance(read, dict):
@@ -243,7 +251,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         from src.agent.admet_readback import READ_INSTRUCTION
         prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
     read = await _read_decision(model, mode, prompt, {'question': question, 'catalog': catalog},
-        timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+        timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget, local_view=bool(science))
     if read is None:
         return None
     if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or 'papers' in catalog):
@@ -461,6 +469,14 @@ def prior_catalog_projection(projection, history):
             from .property_rows import table_identity
             table = descriptor.get('batch_property_evidence') or descriptor['property_evidence']
             previous_group('descriptors', (table['trace_id'], table_identity(table)), {'descriptor_carry': descriptor})
+        else:
+            candidates = entry.get('candidate_evidence')
+            if displayed_science.candidate_descriptor_rows(candidates, owner):
+                sources = tuple(dict.fromkeys(s['evidence_id'] for row in candidates['candidates']
+                                for s in row['sources'] if isinstance(s, dict) and
+                                s.get('tool_name') == 'property_calculator' and s.get('evidence_id')))
+                previous_group('descriptors', (candidates['trace_id'], sources[0] if len(sources) == 1 else sources),
+                               {'descriptor_candidates': candidates})
         activity = entry.get('activity_evidence')
         if isinstance(activity, dict) and activity.get('session_id') == owner:
             previous_group('activity', activity.get('trace_id'), {key: entry[key] for key in ('activity_evidence',

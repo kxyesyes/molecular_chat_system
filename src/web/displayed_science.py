@@ -18,7 +18,7 @@ def read_prompt(catalog, *, repair=False):
     import json
     examples = []
     def shape(source, operation, positions=(), **keys):
-        examples.append(dict(source=source, operation=operation, positions=list(positions), **keys))
+        examples.append(dict(source=source, operation=operation, positions=list(positions), **keys, remaining=''))
     if 'descriptors' in catalog:
         shape('descriptors', 'identity', [1])
         field = next(iter(catalog['descriptors']['fields']), 'molecular_weight')
@@ -32,14 +32,17 @@ def read_prompt(catalog, *, repair=False):
         shape('target', 'lookup', fields=['function', 'resolution'])
     if 'target_batch' in catalog:
         shape('target_batch', 'lookup', [1], fields=['function', 'experimental'])
-    return ('Resolve a reference to a previously displayed result. Return a finish decision, response_kind chat, '
-            'empty evidence_ids, with text containing just JSON. Never answer in prose. The server computes all values. '
-            + ('The preceding read proposal was incomplete. Supply the operation and its required fields. ' if repair else '')
-            + 'Use one of these JSON shapes, replacing examples with the correct values from the question/catalog: '
+    return ('Resolve a reference to a previously displayed result. Propose one local view with action "tool", '
+            'tool_name "read_displayed_result", arguments containing the chosen object below, and a short purpose. '
+            'This is a read proposal only. The server computes all values. Do not invent a value or write an answer. '
+            + ('The preceding proposal did not bind a view. Choose the table, the FIRST operation and its field/position, '
+               'then copy any other requested operation into remaining. ' if repair else '')
+            + 'Use one of these argument shapes, replacing example values with the ones requested: '
             + json.dumps(examples, ensure_ascii=False, separators=(',', ':'))
             + '. Set remaining to the full verbatim suffix for ANY second instruction, including a second table read, '
             'after the first clause. Otherwise use an empty string. For two requests separated by a dash read only '
-            'the first and copy everything after the dash into remaining. Use [] for a whole-table ranking. '
+            'the first and copy everything after the dash into remaining. A row identity (e.g., requested SMILES) '
+            'uses operation identity; it needs no descriptor field. Use [] for a whole-table ranking. '
             'A superlative asks for the lowest/highest value, never a difference. If an earlier/replaced table '
             'is requested, always include batch:"previous" and batch_ref with its exact reference, even if the '
             'catalog has no previous table. Otherwise omit batch. Positions use original one-based numbering. '
@@ -58,16 +61,30 @@ def descriptor_rows(projection):
         return context, [{**single, 'smiles': single['canonical_smiles']}]
     # A mixed scientific workflow can publish descriptor cells inside its candidate table.
     # The view may read them, but only physical property_rows can authorize a future execution.
-    evidence, candidates = projection._prior_candidate_rows()
-    if evidence.get('trace_id') and candidates and all(row.get('properties') and any(
-            source.get('tool_name') == 'property_calculator' and source.get('evidence_id')
-            for source in row.get('sources', ())) for row in candidates):
-        by_smiles = {row['canonical_smiles']: row for row in candidates}
-        order = evidence.get('generated_order') or list(by_smiles)
-        if len(order) == len(candidates) and set(order) == set(by_smiles):
-            return context, [{'smiles': s, **by_smiles[s]['properties'],
-                             'raw_properties': by_smiles[s].get('raw_properties', {})} for s in order]
-    return context, []
+    entry = projection.history[-1] if projection.history else {}
+    evidence = entry.get('descriptor_candidates', entry.get('candidate_evidence'))
+    return context, candidate_descriptor_rows(evidence, projection.session_id)
+
+
+def candidate_descriptor_rows(evidence, owner):
+    """Read a candidate table only when each displayed row cites its property's producer."""
+    if not owner or not isinstance(evidence, dict) or evidence.get('session_id') != owner or not evidence.get('trace_id'):
+        return []
+    candidates = evidence.get('candidates')
+    if not isinstance(candidates, list) or not candidates or not all(isinstance(row, dict)
+            and isinstance(row.get('canonical_smiles'), str) and isinstance(row.get('properties'), dict)
+            and row['properties'] and isinstance(row.get('sources'), list)
+            and any(isinstance(source, dict) and source.get('tool_name') == 'property_calculator'
+                    and isinstance(source.get('evidence_id'), str) and source['evidence_id']
+                    for source in row['sources']) for row in candidates):
+        return []
+    by_smiles = {row['canonical_smiles']: row for row in candidates}
+    order = evidence.get('generated_order') or list(by_smiles)
+    if (not isinstance(order, list) or len(order) != len(candidates)
+            or not all(isinstance(s, str) for s in order) or set(order) != set(by_smiles) or len(by_smiles) != len(order)):
+        return []
+    return [{'smiles': s, **by_smiles[s]['properties'],
+             'raw_properties': by_smiles[s].get('raw_properties', {})} for s in order]
 
 
 def overlaps_property_rows(projection, molecules):
@@ -120,9 +137,9 @@ def receipt_backed(projection, offered):
         return True
     previous = projection.history[-1]
     if 'descriptors' in offered:
-        context, _ = descriptor_rows(projection)
+        context, rows = descriptor_rows(projection)
         record = context.get('batch_property_evidence') or context.get('property_evidence', {})
-        if record.get('tool_version') or record.get('row_sources'):
+        if record.get('tool_version') or record.get('row_sources') or (not record and rows):
             return True
     if 'activity' in offered:
         record = previous['activity_evidence']['observations'][0]

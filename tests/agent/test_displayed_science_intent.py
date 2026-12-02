@@ -338,6 +338,78 @@ def test_missing_suffix_or_malformed_second_read_gets_one_repair(tmp_path):
         assert all(s in result['content'] for s in ('CCO','CCN','45.08'))
 
 
+def candidate_properties(trace, values):
+    return {'candidate_evidence': {'session_id':'owner', 'trace_id':trace, 'candidates': [
+        {'canonical_smiles':s, 'properties':{'molecular_weight':mw},
+         'sources':[{'tool_name':'property_calculator','evidence_id':trace + '-observation'}]}
+        for s, mw in values]}}
+
+
+@pytest.mark.parametrize('name,extra,accepted', [
+    ('read_displayed_result', {}, True), ('property_calculator', {}, False),
+    ('read_displayed_result', {'value': 999}, False),
+])
+def test_direct_model_read_proposal_is_a_closed_local_view(name, extra, accepted):
+    import asyncio
+    from src.agent.contracts.decision import ToolDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.web.result_readback import propose_read
+    class Reader:
+        async def decide(self, messages, **kwargs):
+            read = {'source':'descriptors', 'operation':'lowest','field':'molecular_weight','positions':[],**extra}
+            return DecisionResponse(ToolDecision(version='1',action='tool',tool_name=name,
+                arguments=read, purpose='read the requested published rows'), None, 'read', {})
+    result = asyncio.run(propose_read(Reader(), 'native', '指出其中最轻的候选。',
+        {'descriptors':{'rows':['CCO','CCN'],'fields':['molecular_weight']}},
+        timeout_seconds=3,max_tokens=400,input_budget=None))
+    assert bool(result) == accepted
+
+
+@pytest.mark.parametrize('separator', ['——', '；'])
+def test_candidate_only_receipts_repair_abstention_and_answer_both_original_questions(tmp_path, separator):
+    initial = candidate_properties('first', [('CCO', 46.07), ('CCN',45.08), ('CO',32.04)])
+    tail = '请挑出最轻的那个。'
+    question = '性质表第 1 项的 SMILES 是什么' + separator + tail
+    model = ReadModel({}, saved('descriptors','identity',[1],remaining=tail),
+                      saved('descriptors','lowest',field='molecular_weight'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'two.sqlite'), model)
+    result, frames = run_web_turn(handler, question, [initial], 'owner')
+    assert result['status'] == 'completed', result['content']
+    assert 'CCO' in result['content'] and '第 3 项 CO' in result['content'] and '32.04' in result['content']
+    assert len(model.calls) == 3 and not any(f.get('tool_result_sequence') for f in frames)
+
+
+@pytest.mark.parametrize('foreign', [False, True])
+def test_prior_projection_can_read_older_candidate_only_receipts_without_promoting_them(tmp_path, foreign):
+    from src.web.goal_delivery import inherit_property_batch
+    from src.web.goal_planning import GoalState
+    from src.web.goal_tools import GoalTools
+    from src.web.result_readback import available_reads, prior_catalog_projection
+    from src.web.web_business import WebTurnProjection
+    old = candidate_properties('old',[('CCO',46.07),('CCN',45.08)])
+    if foreign:
+        old['candidate_evidence']['session_id'] = 'someone-else'
+    current = candidate_properties('new',[('CO',32.04),('C',16.04)])
+    history = [old, current]
+    question = '被眼前这张替下去的那张表，哪个最轻？'
+    read = saved('descriptors','lowest',field='molecular_weight',batch='previous',batch_ref='被眼前这张替下去的那张表')
+    model = ReadModel(read)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'prior-candidates.sqlite'), model)
+    previous = prior_catalog_projection(WebTurnProjection(question,'owner',history), history)
+    offered = available_reads(previous)
+    assert offered.get('descriptors',{}).get('rows',[]) == ([] if foreign else ['CCO','CCN'])
+    state = GoalState(question)
+    inherit_property_batch(state,previous.history,'owner',GoalTools(handler.agent_system.tool_registry))
+    assert not state.previous and not state.prior_property_rows
+    result, frames = run_web_turn(handler, question, history, 'owner')
+    if foreign:
+        assert result['status'] == 'partial' and 'CCN' not in result['content']
+    else:
+        assert result['status'] == 'completed' and '第 2 项 CCN' in result['content']
+    assert not any(f.get('tool_result_sequence') for f in frames)
+    assert history[-1]['candidate_evidence']['trace_id'] == 'new'
+
+
 def test_card_scope_and_original_row_reference_are_both_checked_in_compound_read(tmp_path):
     from src.web.scientific_references import ScientificReferenceService, view_reference
     from src.web.molecular_row_readback import read_molecular_row

@@ -2918,6 +2918,9 @@ class WebTurnProjection:
             if item.get('quality', {}).get('evidence_id') in cited]}
         self.entry['agent_used'] = True
         properties = property_comparison.accepted_property_evidence(eligible, query, self.session_id)
+        batch = property_comparison.accepted_batch_property_evidence(eligible, query, self.session_id)
+        if batch is not None:
+            self.entry['batch_property_evidence'] = batch
         if properties is not None:
             if (context.resolved_molecule is not None and len(raw['tool_result_sequence']) == 1
                     and raw['tool_result_sequence'][0]['tool_name'] == 'property_calculator'):
