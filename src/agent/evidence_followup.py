@@ -283,7 +283,16 @@ def _render(smiles, observations, trace_id, tools, *, reused=False, activity_bou
                 values.append(risk)
             lines.append("| " + " | ".join(_cell(value) for value in values) + " |")
     lines.extend(["", "排除原因："])
-    lines.extend(f"- `{_cell(smi)}`：{reason}。原始预测保留。" for smi, reason in excluded)
+    from .activity_evidence_inspection import valid_inspection_evidence
+    raw_available = bool(excluded and activity and valid_inspection_evidence(
+        {"observations": [by_tool["activity_predictor"]]}))
+    for smi, reason in excluded:
+        row = activity.get(smi) or {}
+        note = f"- `{_cell(smi)}`：{reason}。"
+        if raw_available and row.get("classification_regression_consistent") is False:
+            note += (f"原始活性概率 {_cell(row['activity_probability'])}，"
+                     f"预测 pIC50 {_cell(row['predicted_pIC50'])}。")
+        lines.append(note)
     if not excluded:
         lines.append("无候选被排除：全部候选通过检查；不因用户提到‘另外的候选’而虚构排除。")
     if issues:

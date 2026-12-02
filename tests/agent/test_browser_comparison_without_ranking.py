@@ -488,6 +488,7 @@ def test_plain_view_keeps_input_order_without_rank_title_column_or_raw_mutation(
 @pytest.mark.parametrize("query", [UI_QUERY, DISPLAY_QUERY])
 def test_plain_view_retains_concrete_disagreement_exclusion_and_failed_raw_data(query):
     result = accepted_result([prediction("CCO", 4.5), prediction("CCN", 6.4, consistent=False)])
+    result["tool_result_sequence"][0].update(status="partial", success=False)
     result["tool_result_sequence"].append({
         "tool_name": "admet_predictor", "status": "failed", "success": False, "data": None,
         "error": {"message": "synthetic model unavailable"}, "warnings": [], "quality": {}, "provenance": {},
@@ -497,6 +498,8 @@ def test_plain_view_retains_concrete_disagreement_exclusion_and_failed_raw_data(
     assert view is not None and view["status"] == "partial"
     assert "`CCN`：分类与回归不一致，需复核" in view["summary_answer"]
     assert "| CCN | BuChE |" not in view["summary_answer"]
+    excluded = next(line for line in view["summary_answer"].splitlines() if "`CCN`：" in line)
+    assert "活性概率 0.2" in excluded and "pIC50 6.4" in excluded
     assert "6.4" in view["final_answer"] and "synthetic model unavailable" in view["final_answer"]
     assert "ADMET 预测：" in view["summary_answer"]
     assert result == before
