@@ -201,8 +201,11 @@ class DockingChatController:
                         batch = dict(pdb_id=parsed[0], ligands=parsed[1])
                 except ValueError as exc:
                     clarification = str(exc)
-            single = (not batch and clarification is None and
-                      assess_docking_request_text(query, enabled=True, enable_tools=True)['assessed'])
+            single = None
+            if not batch and clarification is None:
+                assessment = assess_docking_request_text(query, enabled=True, enable_tools=True)
+                if assessment['assessed']:
+                    single = assessment
             if (not single and not batch and clarification is None and self._live(sender)
                     and not payload.get('reference') and not payload.get('selection')
                     and getattr(self.runtime.application, 'model', None) is not None):
@@ -290,36 +293,6 @@ class DockingChatController:
                 root_id=attachment.root_id, owner_session_id=owner,
                 expected_revision=payload['revision'], text=payload['message']))
             return True
-        if (attachment is not None and attachment.active and attachment.root is not None
-                and not self._terminal_settled(attachment.root)):
-            await self._error(sender, 'docking_request_active', rejected=True)
-            return True
-        # Detach the caller's bounded plain history before the first await. The
-        # coordinator remains the sole owner of the actual source snapshot.
-        if clarification is not None:
-            from .docking_preflight import LigandPreflight, choose_policy
-            from src.agent.persistence.redaction import contains_secret_material
-            previous = getattr(sender, '_ligand_preflight', None)
-            prior = previous.last_checked_report() if previous and previous.owner == owner else None
-            rejected = LigandPreflight(owner, '', (), input_error=clarification, previous_report=prior)
-            # An input error describes what would be invalid *for docking*. A
-            # loosely phrased property or target question can mention the same
-            # ligands and PDB without replacing the installed preflight batch.
-            if (not payload.get('reference') and not payload.get('selection')
-                    and getattr(self.runtime.application, 'model', None) is not None
-                    and not contains_secret_material(query)):
-                refresh = getattr(self.runtime.application, '_refresh_llm_config_from_env', None)
-                if refresh:
-                    await refresh()
-                policy = await choose_policy(self.runtime.application, query, rejected)
-                if policy == 'other':
-                    return False
-                if not self._live(sender) or sender.websocket.scope['agent_session_id'] != owner:
-                    return True
-            sender._ligand_preflight = rejected
-            await self._error(sender, 'docking_unavailable', rejected=True,
-                              batch_clarification=True, message=clarification)
-            return True
         history = [] if history is None else history
         if (type(history) is not list or len(history) > 32
                 or any(type(item) is not dict or set(item) != {'role', 'content'}
@@ -329,17 +302,75 @@ class DockingChatController:
             await self._error(sender, 'docking_unavailable', rejected=True)
             return True
         history = [dict(item) for item in history]
-        query = payload['message']
-        if preflight:
-            from .docking_preflight import choose_policy, receptor_ids
-            refresh = getattr(self.runtime.application, '_refresh_llm_config_from_env', None)
-            if refresh:
-                await refresh()
-            policy = await choose_policy(self.runtime.application, query, preflight)
-            if policy == 'other':
-                return False
+        from .docking_preflight import LigandNote, LigandPreflight, bind_ligand_note, choose_policy, receptor_ids
+        from src.agent.persistence.redaction import contains_secret_material
+        from src.system.env import get_int_env
+
+        previous = getattr(sender, '_ligand_preflight', None)
+        previous = previous if previous and previous.owner == owner else None
+        prior = previous.last_checked_report() if previous else None
+        direct = bool(batch or single) and self.runtime.full_web
+        offered = preflight
+        if clarification is not None:
+            offered = LigandPreflight(owner, '', (), input_error=clarification, previous_report=prior)
+        elif direct:
+            inputs = single['inputs'] if single else {}
+            rows = (batch['ligands'] if batch else
+                    [{'ordinal': 1, 'smiles': inputs['smiles']}] if 'smiles' in inputs else [])
+            offered = LigandPreflight(owner, batch['pdb_id'] if batch else inputs.get('pdb_id', ''),
+                tuple(row['smiles'] for row in rows), previous_report=prior,
+                ordinals=tuple(row['ordinal'] for row in rows))
+        policy = None
+        if offered is not None and (clarification is None or
+                (not payload.get('reference') and not payload.get('selection')
+                 and getattr(self.runtime.application, 'model', None) is not None)):
+            if contains_secret_material(query):
+                policy = 'unavailable'
+            else:
+                refresh = getattr(self.runtime.application, '_refresh_llm_config_from_env', None)
+                if refresh:
+                    await refresh()
+                policy = await choose_policy(self.runtime.application, query, offered, direct=direct)
             if not self._live(sender) or sender.websocket.scope['agent_session_id'] != owner:
                 return True
+            if policy == 'other':
+                return False
+            if policy == 'unavailable' and clarification is None:
+                preflight = LigandPreflight(owner, '', (), previous_report=prior,
+                    input_error='上一条请求的配体清单尚未确认，请重新提供要检查的配体。')
+            elif isinstance(policy, LigandNote):
+                try:
+                    if payload.get('reference') or payload.get('selection'):
+                        raise ValueError('请确认要预检所选卡片，还是消息中提供的配体清单。')
+                    preflight = bind_ligand_note(query, policy.ligands, policy.note, owner, previous,
+                                                 get_int_env('MEDCHAT_DOCKING_MAX_BATCH_LIGANDS', 100))
+                    # A quoted span only authorizes checking the inputs. Moving
+                    # beyond that requires a separate request and the normal consent.
+                    clarification, policy = None, 'inspect'
+                except ValueError as exc:
+                    clarification, policy = clarification or str(exc), 'clarify'
+            elif policy == 'previous_report':
+                preflight, clarification = previous or offered, None
+            elif direct and policy != 'require_all':
+                if policy in {'explain', 'compare_history'}:
+                    if (not previous or (offered.pdb, offered.inputs) != (previous.pdb, previous.inputs)
+                            or offered.ordinals != (previous.ordinals or tuple(range(1, len(previous.inputs) + 1)))):
+                        return False
+                    preflight = previous
+                else:
+                    preflight = offered
+                    if not preflight.inputs and policy in {'inspect', 'use_passed'}:
+                        policy = 'clarify'
+        if (attachment is not None and attachment.active and attachment.root is not None
+                and not self._terminal_settled(attachment.root)):
+            await self._error(sender, 'docking_request_active', rejected=True)
+            return True
+        if clarification is not None:
+            sender._ligand_preflight = LigandPreflight(owner, '', (), input_error=clarification, previous_report=prior)
+            await self._error(sender, 'docking_unavailable', rejected=True,
+                              batch_clarification=True, message=clarification)
+            return True
+        if preflight:
             # Only a follow-up can supply a missing PDB to the installed batch.
             # A new list has already bound its own receptor phrase.
             if (policy != 'previous_report' and not preflight.input_error

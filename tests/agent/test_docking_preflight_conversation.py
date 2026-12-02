@@ -85,6 +85,84 @@ def test_explicit_single_docking_replaces_previous_preflight(tmp_path, monkeypat
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('query', [
+    '用 CCO 与 PDB 6SAM 进行分子对接。',
+    '把 CCO 和 CCN 分别与 PDB 6SAM 对接。',
+    '用一段示例说明为什么选择 PDB 6SAM 和配体 CCO 进行分子对接。',
+])
+def test_a_closed_text_shape_does_not_own_the_turn_until_its_goal_is_reviewed(tmp_path, query):
+    from src.web.docking_preflight import LigandPreflight
+    async def run():
+        rig = Rig(tmp_path)
+        runtime, sender = runtime_sender(socket_for())
+        runtime.full_web = True
+        old = LigandPreflight(sender.websocket.scope['agent_session_id'], '1CRN', ('CO', 'CCC'))
+        sender._ligand_preflight = old
+        reviews = []
+
+        async def classify(prompt, **opts):
+            reviews.append(json.loads(prompt.split('\n')[-1]))
+            return 'other'
+
+        runtime.application.model = SimpleNamespace(generate=classify)
+        runtime.application.model_request_gate = ModelRequestGate()
+        async with rig.client() as client:
+            c = controller(runtime, rig.coordinator(client), enabled=True)
+            assert not await c.handle(sender, {'message': query})
+            assert len(reviews) == 1 and reviews[0]['question'] == query
+            assert sender._ligand_preflight is old and not rig.calls and not frames(sender.websocket)
+    asyncio.run(run())
+
+
+def test_reviewed_explicit_docking_only_enters_its_existing_confirmation_path(tmp_path, monkeypatch):
+    query = '把 CCO 和 CCN 分别与 PDB 6SAM 对接。'
+    async def run():
+        rig = Rig(tmp_path)
+        runtime, sender = runtime_sender(socket_for())
+        runtime.full_web = True
+        reviews, offered = [], []
+        async def classify(prompt, **_):
+            reviews.append(json.loads(prompt.split('\n')[-1]))
+            return 'require_all'
+        async def begin(_sender, _attachment, text, _history, _structure, **options):
+            offered.append((text, options['batch']))
+        runtime.application.model = SimpleNamespace(generate=classify)
+        runtime.application.model_request_gate = ModelRequestGate()
+        async with rig.client() as client:
+            c = controller(runtime, rig.coordinator(client), enabled=True)
+            monkeypatch.setattr(c, '_begin', begin)
+            assert await c.handle(sender, {'message': query})
+            await settle(runtime)
+            assert len(reviews) == 1 and reviews[0]['direct'] and reviews[0]['question'] == query
+            assert offered == [(query, {'pdb_id': '6SAM', 'ligands': [
+                {'ordinal': 1, 'smiles': 'CCO'}, {'ordinal': 2, 'smiles': 'CCN'}]})]
+            assert not rig.calls and not c.coordinator._roots
+    asyncio.run(run())
+
+
+def test_quoted_ligands_keep_their_original_rows_and_cannot_authorize_docking():
+    from src.web.docking_preflight import bind_ligand_note
+
+    query = '6SAM 的配体清单：CCO、CCN；麻烦看看能否得到能用的三维构象。'
+    note = '麻烦看看能否得到能用的三维构象'
+    batch = bind_ligand_note(query, 'CCO、CCN', note, 'owner', None, 3)
+    assert (batch.inputs, batch.pdb) == (('CCO', 'CCN'), '6SAM')
+    replaced = bind_ligand_note(query.replace('6SAM 的', '上次的受体是 6SAM。这次的'),
+                                'CCO、CCN', note, 'owner', batch, 3)
+    assert not replaced.pdb and replaced.inputs == batch.inputs
+    with pytest.raises(ValueError, match='第 2 项'):
+        bind_ligand_note(query.replace('CCN', 'bad_smiles、CCN'), 'CCO、bad_smiles、CCN',
+                         note, 'owner', None, 3)
+    for bad_query, quoted, alleged_note in [
+        (query, 'CCN、CCO', note),
+        (query.replace('CCN；', 'CCN、bad_smiles；'), 'CCO、CCN', 'bad_smiles；' + note),
+        (query.replace('；' + note, '，先导化合物A'), 'CCO、CCN', '先导化合物A'),
+        (query.replace('；' + note, '，check.smi'), 'CCO、CCN', 'check.smi'),
+    ]:
+        with pytest.raises(ValueError):
+            bind_ligand_note(bad_query, quoted, alleged_note, 'owner', None, 3)
+
+
 @pytest.mark.parametrize("text", [
     "请预检配体 CCO、CCN，与 PDB 6SAM 对接。",
     "请预检配体 CCO、CCN，与受体 PDB 6SAM 对接。",
@@ -121,6 +199,43 @@ def test_preflight_separates_trailing_instructions_from_ligands():
     assert (batch.inputs, batch.pdb) == (("CCO", "CCN"), "6SAM")
     with pytest.raises(ValueError, match="第 2 项"):
         read_turn(query.replace("CCN", "bad_smiles、CCN"), "owner", batch, 100)
+    for label in ('先导化合物', '先导化合物A', 'check.smi'):
+        with pytest.raises(ValueError, match="第 3 项"):
+            read_turn(f'PDB 6SAM，配体 CCO、CCN，{label}。', "owner", batch, 100)
+
+
+def test_source_bound_novel_note_only_inspects_and_keeps_the_old_report(tmp_path, monkeypatch):
+    from src.web import docking_preflight
+
+    query = '6SAM 的配体清单：CCO、CCN；麻烦看看能否得到能用的三维构象。'
+    note = '麻烦看看能否得到能用的三维构象'
+    async def run():
+        rig = Rig(tmp_path)
+        runtime, sender = runtime_sender(socket_for())
+        old = docking_preflight.LigandPreflight(sender.websocket.scope['agent_session_id'], '1CRN', ('N', 'CO'))
+        old.rows = [(1, 'N', {'ok': True}), (2, 'CO', {'ok': True})]
+        sender._ligand_preflight = old
+        reviews, checks = [], []
+        async def classify(prompt, **_):
+            reviews.append(json.loads(prompt.split('\n')[-1])['question'])
+            return json.dumps(dict(policy='inspect', ligands='CCO、CCN', note=note))
+        async def inspect(batch, live):
+            assert live()
+            checks.append(batch.inputs)
+            batch.rows = [(i, raw, {'ok': True}) for i, raw in enumerate(batch.inputs, 1)]
+        runtime.application.model = SimpleNamespace(generate=classify)
+        runtime.application.model_request_gate = ModelRequestGate()
+        monkeypatch.setattr(docking_preflight, 'check_ligands', inspect)
+        async with rig.client() as client:
+            c = controller(runtime, rig.coordinator(client), enabled=True)
+            assert await c.handle(sender, {'message': query})
+            await settle(runtime)
+            report = frames(sender.websocket)[-1]['content']
+            assert '候选 1 · CCO · 通过' in report and '候选 2 · CCN · 通过' in report
+            assert reviews == [query] and checks == [('CCO', 'CCN')]
+            assert sender._ligand_preflight.previous_report.pdb == '1CRN'
+            assert not rig.calls and not c.coordinator._roots
+    asyncio.run(run())
 
 
 def test_unavailable_model_never_starts_a_preparation(tmp_path):
@@ -139,6 +254,7 @@ def test_unavailable_model_never_starts_a_preparation(tmp_path):
             assert result["status"] == "failed"
             assert "请重试" in result["display_answer"] and "diagnostic" not in str(result)
             assert not sender._ligand_preflight.rows and not c.coordinator._roots
+            assert not sender._ligand_preflight.inputs and sender._ligand_preflight.input_error
     asyncio.run(run())
 
 
@@ -167,7 +283,7 @@ def test_rejected_replacement_keeps_previous_report_read_only(tmp_path, monkeypa
     policies = iter(["inspect", "explain", "previous_report", "require_all", "inspect", "inspect", "require_all",
                      "previous_report", "previous_report", "previous_report", "explain"])
 
-    async def choose(_application, query, batch):
+    async def choose(_application, query, batch, **_):
         if query == replacement:
             assert batch.input_error
             return "inspect"
@@ -236,7 +352,7 @@ def test_new_batch_is_admitted_when_preflight_complete_is_sent(tmp_path, monkeyp
                 delivered[kind].set()
                 await release[kind].wait()
 
-        async def explain(*_):
+        async def explain(*_, **options):
             return "explain"
 
         monkeypatch.setattr(sender, "send_text", hold_after_send)
