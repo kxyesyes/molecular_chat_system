@@ -1734,7 +1734,7 @@ class WebDecisionRuntime:
                     raise DecisionAdmissionError('task_deadline_exceeded')
                 if not intent.other:
                     if intent.prediction and envelope.enable_tools:
-                        quantity_prediction = intent.prediction
+                        quantity_prediction = intent
                         if intent.text:
                             projection.mixed_history_view = {'content': intent.text, 'status': intent.status}
                     elif intent.prediction:
@@ -2068,7 +2068,7 @@ class WebDecisionRuntime:
                 and not projection.mixed_activity_discussion
                 and turn.scientific_plan is None else projection.execution_query())}
             if quantity_prediction:
-                execution_payload = {**turn.payload, 'message': quantity_prediction}
+                execution_payload = {**turn.payload, 'message': quantity_prediction.prediction}
             # A flat workflow cannot bind a later check to the winner of an earlier comparison.
             from .default_tool_selection import requests_ranked_rule_check, selection_subjects
             if (not turn.tool_free_consultation and envelope.enable_tools and envelope.reference is None
@@ -2172,6 +2172,9 @@ class WebDecisionRuntime:
                                 'history_max_chars': character_limit(handler.config, section='history')}
                                if self.full_web else {}))
                         from src.agent.scientific_session.web_requirements import UnroutedPrediction
+                        if quantity_prediction:
+                            options.update(prediction_tool='activity_predictor',
+                                           prediction_smiles=quantity_prediction.prediction_smiles)
                         only_prediction = None
                         try:
                             prepared = prepare(execution_payload, **options)
@@ -2234,6 +2237,7 @@ class WebDecisionRuntime:
                 consultation_loop = self.full_web and context.metadata.get('tool_free_consultation') is True
                 loop = PiAgentRuntime(model, self.registry, self.store,
                     mode=self.wire_mode, config_generation=generation,
+                    **({'admitted_activity_query': quantity_prediction.prediction} if quantity_prediction else {}),
                     binding_profile=getattr(prepared, 'binding_profile', None),
                     **({'timeout_seconds': self.timeout_seconds,
                          'max_model_requests': self.max_model_requests - int(consultation_loop or turn.default_selection_requested)}

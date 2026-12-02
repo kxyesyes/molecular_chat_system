@@ -3,7 +3,7 @@ from copy import deepcopy
 
 import pytest
 
-from src.agent.contracts.decision import FinishDecision, ToolDecision
+from src.agent.contracts.decision import ClarifyDecision, FinishDecision, ToolDecision
 from src.agent.decision_transport import DecisionResponse
 from src.agent.persistence import SQLiteAgentStateStore
 from tests.agent.pi_web_support import PlannedWebModel, cleanup_web_handlers, make_web_handler, run_web_turn
@@ -67,6 +67,56 @@ def test_ordinary_conversion_and_an_independent_prediction_are_both_delivered(tm
     after, _ = run_web_turn(handler, CONCEPT, history, 'mixed')
     assert '负常用对数' in after['content'] and len(activity.calls) == 1
     assert '4.8' not in str(model.intent_calls[-1])
+
+
+@pytest.mark.parametrize('available', [True, False], ids=['available', 'unavailable'])
+def test_valid_mixed_proposal_executes_once_without_requesting_a_second_decision(tmp_path, available):
+    from src.agent.tools.activity_input import parse_activity_input
+    from src.agent.tools.base_tool import BaseMolecularTool
+    prediction_clause = '用活性模型预测 CCN 对 BuChE 的 pIC50'
+    query = f'实验 IC50 为 25 nM，请换成 pIC50；同时{prediction_clause}。'
+
+    class Model(PlannedWebModel):
+        async def decide(self, messages, **kwargs):
+            self.messages.append(deepcopy(messages))
+            if len(self.messages) == 1 and 'interpret_activity' in messages[0]['content']:
+                decision = interpret(measurement=dict(quantity='IC50', reading='25 nM', output='pIC50'),
+                                     prediction=prediction_clause)
+            else:
+                decision = ClarifyDecision(version='1', action='clarify', question='请提供分子和靶点。',
+                                           missing_fields=['SMILES', 'target'])
+            return DecisionResponse(decision, None, 'mixed-quantity-call', {'request_attempts': 1})
+
+    model = Model()
+    row = prediction('CCN', 4.8)
+
+    class UnavailableActivity(SyntheticActivity):
+        def execute(self, query):
+            self.calls.append(deepcopy(query))
+            return dict(success=False, status='unavailable', message='活性模型当前不可用。', data=None)
+
+    activity = SyntheticActivity([row]) if available else UnavailableActivity([])
+    store = SQLiteAgentStateStore(tmp_path / 'single-decision.sqlite')
+    handler = make_web_handler([activity], store, model=model)
+    answer, _ = run_web_turn(handler, query, result_format='summary_details_v1')
+
+    assert len(model.messages) == 1 and len(activity.calls) == 1
+    _, structures, target = parse_activity_input(activity.calls[0], BaseMolecularTool('test', ''))
+    assert structures == ['CCN'] and target.casefold() == 'buche'
+    assert all(word in answer['content'] for word in ('提供', '25 nM', '7.6021')), answer
+    audit = store.get_run(answer['trace_id'])['metadata']['decision_loop']
+    assert audit['model_requests'] == 0 and audit['decision_source'] == 'server_admission'
+    execution, = store.get_tool_executions(answer['trace_id'])
+    assert execution['tool_name'] == 'activity_predictor'
+    if not available:
+        assert answer['status'] == 'partial' and '4.8' not in answer['content'], answer
+        assert execution['output']['success'] is False
+        return
+    assert answer['status'] == 'completed' and execution['error'] is None, answer
+    assert all(word in answer['content'] for word in ('预测', 'CCN', 'BuChE', '4.8'))
+    saved, = execution['output']['data']
+    assert (saved['smiles'], saved['requested_target'], saved['predicted_pIC50']) == ('CCN', 'BuChE', 4.8)
+    assert saved['provenance']['request']['identity'] == row['provenance']['request']['identity']
 
 
 @pytest.mark.parametrize('query', [MEASURED, CONCEPT])

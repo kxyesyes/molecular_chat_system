@@ -83,6 +83,7 @@ class ActivityIntent:
     status: str = 'completed'
     prediction: str | None = None
     other: bool = False
+    prediction_smiles: tuple[str, ...] = ()
 
 
 def quantity_decision_correction(decision, query):
@@ -162,6 +163,6 @@ def interpret_quantity(decision, query):
                 smiles = []
             missing = (['完整的分子 SMILES'] if not smiles else []) + (['预测靶点（PDE 或 BuChE）'] if not target else [])
             if not missing:
-                return ActivityIntent(text, status, prediction=clause)
+                return ActivityIntent(text, status, prediction=clause, prediction_smiles=tuple(smiles))
             message = '请补充' + '和'.join(missing) + '。'
     return ActivityIntent('\n\n'.join(filter(None, (text, message))), 'partial')
