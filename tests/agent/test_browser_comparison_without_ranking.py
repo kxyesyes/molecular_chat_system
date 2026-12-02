@@ -327,6 +327,28 @@ def test_reviewed_property_activity_comparison_without_admet_executes(tmp_path, 
     assert "ADMET 风险提示（描述性）" not in complete["content"]
 
 
+def test_displaying_raw_activity_and_consistency_keeps_both_ordered_comparison_observations(tmp_path):
+    query = '比较 CCO 和 CCN 的理化性质与 BuChE 活性，保留原始预测和一致性。'
+    raw_rows = [prediction('CCO', 4.5), prediction('CCN', 4.9)]
+    handler, activity, admet = handler_for(tmp_path, raw_rows)
+    history = []
+    complete, frames = turn(handler, query, history)
+    assert complete['status'] == 'completed', complete['content']
+    result = next(f for f in frames if f['type'] == 'agent_result')
+    assert [i['tool_name'] for i in result['tool_result_sequence']] == ['property_calculator', 'activity_predictor']
+    assert len(activity.calls) == 1 and not admet.calls
+    saved = history[-1]
+    assert saved['activity_display_order'] == ['CCO', 'CCN']
+    evidence = saved['activity_evidence']
+    assert evidence['smiles'] == ['CCO', 'CCN'] and evidence['session_id'] == 'synthetic-socket'
+    assert [r['predicted_pIC50'] for r in evidence['observations'][0]['data']] == [4.5, 4.9]
+    assert all(r['requested_target'] == 'BuChE' and r['classification_regression_consistent'] is True
+               for r in evidence['observations'][0]['data'])
+    candidates = saved['candidate_evidence']['candidates']
+    assert [row['canonical_smiles'] for row in candidates] == evidence['smiles']
+    assert all('logp' in row['raw_properties'] for row in candidates)
+
+
 @pytest.mark.parametrize("suffix,ranked", [
     ("", False), ("不要排序。", False), ("do not rank.", False),
     ("按活性证据排序。", True), ("按预测 pIC50 降序排序。", True),

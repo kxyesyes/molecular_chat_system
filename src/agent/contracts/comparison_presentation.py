@@ -6,11 +6,11 @@ import re
 # new endpoint. Match complete clauses; never discard these words globally.
 _DISPLAY_ITEM_ZH = (
     r'(?:(?:所有|全部)\s*)?(?:原始(?:预测)?(?:结果|数据)|原始预测|'
-    r'一致性检查(?:结果)?|排除原因|预测分歧|单位|预测局限(?:性)?)'
+    r'一致性(?:检查(?:结果)?)?|排除原因|预测分歧|单位|预测局限(?:性)?)'
 )
 _DISPLAY_ITEM_EN = (
     r'(?:(?:all|the)\s+)?(?:(?:raw|original)\s+(?:predictions?|results?|data)|'
-    r'consistency\s+checks?(?:\s+results)?|exclusion\s+reasons|prediction\s+disagreements)'
+    r'consistency(?:\s+checks?(?:\s+results)?)?|exclusion\s+reasons|prediction\s+disagreements)'
 )
 _PRESENTATION_CLAUSE = re.compile(
     r'(?:(?:并|并且|以及)?\s*(?:列出|展示|显示|给出)\s*各自(?:的)?(?:数值|结果)|'

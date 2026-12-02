@@ -2967,6 +2967,8 @@ class WebTurnProjection:
             if pointer is not None:
                 self.entry['reverse_target_evidence'] = pointer
         view = evidence_followup.comparison_answer(self.query, eligible, self.session_id)
+        if view and activity and not evidence_followup.ranking_requested(self.query):
+            self.entry['activity_display_order'] = list(activity['smiles'])
         tools = {item['tool_name'] for item in raw['tool_result_sequence']}
         if tools == {'admet_predictor'} and candidate_evidence is not None:
             from .decision_chat import _requested_admet_endpoints, web_scientific_display
