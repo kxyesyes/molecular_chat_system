@@ -6,6 +6,50 @@ import pytest
 from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, cookie_for, result_of
 
 
+@pytest.mark.parametrize('revoke_during_review', [False, True])
+def test_colloquial_measurement_can_use_only_the_confirmed_selected_card(actual_app, revoke_during_review):
+    from tests.agent.test_web_decision_runtime_references import historical_source, pointer, reference_post
+
+    offered = []
+    store = None
+    async def decide(payload):
+        content = payload['messages'][-1]['content']
+        try:
+            current = json.loads(content)
+        except ValueError:
+            current = {}
+        if isinstance(current, dict) and current.get('subjects'):
+            offered.append(current['subjects'])
+            if revoke_during_review:
+                store.update_run_status('trace', 'failed')
+            return dict(version='1', action='tool', tool_name='property_calculator',
+                        arguments={'subject_ids': ['smiles:1']}, purpose='measure the selected structure')
+        return dict(version='1', action='finish', response_kind='chat', text='请说明要测量的结构。', evidence_ids=[])
+
+    async def scenario():
+        nonlocal store
+        async with actual_app(ordinary_policy=None, respond=decide) as bundle:
+            store = bundle.app.agent_state_store
+            cookie = await cookie_for(bundle.app)
+            async with ActualSocket(bundle.app, cookie) as ws:
+                await ws.ready()
+                _, event = historical_source(bundle)
+                assert (await reference_post(bundle.app, cookie, 'confirm', event['reference'])).status_code == 200
+                question = dict(message='卡片上这一个，天平的读数折成 Da 会是多少？',
+                                reference=pointer(event), selection={'ordinal': 2})
+                frames = await ws.turn(question)
+                assert offered == [{'smiles:1': 'CCN'}]
+                result = result_of(frames)
+                if revoke_during_review:
+                    assert result['status'] == 'rejected' and not result['tool_result_sequence']
+                    return
+                assert '45.08' in result['final_answer']
+                assert [r['tool_name'] for r in result['tool_result_sequence']] == ['property_calculator']
+                run = store.get_run(result['trace_id'])
+                assert run['query'] == question['message']
+    asyncio.run(scenario())
+
+
 def test_conditional_card_uses_confirmed_row_and_rejects_revoked_view(actual_app):
     from tests.agent.test_web_decision_runtime_references import historical_source, pointer, reference_post
 

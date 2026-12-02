@@ -40,7 +40,7 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
                         prior_candidate_context=None, prior_activity_context=None, tool_free_consultation=False,
                         implicit_records=None,
                         descriptor_repeat_of=None, prediction_tool=None, prediction_smiles=(), prediction_rows=None,
-                        prediction_row_count=None, target_accessions=None, repeat_evaluation=None):
+                        prediction_row_count=None, target_accessions=None, repeat_evaluation=None, reviewed_card=None):
     envelope = validate_request_envelope(payload, session_id=session_id, trace_id=trace_id,
                                         config_generation=config_generation)
     from src.agent.contracts.activity_training_request import requests_activity_training
@@ -83,7 +83,9 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
                 try:
                     selected = references.resolve(query, envelope.reference, envelope.selection,
                         session_id=session_id, enable_tools=envelope.enable_tools,
-                        **({'conditional_goal': True} if repeat_evaluation else {}))
+                        **({'conditional_goal': True} if repeat_evaluation or reviewed_card else {}))
+                    if reviewed_card is not None and selected != reviewed_card:
+                        raise ValueError('The selected card is no longer current.')
                     query = references.continuation_query(query, selected, session_id=session_id)
                 except ValueError:
                     raise DecisionAdmissionError('scientific_reference_unavailable') from None

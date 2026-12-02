@@ -64,7 +64,7 @@ from .decision_request import (
 )
 from .ordinary_capabilities import ORIGINAL_FOUR
 from . import docking_consent as _docking
-from .scientific_obligations import ScientificObligationCompiler, ScientificPlan
+from .scientific_obligations import ScientificObligationCompiler, ScientificObligationError, ScientificPlan
 
 
 _now = time.monotonic
@@ -1503,6 +1503,18 @@ class WebDecisionRuntime:
             return prepared
         prior = descriptor_context(projection.history, envelope.session_id)
         explicit = selection_subjects(query)
+        card = None
+        if envelope.selection is not None and envelope.reference is not None and not explicit:
+            # Offer one server-confirmed row to the semantic selector. Resolving
+            # its identity does not choose an operation or waive any compiler check.
+            try:
+                card = self.references.resolve(query, envelope.reference, envelope.selection,
+                    session_id=envelope.session_id, enable_tools=envelope.enable_tools, conditional_goal=True)
+            except ValueError:
+                raise DecisionAdmissionError('scientific_reference_unavailable') from None
+            if card:
+                explicit = {'smiles:1': card.canonical_smiles}
+                prior = {}
         stated_smiles = [s for key, s in explicit.items() if key.startswith('smiles:')]
         if len(stated_smiles) == 1 and is_bare_structure_correction(query, stated_smiles[0]):
             # Corrections with a resumable operation were resolved before default selection.
@@ -1566,6 +1578,9 @@ class WebDecisionRuntime:
             if only_prediction or conditional:
                 raise DecisionAdmissionError('request_clarification_required')
             return prepared
+        if card and proposal.tool_name not in PREDICTION_SKILLS:
+            if not self.references.get(envelope.reference, session_id=envelope.session_id):
+                raise DecisionAdmissionError('scientific_reference_unavailable')
         if only_prediction and proposal.tool_name != only_prediction:
             raise DecisionAdmissionError('request_clarification_required')
         if previous_batch and not (proposal.tool_name == 'compare_recorded_values'
@@ -1575,7 +1590,8 @@ class WebDecisionRuntime:
             raise DecisionAdmissionError('request_clarification_required')
         if proposal.tool_name == 'plan_goal':
             from .goal_delivery import execute_chat_goal
-            bound_row = (row['smiles'],) if row and list(subjects.values()) == [row['smiles']] else ()
+            bound_row = ((card.canonical_smiles,) if card else
+                         (row['smiles'],) if row and list(subjects.values()) == [row['smiles']] else ())
             await execute_chat_goal(self, handler, sender, turn, destination,
                 referenced_smiles=bound_row, dependency=proposal.arguments.get('dependency'))
             return None
@@ -1600,7 +1616,7 @@ class WebDecisionRuntime:
         if proposal.tool_name in PREDICTION_SKILLS:
             return prepare_web_request(turn.payload, prediction_tool=proposal.tool_name,
                 prediction_smiles=tuple(proposal.arguments['smiles']), prediction_rows=row_smiles,
-                prediction_row_count=row_count, **options)
+                prediction_row_count=row_count, reviewed_card=card, **options)
         if proposal.tool_name == 'target_database_search':
             return prepare_web_request(turn.payload, target_accessions=proposal.arguments['uniprot_ids'], **options)
         bound = GoalTools(self.registry).bind(proposal.tool_name, proposal.arguments, user_texts=tuple(subjects.values()))
@@ -1612,12 +1628,10 @@ class WebDecisionRuntime:
             from .goal_delivery import execute_chat_goal
             await execute_chat_goal(self, handler, sender, turn, destination)
             return None
-        structures = '、'.join(smiles)
-        prompt = (f"计算 {structures} 的分子量、logP、TPSA、HBA、HBD、可旋转键数和 QED。"
-                  if bound.tool_name == 'property_calculator' else f"只检查 {structures} 的 Lipinski 规则。")
-        plan = ScientificObligationCompiler().compile(prompt)
-        if plan.status != 'ready' or plan.required_tools != (bound.tool_name,):
-            raise DecisionAdmissionError('request_clarification_required')
+        try:
+            plan = ScientificObligationCompiler().compile_bound_descriptors(query, bound.tool_name, smiles)
+        except ScientificObligationError:
+            raise DecisionAdmissionError('request_clarification_required') from None
         if row and smiles == [row['smiles']]:
             projection.repeated_batch = batch
         turn.scientific_plan = plan
@@ -2453,7 +2467,7 @@ class WebDecisionRuntime:
                         if (self.full_web and (only_prediction or prepared.request_kind == 'chat' and turn.scientific_plan is None
                                 or conditional_selection and prepared.required_tools <= {'property_calculator', 'drug_likeness_assessment'})
                                 and envelope.enable_tools and not turn.tool_free_consultation
-                                and envelope.reference is None and envelope.selection is None
+                                and ((envelope.reference is None) == (envelope.selection is None))
                                 and envelope.query == execution_payload['message']):
                             prepared = await self._apply_default_selection(handler, sender, turn,
                                 allocation_sender or _TurnSender(sender, turn), envelope, prepared, options,
