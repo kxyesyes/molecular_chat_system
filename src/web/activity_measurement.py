@@ -40,11 +40,41 @@ _PROPOSED_PIC50 = re.compile(
     rf'(?<![A-Za-z0-9_])pIC(?:50|₅₀)\s*(?:{_OPERATOR})\s*(?:{_NUMBER}|[-−]\s*log(?:10|₁₀)?\s*[(（])', re.I)
 
 
+def _coordinated_request(text):
+    from src.agent.contracts.property_ranking_request import _SEPARATOR
+    return any(match.start() and match[0].strip(' ,，;；。.!！') for match in _SEPARATOR.finditer(text))
+
+
+def asks_measured_pic50_explanation(query):
+    from src.agent.activity_evidence_inspection import ACTIVITY_EXPLANATION
+    from src.agent.planning.request_parsing import _CLAUSE_END
+    from .decision_request import _RISK_SCAN
+
+    cause = ACTIVITY_EXPLANATION.search(query)
+    if not cause:
+        return False
+    background, question = query[:cause.start()], query[cause.end():]
+    readings = list(_READING.finditer(background.replace('−', '-')))
+    if (len(readings) != 1 or not readings[0]['unit'] or not _SOURCE_IC50.search(background)
+            or _PIC50_SCALE.search(background) or len(_PIC50_SCALE.findall(question)) != 1):
+        return False
+    # Each clause of the causal question must concern one of the two quantities.
+    def concentration(text):
+        return _SOURCE_IC50.search(text) or '浓度' in text or 'concentration' in text.casefold()
+    clauses = [part.strip() for part in re.split(_CLAUSE_END, question, flags=re.I) if part.strip()]
+    if (not concentration(question) or _coordinated_request(question)
+            or any(not (_PIC50_SCALE.search(part) or concentration(part)) for part in clauses)):
+        return False
+    remainder = background[:readings[0].start()] + ' ' + background[readings[0].end():] + ' ' + question
+    remainder = _SOURCE_IC50.sub(' ', _PIC50_SCALE.sub(' ', remainder))
+    return not (_OUTPUT_UNIT.search(remainder) or any(
+        token.lastgroup != 'boundary' for token in _RISK_SCAN.finditer(remainder.casefold())))
+
+
 def recover_single_conversion(query: str, proposed_text: str) -> tuple[str, str] | None:
     """A repeated typed scalar is an operation proposal. Only the user's reading supplies its value."""
     from src.agent.activity_evidence_inspection import ACTIVITY_EXPLANATION
     from src.agent.contracts.concept_request import is_concept_explanation
-    from src.agent.contracts.property_ranking_request import _SEPARATOR
     from src.agent.planning.request_parsing import _CLAUSE_END, positive_intent_text
     from src.agent.scientific_session.web_requirements import external_operation_requested, named_analysis_tools
     from .decision_request import _EXPLAIN, _RISK_SCAN
@@ -67,7 +97,7 @@ def recover_single_conversion(query: str, proposed_text: str) -> tuple[str, str]
     if request[scale.end():].strip() and not request.endswith(('?', '？')):
         return None
     if (re.search(r'[;；。!?！？\n]', request.rstrip('?？'))
-            or any(match.start() and match[0].strip(' ,，;；。.!！') for match in _SEPARATOR.finditer(request))
+            or _coordinated_request(request)
             or ACTIVITY_EXPLANATION.search(request) or is_concept_explanation(request) or _EXPLAIN.match(request)):
         return None
     other = request[:scale.start()] + ' ' + request[scale.end():]

@@ -33,6 +33,8 @@ with missing_fields and a specific question is available."""
 
 
 _ENDPOINT = re.compile(r'(?<![a-zA-Z0-9_])p?IC(?:50|₅₀)(?![a-zA-Z0-9_])|半数抑制浓度', re.I)
+_INVERSE_LOG = ('pIC50 是以 mol/L 表示的 IC50 的负常用对数。'
+                '达到半数抑制所需的浓度越低，pIC50 越大。')
 
 
 def quantity_scope(query):
@@ -108,8 +110,11 @@ def interpret_quantity(decision, query):
     unclear = ActivityIntent('请明确要解释的概念、要换算的实验读数，或要预测的分子和靶点。', 'partial')
     if isinstance(decision, (FinishDecision, ClarifyDecision)):
         from src.agent.scientific_session.ordinary_chat_policy import scan_claim_risks
-        from .activity_measurement import has_concentration_reading, recover_single_conversion
+        from .activity_measurement import (
+            asks_measured_pic50_explanation, has_concentration_reading, recover_single_conversion)
         if quantity_decision_correction(decision, query):
+            if asks_measured_pic50_explanation(query):
+                return ActivityIntent(_INVERSE_LOG)
             recovered = recover_single_conversion(query, decision.text)
             if recovered:
                 return ActivityIntent(*recovered)
@@ -120,8 +125,7 @@ def interpret_quantity(decision, query):
         has_unbound_value = not clarifying and _contains_unbound_number(text)
         if changed or has_unbound_value or scan_claim_risks(text):
             if not clarifying and _ENDPOINT.search(query) and not has_concentration_reading(query):
-                return ActivityIntent('pIC50 是以 mol/L 表示的 IC50 的负常用对数。'
-                                      '达到半数抑制所需的浓度越低，pIC50 越大。')
+                return ActivityIntent(_INVERSE_LOG)
             return unclear
         return ActivityIntent(text, 'partial' if clarifying else 'completed')
     if not isinstance(decision, ToolDecision):

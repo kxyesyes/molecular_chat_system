@@ -124,6 +124,21 @@ def test_repeated_finish_does_not_drop_unresolved_work(tmp_path, query, draft):
     assert len(model.intent_calls) == 2 and not activity.calls
 
 
+@pytest.mark.parametrize('extra', ['', '；同时计算该读数的 pIC50', '；另外预测 CCO 对 PDE 的活性', '并把这个数换算出来'])
+def test_numeric_background_does_not_hide_an_explanation_or_other_work(tmp_path, extra):
+    query = '报告的 IC50 是 25 nM。我关心的是概念：为什么 pIC50 越大，对应的半数抑制浓度越小' + extra + '？'
+    claim = FinishDecision(version='1', action='finish', response_kind='chat', text='pIC50 = 9.987。', evidence_ids=[])
+    model = QuantityModel([claim, claim])
+    activity = SyntheticActivity([])
+    handler = make_web_handler([activity], SQLiteAgentStateStore(tmp_path / 'background.sqlite'), model=model)
+    answer, _ = run_web_turn(handler, query)
+    assert not activity.calls and '9.987' not in answer['content'] and '7.6021' not in answer['content']
+    if extra:
+        assert answer['status'] == 'partial'
+    else:
+        assert answer['status'] == 'completed' and '负常用对数' in answer['content'] and '浓度越低' in answer['content']
+
+
 @pytest.mark.parametrize('entry', ['ordinary', 'goal'])
 @pytest.mark.parametrize('repeat_error', [False, True])
 def test_quantity_repairs_a_malformed_native_decision_once_before_any_tool(entry, repeat_error):

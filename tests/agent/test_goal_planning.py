@@ -165,7 +165,7 @@ def test_goal_is_available_with_only_activity_prediction_registered():
     assert goal_available({'activity_predictor'})
 
 
-@pytest.mark.parametrize('kind', ['mixed', 'repeat', 'bare_repeat', 'schema_then_finish', 'concept'])
+@pytest.mark.parametrize('kind', ['mixed', 'repeat', 'bare_repeat', 'schema_then_finish', 'concept', 'reading_concept'])
 def test_goal_quantity_rechecks_a_numeric_finish_before_dispatch(kind):
     from src.agent.contracts import AgentErrorCode, AgentExecutionError
     from src.agent.tooling.factory import build_tool_registry
@@ -177,6 +177,7 @@ def test_goal_quantity_rechecks_a_numeric_finish_before_dispatch(kind):
     query = {
         'mixed': measurement + '；另外' + prediction_clause,
         'concept': '只解释 pIC50 定义中以 10 为底的含义',
+        'reading_concept': '报告的 IC50 是 25 nM。我关心的是概念：为什么 pIC50 越大，对应的半数抑制浓度越小？',
     }.get(kind, measurement)
     explanation = 'pIC50 使用以十为底的负常用对数。'
     wrong = FinishDecision(version='1', action='finish', response_kind='chat', evidence_ids=[],
@@ -221,6 +222,11 @@ def test_goal_quantity_rechecks_a_numeric_finish_before_dispatch(kind):
                 assert all(value in answer['text'] for value in ('< 7.6021', '4.3', 'CCO'))
             elif kind == 'bare_repeat':
                 assert answer['status'] == 'partial' and '7.6021' not in answer['text'] and not state.receipts
+            elif kind == 'reading_concept':
+                text = answer['text']
+                assert answer['status'] == 'completed' and not state.receipts, answer
+                assert all(word in text for word in ('pIC50', '负', '对数', '浓度', '越大'))
+                assert ('越低' in text or '越小' in text) and '7.6021' not in text
             else:
                 assert answer['status'] == 'completed' and '< 7.6021' in answer['text'] and not state.receipts
     finally:
