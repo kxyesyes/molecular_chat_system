@@ -150,19 +150,21 @@ If the user replaces a waiting batch, submit plan_goal with "replace_candidate_b
 "steps", starting with the property_calculator batch in the new user's exact order. Only mark replacement
 when the user requests a new batch. Inspecting a named row never replaces the batch."""
 
+_CHANGE_REVIEW = """Interpret the user's latest goal independently. They have a verified table and a
+pending choice. A hypothetical, deferred, negated or quoted replacement does not change that table.
+For a read, propose plan_goal with steps:[{tool_name:"candidate_view",arguments:{field,show}}].
+field is molecular_weight, logp, tpsa or qed; show is min, max, all, a 1-based position or a unique SMILES.
+When the user requests an immediate replacement, propose plan_goal, with replace_candidate_batch:
+{"request_ref":"the complete original goal verbatim, including all qualifications"}, and steps starting
+with property_calculator, arguments.smiles containing all literal new rows in the user's order.
+Include arguments.refresh_request only for an explicit request to calculate again, quoting their wording.
+If unclear, clarify. Return one version 1 MedChat decision. Never execute an old pending action."""
+
 
 def _candidate_position(value, rows):
     if value in rows:
         return rows.index(value) + 1 if rows.count(value) == 1 else 0
     return displayed_row_position(value, count=len(rows))
-
-
-def _requested_batch_change(text, smiles):
-    """Require a direct replacement command before re-running an overlapping batch."""
-    rows = r'\s*(?:、|和|与|以及|,)\s*'.join(re.escape(row) for row in smiles)
-    command = (rf'(?:换一?批|(?:换一?批(?:比较)?|(?:把)?候选换成|改为比较)\s*{rows}|'
-               rf'用\s*{rows}\s*作为新(?:的)?一?批(?:次)?|(?:start|use) (?:a )?new batch)')
-    return bool(re.search(rf'(?:^|[，,。；;！？!?\n])\s*(?:请|现在|先)?\s*{command}\s*(?:$|[，,。；;！!\n])', text, re.I))
 
 
 def _bind_plan(decision, tools, user_texts, max_steps, query, *, verified_batch=None, previous_difference=None):
@@ -383,6 +385,7 @@ class _GoalRun:
         self.repair_used = False
         self.selection = None
         self.candidate_records = {}
+        self.review_candidate_change = False
         from .activity_quantity import ActivityIntent
         self.activity_target_reply = None
         if isinstance(state.pending_candidate, ActivityIntent):
@@ -665,6 +668,8 @@ class _GoalRun:
         return steps
 
     def _stop(self, notice='', *, completed=False):
+        if self.review_candidate_change and self.candidate_records and self.state.revision == 1:
+            return self._ask_candidate(*self.state.pending_candidate, self.candidate_records, notice)
         steps = self._current_steps()
         if not completed and self.proposal_revision == self.state.revision:
             missing = self._missing_requirements(steps, self.difference)
@@ -765,6 +770,13 @@ class _GoalRun:
         return {'content': json.dumps({'revision': self.state.revision, 'feedback': self.feedback})}
 
     def _plan_messages(self, payload):
+        if self.review_candidate_change and self.state.revision == 1:
+            key, _ = self.state.pending_candidate
+            request = dict(goal=self.state.goal, revision=1, plan_revision=0, plan=[], observations=[],
+                candidate_batch=self.candidate_records[key]['facts'], review_candidate_change=True,
+                feedback='Review the original user intent before changing the waiting table.')
+            # An independent interpretation must not see the first proposal as user intent.
+            return [{'role': 'user', 'content': json.dumps(request, ensure_ascii=False)}]
         plan = []
         for step in self.steps:
             args = step.arguments
@@ -837,7 +849,8 @@ class _GoalRun:
             request.update(self.activity_review.revision_context())
             messages = [{'role': 'user', 'content': json.dumps(request, ensure_ascii=False)}]
         else:
-            instruction, messages = _INSTRUCTION, self._plan_messages(payload)
+            instruction = _CHANGE_REVIEW if self.review_candidate_change and self.state.revision == 1 else _INSTRUCTION
+            messages = self._plan_messages(payload)
         timeout = min(self.deadline - time.monotonic(), 60)
         if timeout <= 0:
             self.stop_notice = '任务已达到时间上限，目标尚未完成。'
@@ -958,6 +971,10 @@ class _GoalRun:
                 self.answer = {'status': status, 'text': text}
                 self.state.sealed = True
                 return {'content': json.dumps({'status': status}), 'terminate': True}
+        elif (self.review_candidate_change and revision == 1 and self.candidate_records
+              and isinstance(decision, (ClarifyDecision, FinishDecision))):
+            return self._ask_candidate(*self.state.pending_candidate, self.candidate_records,
+                                       '请确认要替换当前清单，或继续查看、选择原候选。')
         elif isinstance(decision, ClarifyDecision):
             fields = set(decision.missing_fields)
             if 'candidate' in fields:
@@ -1057,7 +1074,8 @@ class _GoalRun:
                               **extra} if not (step_extra or extra):
                             return self._view_candidates(view)
                 waiting = self.candidate_records and revision == 1
-                replacing = waiting and decision.arguments.get('replace_candidate_batch') is True
+                change = decision.arguments.get('replace_candidate_batch')
+                replacing = waiting and (change is True or isinstance(change, dict))
                 if replacing:
                     args = dict(decision.arguments)
                     del args['replace_candidate_batch']
@@ -1098,12 +1116,22 @@ class _GoalRun:
                     raise ValueError
                 if waiting:
                     key, _ = self.state.pending_candidate
-                    waiting_rows = self.candidate_records[key]['arguments']['smiles']
-                    if any('smiles' in s.arguments and set(s.arguments['smiles']).issubset(waiting_rows) for s in steps):
-                        # Mentioning displayed structures authorizes viewing them. Re-running those
-                        # rows as a new batch also requires an affirmative instruction from the user.
-                        if not replacing or not _requested_batch_change(self.state.goal, steps[0].arguments['smiles']):
+                    batch = self.candidate_records[key]
+                    overlap = any(set(s.arguments.get('smiles', ())).intersection(batch['arguments']['smiles'])
+                                  for s in steps)
+                    if overlap or replacing or self.review_candidate_change:
+                        if not self.review_candidate_change:
+                            self.review_candidate_change = True
+                            if self.state.model_requests < self.model_budget:
+                                return {'content': 'Review the user request before changing the pending table.'}
+                            return self._ask_candidate(*self.state.pending_candidate, self.candidate_records)
+                        from .default_tool_selection import selection_subjects
+                        explicit = tuple(v for k, v in selection_subjects(self.state.goal).items()
+                                         if k.startswith('smiles:'))
+                        if (not replacing or change != {'request_ref': self.state.goal}
+                                or tuple(steps[0].arguments['smiles']) != explicit):
                             raise ValueError
+                        self.state.prior_property_rows = batch
                 if self.selection and revision == 1 and any(
                         s.arguments.get('smiles') != [self.selection['smiles']] and not (
                             s.tool_name == 'property_calculator' and s.key in self.observations)
@@ -1112,6 +1140,9 @@ class _GoalRun:
             except ValueError as exc:
                 from .goal_admet import EndpointProjectionError
                 self.feedback = 'Plan rejected: use plan_goal, catalog arguments and explicit user inputs.'
+                if self.review_candidate_change and self.candidate_records and revision == 1:
+                    return self._ask_candidate(*self.state.pending_candidate, self.candidate_records,
+                        '无法核对新清单的完整要求和顺序，请确认要替换的清单。')
                 if isinstance(exc, EndpointProjectionError):
                     if self.rejected_plan_revision == revision:
                         return self._stop(str(exc))
@@ -1144,6 +1175,7 @@ class _GoalRun:
                     return self._stop(str(exc))
                 self.rejected_plan_revision = 0
                 self.candidate_records = {}
+                self.review_candidate_change = False
                 self.difference = difference
                 await self._advance(revision, steps)
         if self.answer is not None:

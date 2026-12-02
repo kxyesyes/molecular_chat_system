@@ -7,7 +7,7 @@ import pytest
 
 from src.agent.contracts.decision import FinishDecision, ToolDecision
 from src.agent.decision_transport import DecisionResponse
-from src.web.goal_planning import GoalState, _requested_batch_change, run_goal
+from src.web.goal_planning import GoalState, run_goal
 
 
 @pytest.mark.parametrize('initial_dependency', [True, False])
@@ -37,16 +37,6 @@ def test_model_can_bind_a_rule_to_an_ordered_table_before_a_winner_exists(initia
     result = asyncio.run(run(GoalState(query), Model(decide), tools))
     assert tools.calls == [measurement, check]
     assert result['status'] == 'completed'
-
-
-@pytest.mark.parametrize("query,rows,expected", [
-    ("换批之前，先告诉我 CO 的分子量是多少？", ["CO"], False),
-    ("先别选，CO 的分子量是多少？", ["CO"], False),
-    ("把候选换成 CO 和 CCO，重新计算分子量", ["CO", "CCO"], True),
-    ("换一批，按顺序比较 CO 和 CCO 的分子量", ["CO", "CCO"], True),
-])
-def test_overlapping_batch_requires_an_affirmative_command(query, rows, expected):
-    assert _requested_batch_change(query, rows) is expected
 
 
 @pytest.mark.parametrize('operator,limit,raw,shown,expected', [
@@ -241,6 +231,60 @@ def test_adaptive_property_expansion_consumes_only_the_missing_input_in_a_single
             tools.bind('property_calculator', {'smiles': [s]}, user_texts=[s]).key for s in ['CCO', 'CCN']]
         record, = state.completed_observations.values()
         assert [s['evidence_id'] for s in record['row_sources']] == (['r2', 'r1'] if revised else ['r1', 'r2'])
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize('case', ['replace', 'hypothetical', 'missing_row', 'wrong_order', 'clipped_scope'])
+def test_waiting_batch_change_binds_the_reviewed_original_request_and_order(case):
+    from src.agent.tools.property_calculator import PropertyCalculator
+    from src.agent.tooling.factory import build_tool_registry
+    from src.web.goal_tools import GoalTools
+
+    registry = build_tool_registry([PropertyCalculator()])
+    try:
+        tools = GoalTools(registry)
+        initial = GoalState('比较 CCO、CCN 的 logP')
+        initial.trace_id, initial.session_id = 'first', 'owner'
+        async def start(payload, turn):
+            return plan((PROPERTY[0], {'smiles': ['CCO', 'CCN']})) if turn == 1 else finish('r1')
+        assert asyncio.run(run(initial, Model(start), tools))['status'] == 'completed'
+        order = ['CCN', 'CO']
+        key, = initial.completed_observations
+        goal = '这轮名单我定了，按 CCN、CO 这个次序列出 logP。'
+        if case == 'hypothetical':
+            goal = '假如把名单写成 CCN、CO，原表里比较轻的是谁？暂时还是留着原单。'
+        pending = (key, '等我挑一个再查规则。')
+        state = GoalState(goal, initial.completed_observations, pending)
+        state.trace_id, state.session_id = 'next', 'owner'
+        async def choose(payload, turn):
+            if not payload.get('review_candidate_change') and turn == 1:
+                proposal = plan((PROPERTY[0], {'smiles': order}))
+                proposal.arguments['replace_candidate_batch'] = True
+                return proposal
+            if payload.get('review_candidate_change'):
+                assert payload['goal'] == goal and not payload['observations'] and not payload['plan']
+                if case == 'hypothetical':
+                    return plan(('candidate_view', {'field': 'molecular_weight', 'show': 'min'}))
+                values = order[::-1] if case == 'wrong_order' else order[:1] if case == 'missing_row' else order
+                proposal = plan((PROPERTY[0], {'smiles': values}))
+                proposal.arguments['replace_candidate_batch'] = {'request_ref': goal[4:] if case == 'clipped_scope' else goal}
+                return proposal
+            record = payload['observations'][-1]
+            return finish(*(record.get('evidence_ids') or [record['id']]))
+        answer = asyncio.run(run(state, Model(choose), tools))
+        if case == 'replace':
+            assert answer['status'] == 'completed' and len(state.receipts) == 1
+            assert state.receipts[0]['provenance']['input_digest'] == tools.bind(
+                PROPERTY[0], {'smiles': ['CO']}, user_texts=['CO']).key
+            assert state.next_candidate_question is None
+            record, = state.completed_observations.values()
+            assert [r['smiles'] for r in record['facts']] == order
+        else:
+            assert answer['status'] == 'waiting_for_input' and state.receipts == []
+            assert state.next_candidate_question == pending
+            if case == 'hypothetical':
+                assert '第 2 个 CCN' in answer['text']
     finally:
         registry.close()
 

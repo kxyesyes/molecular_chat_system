@@ -94,7 +94,8 @@ def test_candidate_question_is_consumed_only_by_a_selection_on_its_socket(actual
                             evidence_ids=[r["id"] for r in observations if r["arguments"]["smiles"] == inputs])
             args = {"steps":[dict(tool_name=tool, arguments={"smiles": inputs})]}
             if replacing:
-                args["replace_candidate_batch"] = True
+                args["replace_candidate_batch"] = {"request_ref": goal} if current.get("review_candidate_change") else True
+                args["steps"][0]["arguments"]["refresh_request"] = "重新计算分子量"
             return dict(version="1", action="tool", tool_name="plan_goal", purpose="执行请求", arguments=args)
         async def ask(ws, message):
             await ws.send(dict(type="goal_start", message=message, enable_tools=True))
