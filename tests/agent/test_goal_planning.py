@@ -27,7 +27,7 @@ def test_model_can_bind_a_rule_to_an_ordered_table_before_a_winner_exists(initia
         if not observations or payload.get('review_rule_subjects'):
             proposed = plan(measurement)
             if initial_dependency or payload.get('review_rule_subjects'):
-                proposed.arguments['dependency'] = dict(field='molecular_weight', order='min',
+                proposed.arguments['dependency'] = dict(field='molecular_weight', order='min', display_order='ascending',
                                                        subject_ids=['smiles:1', 'smiles:2'])
             return proposed
         if len(observations) == 1:
@@ -37,6 +37,8 @@ def test_model_can_bind_a_rule_to_an_ordered_table_before_a_winner_exists(initia
     result = asyncio.run(run(GoalState(query), Model(decide), tools))
     assert tools.calls == [measurement, check]
     assert result['status'] == 'completed'
+    assert result['text'].index('| 2 | `CCN`') < result['text'].index('| 1 | `CCO`')
+    assert tools.calls[0][1]['smiles'] == ['CCO', 'CCN']
 
 
 @pytest.mark.parametrize('operator,limit,raw,shown,expected', [

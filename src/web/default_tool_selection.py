@@ -192,13 +192,17 @@ def bind_rule_dependency(rule, subjects, query, *, infer_explicit=False):
     if infer_explicit and rule is None and len(criteria) == 1:
         field, order = next(iter(criteria))
         rule = {'field': field, 'order': order, 'subject_ids': ids}
-    if (type(rule) is not dict or set(rule) != {"field", "order", "subject_ids"}
+    if (type(rule) is not dict or set(rule) - {"display_order"} != {"field", "order", "subject_ids"}
+            or rule.get("display_order", "input") not in ("ascending", "descending", "input")
             or rule["field"] not in ("molecular_weight", "logp") or rule["order"] not in ("min", "max")
             or len(ids) < 2 or rule["subject_ids"] != ids):
         raise ValueError("请确认用哪个性质、按什么顺序选择要检查的候选。")
     if criteria and criteria != {(rule['field'], rule['order'])}:
         raise ValueError("拟选择的比较条件与请求不一致，请确认要检查的候选。")
-    return {"field": rule["field"], "order": rule["order"], "smiles": [subjects[key] for key in ids]}
+    bound = {"field": rule["field"], "order": rule["order"], "smiles": [subjects[key] for key in ids]}
+    if "display_order" in rule:
+        bound["display_order"] = rule["display_order"]
+    return bound
 
 
 async def propose_default_tool(model, *, mode, query, subjects, catalog, input_limit, timeout_seconds,

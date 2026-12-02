@@ -108,6 +108,8 @@ Use only these subjects. After the revision is accepted, submit ordinary steps a
 When a rule is requested only for one end of an ordered table, declare this same dependency
 with the original subject IDs even before review_rule_subjects is set. A rule check on
 the first ranked row is not a request to check the remaining rows.
+If a sorted table is requested, also include dependency.display_order ("ascending" or "descending").
+This is the visible order only; the input subjects always keep their original IDs.
 A first plan may measure the complete requested property batch before declaring the ranking.
 Once its observation is available, include the dependency with the requested rule on the winning row.
 The server executes just the first missing step per proposal. Each time an observation arrives, reconsider
@@ -244,7 +246,7 @@ def _logp_pair(rows, difference):
     return None
 
 
-def _checked_report(steps, observations, *, notice='', status='completed', difference=None, query=''):
+def _checked_report(steps, observations, *, notice='', status='completed', difference=None, query='', rank=None):
     from .scientific_obligations import requested_descriptor_metrics
     from .property_comparison import batch_descriptor_comparison
     from .decision_chat import property_table
@@ -282,7 +284,19 @@ def _checked_report(steps, observations, *, notice='', status='completed', diffe
                   and isinstance(observation['facts'], list) and observation['facts']
                   and all('smiles' in row for row in observation['facts'])):
                 rows = observation['facts']
-                paragraphs.append(property_table([(row['smiles'], row) for row in rows], metrics))
+                positions = list(range(len(rows)))
+                sorted_view = (rank and rank.get('display_order') in ('ascending', 'descending')
+                               and rank['smiles'] == [row['smiles'] for row in rows])
+                if sorted_view:
+                    values = raw_descriptor_values(rows, rank['field'])
+                    if values is None and rank['field'] == 'molecular_weight':
+                        values = [row['molecular_weight'] for row in rows]
+                    if values is not None:
+                        positions.sort(key=values.__getitem__, reverse=rank['display_order'] == 'descending')
+                    else:
+                        sorted_view = False
+                paragraphs.append(property_table([(rows[i]['smiles'], rows[i]) for i in positions], metrics,
+                    original_positions=[i + 1 for i in positions] if sorted_view else None))
                 if compare:
                     comparison = batch_descriptor_comparison(
                         [{'smiles': row['smiles'], 'properties': row, 'raw_properties': row.get('raw_properties')}
@@ -701,7 +715,7 @@ class _GoalRun:
                       if (record := self.observations.get(step.key)))
         status = 'completed' if completed else 'partial' if partial else 'not_calculated'
         self.answer = _checked_report(steps, self.observations, notice=notice, status=status,
-                                      difference=self.difference, query=self.state.goal)
+                                      difference=self.difference, query=self.state.goal, rank=self.rule_dependency)
         status = self.answer['status']
         if bounds:
             self.answer['text'] = '\n\n'.join(filter(None, (self.answer['text'], bounds[0])))
@@ -1041,6 +1055,8 @@ class _GoalRun:
                 echoed = args.pop('dependency')
                 rule = self.rule_dependency
                 rank = {'field': rule['field'], 'order': rule['order']}
+                if isinstance(echoed, dict) and 'display_order' in echoed:
+                    rank['display_order'] = rule.get('display_order', 'input')
                 slots = [f'smiles:{i}' for i in range(1, len(rule['smiles']) + 1)]
                 if echoed not in (rule, {**rank, 'subject_ids': slots}, {**rank, 'subject_ids': rule['smiles']}):
                     return self._stop('计划中的比较条件或候选顺序与当前目标不一致，请确认要比较的性质和候选。')

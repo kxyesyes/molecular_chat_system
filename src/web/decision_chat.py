@@ -84,7 +84,7 @@ def scientific_display_answer(results, *, concise=False, metrics=None):
     return '\n'.join(lines)
 
 
-def property_table(rows, metrics):
+def property_table(rows, metrics, *, original_positions=None):
     """Display verified (SMILES, properties) rows in their supplied order."""
     columns = (
         ('formula', '分子式', 'molecular_formula'),
@@ -100,11 +100,13 @@ def property_table(rows, metrics):
     lines = [
         '## 分子性质计算结果',
         '',
-        '| SMILES | ' + ' | '.join(column[1] for column in selected) + ' |',
-        '|---|' + '|'.join('---' if column[0] == 'formula' else '---:' for column in selected) + '|',
+        ('| 原编号 ' if original_positions else '') + '| SMILES | ' + ' | '.join(column[1] for column in selected) + ' |',
+        ('|---:' if original_positions else '') + '|---|' + '|'.join('---' if column[0] == 'formula' else '---:' for column in selected) + '|',
     ]
-    for smiles, props in rows:
+    for i, (smiles, props) in enumerate(rows):
         structure = f'`{_display_cell(smiles)}`'
+        if original_positions:
+            structure = f'{original_positions[i]} | {structure}'
         lines.append('| ' + ' | '.join((structure, *(_display_cell(props.get(column[2]))
             for column in selected))) + ' |')
     return '\n'.join(lines)
