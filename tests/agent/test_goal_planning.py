@@ -136,6 +136,154 @@ class Model:
         return DecisionResponse(decision, None, "c1", {})
 
 
+def test_expanding_and_reordering_rdkit_table_uses_each_physical_row_and_cites_its_source(monkeypatch):
+    from src.agent.tools.property_calculator import PropertyCalculator
+    from src.agent.tooling.factory import build_tool_registry
+    from src.web.goal_tools import GoalTools
+
+    calculator = PropertyCalculator()
+    calculate = calculator.calculate_properties
+    calls = []
+    def counted(smiles, **kwargs):
+        calls.append(smiles)
+        return calculate(smiles, **kwargs)
+    monkeypatch.setattr(calculator, 'calculate_properties', counted)
+    registry = build_tool_registry([calculator])
+    tools = GoalTools(registry)
+    try:
+        previous = {}
+        for trace, order, expected in [('first', ['CCO'], ['CCO']), ('more', ['CCO', 'CCN'], ['CCN']),
+                                      ('reorder', ['CCN', 'CCO', 'CCN'], [])]:
+            state = GoalState('计算 ' + '、'.join(order) + ' 的 logP', previous)
+            state.session_id, state.trace_id = 'owner', trace
+            before = len(calls)
+            async def decide(payload, turn):
+                if turn == 1:
+                    return plan(('property_calculator', {'smiles': order}))
+                record = next(r for r in payload['observations'] if r['arguments']['smiles'] == order)
+                ids = record['evidence_ids'] if 'evidence_ids' in record else [record['id']]
+                if len(set(ids)) > 1 and turn == 2:
+                    return finish(ids[0])
+                return finish(*ids)
+            model = Model(decide)
+            answer = asyncio.run(run(state, model, tools))
+            assert calls[before:] == expected
+            assert answer['status'] == 'completed', answer
+            assert len(state.receipts) == bool(expected)
+            previous = state.completed_observations
+            record, = previous.values()
+            assert [r['smiles'] for r in record['facts']] == order
+            if trace == 'first':
+                original = record['facts'][0]['raw_properties']
+                continue
+            assert 'rejected' in model.inputs[-1]['feedback'].lower()
+            assert [s['trace_id'] for s in record['row_sources']] == [
+                'first' if smiles == 'CCO' else 'more' for smiles in order]
+            assert all(s['position'] == 1 for s in record['row_sources'])
+            assert next(r for r in record['facts'] if r['smiles'] == 'CCO')['raw_properties'] == original
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize('revised', [False, True])
+def test_adaptive_property_expansion_consumes_only_the_missing_input_in_a_single_goal(revised):
+    from src.agent.tools.property_calculator import PropertyCalculator
+    from src.agent.tooling.factory import build_tool_registry
+    from src.web.goal_tools import GoalTools
+
+    registry = build_tool_registry([PropertyCalculator()])
+    try:
+        tools = GoalTools(registry)
+        state = GoalState('先看 CCO 的性质，再考虑 CCN，比一下两者的 logP。')
+        state.session_id, state.trace_id = 'owner', 'one-goal'
+        async def decide(payload, turn):
+            if turn == 1:
+                return plan(PROPERTY)
+            if turn == 2:
+                return plan(('property_calculator', {'smiles': ['CCN', 'CCO'] if revised else ['CCO', 'CCN']}))
+            return finish(*payload['observations'][-1]['evidence_ids'])
+        async def progress(revision, phase, *args):
+            if revised and revision == 1 and phase == 'observed':
+                state.revise('现在按 CCN、CCO 的顺序列出 logP。')
+        model = Model(decide)
+        answer = asyncio.run(run(state, model, tools, progress=progress))
+        assert answer['status'] == 'completed', (answer, [p['feedback'] for p in model.inputs])
+        assert [r['provenance']['input_digest'] for r in state.receipts] == [
+            tools.bind('property_calculator', {'smiles': [s]}, user_texts=[s]).key for s in ['CCO', 'CCN']]
+        record, = state.completed_observations.values()
+        assert [s['evidence_id'] for s in record['row_sources']] == (['r2', 'r1'] if revised else ['r1', 'r2'])
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize('case', ['ordinary', 'other_owner', 'old_backend', 'old_adapter', 'changed_fact',
+                                  'refresh', 'failure'])
+def test_ordinary_descriptor_row_replans_only_from_current_physical_evidence(monkeypatch, case):
+    from src.agent.tools.property_calculator import PropertyCalculator
+    from src.agent.tooling.factory import build_tool_registry
+    from src.web.goal_delivery import inherit_property_batch
+    from src.web.goal_tools import GoalTools
+    from src.web.property_comparison import accepted_property_evidence
+
+    calculator = PropertyCalculator()
+    registry = build_tool_registry([calculator])
+    try:
+        tools = GoalTools(registry)
+        adapter = registry.resolve('property_calculator')
+        item = adapter.execute({'query': 'CCO'})
+        result = dict(trace_id='original', tool_result_sequence=[
+            dict(tool_name=item.tool_name, status='succeeded', success=True, data=item.data,
+                 quality={'validated': True, 'evidence_id': 'receipt'},
+                 provenance=dict(tool_name=item.tool_name, tool_version=adapter.spec.version,
+                                 input_digest='original-input', fallback_used=False, demo_mode=False))])
+        saved = accepted_property_evidence(result, '计算 CCO 的 logP', 'owner')
+        if case == 'old_backend':
+            saved['row_sources'][0]['backend_version'] = 'retired'
+        elif case == 'old_adapter':
+            saved['tool_version'] = 'retired'
+        elif case == 'changed_fact':
+            saved['descriptor_row']['raw_properties']['logp'] = 145
+        owner = 'other' if case == 'other_owner' else 'owner'
+        order = ['CCO', 'CCN']
+        query = ('重新计算' if case == 'refresh' else '计算') + ' CCO、CCN 的 logP'
+        state = GoalState(query)
+        state.session_id, state.trace_id = owner, 'new'
+        inherit_property_batch(state, [{'property_evidence': saved}], owner, tools)
+        assert not state.previous  # The prior row cannot authorize a new subject or old plan.
+        calls = []
+        calculate = calculator.calculate_properties
+        def counted(smiles, **kwargs):
+            calls.append(smiles)
+            return None if case == 'failure' else calculate(smiles, **kwargs)
+        monkeypatch.setattr(calculator, 'calculate_properties', counted)
+        async def decide(payload, turn):
+            if turn == 1:
+                return plan(('property_calculator', dict(smiles=order,
+                            **({'refresh_request': '重新计算'} if case == 'refresh' else {}))))
+            record = payload['observations'][-1]
+            if case == 'failure':
+                from src.agent.contracts.decision import ClarifyDecision
+                return ClarifyDecision(version='1', action='clarify', question='请核对未完成的输入。',
+                                       missing_fields=['goal'])
+            return finish(*(record.get('evidence_ids') or [record['id']]))
+        answer = asyncio.run(run(state, Model(decide), tools))
+        assert calls == (['CCN'] if case in {'ordinary', 'failure'} else order)
+        assert answer['status'] == ('partial' if case == 'failure' else 'completed'), answer
+        if case == 'failure':
+            assert '第 2 项 CCN' in answer['text'] and 'CCO' in answer['text']
+        if case == 'ordinary':
+            from src.web.property_rows import table_record
+            from src.web.property_comparison import recorded_descriptor
+            record, = state.completed_observations.values()
+            table = table_record(record, owner, state.trace_id)
+            assert table.get('view_id') and 'evidence_id' not in table
+            reply = recorded_descriptor('第二个的 logP 是多少？', [{'batch_property_evidence': table}], owner)
+            selected = reply['history_update']['property_evidence']
+            assert selected['trace_id'] == 'new' and selected['evidence_id'] == 'r1'
+    finally:
+        registry.close()
+
+
 class Tools:
     catalog = {name: {} for name, _ in (PROPERTY, RULES, TARGET)}
 

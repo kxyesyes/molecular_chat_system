@@ -61,8 +61,9 @@ def read_molecular_row(projection, preflight, references, pointer, *, selected_t
     rows, batches = {}, {}
     batch = descriptor_context(projection.history, owner).get('batch_property_evidence')
     if batch:
+        from .property_rows import table_identity
         rows['properties'] = [(row['smiles'], True) for row in batch['rows']]
-        batches['properties'] = batch['evidence_id']
+        batches['properties'] = table_identity(batch)
     pointer = pointer or (pending and pending['pointer'])
     if pointer and references:
         view = references.get(pointer, session_id=owner)

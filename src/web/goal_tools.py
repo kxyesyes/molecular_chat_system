@@ -41,6 +41,7 @@ class BoundStep:
     key: str
     admet_endpoints: tuple[str, ...] = ()
     admet_endpoint_refs: tuple[tuple[str, str], ...] = ()
+    refresh: bool = False
 
     @property
     def arguments(self):
@@ -224,6 +225,7 @@ class GoalTools:
             facts, message = molecular_facts(step.tool_name, rows)
             complete = all(r["status"] == "succeeded" for r in coverage)
             if not complete:
+                receipt['row_statuses'] = coverage
                 message = (message + '\n' + batch_failure_message(coverage)).strip()
         recorded = {
             "tool_name": step.tool_name, "tool_version": step.version, "input_digest": step.key,

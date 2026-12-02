@@ -31,6 +31,8 @@ class GoalState:
         self._dispatch_lock = Lock()
         self.sealed = False
         self.receipts = []
+        self.session_id = self.trace_id = None
+        self.prior_property_rows = None
         self.rule_dependency = None
         self.rank_subjects = None
         self.previous_condition = previous_condition
@@ -113,6 +115,9 @@ An ok=false attempt has no scientific evidence. Do not retry it unchanged. If it
 if independent work remains, plan it and preserve awareness of what could not be established.
 When ALL steps of the current plan have valid results, submit action "finish", response_kind "scientific",
 text "完成", and evidence_ids containing every actual receipt id from that plan, with no obsolete receipts.
+For an ordered property view cite every listed evidence_ids entry; the view itself is not a receipt.
+Adding or reordering SMILES can reuse verified descriptor rows. Only for an explicit request to calculate
+again, include refresh_request in the property step arguments with the user's exact words asking for a fresh run.
 Do not fabricate id values. If inputs or a requirement cannot be resolved with this catalog, submit action
 "clarify" with a question and missing_fields (e.g. ["smiles"], ["uniprot_id"], ["goal"]). Never claim success
 when a necessary analysis is unsupported. Never propose writes, new molecules, or docking execution.
@@ -180,6 +185,11 @@ def _bind_plan(decision, tools, user_texts, max_steps, query, *, verified_batch=
                 endpoints = tuple(dict.fromkeys((*endpoints, *_requested_admet_endpoints(query))))
             step = tools.bind(name, args, user_texts=user_texts)
             steps.append(replace(step, admet_endpoints=endpoints, admet_endpoint_refs=bound_refs))
+        elif name == 'property_calculator' and 'refresh_request' in args:
+            phrase = args.pop('refresh_request')
+            if not isinstance(phrase, str) or not phrase.strip() or phrase not in positive_intent_text(query):
+                raise ValueError('重新计算需要本轮明确提出的请求。')
+            steps.append(replace(tools.bind(name, args, user_texts=user_texts), refresh=True))
         else:
             steps.append(tools.bind(name, args, user_texts=user_texts))
     if len({step.key for step in steps}) != len(steps):
@@ -340,6 +350,7 @@ class _GoalRun:
         self.difference = None
         self.previous_inputs = []
         self.observations = {}
+        self.source_aliases = {}
         for key, record in state.previous.items():
             args = record['arguments']
             inputs = args['smiles'] if 'smiles' in args else [args['uniprot_id']]
@@ -349,7 +360,11 @@ class _GoalRun:
                 continue
             if step.key == key and self._source_current(record):
                 self.previous_inputs.extend(inputs)
-                self.observations[key] = dict(record, revision=0, id=f'p{len(self.observations)+1}')
+                saved = dict(record, revision=0, id=f'p{len(self.observations)+1}')
+                if saved.get('view_id'):
+                    saved.pop('id')
+                    saved['evidence_ids'] = self._row_citations(saved['row_sources'])
+                self.observations[key] = saved
         self.reported_reuse = set()
         self.failed_steps = {}
         self.feedback = ''
@@ -461,8 +476,43 @@ class _GoalRun:
         return valid
 
     def _source_current(self, record):
+        if record.get('row_sources'):
+            from .property_rows import current_rows
+            rows = current_rows(record, self.state.session_id, record['tool_version'])
+            return all(fact['smiles'] in rows for fact in record['facts'])
         return (record['tool_name'] != 'admet_predictor' or not record['ok']
                 or self.tools.admet_source_is_current(record['facts']))
+
+    def _row_citations(self, sources):
+        ids = []
+        for source in sources:
+            key = (source['trace_id'], source['evidence_id'])
+            if key[0] == self.state.trace_id:
+                receipt = key[1]
+            else:
+                receipt = self.source_aliases.setdefault(key, 's' + str(len(self.source_aliases) + 1))
+            if receipt not in ids:
+                ids.append(receipt)
+        return ids
+
+    def _property_rows(self, step):
+        from .property_rows import current_rows
+        known = {}
+        if step.tool_name == 'property_calculator' and not getattr(step, 'refresh', False):
+            for record in [self.state.prior_property_rows, *self.observations.values()]:
+                if record and record.get('row_sources'):
+                    known.update(current_rows(record, self.state.session_id, step.version))
+        return known
+
+    def _publish_property_view(self, step, known, revision):
+        from .decision_chat import property_table
+        from src.agent.evidence import EvidenceLedger
+        order = step.arguments['smiles']
+        facts, sources = zip(*(known[s] for s in order))
+        self.observations[step.key] = dict(tool_name=step.tool_name, tool_version=step.version,
+            arguments=step.arguments, revision=revision, ok=True, facts=list(facts), row_sources=list(sources),
+            view_id='property-view-' + EvidenceLedger.output_digest(list(sources)),
+            evidence_ids=self._row_citations(sources), message=property_table(list(zip(order, facts)), ()))
 
     def _drop_stale_predictions(self):
         for key, record in list(self.observations.items()):
@@ -832,9 +882,13 @@ class _GoalRun:
 
     def _planning_observations(self):
         from src.agent.scientific_session.decision_policy import _web_admet_model_data
-        return [dict(record, facts=_web_admet_model_data(record['facts']))
-                if record['tool_name'] == 'admet_predictor' and record['ok'] else record
-                for record in self.observations.values()]
+        observations = []
+        for record in self.observations.values():
+            view = {k: v for k, v in record.items() if k not in {'row_sources', 'view_id'}}
+            if record['tool_name'] == 'admet_predictor' and record['ok']:
+                view['facts'] = _web_admet_model_data(record['facts'])
+            observations.append(view)
+        return observations
 
     async def execute_tool(self, call):
         self._check_cancel()
@@ -917,11 +971,13 @@ class _GoalRun:
                 self._bind_ranked_rules(steps, finishing=True)
             except ValueError as exc:
                 return self._stop(str(exc))
-            ids = [self.observations[s.key]['id'] for s in steps if self.observations.get(s.key, {}).get('ok')]
+            checked = [self.observations[s.key] for s in steps if self.observations.get(s.key, {}).get('ok')]
+            ids = list(dict.fromkeys(i for record in checked for i in
+                       (record['evidence_ids'] if record.get('view_id') else [record['id']])))
             missing = self._missing_requirements(steps, self.difference)
             if missing:
                 self.feedback = 'Finish rejected. Cover the original request: ' + ', '.join(key for key, _ in missing)
-            elif steps and len(ids) == len(self.steps):
+            elif steps and len(checked) == len(self.steps):
                 if set(ids) == set(decision.evidence_ids):
                     return self._stop(completed=True)
                 self.feedback = 'Finish rejected. Cite exactly the verified results of this plan: ' + ', '.join(ids)
@@ -1078,7 +1134,9 @@ class _GoalRun:
             if revision != self.state.revision:
                 return
             record = self.observations.get(step.key)
-            if record is None or (not record['ok'] and record['revision'] < revision):
+            refresh = getattr(step, 'refresh', False) and record and record.get('view_id')
+            if (record is None or refresh or (not record['ok'] or getattr(step, 'refresh', False))
+                    and record['revision'] < revision):
                 pending.append(step)
             elif not record['ok']:
                 self.failed_steps.setdefault(revision, {})[step.key] = step
@@ -1090,10 +1148,16 @@ class _GoalRun:
         if not pending:
             self.feedback = 'All steps attempted. Finish using matching ids, adapt to failures, or clarify.'
             return
+        step = pending[0]
+        known = self._property_rows(step)
+        order = step.arguments.get('smiles', ())
+        if known and all(s in known for s in order):
+            self._publish_property_view(step, known, revision)
+            await self.progress(revision, 'reused', '已按当前顺序复用分子性质结果。', step.tool_name)
+            return
         if len(self.state.receipts) >= self.tool_budget:
             self._stop('已用完本次工具调用次数，目标尚未完成。')
             return
-        step = pending[0]
         if self.numeric_condition and EXISTING_ONLY.search(self.state.goal):
             self._stop('当前可复用的记录不足，无法仅用已有数据完成这一步。')
             return
@@ -1105,10 +1169,15 @@ class _GoalRun:
         def dispatch_guard():
             return self.state.claim_dispatch(revision, self.cancelled, self.deadline)
 
+        physical = step
+        if known and any(s in known for s in order):
+            missing = list(dict.fromkeys(s for s in order if s not in known))
+            physical = self.tools.bind(step.tool_name, {'smiles': missing}, user_texts=self.binding_inputs)
+
         def execute():
             if not dispatch_guard():
                 return None
-            return self.tools.execute(step, dispatch_guard=dispatch_guard)
+            return self.tools.execute(physical, dispatch_guard=dispatch_guard)
 
         result = await settle_owned_call(execute, worker_owner=self.worker_owner, deadline=self.deadline)
         self._check_cancel()
@@ -1118,13 +1187,35 @@ class _GoalRun:
                      **{'provenance': result.get('provenance', {}), 'tool_version': result.get('tool_version')})
         self.state.receipts.append(audit)
         record = dict(tool_name=step.tool_name, tool_version=result.get('tool_version'),
-                      arguments=step.arguments, revision=revision, ok=result['ok'],
+                      arguments=physical.arguments, revision=revision, ok=result['ok'],
                       facts=result['facts'], message=result['message'])
         if record['ok']:
             record['id'] = audit['id'] = 'r' + str(len(self.state.receipts))
+            if (step.tool_name == 'property_calculator' and self.state.trace_id and self.state.session_id
+                    and audit['provenance'].get('output_digest')):
+                from .property_rows import current_rows, row_sources
+                record['source_trace_id'], record['source_evidence_id'] = self.state.trace_id, record['id']
+                record['row_sources'] = row_sources(record['facts'], owner=self.state.session_id,
+                    trace=self.state.trace_id, evidence_id=record['id'], provenance=audit['provenance'])
+                known.update(current_rows(record, self.state.session_id, physical.version))
         else:
             self.failed_steps.setdefault(revision, {})[step.key] = step
-        self.observations[step.key] = record
+        if physical is not step and record['ok']:
+            self._publish_property_view(step, known, revision)
+        elif physical is not step:
+            from .decision_chat import property_table
+            from src.agent.validators.partial_observations import batch_failure_message
+            by_smiles = {s: row for s, (row, _) in known.items()}
+            by_smiles.update((r['smiles'], r) for r in record['facts'])
+            rows = [(s, by_smiles[s]) for s in order if s in by_smiles]
+            statuses = {r['smiles']: r['status'] for r in result.get('row_statuses', ())}
+            missing = [dict(position=i, smiles=s, status=statuses.get(s, 'not_calculated'))
+                       for i, s in enumerate(order, 1) if s not in by_smiles]
+            cause = '' if statuses else '\n' + record['message']
+            self.observations[step.key] = dict(record, arguments=step.arguments, facts=[r for _, r in rows],
+                message=property_table(rows, ()) + '\n' + batch_failure_message(missing) + cause)
+        else:
+            self.observations[step.key] = record
         if self.state.revision == revision:
             message = TOOL_LABELS[step.tool_name] + ('已完成。' if record['ok'] else '未获得可核验结果。')
             await self.progress(revision, 'observed', message, step.tool_name)

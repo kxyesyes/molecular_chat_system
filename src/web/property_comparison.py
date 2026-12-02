@@ -74,13 +74,14 @@ _NAMED_COMPARISON_MEMBER = re.compile(
 
 def descriptor_context(history, session_id):
     """Return the current molecule and its ordered batch from the last turn."""
+    from .property_rows import table_identity
     previous = history[-1] if history else {}
     context = previous.get('descriptor_carry', previous)
     records = {}
     for field in ('property_evidence', 'batch_property_evidence'):
         record = context.get(field)
         if (session_id and isinstance(record, dict) and record.get('session_id') == session_id
-                and record.get('trace_id') and record.get('evidence_id')):
+                and record.get('trace_id') and table_identity(record)):
             records[field] = record
     if records:
         records['descriptor_metric'] = context.get('descriptor_metric')
@@ -207,9 +208,9 @@ def recorded_descriptor(query, history, session_id, *, selected_smiles=None):
                 'history_update': {**context, 'descriptor_metric': key}}
     if selected:
         row = selected[0]
-        if not single or single.get('canonical_smiles') != row['smiles']:
-            single = {k: batch[k] for k in ('session_id', 'trace_id', 'evidence_id')}
-            single.update(row, canonical_smiles=row['smiles'])
+        from .property_rows import selected_property_evidence
+        position = next(i for i, fact in enumerate(rows, 1) if fact is row)
+        single = selected_property_evidence(batch, position)
     elif not current:
         single = None
     if not single and (selected_smiles or not question or not (question.prior or unnamed)):
@@ -381,12 +382,24 @@ def accepted_property_evidence(result, query, session_id):
     molecule = Chem.MolFromSmiles(row.get("smiles", ""))
     if molecule is None or Chem.MolToSmiles(molecule) != identity[0].canonical_smiles:
         return None
-    return {
+    saved = {
         **values, "smiles": row["smiles"], "canonical_smiles": Chem.MolToSmiles(molecule),
         "molecule_label": _adjacent_molecule_label(query, identity[0].smiles),
         "session_id": session_id, "trace_id": result["trace_id"],
         "evidence_id": quality["evidence_id"], "tool_version": provenance.get("tool_version"),
     }
+    if item['tool_name'] == 'property_calculator' and saved['tool_version']:
+        from src.agent.evidence import EvidenceLedger
+        from .goal_tools import molecular_facts
+        from .property_rows import row_sources
+        digest = EvidenceLedger.output_digest(data)
+        if (provenance.get('output_digest') in (None, digest) and all(finite_number(properties.get(k))
+                for k in ('tpsa', 'qed', 'hba', 'hbd', 'rotatable_bonds'))):
+            facts, _ = molecular_facts('property_calculator', data)
+            saved.update(descriptor_row=facts[0], row_sources=row_sources(facts, owner=session_id,
+                trace=result['trace_id'], evidence_id=quality['evidence_id'],
+                provenance=dict(provenance, output_digest=digest)))
+    return saved
 
 
 def accepted_batch_property_evidence(result, query, session_id):
@@ -446,6 +459,10 @@ def accepted_batch_property_evidence(result, query, session_id):
         batch['tool_version'] = version
         for fact, saved in zip(facts, batch['rows']):
             saved.update(fact, smiles=saved['smiles'])
+        from .property_rows import row_sources
+        if provenance.get('input_digest'):
+            batch['row_sources'] = row_sources(batch['rows'], owner=session_id, trace=result['trace_id'],
+                evidence_id=batch['evidence_id'], provenance=dict(provenance, output_digest=EvidenceLedger.output_digest(data)))
     return batch
 
 
@@ -481,8 +498,9 @@ def batch_lipinski_followup(query, history, session_id):
         r'\s*(?:和|与|、)\s*(?:SMILES\s*[:：=]\s*)?(?P<two>[A-Za-z0-9@+\-\[\]()\\/=#$%.*:]+?)'
         r'[。.!！?？]?\s*', query, re.I)
     if (selection or structure_selection) and isinstance(pending, dict):
+        from .property_rows import table_identity
         if (pending.get('session_id') != session_id or not pending.get('trace_id')
-                or not pending.get('evidence_id') or not pending.get('rows')):
+                or not table_identity(pending) or not pending.get('rows')):
             return {'content': '无法核对待选择的分子记录，请重新提交。', 'status': 'not_calculated'}
         if structure_selection:
             from src.agent.candidate_evidence_followup import _canonical
@@ -496,6 +514,8 @@ def batch_lipinski_followup(query, history, session_id):
             return {'content': f"请从上一轮的 {len(pending['rows'])} 个结构中指定两个不同的结构或序号。",
                     'status': 'not_calculated', 'pending': pending}
         evidence = {**pending, 'rows': [pending['rows'][index - 1] for index in indices]}
+        if pending.get('row_sources'):
+            evidence['row_sources'] = [pending['row_sources'][index - 1] for index in indices]
         previous = {'agent_used': True, 'batch_property_evidence': evidence}
         query = '根据刚才的结果，分别判断这两个分子是否符合 Lipinski 五规则。'
     match = re.fullmatch(
