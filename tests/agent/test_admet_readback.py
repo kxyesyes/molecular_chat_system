@@ -1,10 +1,13 @@
 """Read requests resolved against a single accepted ADMET batch (synthetic values)."""
+import asyncio
+import json
 from copy import deepcopy
 
 import pytest
 
 from src.agent.candidate_evidence_followup import accepted_candidate_evidence
 from tests.agent.test_candidate_evidence_followup import observation
+from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, chat_decision, cookie_for
 
 
 @pytest.fixture
@@ -33,6 +36,120 @@ def test_compare_read_keeps_requested_order_and_compares_recorded_precision(evid
     assert content.index('CCN') < content.index('CCO')
     assert all(term in content for term in ('0.40007', '0.40008', '最高', 'CCO', '最低', 'CCN'))
     assert evidence == original
+
+
+@pytest.mark.parametrize('operation,positions,expected', [
+    ('subtract', [2, 1], '-0.00001'), ('subtract', [1, 2], '0.00001'),
+    ('absolute_difference', [2, 1], '0.00001')])
+def test_admet_difference_uses_order_and_recorded_scores(evidence, operation, positions, expected):
+    from src.agent.admet_readback import read_admet_evidence
+    view = read_admet_evidence(evidence, 'owner', operation=operation, positions=positions, endpoints=['DILI'])
+    assert view['status'] == 'completed'
+    line = next(line for line in view['content'].splitlines() if '差' in line)
+    assert f'= {expected}。' in line
+    assert ('第 2 项 − 第 1 项' in line) == (operation == 'subtract' and positions == [2, 1])
+    assert '最高为 CCO' in view['content']
+
+
+def test_readback_delivers_each_requested_endpoint_difference_and_keeps_its_unit(evidence, tmp_path):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    evidence['candidates'][1]['admet']['endpoints']['Solubility_AqSolDB']['value'] = -2.7891234567
+    model = ReadModel(dict(source='admet', field='subtract', endpoints=['DILI', 'Solubility_AqSolDB'],
+                           positions=[2, 1], scope='existing', remaining=''))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'delta.sqlite'), model)
+    history = [{'candidate_evidence': evidence}]
+    result, frames = run_web_turn(handler, '对 DILI 和水溶解度，分别给出第二个减第一个的差，以及谁更高。', history, 'owner')
+    assert result['status'] == 'completed', result
+    for expected in ('-0.00001', '-1.5551235 log(mol/L)', '最高为 CCO'):
+        assert expected in result['content']
+    assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+    assert history[-1]['candidate_evidence']['read_focus']['field'] == 'subtract'
+
+
+def test_difference_requires_two_known_compatible_operands(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    for positions in ([], [1], [1, 1], [1, 3]):
+        assert read_admet_evidence(evidence, 'owner', operation='subtract', positions=positions,
+                                   endpoints=['DILI'])['status'] == 'needs_clarification'
+    evidence['candidates'][0]['admet'].pop('model_version')
+    result = read_admet_evidence(evidence, 'owner', operation='subtract', positions=[1, 2], endpoints=['DILI'])
+    assert result['status'] == 'partial' and '模型版本' in result['content'] and '0.00001' not in result['content']
+
+
+def test_legacy_summary_without_numeric_endpoint_cannot_supply_a_difference(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    prior = evidence['candidates'][0]['admet']
+    del prior['endpoints']['DILI']
+    prior['dili_risk'] = {'value': 0.40, 'threshold': .5, 'hit': False}
+    result = read_admet_evidence(evidence, 'owner', operation='absolute_difference', positions=[1, 2],
+                                 endpoints=['DILI', 'Solubility_AqSolDB'])
+    assert result['status'] == 'partial'
+    assert 'DILI 未返回' in result['content'] and 'DILI 记录值的绝对差' not in result['content']
+    assert 'Solubility_AqSolDB 记录值的绝对差 = 0 log(mol/L)' in result['content']
+
+
+def test_differences_of_close_values_use_recorded_precision_and_never_render_negative_zero(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    values = [row['admet']['endpoints']['Solubility_AqSolDB'] for row in evidence['candidates']]
+    values[0]['value'], values[1]['value'] = -1.234567891, -1.234567892
+    def difference():
+        return read_admet_evidence(evidence, 'owner', operation='subtract', positions=[2, 1],
+                                   endpoints=['Solubility_AqSolDB'])['content']
+    assert '-1e-9 log(mol/l)' in difference().lower()
+    values[0]['value'], values[1]['value'] = 0.0, -0.0
+    assert '= 0 log(mol/L)' in difference()
+
+
+def test_numeric_difference_without_winner_still_answers_the_requested_operation(evidence):
+    from src.web.web_business import WebTurnProjection
+    turn = WebTurnProjection('只给数值：第2个减第1个 DILI 是多少，不用比较谁高。',
+                             'owner', [{'candidate_evidence': evidence}])
+    result = turn.read_admet('subtract', ['DILI'], [2, 1])
+    assert result['status'] == 'completed'
+    assert '= -0.00001。' in result['content']
+    assert '最高' not in result['content'] and '最低' not in result['content']
+
+
+def test_disputed_quoted_operand_cannot_support_a_difference_or_ranking(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    result = read_admet_evidence(evidence, 'owner', operation='subtract', positions=[2, 1],
+                                 endpoints=['DILI'], quoted_values={'DILI': 0.8})
+    assert result['status'] == 'partial' and '引用数值' in result['content']
+    assert '记录值差' not in result['content'] and '最高' not in result['content']
+
+
+def test_restored_admet_pair_subtraction_uses_operand_order_and_no_tools(actual_app, evidence):
+    async def run():
+        async def respond(payload):
+            proposal = dict(source='admet', field='subtract', endpoints=['DILI'], positions=[2, 1],
+                            scope='existing', remaining='')
+            return chat_decision(json.dumps(proposal))
+
+        async with actual_app(mode='pi', ordinary_policy='medchat-web-v1', respond=respond) as bundle:
+            cookie = await cookie_for(bundle.app)
+            owner = bundle.app.app.state.agent_session_store.resolve_and_touch(cookie)
+            evidence['session_id'] = owner
+            pointer = bundle.app.agent_state_store.save_research_readback(owner, {'candidate_evidence': evidence})
+            restore = {'type': 'restore_research_context', 'pointer': pointer}
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as foreign:
+                await foreign.ready()
+                await foreign.send(restore)
+                assert (await foreign.receive())['available'] is False
+            async with ActualSocket(bundle.app, cookie) as socket:
+                await socket.ready()
+                await socket.send(restore)
+                assert (await socket.receive())['available'] is True
+                frames = await socket.turn({'message': '在第二个的 DILI 分数里减掉第一个。谁的分数高？',
+                                            'enable_tools': True, 'enable_rag': False})
+                assert frames[-1]['status'] == 'completed'
+                assert all(term in frames[-1]['content'] for term in ('第 2 项 − 第 1 项', '-0.00001', '最高为 CCO'))
+                assert not any(frame.get('tool_result_sequence') or frame.get('event', {}).get('event') == 'tool_started'
+                               for frame in frames)
+                assert len(bundle.calls) == 1
+
+    asyncio.run(run())
 
 
 def test_read_interpretation_uses_classification_and_regression_with_recorded_units(evidence):

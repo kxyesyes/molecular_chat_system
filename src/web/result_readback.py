@@ -56,7 +56,7 @@ def available_reads(projection):
     previous = projection.history[-1]
     question = projection.query
     catalog = {}
-    from src.agent.admet_readback import admet_read_catalog
+    from src.agent.admet_readback import READ_FIELDS, admet_read_catalog
     candidate = previous.get('candidate_evidence')
     admet = admet_read_catalog(candidate, projection.session_id)
     # Established consultation turns already call Pi with the accepted facts.
@@ -71,7 +71,7 @@ def available_reads(projection):
         needs_table = previous_batch_requested(question) or multiple_rows or bool(focus)
         if ((needs_table and not is_concept_explanation(question))
                 or not projection.readback_contexts.get('prior_candidate_context')):
-            catalog['admet'] = {**admet, 'fields': ['value', 'compare', 'explain'], 'focus': focus}
+            catalog['admet'] = {**admet, 'fields': list(READ_FIELDS), 'focus': focus}
     # These are domains with live evidence, not complete question templates.
     descriptor = descriptor_context(projection.history, projection.session_id).get('property_evidence')
     if descriptor and re.search(r'测|来源|出处|实验|怎么算|怎么得|origin|measur|experiment|derived', question, re.I):

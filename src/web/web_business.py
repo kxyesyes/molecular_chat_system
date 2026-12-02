@@ -587,7 +587,9 @@ class WebTurnProjection:
         return record, rows if isinstance(rows, list) else []
 
     def read_admet(self, operation, endpoints, positions, *, quoted_values=None, query=None):
-        from src.agent.admet_readback import ENDPOINT_ALIASES, admet_read_catalog, read_admet_evidence
+        from src.agent.admet_readback import (
+            ENDPOINT_ALIASES, PAIR_DIFFERENCES, admet_read_catalog, read_admet_evidence,
+        )
         from src.agent.contracts.displayed_row import descriptor_positions
         from src.agent.planning.request_parsing import positive_intent_text
         from .default_tool_selection import selection_subjects
@@ -604,6 +606,7 @@ class WebTurnProjection:
             named = [subject for key, subject in selection_subjects(positive).items() if key.startswith('smiles:')]
         except (ValueError, DecisionAdmissionError):
             return {'content': '请确认要读取的候选编号。', 'status': 'needs_clarification'}
+        explicit_rows = named_positions
         if named:
             display = [row['canonical_smiles'] for row in rows]
             if any(subject not in display for subject in named):
@@ -611,9 +614,14 @@ class WebTurnProjection:
             named_rows = [display.index(subject) + 1 for subject in named]
             if named_positions and named_rows != named_positions:
                 return {'content': '所给结构与候选编号不一致，请核对。', 'status': 'needs_clarification'}
-            positions = named_rows
-        if named_positions and (operation != 'compare' or len(named_positions) > 1):
-            positions = named_positions
+            explicit_rows = named_rows
+        if operation in PAIR_DIFFERENCES:
+            # Mention order can differ from operand order ("subtract B from A").
+            # The server verifies membership against explicit rows before accepting the plan.
+            if any(position not in positions for position in explicit_rows):
+                return {'content': '请核对要相减的两个候选及其顺序。', 'status': 'needs_clarification'}
+        elif explicit_rows and (named or operation != 'compare' or len(explicit_rows) > 1):
+            positions = explicit_rows
         catalog = admet_read_catalog(evidence, self.session_id)
         if catalog:
             names = {key.casefold(): key for key in catalog['endpoints']}
@@ -637,6 +645,8 @@ class WebTurnProjection:
         if answer.pop('reused_evidence', None) is not None:
             record = deepcopy(evidence)
             record['read_focus'] = {'positions': positions or list(range(1, len(rows) + 1)), 'endpoints': endpoints}
+            if operation in PAIR_DIFFERENCES:
+                record['read_focus']['field'] = operation
             self.entry['candidate_evidence'] = record
         return answer
 
