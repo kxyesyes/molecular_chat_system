@@ -204,7 +204,8 @@ def test_preflight_separates_trailing_instructions_from_ligands():
             read_turn(f'PDB 6SAM，配体 CCO、CCN，{label}。', "owner", batch, 100)
 
 
-def test_source_bound_novel_note_only_inspects_and_keeps_the_old_report(tmp_path, monkeypatch):
+@pytest.mark.parametrize('plain_first,quote_punctuation', [(False,False),(False,True),(True,False)])
+def test_source_bound_novel_note_only_inspects_and_keeps_the_old_report(tmp_path, monkeypatch, plain_first, quote_punctuation):
     from src.web import docking_preflight
 
     query = '6SAM 的配体清单：CCO、CCN；麻烦看看能否得到能用的三维构象。'
@@ -218,7 +219,9 @@ def test_source_bound_novel_note_only_inspects_and_keeps_the_old_report(tmp_path
         reviews, checks = [], []
         async def classify(prompt, **_):
             reviews.append(json.loads(prompt.split('\n')[-1])['question'])
-            return json.dumps(dict(policy='inspect', ligands='CCO、CCN', note=note))
+            if plain_first and len(reviews) == 1:
+                return 'inspect'
+            return json.dumps(dict(policy='inspect', ligands='CCO、CCN', note=note + ('。' if quote_punctuation else '')))
         async def inspect(batch, live):
             assert live()
             checks.append(batch.inputs)
@@ -232,10 +235,23 @@ def test_source_bound_novel_note_only_inspects_and_keeps_the_old_report(tmp_path
             await settle(runtime)
             report = frames(sender.websocket)[-1]['content']
             assert '候选 1 · CCO · 通过' in report and '候选 2 · CCN · 通过' in report
-            assert reviews == [query] and checks == [('CCO', 'CCN')]
+            assert reviews == [query] * (2 if plain_first else 1) and checks == [('CCO', 'CCN')]
             assert sender._ligand_preflight.previous_report.pdb == '1CRN'
             assert not rig.calls and not c.coordinator._roots
     asyncio.run(run())
+
+
+def test_inspection_span_repair_cannot_change_to_a_docking_action():
+    from src.web.docking_preflight import LigandPreflight, choose_policy
+    answers = iter(['inspect', 'require_all'])
+
+    async def generate(*args, **kwargs):
+        return next(answers)
+
+    app = SimpleNamespace(model=SimpleNamespace(generate=generate), model_request_gate=ModelRequestGate())
+    original = LigandPreflight('owner', '', (), input_error='第 3 项需要核对。')
+    query = '6SAM 的配体清单：CCO、CCN；能生成构象吗？'
+    assert asyncio.run(choose_policy(app, query, original)) == 'inspect'
 
 
 def test_unavailable_model_never_starts_a_preparation(tmp_path):

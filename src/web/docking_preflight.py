@@ -90,6 +90,7 @@ def receptor_ids(query):
 def bind_ligand_note(query, ligands, note, owner, previous, max_ligands):
     """Bind an inspection-only selection to the whole source list before a sentence boundary."""
     label = LIGAND_LIST_LABEL.search(query)
+    note = note.strip().rstrip('。.!！?？').rstrip()
     if (not label or not ligands or not note or any(ch in ligands for ch in '；;。!?！？\n')
             or any(ch in note for ch in '、；;') or receptor_ids(note) or _OPAQUE_LABEL.fullmatch(note)):
         raise ValueError('请把完整配体清单单独列出，并另起一句写预检要求。')
@@ -214,15 +215,30 @@ async def choose_policy(application, query, batch, *, direct=False):
         + json.dumps(dict(question=query, pdb=batch.pdb, ligands=batch.inputs,
                           checked=batch.report(), input_error=batch.input_error,
                           direct=direct, previous_report_available=bool(batch.previous_report)), ensure_ascii=False))
-    async def classify():
+    async def request(instruction):
         async with application.model_request_gate.request():
             from src.system.ollama_model import OllamaModel
             model = application.model
             if isinstance(model, OllamaModel):
-                return await model.generate_async(prompt, temperature=0, max_tokens=384, strict_errors=True)
-            return await model.generate(prompt, temperature=0, max_tokens=384)
+                return await model.generate_async(instruction, temperature=0, max_tokens=384, strict_errors=True)
+            return await model.generate(instruction, temperature=0, max_tokens=384)
+
+    async def classify():
+        answer = (await request(prompt)).strip()
+        label = LIGAND_LIST_LABEL.search(query)
+        if (answer == 'inspect' and batch.input_error and label
+                and re.search(r'[；;。！？!?\n]\s*\S', query[label.end():])):
+            # The action is settled. Ask only for source spans, never new permissions.
+            repair = ('本轮已选定仅预检。若清单后确有独立的操作说明，返回 '
+                      '{"policy":"inspect","ligands":"完整清单原文","note":"结尾说明原文"}。'
+                      '完整保留每项配体，包括无效项。没有这样的说明就返回 inspect。\n'
+                      + json.dumps({'question': query}, ensure_ascii=False))
+            quoted = (await request(repair)).strip()
+            return quoted if quoted.startswith('{') else 'inspect'
+        return answer
+
     try:
-        answer = (await asyncio.wait_for(classify(), 30)).strip()
+        answer = await asyncio.wait_for(classify(), 30)
     except Exception:
         # Provider diagnostics may contain request text. Keep this turn
         # recoverable without treating a failed classification as consent.
