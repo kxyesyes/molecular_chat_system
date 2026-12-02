@@ -19,6 +19,36 @@ def test_hydrogen_bond_acceptor_descriptor_does_not_start_ligand_preflight():
     assert read_turn("对受体 6SAM 先预检 CCO 和 C。", "owner", None, 100).inputs == ("CCO", "C")
 
 
+@pytest.mark.parametrize('question', [
+    '以 6SAM 为背景，配体 CCO、CCN，哪个分子的极性更高？',
+    '把配体 CCO 和 CCN 的分子量告诉我，不要做分子对接',
+])
+def test_ligand_list_validation_cannot_replace_batch_for_an_unrelated_goal(tmp_path, question):
+    from src.web.docking_preflight import LigandPreflight
+
+    async def run():
+        rig = Rig(tmp_path)
+        runtime, sender = runtime_sender(socket_for())
+        old = LigandPreflight(sender.websocket.scope['agent_session_id'], '1CRN', ('CO', 'CCC'))
+        old.rows = [(i, raw, {'ok': True}) for i, raw in enumerate(old.inputs, 1)]
+        sender._ligand_preflight = old
+        seen = []
+
+        async def classify(prompt, **_):
+            seen.append(json.loads(prompt.split('\n')[-1]))
+            return 'other'
+
+        runtime.application.model = SimpleNamespace(generate=classify)
+        runtime.application.model_request_gate = ModelRequestGate()
+        async with rig.client() as client:
+            c = controller(runtime, rig.coordinator(client), enabled=True)
+            assert not await c.handle(sender, {'message': question})
+            assert seen[0]['question'] == question and seen[0]['input_error']
+            assert sender._ligand_preflight is old
+            assert not frames(sender.websocket) and not rig.calls and not c.coordinator._roots
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("items,ordinal", [
     ("bad_smiles、CCO、CCN", 1), ("CCO、bad_smiles、CCN", 2), ("CCO、CCN、bad_smiles", 3),
     ("未知，CCO，CCN", 1), ("CCO，CCN，未知", 3), ("bad_smiles、bad_smiles_2", 1),
@@ -137,7 +167,10 @@ def test_rejected_replacement_keeps_previous_report_read_only(tmp_path, monkeypa
     policies = iter(["inspect", "explain", "previous_report", "require_all", "inspect", "inspect", "require_all",
                      "previous_report", "previous_report", "previous_report", "explain"])
 
-    async def choose(*_):
+    async def choose(_application, query, batch):
+        if query == replacement:
+            assert batch.input_error
+            return "inspect"
         return next(policies)
 
     async def check(batch, live):

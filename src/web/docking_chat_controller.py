@@ -297,11 +297,26 @@ class DockingChatController:
         # Detach the caller's bounded plain history before the first await. The
         # coordinator remains the sole owner of the actual source snapshot.
         if clarification is not None:
-            from .docking_preflight import LigandPreflight
+            from .docking_preflight import LigandPreflight, choose_policy
+            from src.agent.persistence.redaction import contains_secret_material
             previous = getattr(sender, '_ligand_preflight', None)
             prior = previous.last_checked_report() if previous and previous.owner == owner else None
-            sender._ligand_preflight = LigandPreflight(owner, '', (), input_error=clarification,
-                                                      previous_report=prior)
+            rejected = LigandPreflight(owner, '', (), input_error=clarification, previous_report=prior)
+            # An input error describes what would be invalid *for docking*. A
+            # loosely phrased property or target question can mention the same
+            # ligands and PDB without replacing the installed preflight batch.
+            if (not payload.get('reference') and not payload.get('selection')
+                    and getattr(self.runtime.application, 'model', None) is not None
+                    and not contains_secret_material(query)):
+                refresh = getattr(self.runtime.application, '_refresh_llm_config_from_env', None)
+                if refresh:
+                    await refresh()
+                policy = await choose_policy(self.runtime.application, query, rejected)
+                if policy == 'other':
+                    return False
+                if not self._live(sender) or sender.websocket.scope['agent_session_id'] != owner:
+                    return True
+            sender._ligand_preflight = rejected
             await self._error(sender, 'docking_unavailable', rejected=True,
                               batch_clarification=True, message=clarification)
             return True

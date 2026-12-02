@@ -152,7 +152,9 @@ def read_turn(query, owner, previous, max_ligands):
 async def choose_policy(application, query, batch):
     prompt = (
         "你负责理解首页配体制备对话。根据问题、完整的配体清单和本批已有的检查记录，"
-        "只输出一个英文动作名。先识别本轮是否给执行设置了条件，再区分只查看或解释。"
+        "只输出一个英文动作名。先根据用户整句话判断所求操作。input_error 只是按配体清单解析时的错误，"
+        "不能证明用户在请求对接。即使用户提到 PDB、配体或先前的对接，只问其他性质时也要输出 other。"
+        "然后识别本轮是否给执行设置了条件，再区分只查看或解释。"
         "inspect 表示只预检或暂不运行；explain 表示解释本批记录；"
         "previous_report 仅表示用户明确要求回看上一批已完成的预检记录；"
         "换批后问哪些通过默认指新批，即使新清单有错也选择 explain。"
