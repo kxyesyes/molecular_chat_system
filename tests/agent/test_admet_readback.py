@@ -38,6 +38,97 @@ def test_compare_read_keeps_requested_order_and_compares_recorded_precision(evid
     assert evidence == original
 
 
+def test_recognizing_one_endpoint_does_not_discard_other_semantically_selected_columns(evidence):
+    from src.web.web_business import WebTurnProjection
+    for row, value in zip(evidence['candidates'], (.61, .32)):
+        row['admet']['endpoints']['BBB_Martins'] = dict(value=value, unit='-', task_type='classification')
+    turn = WebTurnProjection('想比较进入中枢的倾向和肝损伤风险。', 'owner', [{'candidate_evidence': evidence}])
+    answer = turn.admet_read_result(dict(field='compare', endpoints=['BBB_Martins', 'DILI'], positions=[2, 1],
+                                         endpoint_refs={'BBB_Martins': '进入中枢的倾向'}))
+    assert answer['status'] == 'completed' and 'BBB_Martins' in answer['content'] and 'DILI' in answer['content']
+    assert turn.entry['candidate_evidence']['read_focus']['endpoints'] == ['BBB_Martins', 'DILI']
+    assert answer['content'].index('候选 2') < answer['content'].index('候选 1')
+
+
+def test_unbound_extra_criteria_cannot_be_delivered_or_silently_removed(evidence):
+    from src.web.web_business import WebTurnProjection
+    turn = WebTurnProjection('只看这两项的 DILI。', 'owner', [{'candidate_evidence': evidence}])
+    answer = turn.read_admet('compare', ['DILI', 'Solubility_AqSolDB'], [1, 2])
+    assert answer['status'] == 'partial' and '核对' in answer['content'] and '-1.234' not in answer['content']
+    assert '0.40007' in answer['content']
+
+
+def test_an_explicitly_excluded_column_is_not_reintroduced_by_the_model(evidence):
+    from src.web.web_business import WebTurnProjection
+    turn = WebTurnProjection('比较水溶性，不要比较肝损伤风险。', 'owner', [{'candidate_evidence': evidence}])
+    answer = turn.read_admet('compare', ['Solubility_AqSolDB', 'DILI'], [1, 2])
+    assert answer['status'] == 'completed'
+    assert 'Solubility_AqSolDB' in answer['content'] and 'DILI' not in answer['content']
+
+
+def test_admet_sufficiency_answers_the_empirical_question_with_its_observed_basis(evidence):
+    from src.agent.admet_readback import valid_admet_read
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    query = '只凭这批水溶性预测，能否判断口服给药后谁更有效？'
+    read = dict(source='admet', field='assess_outcome', endpoints=['Solubility_AqSolDB'], positions=[1, 2],
+                judgment='口服给药后谁更有效', scope='existing', remaining='')
+    assert valid_admet_read(read)
+    turn = WebTurnProjection(query, 'owner', [{'candidate_evidence': evidence}])
+    answer = read_result(turn, read, enable_tools=False)
+    assert answer['status'] == 'completed'
+    assert all(s in answer['content'] for s in ('不能', '口服给药后谁更有效', '实测', '-1.234', 'CCO', 'CCN'))
+    assert '最高为' not in answer['content']
+    assert read_result(turn, {**read, 'judgment': '与用户无关的结论'}, enable_tools=False)['status'] == 'partial'
+    unrelated = {**read, 'endpoints': ['Solubility_AqSolDB', 'HIA_Hou'],
+                 'endpoint_refs': {'HIA_Hou': '口服给药'}}
+    answer = read_result(turn, unrelated, enable_tools=False)
+    assert answer['status'] == 'completed' and '不能' in answer['content'] and 'HIA_Hou' not in answer['content']
+
+
+def test_priority_uses_endpoint_order_and_exposes_the_basis_for_a_provisional_ranking(evidence):
+    from src.agent.admet_readback import valid_admet_read
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    for row, value in zip(evidence['candidates'], (.61, .32)):
+        row['admet']['endpoints']['BBB_Martins'] = dict(value=value, unit='-', task_type='classification')
+    turn = WebTurnProjection('按过脑倾向由高到低，再按肝损伤风险从低到高，能否定一个验证顺序？',
+                             'owner', [{'candidate_evidence': evidence}])
+    read = dict(source='admet', field='assess_priority', endpoints=['BBB_Martins', 'DILI'], positions=[2, 1],
+                directions=['higher', 'lower'], endpoint_refs={'BBB_Martins': '过脑倾向'}, scope='existing', remaining='')
+    assert valid_admet_read(read)
+    answer = read_result(turn, read, enable_tools=False)
+    assert answer['status'] == 'completed'
+    assert '候选 1 CCO → 候选 2 CCN' in answer['content']
+    assert answer['content'].index('BBB_Martins') < answer['content'].index('DILI')
+    assert all(s in answer['content'] for s in ('初筛', '实测', '0.40008', '0.32'))
+    del evidence['candidates'][1]['admet']['endpoints']['BBB_Martins']
+    turn = WebTurnProjection(turn.query, 'owner', [{'candidate_evidence': evidence}])
+    answer = read_result(turn, read, enable_tools=False)
+    assert answer['status'] == 'partial' and '未返回' in answer['content'] and ' → ' not in answer['content']
+
+
+def test_admet_priority_without_directions_identifies_the_missing_criterion(evidence):
+    from src.web.web_business import WebTurnProjection
+    turn = WebTurnProjection('这些已有性质能否定先后？', 'owner', [{'candidate_evidence': evidence}])
+    answer = turn.admet_read_result(dict(field='assess_priority', endpoints=['DILI'], positions=[1, 2]))
+    assert all(s in answer['content'] for s in ('DILI', '方向', '实测')) and ' → ' not in answer['content']
+
+
+def test_home_delivers_a_judgment_from_owned_rows_without_new_predictions(evidence, tmp_path):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    model = ReadModel(dict(source='admet', field='assess_outcome', endpoints=['Solubility_AqSolDB'],
+                           positions=[2, 1], judgment='实际暴露更高', scope='existing', remaining=''))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'assess.sqlite'), model)
+    question = '按第二项、第一项看水溶性数据，能直接判断哪项实际暴露更高吗？'
+    answer, frames = run_web_turn(handler, question, [{'candidate_evidence': evidence}], 'owner')
+    assert answer['status'] == 'completed' and all(s in answer['content'] for s in ('不能', '实测', '实际暴露更高'))
+    assert answer['content'].index('CCN') < answer['content'].index('CCO')
+    assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+
+
 def test_signed_difference_operands_are_independent_of_display_order(evidence):
     from src.web.result_readback import read_result
     from src.web.web_business import WebTurnProjection

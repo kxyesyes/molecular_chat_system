@@ -591,7 +591,9 @@ class WebTurnProjection:
             return self._clarify_admet_read('请说明要查看的候选、ADMET 端点和所需结果。')
         return self.read_admet(read['field'], read['endpoints'], read['positions'], query=query,
                                minuend=read.get('minuend'), subtrahend=read.get('subtrahend'),
-                               include_explanation=read.get('include_explanation', False))
+                               include_explanation=read.get('include_explanation', False),
+                               judgment=read.get('judgment'), directions=read.get('directions'),
+                               endpoint_refs=read.get('endpoint_refs'))
 
     def _clarify_admet_read(self, message):
         evidence, rows = self._prior_candidate_rows()
@@ -600,9 +602,10 @@ class WebTurnProjection:
         return {'content': message, 'status': 'partial', 'awaiting_admet_clarification': True}
 
     def read_admet(self, operation, endpoints, positions, *, minuend=None, subtrahend=None,
-                   include_explanation=False, quoted_values=None, query=None):
+                   include_explanation=False, quoted_values=None, query=None, judgment=None, directions=None,
+                   endpoint_refs=None):
         from src.agent.admet_readback import (
-            ENDPOINT_ALIASES, PAIR_DIFFERENCES, admet_read_catalog, default_pair_order, read_admet_evidence,
+            PAIR_DIFFERENCES, admet_read_catalog, bind_admet_endpoints, default_pair_order, read_admet_evidence,
         )
         from src.agent.contracts.displayed_row import descriptor_positions, separate_row_subtraction
         from src.agent.planning.request_parsing import positive_intent_text
@@ -611,6 +614,8 @@ class WebTurnProjection:
         evidence, rows = self._prior_candidate_rows()
         query = self.query if query is None else query
         positive = positive_intent_text(query)
+        if operation == 'assess_outcome' and (not judgment or judgment not in query):
+            return self._clarify_admet_read('请确认希望根据当前预测判断的实际结局。')
         if re.search(r'(?:重新|再做|重跑|重做|再)\s*(?:一次)?\s*(?:预测|评估)|'
                      r'\b(?:rerun|repredict|predict again)\b', positive, re.I):
             return {'content': '当前操作只能读取已有预测，本次尚未执行新的预测。', 'status': 'not_calculated'}
@@ -650,17 +655,16 @@ class WebTurnProjection:
                 return self._clarify_admet_read('请核对要相减的两个候选及其顺序。')
         elif explicit_rows and (named or operation != 'compare' or len(explicit_rows) > 1):
             positions = explicit_rows
-        catalog = admet_read_catalog(evidence, self.session_id)
-        if catalog:
-            names = {key.casefold(): key for key in catalog['endpoints']}
-            names.update(ENDPOINT_ALIASES)
-            pattern = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
-            explicit = [names[m[0].casefold()] for m in re.finditer(
-                r'(?<![A-Za-z0-9_])(?:' + pattern + r')(?![A-Za-z0-9_])', positive, re.I)]
-            if explicit:
-                endpoints = list(dict.fromkeys(explicit))
         if not endpoints:
             endpoints = focus.get('endpoints', [])
+        unresolved = []
+        catalog = admet_read_catalog(evidence, self.session_id)
+        if catalog:
+            selected, unresolved = bind_admet_endpoints(catalog['endpoints'], endpoints, query, positive,
+                                                        endpoint_refs or {}, judgment)
+            if selected != endpoints:
+                directions = None  # The preference order belonged to the original criterion list.
+            endpoints = selected
         if not positions and operation != 'compare':
             positions = focus.get('positions', [])
         full_precision = re.search(r'完整(?:精度|原值|数值)|(?:不要|无需|不)(?:四舍五入|舍入)|'
@@ -670,9 +674,13 @@ class WebTurnProjection:
         answer = read_admet_evidence(evidence, self.session_id, operation=operation,
                                      endpoints=endpoints, positions=positions, minuend=minuend, subtrahend=subtrahend,
                                      quoted_values=quoted_values, include_explanation=include_explanation,
-                                     full_precision=bool(full_precision), values_only=bool(values_only))
+                                     full_precision=bool(full_precision), values_only=bool(values_only),
+                                     judgment=judgment, directions=directions)
         if answer['status'] == 'needs_clarification':
             return self._clarify_admet_read(answer['content'])
+        if unresolved:
+            answer['content'] += '\n请核对是否还要使用这些指标：' + '、'.join(unresolved) + '。'
+            answer['status'] = 'partial'
         if answer.pop('reused_evidence', None) is not None:
             record = deepcopy(evidence)
             record['read_focus'] = {'positions': positions or list(range(1, len(rows) + 1)), 'endpoints': endpoints}

@@ -4,11 +4,13 @@ from __future__ import annotations
 import math
 import re
 from decimal import Decimal
+from itertools import groupby
 
 
 _ENDPOINT = re.compile(r'[A-Za-z0-9_-]{1,100}')
 PAIR_DIFFERENCES = ('subtract', 'absolute_difference')
-READ_FIELDS = ('value', 'compare', 'explain', *PAIR_DIFFERENCES)
+ASSESSMENTS = ('assess_outcome', 'assess_priority')
+READ_FIELDS = ('value', 'compare', 'explain', *PAIR_DIFFERENCES, *ASSESSMENTS)
 ENDPOINT_ALIASES = {'herg': 'hERG', 'dili': 'DILI', '水溶解度': 'Solubility_AqSolDB',
                     '溶解度': 'Solubility_AqSolDB', '水溶性': 'Solubility_AqSolDB',
                     '肝毒性': 'DILI', '肝损伤': 'DILI', '半衰期': 'Half_Life_Obach'}
@@ -21,6 +23,15 @@ READ_INSTRUCTION = (
     'identified by the arithmetic roles or by the only two rows. '
     'Choose the field from the current question: value for numbers, explain for meanings, '
     'compare for extrema or ordering, absolute_difference for how far apart two scores are. '
+    'A question asking what decision the evidence supports is an ADMET read, even if every value is known. '
+    'For whether these predictions establish an actual outcome, choose assess_outcome and add judgment, '
+    'a short verbatim phrase from the question naming that outcome. For whether to prioritize candidates '
+    'using the predicted criteria, choose assess_priority. Use all intended endpoint IDs in priority order '
+    'and add directions in the same order ("higher" or "lower" only for an expressed preference, '
+    '"unspecified" otherwise). If the user limits the basis of the judgment to one endpoint, use only it. '
+    'Never add a desirable endpoint as if the user had requested it. Do not propose scores or conclusions. '
+    'For each endpoint described indirectly, include endpoint_refs, an object mapping its ID to the '
+    'verbatim words naming that criterion. An outcome being judged is not an extra requested predictor. '
     'Ordering alone never asks for subtraction. If the user wants the gap as well as the winner, '
     'choose a difference field: it already returns the winner. For a numeric read that also asks '
     'for interpretation, meaning or causes, add include_explanation:true. Do not drop either request. '
@@ -37,15 +48,24 @@ READ_INSTRUCTION = (
 
 
 def valid_admet_read(read):
-    return (set(read) - {'minuend', 'subtrahend', 'include_explanation'}
+    return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'judgment', 'directions', 'endpoint_refs'}
             == {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'}
             and read['source'] == 'admet' and read['field'] in READ_FIELDS
+            and (('judgment' in read) == (read['field'] == 'assess_outcome'))
+            and ('judgment' not in read or isinstance(read['judgment'], str) and 0 < len(read['judgment']) <= 180)
+            and ('directions' not in read or read['field'] == 'assess_priority'
+                 and isinstance(read['directions'], list) and isinstance(read['endpoints'], list)
+                 and len(read['directions']) == len(read['endpoints'])
+                 and all(d in ('higher', 'lower', 'unspecified') for d in read['directions']))
             and all(read.get(role) is None or type(read[role]) is int for role in ('minuend', 'subtrahend'))
             and type(read.get('include_explanation', False)) is bool
             and read['scope'] in ('current', 'existing') and isinstance(read['remaining'], str)
             and isinstance(read['positions'], list) and all(type(i) is int for i in read['positions'])
             and isinstance(read['endpoints'], list)
-            and all(isinstance(key, str) and _ENDPOINT.fullmatch(key) for key in read['endpoints']))
+            and all(isinstance(key, str) and _ENDPOINT.fullmatch(key) for key in read['endpoints'])
+            and ('endpoint_refs' not in read or isinstance(read['endpoint_refs'], dict) and all(
+                key in read['endpoints'] and isinstance(term, str) and 0 < len(term.strip()) <= 180
+                for key, term in read['endpoint_refs'].items())))
 
 
 _KNOWN = {
@@ -88,6 +108,34 @@ def admet_read_catalog(evidence, session_id):
             'previous_operation': {k: saved[k] for k in ('field', 'minuend', 'subtrahend') if k in saved}}
 
 
+def bind_admet_endpoints(catalog, proposed, query, positive, refs, judgment):
+    """Bind criteria to the requested evidence, separately from the outcome it might support."""
+    names = {key.casefold(): key for key in catalog}
+    names.update(ENDPOINT_ALIASES)
+    pattern = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    matcher = re.compile(r'(?<![A-Za-z0-9_])(?:' + pattern + r')(?![A-Za-z0-9_])', re.I)
+    basis = positive.replace(judgment, '') if judgment else positive
+    explicit = [names[m[0].casefold()] for m in matcher.finditer(basis)]
+    excluded = {names[m[0].casefold()] for m in matcher.finditer(query)} - set(explicit)
+    overlap = set(explicit).intersection(proposed)
+    bound, unresolved = [], []
+    for key in proposed:
+        if key in excluded:
+            continue
+        term = refs.get(key)
+        if term and term not in basis:
+            if not (term in query and (term not in positive or judgment and term in judgment)):
+                unresolved.append(key)
+        elif term and matcher.fullmatch(term) and names[term.casefold()] != key:
+            unresolved.append(key)
+        elif not term and explicit and key not in explicit:
+            if overlap:
+                unresolved.append(key)
+        else:
+            bound.append(key)
+    return list(dict.fromkeys([*bound, *explicit])), unresolved
+
+
 def _endpoint_value(name, detail):
     if not isinstance(detail, dict):
         return None
@@ -119,7 +167,8 @@ def default_pair_order(operation, row_count, minuend, subtrahend, referenced_row
 
 
 def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions, minuend=None, subtrahend=None,
-                        include_explanation=False, quoted_values=None, full_precision=False, values_only=False):
+                        include_explanation=False, quoted_values=None, full_precision=False, values_only=False,
+                        judgment=None, directions=None):
     """Render trusted endpoint values. Arguments describe what to read; they carry no measurements."""
     rows = _rows(evidence, session_id)
     if not rows or not any(_prediction(row) for row in rows):
@@ -136,10 +185,10 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     if operation == 'subtract' and (type(minuend) is not int or type(subtrahend) is not int
                                     or {minuend, subtrahend} != set(positions)):
         return {'content': '请说明从哪个候选的值中减去哪一个。', 'status': 'needs_clarification'}
-    if not positions and len(rows) > 1 and operation != 'compare':
+    if not positions and len(rows) > 1 and operation not in ('compare', *ASSESSMENTS):
         return {'content': '想查看本批的哪个候选？请提供编号或结构。', 'status': 'needs_clarification'}
     positions = list(dict.fromkeys(positions or range(1, len(rows) + 1)))
-    if operation == 'compare' and len(positions) < 2:
+    if operation in ('compare', 'assess_priority') and len(positions) < 2:
         return {'content': '比较需要至少两个候选。', 'status': 'needs_clarification'}
 
     lines, missing = [], False
@@ -180,7 +229,8 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                         explanations['calibration'] = '该端点记录未提供概率校准证据，不能由此推断人体事件发生概率。'
                     else:
                         explanations[key] = f'{name}的回归值是模型对该端点的数值估计，实验测量需要单独核实。'
-    if operation != 'explain' and len(positions) > 1 and (operation in PAIR_DIFFERENCES or not values_only):
+    if operation not in ('explain', 'assess_outcome') and len(positions) > 1 and (
+            operation in (*PAIR_DIFFERENCES, 'assess_priority') or not values_only):
         for key, values in scores.items():
             if len(values) != len(positions):
                 continue
@@ -215,4 +265,24 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     lines.extend(explanations.values())
     if include_explanation and explanations and len(positions) > 1:
         lines.append('单凭这些预测值无法确定候选差异的成因或分子机制。')
+    if operation == 'assess_outcome':
+        lines.append(f'不能仅凭这些 ADMET 预测判定“{judgment}”。'
+                     '当前表缺少针对所问结局的实测数据和候选间的直接比较。')
+    elif operation == 'assess_priority':
+        if missing:
+            lines.append('当前证据不足以排定验证先后，需补齐各候选可直接比较的优先指标。')
+        elif (not directions or len(directions) != len(endpoints)
+              or any(d not in ('higher', 'lower') for d in directions)):
+            lines.append('这些预测可以支持初筛比较。要定出唯一顺序，还需明确各指标希望更高还是更低的方向；'
+                         '要确认实际优劣，则缺少同条件下的实测数据。')
+        else:
+            criteria = '，再按'.join(f'{key} ' + ('从高到低' if direction == 'higher' else '从低到高')
+                                    for key, direction in zip(endpoints, directions))
+            keys = [tuple(-scores[key][i][0] if direction == 'higher' else scores[key][i][0]
+                          for key, direction in zip(endpoints, directions)) for i in range(len(positions))]
+            grouped = groupby(sorted(range(len(positions)), key=keys.__getitem__), key=keys.__getitem__)
+            order = [' 并列 '.join(f'候选 {positions[i]} {rows[positions[i] - 1]["canonical_smiles"]}'
+                                 for i in tied) for _, tied in grouped]
+            lines.append(f'若按{criteria}，模型指标支持的初筛顺序为 ' + ' → '.join(order)
+                         + '。实际表现还需实测验证。')
     return {'content': '\n'.join(lines), 'status': 'partial' if missing else 'completed', 'reused_evidence': evidence}
