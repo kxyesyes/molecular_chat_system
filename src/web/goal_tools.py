@@ -63,10 +63,12 @@ class GoalTools:
         adapter = self.registry.as_mapping().get('activity_predictor')
         return adapter is not None and adapter.health()['available'] is not False
 
-    def activity_step(self, prediction):
+    def activity_step(self, prediction, *, target=None, smiles=()):
         """Bind the prediction clause verified by the activity-intent reader."""
         adapter = self.registry.resolve('activity_predictor', require_available=False)
         arguments = {'query': prediction}
+        if target is not None:
+            arguments.update(smiles=list(smiles), target=target)
         version = adapter.spec.version
         key = EvidenceLedger.output_digest([adapter.spec.name, version, arguments])
         return BoundStep(adapter.spec.name, version, json.dumps(arguments), json.dumps(arguments), key)

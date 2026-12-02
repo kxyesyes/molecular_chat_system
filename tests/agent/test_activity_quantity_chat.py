@@ -35,6 +35,13 @@ def interpret(**args):
                         arguments=args, purpose='识别本轮交付要求')
 
 
+def test_quoted_prohibition_about_a_target_is_preserved():
+    from src.web.activity_quantity import interpret_quantity
+    query = '预测 CCO 的 pIC50，不要给 PDE 的数值。'
+    intent = interpret_quantity(interpret(prediction=query), query)
+    assert intent.status == 'partial' and intent.pending_prediction is None and intent.prediction is None
+
+
 @pytest.mark.parametrize('query,decision,expected', [
     (MEASURED, interpret(measurement=dict(quantity='IC50', reading='25 nM', output='pIC50')), '7.6021'),
     (CONCEPT, FinishDecision(version='1', action='finish', response_kind='chat',

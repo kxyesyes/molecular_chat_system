@@ -42,13 +42,14 @@ def test_future_docking_ranking_preserves_independent_execution():
 
 
 def test_targetless_cco_waits_for_target(tmp_path):
-    from pi_web_support import make_web_handler, PlannedWebModel, run_web_turn
+    from pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_activity_quantity_chat import QuantityModel, interpret
     from test_web_decision_runtime import result_of
     from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
     from src.agent.tools.activity_predictor_tool import ActivityPredictorTool
 
     handler = make_web_handler([ActivityPredictorTool()], SQLiteAgentStateStore(tmp_path / 'state.sqlite'),
-                               model=PlannedWebModel())
+                               model=QuantityModel([interpret(prediction=CASES['DIVERSE-003'])]))
     try:
         _, frames = run_web_turn(handler, CASES['DIVERSE-003'])
         result = result_of(frames)
@@ -193,16 +194,19 @@ def test_provider_failure_after_properties_publishes_verified_row_and_stop_reaso
         handler.agent_system.tool_registry.close()
 
 
-def test_supplied_target_dispatches_pending_activity_even_if_model_asks_again(tmp_path):
+@pytest.mark.parametrize('measured,reconnect', [(False, False), (True, False), (False, True)],
+                         ids=['prediction', 'conversion-and-prediction', 'reconnected-prediction'])
+def test_supplied_target_dispatches_pending_activity_even_if_model_asks_again(tmp_path, measured, reconnect):
     import asyncio
     from dataclasses import replace
-    from pi_web_support import PlannedWebModel, WebSocket, make_web_handler
+    from pi_web_support import WebSocket, make_web_handler
+    from tests.agent.test_activity_quantity_chat import QuantityModel, interpret
     from src.agent.contracts.decision import ClarifyDecision
     from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
     from src.web.decision_runtime import _Sender, _Turn
     from tests.agent.test_target_driven_design_workflow import FakeTool
 
-    class RedundantClarification(PlannedWebModel):
+    class RedundantClarification(QuantityModel):
         async def decide(self, messages, **kwargs):
             response = await super().decide(messages, **kwargs)
             if len(self.messages) == 2:
@@ -210,20 +214,36 @@ def test_supplied_target_dispatches_pending_activity_even_if_model_asks_again(tm
                     question='请提供结构', missing_fields=['SMILES']))
             return response
 
+    clause = '预测 CCO 的活性或 pIC50'
+    query = CASES['DIVERSE-003']
+    proposal = {'prediction': clause}
+    if measured:
+        query = f'实验 IC50 为 25 nM，请换成 pIC50；同时{clause}。'
+        proposal['measurement'] = dict(quantity='IC50', reading='25 nM', output='pIC50')
     activity = FakeTool('activity_predictor')
     handler = make_web_handler([activity], SQLiteAgentStateStore(tmp_path / 'resume.sqlite'),
-                               model=RedundantClarification())
+                               model=RedundantClarification([interpret(**proposal)]))
 
     async def drive():
         runtime = handler.decision_runtime
         sender = _Sender(WebSocket('resume-target'))
         sender._runtime = runtime
-        for query in (CASES['DIVERSE-003'], 'BuChE'):
-            turn = _Turn(dict(message=query, enable_tools=True, enable_rag=False),
+        for message in (query, 'BuChE'):
+            turn = _Turn(dict(message=message, enable_tools=True, enable_rag=False),
                          **({'trace_id': sender.waiting.context.trace_id, 'waiting': sender.waiting}
                             if sender.waiting else {}))
             runtime.active_owners.add(turn)
             await runtime._execute(handler, sender, turn)
+            if message == query:
+                assert sender.waiting and not activity.inputs
+                if measured:
+                    assert '7.6021' in sender.websocket.messages[-1]['content']
+                if reconnect:
+                    pending = sender.waiting
+                    sender = _Sender(WebSocket('resume-target'))
+                    sender._runtime = runtime
+                    sender.waiting = runtime._restore_durable_waiting(sender, pending.context.trace_id, pending.continuation_id)
+                    assert sender.waiting is not None
         assert len(activity.inputs) == 1
         assert 'BuChE' in str(activity.inputs[0]) and 'CCO' in str(activity.inputs[0])
 

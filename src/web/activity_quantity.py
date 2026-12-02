@@ -24,6 +24,8 @@ Omit the measurement or prediction field when that operation was not requested. 
 is the supplied endpoint (IC50 or pIC50). Copy the original reading including the relation and unit, even
 if zero or incomplete. Output is the requested unit or pIC50; use M for an unspecified IC50 output unit.
 For prediction, copy the entire original prediction clause including all qualifiers and subjects.
+When the molecule is supplied but the target is missing, still quote that prediction in interpret_activity.
+Keep separate instructions about presenting results outside the quoted operation.
 The server checks the original measurement and does the arithmetic. For predictions the server asks only for
 missing inputs or run the supported predictor. Never infer a prediction from a measured value, a mention of
 activity, prior model output, or a question about a definition. No history establishes new execution authority.
@@ -35,6 +37,7 @@ with missing_fields and a specific question is available."""
 _ENDPOINT = re.compile(r'(?<![a-zA-Z0-9_])p?IC(?:50|₅₀)(?![a-zA-Z0-9_])|半数抑制浓度', re.I)
 _INVERSE_LOG = ('pIC50 是以 mol/L 表示的 IC50 的负常用对数。'
                 '达到半数抑制所需的浓度越低，pIC50 越大。')
+TARGET_QUESTION = '请补充活性预测靶点（PDE 或 BuChE），以继续本次任务。'
 
 
 def quantity_scope(query):
@@ -84,6 +87,7 @@ class ActivityIntent:
     prediction: str | None = None
     other: bool = False
     prediction_smiles: tuple[str, ...] = ()
+    pending_prediction: str | None = None
 
 
 def quantity_decision_correction(decision, query):
@@ -177,6 +181,20 @@ def interpret_quantity(decision, query):
         return ActivityIntent(text, status)
     clause = args['prediction']
     positive_query = positive_intent_text(query)
+    if isinstance(clause, str) and clause in query and clause not in positive_query:
+        # A quoted operation can end with a prohibition on invented values.
+        # Keep the exact positive source span only when the discarded tail
+        # concerns reporting evidence, never an action, endpoint, or subject.
+        from src.agent.tools.activity_input import requested_activity_targets
+        from src.agent.utils.validators import InputValidator
+        from .decision_request import _RISK_SCAN
+        positive = positive_intent_text(clause).rstrip(' ，,。.!！?？；;')
+        if positive and clause.startswith(positive):
+            tail = clause[len(positive):]
+            roles = {token.lastgroup for token in _RISK_SCAN.finditer(tail.casefold())} - {'boundary'}
+            if (roles == {'evidence'} and not requested_activity_targets(tail)
+                    and not InputValidator().analyze_molecular_input(tail).valid_smiles):
+                clause = positive
     if (not isinstance(clause, str) or not clause.strip() or clause not in query
             or clause not in positive_query or positive_intent_text(clause) != clause):
         message = '无法从原问题确认要执行的预测，请明确所需的分子和靶点。'
@@ -196,6 +214,8 @@ def interpret_quantity(decision, query):
                                                  measured='measurement' in args and status == 'completed')
             if omitted:
                 message = '请确认其余分子或靶点（' + '、'.join(omitted) + '）与本次预测的对应关系。'
+            elif smiles and not target:
+                return ActivityIntent(text, status, pending_prediction=clause, prediction_smiles=tuple(smiles))
             elif not missing:
                 return ActivityIntent(text, status, prediction=clause, prediction_smiles=tuple(smiles))
             else:

@@ -1,5 +1,6 @@
 """Plan one read-only homepage goal from user revisions and verified observations."""
 import asyncio
+from dataclasses import replace
 from decimal import Decimal
 import json
 import re
@@ -298,7 +299,16 @@ class _GoalRun:
         self.repair_used = False
         self.selection = None
         self.candidate_records = {}
-        if state.pending_candidate:
+        from .activity_quantity import ActivityIntent
+        self.activity_target_reply = None
+        if isinstance(state.pending_candidate, ActivityIntent):
+            from src.target_identifiers import BUCHE_ALIASES, PDE_ALIASES
+            # Consume only the complete target field of this socket's delivered question.
+            target = re.sub(r'^(?:靶点|target)\s*(?:[：:=]|是|为)?\s*', '', state.goal.strip(), flags=re.I)
+            target = target.rstrip('。.!！').strip()
+            if target.casefold() in BUCHE_ALIASES | PDE_ALIASES:
+                self.activity_target_reply = target
+        elif state.pending_candidate:
             self._resolve_candidate(*state.pending_candidate)
 
     def _ask_candidate(self, key, goal, records, summary=''):
@@ -539,7 +549,9 @@ class _GoalRun:
             from .activity_quantity import quantity_scope
             await self.progress(self.state.revision, 'planning', '正在根据目标和已有结果选择下一步。')
             self._check_cancel()
-            self.resolve_quantity = quantity_scope(self.state.goal)
+            if self.state.revision != 1:
+                self.activity_target_reply = None
+            self.resolve_quantity = self.activity_target_reply is not None or quantity_scope(self.state.goal)
             self.required_checks, self.forbidden_checks = {}, set()
             if not self.resolve_quantity:
                 self._plan_requirements()
@@ -558,6 +570,10 @@ class _GoalRun:
         timeout = min(self.deadline - time.monotonic(), 60)
         if timeout <= 0:
             self.stop_notice = '任务已达到时间上限，目标尚未完成。'
+        elif self.activity_target_reply is not None:
+            self.decision = ToolDecision(version='1', action='tool', tool_name='interpret_activity',
+                arguments={'prediction': self.state.pending_candidate.pending_prediction},
+                purpose='Execute the requested prediction with the supplied target.')
         elif self.state.model_requests >= self.model_budget:
             self.stop_notice = '已用完本次规划次数，目标尚未完成。'
         else:
@@ -610,15 +626,22 @@ class _GoalRun:
         elif self.stop_notice:
             return self._stop(self.stop_notice)
         elif self.resolve_quantity and decision is not None:
-            from .activity_quantity import interpret_quantity
-            view = interpret_quantity(decision, self.state.goal)
+            from .activity_quantity import TARGET_QUESTION, interpret_quantity
+            pending = self.state.pending_candidate
+            view = (replace(pending, prediction=pending.pending_prediction, pending_prediction=None)
+                    if self.activity_target_reply is not None else interpret_quantity(decision, self.state.goal))
             if view.other:
                 self.resolve_quantity = False
                 self._plan_requirements()
             else:
                 status, text = view.status, view.text
-                if view.prediction and self.tools.activity_available:
-                    step = self.tools.activity_step(view.prediction)
+                if view.pending_prediction:
+                    self.state.next_candidate_question = view
+                    status = 'waiting_for_input'
+                    text = '\n\n'.join(filter(None, (text, TARGET_QUESTION)))
+                elif view.prediction and self.tools.activity_available:
+                    step = self.tools.activity_step(view.prediction, target=self.activity_target_reply,
+                                                    smiles=view.prediction_smiles)
                     await self._advance(revision, [step])
                     if self.state.revision != revision:
                         return {'content': 'Goal revised.'}

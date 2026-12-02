@@ -235,6 +235,7 @@ class _Waiting:
     intent_record_json: str | None = None
     intent_requests: int | None = None
     decision_requests: int | None = None
+    default_selection_requested: bool = False
 
 
 def _subjects(context, tools):
@@ -807,6 +808,7 @@ class WebDecisionRuntime:
             if self.full_web:
                 request.update(
                     mol_count_supplied='requested_count' in context.metadata,
+                    default_selection_requested=turn.default_selection_requested,
                     allow_molecular_clarification=context.metadata.get('allow_molecular_clarification') is True,
                     output_limit=context.metadata['decision_output_limit'],
                     input_max_chars=context.metadata['decision_input_max_chars'],
@@ -902,7 +904,8 @@ class WebDecisionRuntime:
             context = prepared.context
             context.memory = history_pairs(web_request.get('memory', []))
             return _Waiting(context, prepared, continuation_id,
-                self._clock() + remaining, tuple(queries))
+                self._clock() + remaining, tuple(queries),
+                default_selection_requested=web_request.get('default_selection_requested') is True)
         except (DecisionAdmissionError, DecisionBoundaryError, KeyError, TypeError,
                 ValueError, OverflowError):
             return None
@@ -1733,11 +1736,11 @@ class WebDecisionRuntime:
                 if intent is None:
                     raise DecisionAdmissionError('task_deadline_exceeded')
                 if not intent.other:
-                    if intent.prediction and envelope.enable_tools:
+                    if (intent.prediction or intent.pending_prediction) and envelope.enable_tools:
                         quantity_prediction = intent
                         if intent.text:
                             projection.mixed_history_view = {'content': intent.text, 'status': intent.status}
-                    elif intent.prediction:
+                    elif intent.prediction or intent.pending_prediction:
                         followup = {'content': '\n\n'.join(filter(None, (intent.text, '需要启用工具才能预测该分子的活性。'))),
                                     'status': 'partial'}
                     else:
@@ -2068,7 +2071,8 @@ class WebDecisionRuntime:
                 and not projection.mixed_activity_discussion
                 and turn.scientific_plan is None else projection.execution_query())}
             if quantity_prediction:
-                execution_payload = {**turn.payload, 'message': quantity_prediction.prediction}
+                execution_payload = {**turn.payload, 'message': (
+                    quantity_prediction.prediction or quantity_prediction.pending_prediction)}
             # A flat workflow cannot bind a later check to the winner of an earlier comparison.
             from .default_tool_selection import requests_ranked_rule_check, selection_subjects
             if (not turn.tool_free_consultation and envelope.enable_tools and envelope.reference is None
@@ -2172,7 +2176,7 @@ class WebDecisionRuntime:
                                 'history_max_chars': character_limit(handler.config, section='history')}
                                if self.full_web else {}))
                         from src.agent.scientific_session.web_requirements import UnroutedPrediction
-                        if quantity_prediction:
+                        if quantity_prediction and quantity_prediction.prediction:
                             options.update(prediction_tool='activity_predictor',
                                            prediction_smiles=quantity_prediction.prediction_smiles)
                         only_prediction = None
@@ -2233,11 +2237,13 @@ class WebDecisionRuntime:
                     self._validate_resume(turn.waiting, turn.payload['message'], generation)
                     prepared = turn.waiting.prepared
                     context = deepcopy(turn.waiting.context)
+                    turn.default_selection_requested = turn.waiting.default_selection_requested
                     queries = (*turn.waiting.input_queries, turn.payload['message'])
                 consultation_loop = self.full_web and context.metadata.get('tool_free_consultation') is True
                 loop = PiAgentRuntime(model, self.registry, self.store,
                     mode=self.wire_mode, config_generation=generation,
-                    **({'admitted_activity_query': quantity_prediction.prediction} if quantity_prediction else {}),
+                    **({'admitted_activity_query': quantity_prediction.prediction}
+                       if quantity_prediction and quantity_prediction.prediction else {}),
                     binding_profile=getattr(prepared, 'binding_profile', None),
                     **({'timeout_seconds': self.timeout_seconds,
                          'max_model_requests': self.max_model_requests - int(consultation_loop or turn.default_selection_requested)}
@@ -2299,7 +2305,8 @@ class WebDecisionRuntime:
                 if (result.metadata.get('waiting_for_input') is True
                         and type(result.metadata.get('continuation_id')) is str):
                     waiting = _Waiting(frozen_context, prepared,
-                        result.metadata['continuation_id'], bridge_returned_at + _WEB_WAITING_TTL_SECONDS, queries)
+                        result.metadata['continuation_id'], bridge_returned_at + _WEB_WAITING_TTL_SECONDS, queries,
+                        default_selection_requested=turn.default_selection_requested)
                     if self.semantic:
                         try:
                             checkpoint = turn.admission_exchange.verify(trace_id=turn.trace_id,

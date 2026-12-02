@@ -34,7 +34,7 @@ async def execute_chat_goal(runtime, handler, sender, turn, destination, *, refe
 
 def is_pending_chat_choice(sender, payload):
     from .goal_planning import _candidate_position
-    if not (sender.pending_goal_candidate and sender.scientific_memory
+    if not (isinstance(sender.pending_goal_candidate, tuple) and sender.scientific_memory
             and sender.scientific_memory[-1].get('chat_goal_waiting')
             and isinstance(payload.get('message'), str) and payload.get('enable_tools', True) is True
             and not (payload.get('reference') or payload.get('selection'))):
