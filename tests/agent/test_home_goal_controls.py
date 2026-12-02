@@ -56,6 +56,9 @@ def test_candidate_question_is_consumed_only_by_a_selection_on_its_socket(actual
         async def respond(payload):
             current = json.loads(payload["messages"][-1]["content"])
             goal = current["goal"]
+            if current.get("review_descriptor_refresh"):
+                assert current["verified_smiles"] == ["CO", "CCO"] and "重新计算分子量" in goal
+                return dict(version="1", action="finish", response_kind="chat", text="refresh", evidence_ids=[])
             observations = current["observations"]
             selection = current.get("candidate_selection")
             if goal == "换一批 CCCC、CCCCC，先让我选":

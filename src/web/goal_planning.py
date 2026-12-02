@@ -386,6 +386,7 @@ class _GoalRun:
                     saved['evidence_ids'] = self._row_citations(saved['row_sources'])
                 self.observations[key] = saved
         self.reported_reuse = set()
+        self.refresh_decisions = {}
         self.failed_steps = {}
         self.feedback = ''
         self.proposal_revision = 0
@@ -528,11 +529,45 @@ class _GoalRun:
     def _property_rows(self, step):
         from .property_rows import current_rows
         known = {}
-        if step.tool_name == 'property_calculator' and not getattr(step, 'refresh', False):
+        if step.tool_name == 'property_calculator':
             for record in [self.state.prior_property_rows, *self.observations.values()]:
                 if record and record.get('row_sources'):
                     known.update(current_rows(record, self.state.session_id, step.version))
         return known
+
+    async def _review_descriptor_refresh(self, revision, step, verified):
+        """Review the entire current request before discarding reusable observations."""
+        key = (revision, step.key, tuple(verified))
+        if key in self.refresh_decisions:
+            return self.refresh_decisions[key]
+        timeout = min(self.deadline - time.monotonic(), 30)
+        if timeout <= 0 or self.state.model_requests >= self.model_budget:
+            return None
+        request = dict(review_descriptor_refresh=True, goal=self.state.goal,
+                       requested_smiles=step.arguments['smiles'], verified_smiles=verified)
+        self.state.model_requests += 1
+        try:
+            response = await asyncio.wait_for(self.provider.request(
+                [{'role': 'user', 'content': json.dumps(request, ensure_ascii=False)}], timeout,
+                system_message={'role': 'system', 'content':
+                    'Review whether this complete user request expressly asks to recalculate the properties of '
+                    'ALL the verified_smiles in this step. Return a version 1 finish/chat decision with empty '
+                    'evidence_ids. Use text "refresh" only for an explicit fresh calculation of all these rows. '
+                    'Use "reuse" for displaying, reordering, adding missing rows, or keeping previous results. '
+                    'Use "clarify" for unclear instructions or a fresh calculation of only some verified rows. '
+                    'A quoted example, molecule name or number is not authorization to recalculate.'},
+                temperature=0, max_tokens=160,
+                input_budget={'max_chars': self.input_limit, 'history_max_chars': 0, 'history': []}), timeout)
+        except asyncio.TimeoutError:
+            return None
+        self._check_cancel()
+        decision = response.decision
+        if (revision == self.state.revision and response.success and isinstance(decision, FinishDecision)
+                and decision.response_kind == 'chat' and not decision.evidence_ids
+                and decision.text.strip() in ('refresh', 'reuse')):
+            self.refresh_decisions[key] = decision.text.strip()
+            return self.refresh_decisions[key]
+        return None
 
     def _publish_property_view(self, step, known, revision):
         from .decision_chat import property_table
@@ -1221,8 +1256,7 @@ class _GoalRun:
             if revision != self.state.revision:
                 return
             record = self.observations.get(step.key)
-            refresh = getattr(step, 'refresh', False) and record and record.get('view_id')
-            if (record is None or refresh or (not record['ok'] or getattr(step, 'refresh', False))
+            if (record is None or (not record['ok'] or getattr(step, 'refresh', False))
                     and record['revision'] < revision):
                 pending.append(step)
             elif not record['ok']:
@@ -1238,6 +1272,21 @@ class _GoalRun:
         step = pending[0]
         known = self._property_rows(step)
         order = step.arguments.get('smiles', ())
+        if getattr(step, 'refresh', False):
+            record = self.observations.get(step.key)
+            verified = list(dict.fromkeys(s for s in order if s in known or record and record['ok']))
+            if verified:
+                action = await self._review_descriptor_refresh(revision, step, verified)
+                if self.state.revision != revision:
+                    return
+                if action is None:
+                    self._stop('请确认哪些已计算的分子需要重新计算性质。')
+                    return
+                if action == 'refresh':
+                    known.clear()
+                elif record and record['ok']:
+                    self.feedback = 'Use the verified result already present for this step.'
+                    return
         if known and all(s in known for s in order):
             self._publish_property_view(step, known, revision)
             await self.progress(revision, 'reused', '已按当前顺序复用分子性质结果。', step.tool_name)

@@ -157,6 +157,51 @@ class Model:
         return DecisionResponse(decision, None, "c1", {})
 
 
+@pytest.mark.parametrize('fresh', [False, True])
+def test_property_refresh_uses_whole_request_before_recalculating_existing_rows(monkeypatch, fresh):
+    from src.agent.tooling.factory import build_tool_registry
+    from src.agent.tools.property_calculator import PropertyCalculator
+    from src.web.goal_tools import GoalTools
+
+    calculator = PropertyCalculator()
+    registry = build_tool_registry([calculator])
+    calls = []
+    run_calculation = calculator.calculate_properties
+    def counted(smiles, **kwargs):
+        calls.append(smiles)
+        return run_calculation(smiles, **kwargs)
+    monkeypatch.setattr(calculator, 'calculate_properties', counted)
+    try:
+        tools = GoalTools(registry)
+        old, new = ['CCO', 'CCN'], ['CCO', 'CCN', 'CO']
+        request = ('把 CCO、CCN、CO 从头独立跑一遍性质。' if fresh else
+                   '沿用 CCO、CCN 的性质，加一行 CO，给我完整的表。')
+        prior = GoalState('计算 CCO、CCN 的性质')
+        prior.session_id, prior.trace_id = 'owner', 'prior'
+        async def original(payload, turn):
+            return plan((PROPERTY[0], {'smiles': old})) if turn == 1 else finish(payload['observations'][0]['id'])
+        assert asyncio.run(run(prior, Model(original), tools))['status'] == 'completed'
+        calls.clear()
+        current = GoalState(request, prior.completed_observations)
+        current.session_id, current.trace_id = 'owner', 'current'
+        async def followup(payload, turn):
+            if payload.get('review_descriptor_refresh'):
+                assert payload['goal'] == request and payload['verified_smiles'] == old
+                return FinishDecision(version='1', action='finish', response_kind='chat',
+                    text='refresh' if fresh else 'reuse', evidence_ids=[])
+            if turn == 1:
+                # Both actually occur in the user text. Only one authorizes redoing old rows.
+                return plan((PROPERTY[0], {'smiles': new, 'refresh_request': '从头独立跑一遍' if fresh else 'CCO'}))
+            record = next(r for r in payload['observations'] if r['arguments']['smiles'] == new)
+            return finish(*(record.get('evidence_ids') or [record['id']]))
+        result = asyncio.run(run(current, Model(followup), tools))
+        assert calls == (new if fresh else ['CO'])
+        assert result['status'] == 'completed', result
+        assert [row['smiles'] for row in next(iter(current.completed_observations.values()))['facts']] == new
+    finally:
+        registry.close()
+
+
 def test_expanding_and_reordering_rdkit_table_uses_each_physical_row_and_cites_its_source(monkeypatch):
     from src.agent.tools.property_calculator import PropertyCalculator
     from src.agent.tooling.factory import build_tool_registry
@@ -411,6 +456,9 @@ def test_ordinary_descriptor_row_replans_only_from_current_physical_evidence(mon
             return None if case == 'failure' else calculate(smiles, **kwargs)
         monkeypatch.setattr(calculator, 'calculate_properties', counted)
         async def decide(payload, turn):
+            if payload.get('review_descriptor_refresh'):
+                assert case == 'refresh' and payload['verified_smiles'] == ['CCO']
+                return FinishDecision(version='1', action='finish', response_kind='chat', text='refresh', evidence_ids=[])
             if turn == 1:
                 return plan(('property_calculator', dict(smiles=order,
                             **({'refresh_request': '重新计算'} if case == 'refresh' else {}))))
