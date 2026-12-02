@@ -147,7 +147,7 @@ def rank_followup_kind(message):
         # and negation/routing checks. Merely saying "排名" is not a reference.
         return None
     if not (re.search(r'排名|排行|第(?:一|1)名|\brank(?:ed)?\b|\btop\s*1\b', message, re.I)
-            and re.search(r'靶点|结构|对接|target|structure|dock', message, re.I)):
+            and re.search(r'结构|受体|对接|structure|receptor|dock', message, re.I)):
         return None
     compact = re.sub(r'\s+', '', message)
     if re.fullmatch(r'(?:请)?(?:查找|查询|搜索)(?:排名第[一1]|第[一1]名)的靶点结构'

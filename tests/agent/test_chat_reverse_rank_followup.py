@@ -70,9 +70,31 @@ def test_chat_without_five_request_preserves_ten_row_display(ranked):
     assert 'Synthetic J' in result['content'] and '前 10' in result['content']
 
 
-def test_relist_prior_five_reuses_current_verified_ranking(ranked):
+def test_read_original_rank_sources_without_rag(ranked, monkeypatch):
+    from tests.agent.test_result_readback import ReadModel
+    handler, history = make_handler(ranked), []
+    turn(handler, FIRST, history)
+    pointer = history[-1]['reverse_target_evidence']
+    model = ReadModel(dict(source='rank_list', field='rows', count=3, include_sources=True,
+                           scope='existing', remaining=''))
+    monkeypatch.setattr(handler.model, 'decide', model.decide)
+    def no_prediction(*args, **kwargs):
+        pytest.fail('reading an existing ranking ran a new prediction')
+    monkeypatch.setattr(ranked.producer, 'predict_with_receipt', no_prediction)
+    result, _ = turn(handler, '把榜单开头三位连同每行依据再给我看看。', history)
+    assert result['status'] == 'completed' and len(model.calls) == 1
+    assert 'ChEMBL' in result['content'] and '支持来源' in result['content']
+    assert 'Synthetic C' in result['content'] and 'Synthetic D' not in result['content']
+    assert history[-1]['reverse_target_evidence'] == pointer
+
+
+def test_relist_prior_five_reuses_current_verified_ranking(ranked, monkeypatch):
+    from tests.agent.test_result_readback import ReadModel
     handler, history = make_handler(ranked), []
     turn(handler, '对 CCO 做反向寻靶，列出候选靶点。', history)
+    model = ReadModel(dict(source='rank_list', field='rows', count=5, include_sources=True,
+                           scope='existing', remaining=''))
+    monkeypatch.setattr(handler.model, 'decide', model.decide)
     result, _ = turn(handler, '请列出刚才排名前 5 个候选靶点及其支持证据。', history)
     assert '前 5' in result['content']
     assert '来源 trace' not in result['content'] and '证据摘要' not in result['content']

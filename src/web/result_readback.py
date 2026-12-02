@@ -110,10 +110,13 @@ def available_reads(projection, *, separate_action=False):
         catalog['papers'] = {'field': 'abstract', 'positions': len(papers['candidates']),
                              'pmids': [row['pmid'] for row in papers['candidates']]}
     rank = previous.get('reverse_target_evidence')
-    if (isinstance(rank, dict) and rank.get('session_id') == projection.session_id
-            and projection.reverse_boundary is not None
-            and re.search(r'结构|受体|structure|receptor', question, re.I)):
-        catalog['ranked_targets'] = {'field': 'structures', 'positions': 1}
+    if isinstance(rank, dict) and rank.get('session_id') == projection.session_id and projection.reverse_boundary:
+        from .molecular_row_readback import table_action_requested
+        from src.agent.planning.request_parsing import positive_intent_text
+        if separate_action or not table_action_requested(positive_intent_text(question)):
+            catalog['rank_list'] = {'field': 'rows', 'max_rows': 10}
+        if re.search(r'结构|受体|structure|receptor', question, re.I):
+            catalog['ranked_targets'] = {'field': 'structures', 'positions': 1}
     return catalog
 
 
@@ -128,6 +131,11 @@ _PROMPT = (
     'papers describes the published paper list, in order; it is already available without asking the user '
     'to paste it. Select papers.abstract for a requested row of this list. ranked_targets.structures is a read of '
     'structure metadata for the top ranked target in its original species. No new molecule or species. '
+    'For a prefix of an existing target ranking use {"source":"rank_list","field":"rows",'
+    '"count":3,"include_sources":true,"scope":"existing","remaining":""}. Set count to the requested '
+    'number (max_rows for the entire ranking), and include_sources only when the user requests the '
+    'existing support or provenance per row. A new literature search, different species or structure '
+    'lookup is a different operation. '
     'If the source, identity, or intent is unclear or the user asks for something else, return {}. '
     'For a separate additional action after the read, copy the entire action as a verbatim final substring '
     'in remaining, retaining all conditions and negation. Otherwise remaining is "". Never turn a conditional, '
@@ -166,6 +174,12 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         from src.agent.admet_readback import valid_admet_read
         if read.get('scope') not in ('existing', 'current'):
             return None
+    elif read['source'] == 'rank_list':
+        if (set(read) != {'source', 'field', 'count', 'include_sources', 'scope', 'remaining'}
+                or read['field'] != 'rows' or type(read['count']) is not int
+                or not 1 <= read['count'] <= source['max_rows'] or type(read['include_sources']) is not bool
+                or read['scope'] != 'existing'):
+            return None
     elif (set(read) != {'source', 'field', 'position', 'scope', 'remaining'} or read['field'] != source['field']
             or type(read['position']) is not int or read['position'] < 1
             or read['scope'] not in ('current', 'existing', 'refresh')):
@@ -184,6 +198,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     elif _NEXT_ACTION.search(question) or re.search(r'(?:然后|接着|然后再|并且?|再|\bthen\b)\s*(?:请)?\s*'
                    r'(?:计算|评估|训练|保存|启动|对接|提交|运行|预测|生成|calculate|execute|predict)', question, re.I):
         return None
+    if read['source'] == 'rank_list':
+        return read
     if read['source'] == 'admet':
         if not valid_admet_read(read):
             # Stay with the named table. Carry only a validated independent suffix.
@@ -233,6 +249,14 @@ def clarify_paper_reference(question, catalog):
 
 def read_result(projection, read, *, enable_tools, resolve_selection=None):
     source = read['source']
+    if source == 'rank_list':
+        pointer = projection.history[-1].get('reverse_target_evidence')
+        content = projection.reverse_boundary.render_prefix(pointer, session_id=projection.session_id,
+            count=read['count'], concise=True, include_sources=read['include_sources'])
+        if content is None:
+            return {'content': '无法核对上一轮排名证据，请重新运行反向寻靶。', 'status': 'partial'}
+        projection.entry['reverse_target_evidence'] = pointer
+        return {'content': content, 'status': 'completed'}
     if source == 'admet':
         query = projection.query
         if read.get('remaining') and query.endswith(read['remaining']):

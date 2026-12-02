@@ -1528,20 +1528,10 @@ class WebTurnProjection:
             lines.append('还需结合相同条件下的靶点活性与选择性实验、溶解度和渗透性、代谢稳定性、安全性以及合成可行性，再按项目目标权衡。')
             self.entry['candidate_evidence'] = deepcopy(evidence)
             return {'content': '\n\n'.join(lines), 'status': 'partial'}
-        relist = re.fullmatch(
-            r'(?:请)?(?:列出|展示|显示)(?:刚才|上一轮|上次)(?:的)?排名前\s*'
-            r'(?P<count>[1-9]|10|[一二三四五六七八九十])\s*(?:个)?(?:候选)?靶点'
-            r'(?:及其支持证据)?[。.!！?？]?', self.query.strip())
-        if relist:
-            pointer = self.history[-1].get('reverse_target_evidence') if self.history else None
-            value = relist.group('count')
-            count = int(value) if value.isdigit() else '一二三四五六七八九十'.index(value) + 1
-            content = (self.reverse_boundary.render_prefix(pointer, session_id=self.session_id, count=count, concise=True)
-                       if self.reverse_boundary is not None and pointer is not None else None)
-            if content is None:
-                return {'content': '无法核对上一轮排名证据，请重新运行反向寻靶。', 'status': 'partial'}
-            self.entry['reverse_target_evidence'] = deepcopy(pointer)
-            return {'content': content, 'status': 'completed'}
+        previous_rank = self.history[-1].get('reverse_target_evidence') if self.history else None
+        if (previous_rank and previous_rank.get('session_id') != self.session_id
+                and _PRIOR_RESULT_REFERENCE.search(self.query)):
+            return {'content': '无法核对本会话的上一轮排名证据。', 'status': 'partial'}
         from src.agent.target_structure_followup import structure_followup
         structure_view = structure_followup(self.query, self.history, self.session_id, enable_tools=enable_tools)
         if structure_view is not None:
