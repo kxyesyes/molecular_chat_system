@@ -4,6 +4,7 @@ import pytest
 
 from src.agent.contracts.decision import FinishDecision
 from src.agent.persistence import SQLiteAgentStateStore
+from src.agent.planning.request_parsing import request_clauses
 from src.agent.tools import DrugLikenessAssessment, PropertyCalculator
 from src.web.compound_descriptor_goal import CompoundDescriptorGoal
 from tests.agent.pi_web_support import make_web_handler, run_web_turn
@@ -12,19 +13,29 @@ from tests.agent.test_goal_planning import Model, PROPERTY, RULES, controlled_sc
 
 def read_proposal(request, read_first):
     clauses = request['clauses']
-    # The simulated provider chooses original spans. Production must validate the partition.
-    read = [1, 1] if read_first else [len(clauses), len(clauses)]
-    work = [2, len(clauses)] if read_first else [1, len(clauses) - 1]
+    first, last = ('read', 1) if read_first else ('work', len(clauses) - 1)
     return FinishDecision(version='1', action='finish', response_kind='chat', evidence_ids=[],
-                          text=json.dumps(dict(operation='descriptor_origin', fields=['logp'], read=read, work=work)))
+                          text=json.dumps(dict(operation='descriptor_origin', fields=['logp'], first=first, through=last)))
 
 
-@pytest.mark.parametrize('read,work', [([1, 1], [3, 4]), ([1, 2], [2, 4]), ([1, 3], [4, 4]),
-                                       ([4, 4], [1, 3]), ([2, 4], [1, 1])])
-def test_invalid_spans_never_authorize_a_tool(read, work):
+@pytest.mark.parametrize('first,through', [('work', 3), ('read', 3), ('work', 1), ('read', 0),
+                                            ('read', 4), ('either', 1), ('read', True)])
+def test_invalid_spans_never_authorize_a_tool(first, through):
     clauses = ['上轮数据是从哪里来的？', '先算 CCO 分子量，', '超过 40 Da 才查 Lipinski。', '先别执行。']
     with pytest.raises(ValueError):
-        CompoundDescriptorGoal.bind(dict(operation='descriptor_origin', fields=['logp'], read=read, work=work), clauses)
+        CompoundDescriptorGoal.bind(dict(operation='descriptor_origin', fields=['logp'], first=first, through=through), clauses)
+
+
+@pytest.mark.parametrize('through', [2, 3])
+def test_a_single_cut_keeps_the_transition_between_reverse_order_requests(through):
+    question = '先算 CCO 的分子量，若大于 40 Da 就检查它的 Lipinski 规则。还有，上一轮那个 logP 是实验测量还是结构估算？'
+    clauses = request_clauses(question)
+    # On the old protocol the real model returned work=[1,2] and read=[4,4].
+    # Choosing either adjacent boundary now yields a complete, scope-checked partition.
+    parts = CompoundDescriptorGoal.bind(dict(operation='descriptor_origin', fields=['logp'], first='work',
+                                            through=through), clauses)
+    assert parts.work_clause + parts.read_clause == question
+    assert 'CCO' in parts.work_clause and 'logP' in parts.read_clause
 
 
 def test_origin_reports_only_requested_fields_present_for_the_same_molecule():

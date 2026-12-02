@@ -35,21 +35,17 @@ class CompoundDescriptorGoal:
 
     @classmethod
     def bind(cls, proposed, clauses):
-        """The model selects contiguous spans; only original user text reaches the executor."""
+        """One cut between complete clauses partitions all original text, including modifiers."""
         fields = proposed.get('fields')
-        if (proposed.keys() != {'operation', 'read', 'work', 'fields'} or proposed['operation'] != 'descriptor_origin'
+        if (proposed.keys() != {'operation', 'first', 'through', 'fields'} or proposed['operation'] != 'descriptor_origin'
                 or type(fields) is not list or not 1 <= len(fields) <= 2
                 or any(field not in ('logp', 'molecular_weight') for field in fields) or len(set(fields)) != len(fields)):
             raise ValueError
-        read, work = proposed['read'], proposed['work']
-        if any(type(s) is not list or len(s) != 2 or any(type(i) is not int for i in s)
-               or not 1 <= s[0] <= s[1] <= len(clauses) for s in (read, work)):
+        first, cut = proposed['first'], proposed['through']
+        if first not in ('read', 'work') or type(cut) is not int or not 1 <= cut < len(clauses):
             raise ValueError
-        first, last = sorted((read, work))
-        if first[0] != 1 or first[1] + 1 != last[0] or last[1] != len(clauses):
-            raise ValueError
-        read_text = ''.join(clauses[read[0] - 1:read[1]]).strip()
-        work_text = ''.join(clauses[work[0] - 1:work[1]]).strip()
+        before, after = ''.join(clauses[:cut]), ''.join(clauses[cut:])
+        read_text, work_text = (before, after) if first == 'read' else (after, before)
         work_tools = set(named_analysis_tools(work_text))
         whole = ''.join(clauses)
         if (set(named_analysis_tools(read_text)) - {'property_calculator'}
@@ -59,7 +55,7 @@ class CompoundDescriptorGoal:
                 or threshold_request(whole) and not threshold_request(work_text)
                 or preview_requested(whole) and not preview_requested(work_text)):
             raise ValueError
-        return cls(read_text, work_text, tuple(fields), read == first)
+        return cls(read_text, work_text, tuple(fields), first == 'read')
 
     def origin(self, record):
         from rdkit import Chem
@@ -94,8 +90,9 @@ async def propose_descriptor_goal(model, mode, clauses, record, *, timeout_secon
             'of an earlier descriptor and new molecular property/drug-likeness work. Understand their meaning, '
             'even when the user uses different terminology. Return a version 1 finish/chat decision with empty '
             'evidence_ids. Put only JSON in text. For this combination use {"operation":"descriptor_origin",'
-            '"read":[first,last],"work":[first,last],"fields":["logp"]}. Use inclusive 1-based clause ranges '
-            'in either order, covering every clause exactly once. Fields are logp and molecular_weight; include '
+            '"first":"read" or "work","through":N,"fields":["logp"]}. Choose one boundary between the two '
+            'operations: first names the operation in clauses 1 through N inclusive; the rest belong to the '
+            'other operation. Fields are logp and molecular_weight; include '
             'only those whose origin is requested. A missing previous record will be reported independently. '
             'Keep every threshold, preview, negation, or other modifier '
             'with the action it qualifies. Return {} for a single task, unsplittable condition, ambiguous '
