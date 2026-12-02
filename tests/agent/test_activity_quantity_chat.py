@@ -69,12 +69,15 @@ def test_ordinary_conversion_and_an_independent_prediction_are_both_delivered(tm
     assert '4.8' not in str(model.intent_calls[-1])
 
 
-@pytest.mark.parametrize('available', [True, False], ids=['available', 'unavailable'])
-def test_valid_mixed_proposal_executes_once_without_requesting_a_second_decision(tmp_path, available):
+@pytest.mark.parametrize('available,measurement_first', [(True, True), (False, True), (True, False)],
+                         ids=['available', 'unavailable', 'prediction-first'])
+def test_valid_mixed_proposal_executes_once_without_requesting_a_second_decision(tmp_path, available, measurement_first):
     from src.agent.tools.activity_input import parse_activity_input
     from src.agent.tools.base_tool import BaseMolecularTool
     prediction_clause = '用活性模型预测 CCN 对 BuChE 的 pIC50'
-    query = f'实验 IC50 为 25 nM，请换成 pIC50；同时{prediction_clause}。'
+    measurement = '实验 IC50 为 25 nM，请换成 pIC50'
+    ordered = (measurement, prediction_clause) if measurement_first else (prediction_clause, measurement)
+    query = '；同时'.join(ordered) + '。'
 
     class Model(PlannedWebModel):
         async def decide(self, messages, **kwargs):
@@ -117,6 +120,41 @@ def test_valid_mixed_proposal_executes_once_without_requesting_a_second_decision
     saved, = execution['output']['data']
     assert (saved['smiles'], saved['requested_target'], saved['predicted_pIC50']) == ('CCN', 'BuChE', 4.8)
     assert saved['provenance']['request']['identity'] == row['provenance']['request']['identity']
+
+
+@pytest.mark.parametrize('omitted', ['和对 EGFR 的 pIC50', '和对 PDE 的 pIC50', '，并预测 CCO 对 PDE 的 pIC50',
+                                    '，并对 CCO 做同样预测', '和对 FAK99 的 pIC50'],
+                         ids=['unsupported-target', 'second-supported-target', 'second-molecule-and-target',
+                              'second-molecule', 'unregistered-target'])
+def test_mixed_prediction_cannot_execute_a_truncated_target_or_molecule_list(tmp_path, omitted):
+    quoted = '用活性模型预测 CCN 对 BuChE 的 pIC50'
+    query = f'实验 IC50 为 25 nM，请换成 pIC50；同时{quoted}{omitted}。'
+    model = QuantityModel([interpret(measurement=dict(quantity='IC50', reading='25 nM', output='pIC50'),
+                                     prediction=quoted)])
+    activity = SyntheticActivity([prediction('CCN', 4.8)])
+    store = SQLiteAgentStateStore(tmp_path / 'truncated-prediction.sqlite')
+    handler = make_web_handler([activity], store, model=model)
+    answer, _ = run_web_turn(handler, query, result_format='summary_details_v1')
+
+    assert not activity.calls, activity.calls
+    assert not store.get_tool_executions(answer['trace_id'])
+    assert answer['status'] == 'partial' and '7.6021' in answer['content'] and '4.8' not in answer['content']
+
+
+@pytest.mark.parametrize('query,expected_target', [
+    ('预测 CCN 对 BuChE 的 pIC50 和对 PDE 的 pIC50 并把实验 IC50 = 25 nM 换算成 pIC50。', 'PDE'),
+    ('CCO 对 PDE 的实验 IC50 为 25 nM，请换成 pIC50；预测 CCN 对 BuChE 的 pIC50。结果标上 CCN 和 BuChE。', None),
+])
+def test_only_new_prediction_inputs_require_clarification(query, expected_target):
+    from src.web.activity_quantity import interpret_quantity
+    clause = '预测 CCN 对 BuChE 的 pIC50'
+    decision = interpret(measurement=dict(quantity='IC50', reading='25 nM', output='pIC50'), prediction=clause)
+    intent = interpret_quantity(decision, query)
+    assert '7.6021' in intent.text
+    if expected_target:
+        assert intent.status == 'partial' and intent.prediction is None and expected_target in intent.text
+    else:
+        assert intent.status == 'completed' and intent.prediction == clause
 
 
 @pytest.mark.parametrize('query', [MEASURED, CONCEPT])

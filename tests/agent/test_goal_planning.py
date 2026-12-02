@@ -165,6 +165,41 @@ def test_goal_is_available_with_only_activity_prediction_registered():
     assert goal_available({'activity_predictor'})
 
 
+@pytest.mark.parametrize('second_target', ['PDE', 'EGFR', None])
+def test_goal_mixed_prediction_preserves_all_requested_targets(second_target):
+    from src.agent.tooling.factory import build_tool_registry
+    from src.web.goal_tools import GoalTools
+    from tests.agent.test_activity_quantity_chat import interpret
+    from tests.agent.test_browser_evidence_followup import SyntheticActivity, prediction
+
+    measured = '实验 IC50 是 25 nM，请换成 pIC50'
+    quoted_prediction = '预测 CCN 对 BuChE 的 pIC50'
+    if second_target:
+        query = f'{measured}；同时{quoted_prediction}，以及对 {second_target} 的 pIC50。'
+    else:
+        query = f'{quoted_prediction}；另外，{measured}。'
+
+    async def decide(request, _):
+        assert request['query'] == query
+        return interpret(measurement=dict(quantity='IC50', reading='25 nM', output='pIC50'),
+                         prediction=quoted_prediction)
+
+    activity = SyntheticActivity([prediction('CCN', 4.8)])
+    registry = build_tool_registry([activity])
+    try:
+        state = GoalState(query)
+        answer = asyncio.run(run(state, Model(decide), GoalTools(registry)))
+        assert '7.6021' in answer['text'], answer
+        if second_target:
+            assert answer['status'] == 'partial' and not activity.calls and not state.receipts, answer
+            assert '4.8' not in answer['text']
+        else:
+            assert answer['status'] == 'completed' and len(activity.calls) == len(state.receipts) == 1
+            assert '4.8' in answer['text'] and 'BuChE' in answer['text']
+    finally:
+        registry.close()
+
+
 @pytest.mark.parametrize('kind', ['mixed', 'repeat', 'bare_repeat', 'schema_then_finish', 'concept', 'reading_concept'])
 def test_goal_quantity_rechecks_a_numeric_finish_before_dispatch(kind):
     from src.agent.contracts import AgentErrorCode, AgentExecutionError

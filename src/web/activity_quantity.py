@@ -107,6 +107,35 @@ def _contains_unbound_number(text):
     return re.search(r'(?<![A-Za-z0-9_])\d', _ENDPOINT.sub('', text)) is not None
 
 
+def _omitted_prediction_inputs(positive_query, clause, smiles, *, measured):
+    from src.agent.contracts.target_request import _identifier_like, _ROLE_TAIL_CONNECTOR
+    from src.agent.planning.request_parsing import _CLAUSE_END
+    from src.agent.tools.activity_input import _TARGET_LABEL, _TARGET_VALUE, requested_activity_targets
+    from src.agent.utils.validators import InputValidator
+    from src.target_identifiers import canonical_target_identifier
+    from .activity_measurement import has_concentration_reading
+
+    before, _, after = positive_query.partition(clause)
+    covered = {*smiles, *requested_activity_targets(clause)}
+    boundary = f'{_CLAUSE_END}|{_ROLE_TAIL_CONNECTOR.pattern}'
+    validator = InputValidator()
+    omitted = []
+    for outside in (before, after):
+        for part in re.split(boundary, outside, flags=re.I):
+            if not part.strip() or measured and has_concentration_reading(part):
+                continue
+            omitted.extend(requested_activity_targets(part))
+            # A labelled identifier remains a requested target even when it has
+            # no entry in the shared target catalog.
+            for match in re.finditer(_TARGET_LABEL + _TARGET_VALUE, part, re.I):
+                target = match[2]
+                if (_identifier_like(target) and not canonical_target_identifier(target)
+                        and not _ENDPOINT.fullmatch(target)):
+                    omitted.append(target)
+            omitted.extend(validator.analyze_molecular_input(part).valid_smiles)
+    return [value for value in dict.fromkeys(omitted) if value not in covered]
+
+
 def interpret_quantity(decision, query):
     unclear = ActivityIntent('请明确要解释的概念、要换算的实验读数，或要预测的分子和靶点。', 'partial')
     if isinstance(decision, (FinishDecision, ClarifyDecision)):
@@ -147,8 +176,9 @@ def interpret_quantity(decision, query):
     if 'prediction' not in args:
         return ActivityIntent(text, status)
     clause = args['prediction']
+    positive_query = positive_intent_text(query)
     if (not isinstance(clause, str) or not clause.strip() or clause not in query
-            or clause not in positive_intent_text(query) or positive_intent_text(clause) != clause):
+            or clause not in positive_query or positive_intent_text(clause) != clause):
         message = '无法从原问题确认要执行的预测，请明确所需的分子和靶点。'
     else:
         parser = BaseMolecularTool('activity_inputs', '')
@@ -162,7 +192,12 @@ def interpret_quantity(decision, query):
             except ValueError:
                 smiles = []
             missing = (['完整的分子 SMILES'] if not smiles else []) + (['预测靶点（PDE 或 BuChE）'] if not target else [])
-            if not missing:
+            omitted = _omitted_prediction_inputs(positive_query, clause, smiles,
+                                                 measured='measurement' in args and status == 'completed')
+            if omitted:
+                message = '请确认其余分子或靶点（' + '、'.join(omitted) + '）与本次预测的对应关系。'
+            elif not missing:
                 return ActivityIntent(text, status, prediction=clause, prediction_smiles=tuple(smiles))
-            message = '请补充' + '和'.join(missing) + '。'
+            else:
+                message = '请补充' + '和'.join(missing) + '。'
     return ActivityIntent('\n\n'.join(filter(None, (text, message))), 'partial')
