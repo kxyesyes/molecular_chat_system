@@ -18,7 +18,7 @@ from .decision_request import SOCIAL_TURN
 from .property_constraints import generation_constraint_report
 from .ranked_target_structures import rank_followup_kind, ranked_structure_followup
 from .result_readback import displayed_papers
-from .scientific_obligations import OPTIMIZATION_INTERPRETATION
+from .scientific_obligations import OPTIMIZATION_INTERPRETATION, descriptor_rank_read
 
 
 logger = logging.getLogger(__name__)
@@ -290,17 +290,13 @@ class WebTurnProjection:
         comparison_request = re.fullmatch(
             r'(.+?)[，,]\s*(?:并|并且|以及)\s*(?:比较|对比)(?:这些)?结果[。.!！?？]?\s*',
             query.strip())
-        self.lipophilicity_comparison = False
-        if comparison_request is None:
-            lipophilicity = re.fullmatch(
-                r'(.+?)[，,]\s*(?:并|并且|以及)?\s*(?:指出|说明|判断)?\s*'
-                r'(?:哪一个|哪个)更(?:亲脂|疏水)[。.!！?？]?\s*', query.strip())
-            if lipophilicity and re.search(r'(?<![A-Za-z0-9_])c?log\s*p(?![A-Za-z0-9_])',
-                                           lipophilicity.group(1), re.I):
-                comparison_request = lipophilicity
-                self.lipophilicity_comparison = True
-        self.property_comparison_requested = comparison_request is not None
-        if comparison_request:
+        rank_read = descriptor_rank_read(query)
+        self.comparison_metric = rank_read[1] if rank_read else None
+        self.lipophilicity_comparison = self.comparison_metric == 'logp' and bool(re.search(r'亲脂|疏水', query))
+        self.property_comparison_requested = comparison_request is not None or rank_read is not None
+        if rank_read:
+            self.property_calculation_query = rank_read[0]
+        elif comparison_request:
             self.property_calculation_query = comparison_request.group(1)
         else:
             # A pair of explicit structures and a mass question can use the
@@ -2680,7 +2676,7 @@ class WebTurnProjection:
                     rows = [row for item in result.tool_results if item.tool_name == 'property_calculator'
                             for row in (item.data or ()) if isinstance(row, dict)]
                     comparison = property_comparison.batch_descriptor_comparison(
-                        rows, ('logp',) if self.lipophilicity_comparison else result.metadata.get('metrics', ()))
+                        rows, (self.comparison_metric,) if self.comparison_metric else result.metadata.get('metrics', ()))
                     if self.lipophilicity_comparison:
                         conclusions = {
                             'logP：第一个结构较高': '根据计算 logP，第一个结构更亲脂。',

@@ -645,9 +645,50 @@ def requested_descriptor_metrics(query: str) -> tuple[Metric, ...]:
     return ()
 
 
+def descriptor_rank_read(query: str) -> tuple[str, Metric] | None:
+    """Bind a presentation clause to a descriptor independently requested in the preceding calculation."""
+    parts = re.split(r'[，,；;。！？!?\n]', query.rstrip(' \t\r\n。.!！?？'))
+    if len(parts) < 2 or not parts[-1].strip():
+        return None
+    clause = parts[-1].strip()
+    direction = re.search(r'(?:更|较|最)(轻|重|高|低|大|小|亲脂|疏水)'
+                          r'|\b(heavier|heaviest|lighter|lightest|higher|highest|lower|lowest)\b', clause, re.I)
+    if not direction:
+        return None
+    order = direction[0].casefold()
+    previous = query[:query.rfind(clause)].rstrip(' \t\r\n，,；;。！？!?')
+    present = requested_descriptor_metrics(previous)
+    clause = clause[:direction.start()] + ' ' + clause[direction.end():]
+    # Bind the field and comparison separately. Only grammatical words may remain;
+    # an extra endpoint, condition, unit or action stays in the scientific request.
+    fields = set()
+    for metric, aliases in _METRIC_PATTERNS:
+        for alias in aliases:
+            if alias.search(clause):
+                fields.add(metric)
+                clause = alias.sub(' ', clause)
+    if re.search(r'轻|重|heav|light', order):
+        fields.add('mw')
+    elif re.search(r'亲脂|疏水', order):
+        fields.add('logp')
+    fields = fields or set(present)
+    if len(fields) != 1 or not fields.issubset(present) or 'formula' in fields:
+        return None
+    if not re.search(r'谁|哪|\bwhich\b', clause, re.I):
+        return None
+    rest = re.sub(r'告诉我|指出|说明|判断|看看|比较|并且|以及|分子|结构|候选|哪一个|哪个|'
+                  r'哪一项|哪项|哪一种|哪种|哪|谁|请|并|再|的|是|一些|一点|些|吗|呢|'
+                  r'\b(?:and|please|tell|me|show|say|which|one|is|the|molecule|compound|has|value)\b', '', clause, flags=re.I)
+    if rest.strip():
+        return None
+    return previous, fields.pop()
+
+
 def _unreviewed_metric_capabilities(query: str) -> tuple[str, ...]:
     from src.agent.contracts.comparison_presentation import without_comparison_presentation
     query = without_comparison_presentation(positive_intent_text(query))
+    if rank_read := descriptor_rank_read(query):
+        query = rank_read[0]
     # A separate, reviewed assessment action is not another descriptor name.
     # Keep surrounding words so unknown metrics remain subject to validation.
     query = re.sub(r'(?:并且?|以及)?\s*(?:评估|评价|分析|检查|核对|判断是否符合)\s*'

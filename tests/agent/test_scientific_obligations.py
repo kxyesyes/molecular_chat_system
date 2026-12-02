@@ -560,6 +560,25 @@ def test_property_comparison_does_not_drop_unknown_metric():
     assert not plan.steps
 
 
+@pytest.mark.parametrize('prefix, question, metric', [
+    ('请比较 CCO 和 CCN 的分子量', '告诉我谁更重', 'mw'),
+    ('请计算 CCN 和 CCO 的 TPSA 与分子量', '哪项的 TPSA 较大', 'tpsa'),
+    ('请计算 CCO 和 CCN 的 logP', '请指出哪一个较低', 'logp'),
+])
+def test_rank_read_binds_an_existing_descriptor_without_swallowing_other_operations(prefix, question, metric):
+    from src.web.web_business import WebTurnProjection
+    compiler = ScientificObligationCompiler()
+    query = prefix + '，' + question + '？'
+    view = WebTurnProjection(query, 'session-check', [])
+    assert view.property_comparison_requested
+    assert view.comparison_metric == metric
+    assert compiler.compile(query).status == 'ready'
+    assert compiler.compile(view.execution_query()).status == 'ready'
+    for malformed in (prefix + ' 和 FooMetric，' + question, query + '再计算 LogD。',
+                      prefix + '，' + question + '并生成新分子'):
+        assert compiler.compile(WebTurnProjection(malformed, 'session-check', []).execution_query()).status == 'rejected'
+
+
 @pytest.mark.parametrize('query', [
     '比较 CCO 和阿司匹林的分子性质。',
     '比较 CCO 和 CCN 和阿司匹林的分子性质。',

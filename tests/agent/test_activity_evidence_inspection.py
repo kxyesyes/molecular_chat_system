@@ -346,11 +346,19 @@ def test_change_only_the_unit_of_the_selected_row(query):
     assert waiting['activity_conversion']['unit'] == 'nM'
 
 
-def test_colloquial_two_weights_are_calculated_and_compared(tmp_path):
+@pytest.mark.parametrize('query', [
+    '麻烦你先查一下 CCO 和 CCN 各有多重，再告诉我哪个更重？',
+    '请比较 CCO 和 CCN 的分子量，告诉我谁更重。',
+    '请计算 CCO 和 CCN 的分子量，哪项较轻？',
+])
+def test_colloquial_two_weights_are_calculated_and_compared(tmp_path, query):
     handler, activity, admet = handler_for(tmp_path, synthetic_rows())
-    view, _ = turn(handler, '麻烦你先查一下 CCO 和 CCN 各有多重，再告诉我哪个更重？', [], SESSION)
+    view, frames = turn(handler, query, [], SESSION)
     assert view['status'] == 'completed'
     assert all(word in view['content'] for word in ('CCO', 'CCN', '46.07', '45.08', '第一个结构较高'))
+    assert 'CCO 比 CCN 重' in view['content']
+    result = next(frame for frame in frames if frame['type'] == 'agent_result')
+    assert [item['tool_name'] for item in result['tool_result_sequence']] == ['property_calculator']
     assert not activity.calls and not admet.calls
 
 
