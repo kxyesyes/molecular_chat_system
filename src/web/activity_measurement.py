@@ -58,6 +58,36 @@ _PROPOSED_PIC50 = re.compile(
     rf'(?<![A-Za-z0-9_])pIC(?:50|₅₀)\s*(?:{_OPERATOR})\s*(?:{_NUMBER}|[-−]\s*log(?:10|₁₀)?\s*[(（])', re.I)
 
 
+def measurement_options(query):
+    """Present a single explicitly labelled operand to Pi without choosing a user operation."""
+    from src.agent.planning.request_parsing import positive_intent_text
+    text = _endpoint_first(positive_intent_text(query).replace('−', '-'))
+    if text is None:
+        return None
+    readings = list(_READING.finditer(text))
+    if len(readings) != 1:
+        return None
+    reading, = readings
+    prefix = text[:reading.start()]
+    relation = _BEFORE_NUMBER.search(prefix)
+    left = (prefix[:relation.start()] if relation else prefix).rstrip()
+    label = re.search(_ENDPOINT.pattern + r'$', left, _ENDPOINT.flags)
+    if label is None:
+        return None
+    quantity = {'ic50': 'IC50', 'pic50': 'pIC50'}.get(label[0].casefold())
+    unit = _UNITS.get(reading['unit'])
+    if quantity is None or (quantity == 'IC50') != bool(unit):
+        return None
+    rest = text[:label.start()] + ' ' + text[reading.end():]
+    outputs = list(dict.fromkeys(_UNITS[u] for u in _OUTPUT_UNIT.findall(rest)))
+    if unit and _PIC50_SCALE.search(rest):
+        outputs.append('pIC50')
+    if not outputs:
+        return None
+    op = _RELATIONS[relation[1].casefold()] if relation else '='
+    return dict(quantity=quantity, reading=f'{quantity} {op} {reading[0]}', unit=unit, outputs=outputs)
+
+
 def _coordinated_request(text):
     from src.agent.contracts.property_ranking_request import _SEPARATOR
     return any(match.start() and match[0].strip(' ,，;；。.!！') for match in _SEPARATOR.finditer(text))

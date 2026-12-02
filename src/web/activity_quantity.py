@@ -78,8 +78,8 @@ async def request_activity_intent(model, mode, query, max_requests=2, *, timeout
     review = ActivityRequestReview()
     attempts = min(2, max_requests)
     for attempt in range(1, attempts + 1):
-        content = query if review.outstanding is None else json.dumps(
-            {'query': query, 'coverage': review.outstanding.observation()}, ensure_ascii=False)
+        context = review.revision_context()
+        content = json.dumps({'query': query, **context}, ensure_ascii=False) if context else query
         response = await provider.request(
             [{'role': 'user', 'content': content}], timeout_seconds,
             system_message={'role': 'system', 'content': instruction},
@@ -161,6 +161,12 @@ class UncoveredActivityRequest:
 @dataclass
 class ActivityRequestReview:
     outstanding: UncoveredActivityRequest | None = None
+    measurement_options: dict | None = None
+
+    def revision_context(self):
+        if self.outstanding:
+            return {'coverage': self.outstanding.observation()}
+        return {'measurement_options': self.measurement_options} if self.measurement_options else {}
 
     def accept(self, decision, query, *, can_revise) -> ActivityIntent | str:
         if self.outstanding:
@@ -177,6 +183,16 @@ class ActivityRequestReview:
         if self.outstanding:
             return COVERAGE_REVIEW if can_revise else self.outstanding.incomplete()
         correction = quantity_decision_correction(decision, query) if can_revise else None
+        if correction:
+            from .activity_measurement import measurement_options
+            self.measurement_options = measurement_options(query)
+            if self.measurement_options:
+                return (correction + ' measurement_options identifies the bound source operand and possible outputs. '
+                        'Choose whether the user actually asks to convert it. If so use action "tool", '
+                        'tool_name "interpret_activity" with measurement.quantity and measurement.reading copied '
+                        'from measurement_options and measurement.output set to the requested output. A numeric '
+                        'limit or interval on that scale also requires this operation. Preserve separate requests. '
+                        'Use finish only for a qualitative explanation, or existing_workflow for additional tasks.')
         return correction or interpret_quantity(decision, query, verified_measurement=measurement)
 
 

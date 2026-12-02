@@ -702,8 +702,7 @@ class _GoalRun:
             from .activity_quantity import QUANTITY_INSTRUCTION
             instruction = '\n'.join(filter(None, (QUANTITY_INSTRUCTION, self.feedback)))
             request = {'query': self.state.goal, 'prediction_available': self.tools.activity_available}
-            if self.activity_review.outstanding is not None:
-                request['coverage'] = self.activity_review.outstanding.observation()
+            request.update(self.activity_review.revision_context())
             messages = [{'role': 'user', 'content': json.dumps(request, ensure_ascii=False)}]
         else:
             instruction, messages = _INSTRUCTION, self._plan_messages(payload)

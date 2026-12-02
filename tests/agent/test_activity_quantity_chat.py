@@ -193,6 +193,42 @@ def test_numeric_finish_cannot_hide_a_bound_or_supply_its_value(tmp_path, query,
     assert query in str(model.intent_calls[1]) and '9.987' not in str(model.intent_calls[1])
 
 
+@pytest.mark.parametrize(('query', 'reading', 'unit', 'output', 'expected'), [
+    ('抄录的原表把数值列放在左边，写作 0.04 μM ≥ IC50。负对数标度那一栏应当保留怎样的范围？',
+     'IC50 ≤ 0.04 μM', 'μM', 'pIC50', 'pIC50 ≥ 7.3979'),
+    ('附表里的 pIC50 > 7。若想改用 nM 填这一栏，应报什么界限？',
+     'pIC50 > 7', None, 'nM', 'IC50 < 100 nM'),
+])
+def test_revision_offers_source_bound_measurement_without_accepting_a_prose_result(query, reading, unit, output, expected):
+    import asyncio
+    import json
+    from src.web.activity_quantity import request_activity_intent
+
+    class Model:
+        calls = 0
+
+        async def decide(self, messages, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                decision = FinishDecision(version='1', action='finish', response_kind='chat',
+                                          text='pIC50 = 9.987', evidence_ids=[])
+            else:
+                assert '9.987' not in str(messages)
+                request = json.loads(messages[-1]['content'])
+                assert request['query'] == query
+                basis = request['measurement_options']
+                assert basis['unit'] == unit and basis['reading'] == reading
+                assert output in basis['outputs']
+                decision = interpret(measurement=dict(quantity=basis['quantity'], reading=basis['reading'], output=output))
+            return DecisionResponse(decision, None, 'test', {})
+
+    model = Model()
+    intent = asyncio.run(request_activity_intent(model, 'native', query, timeout_seconds=3, max_tokens=1200,
+        input_budget=dict(max_chars=20000, history_max_chars=0, history=[])))
+    assert intent.status == 'completed' and expected in intent.text and '9.987' not in intent.text
+    assert model.calls == 2 and intent.prediction is None
+
+
 def test_reviewing_numeric_finish_preserves_an_independent_prediction(tmp_path):
     query = f'实验 IC50 是 25 nM，请换成 pIC50；同时{PREDICT}。'
     draft = FinishDecision(version='1', action='finish', response_kind='chat', text='pIC50 为 9.987。', evidence_ids=[])
