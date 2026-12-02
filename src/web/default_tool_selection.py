@@ -174,30 +174,30 @@ from selected_smiles. Ask a clarification if the rows or field are ambiguous. Ne
 or difference. This comparison reads existing evidence and does not authorize a fresh scientific call."""
 
 
-def bind_rule_dependency(rule, subjects, query):
+def bind_rule_dependency(rule, subjects, query, *, infer_explicit=False):
     """Verify a proposed ranking against this goal's complete, ordered subject slots."""
-    restrictions = [rank for subject in _RANKED_RULE_SUBJECT.finditer(query)
-                    for rank in _WEIGHT_RANK.finditer(subject[0])]
-    logp_restriction = _ONLY_BY_LOGP.search(query)
-    if rule is None and not restrictions and not logp_restriction:
+    criteria = set()
+    for subject in _RANKED_RULE_SUBJECT.finditer(query):
+        for match in _WEIGHT_RANK.finditer(subject[0]):
+            word = (match[1] or match[2]).lower()
+            criteria.add(('molecular_weight', 'min' if word == '轻' or word.startswith('light') else 'max'))
+    for match in _ONLY_BY_LOGP.finditer(query):
+        word = (match[1] or match[2]).lower()
+        criteria.add(('logp', 'max' if word == '高' or word.startswith('high') else 'min'))
+    if rule is None and not criteria:
         return None
     if _WHOLE_BATCH_RULES.search(query):
         raise ValueError("请对本次指定的全部候选检查类药规则。")
     ids = [key for key in subjects if key.startswith("smiles:")]
+    if infer_explicit and rule is None and len(criteria) == 1:
+        field, order = next(iter(criteria))
+        rule = {'field': field, 'order': order, 'subject_ids': ids}
     if (type(rule) is not dict or set(rule) != {"field", "order", "subject_ids"}
             or rule["field"] not in ("molecular_weight", "logp") or rule["order"] not in ("min", "max")
             or len(ids) < 2 or rule["subject_ids"] != ids):
         raise ValueError("请确认用哪个性质、按什么顺序选择要检查的候选。")
-    for match in restrictions:
-        word = (match[1] or match[2]).lower()
-        order = "min" if word == "轻" or word.startswith("light") else "max"
-        if (rule["field"], rule["order"]) != ("molecular_weight", order):
-            raise ValueError("拟选择的比较条件与请求不一致，请确认要检查的候选。")
-    if logp_restriction:
-        word = (logp_restriction[1] or logp_restriction[2]).lower()
-        order = 'max' if word == '高' or word.startswith('high') else 'min'
-        if (rule['field'], rule['order']) != ('logp', order):
-            raise ValueError("拟选择的比较条件与请求不一致，请确认要检查的候选。")
+    if criteria and criteria != {(rule['field'], rule['order'])}:
+        raise ValueError("拟选择的比较条件与请求不一致，请确认要检查的候选。")
     return {"field": rule["field"], "order": rule["order"], "smiles": [subjects[key] for key in ids]}
 
 

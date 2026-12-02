@@ -872,7 +872,7 @@ def test_goal_verifies_the_rule_subjects_from_the_request_and_observed_batch(sco
         assert answer["status"] == "partial" and tools.calls == [batch, only_ccn]
 
 
-@pytest.mark.parametrize('revision', ['missing_dependency', 'early_finish', 'wrong_order', 'wrong_winner'])
+@pytest.mark.parametrize('revision', ['direct', 'early_finish', 'wrong_order', 'wrong_winner'])
 def test_native_rank_goal_can_measure_before_binding_the_followup(revision):
     state = GoalState('请先比较 CCO 和 CCN 的分子量，只对实算较轻的那个检查 Lipinski，告诉我检查的是谁。')
     batch = (PROPERTY[0], {'smiles': ['CCO', 'CCN']})
@@ -887,23 +887,52 @@ def test_native_rank_goal_can_measure_before_binding_the_followup(revision):
             proposal = plan(batch)
             proposal.arguments['mass_difference'] = {'subject': 'min', 'reference': 'max'}
             return proposal
-        if n == 4:
+        if n == 4 or n == 3 and revision == 'direct':
             return finish('r1', 'r2')
         assert tools.calls == [batch] and payload['observations'][0]['facts'] == rows
+        if revision == 'direct':
+            return plan(rules)
         if n == 2 and revision == 'early_finish':
             return finish('r1')
         if n == 3:
             assert payload['feedback']
         proposal = plan((RULES[0], {'smiles': ['CCO']}) if n == 2 and revision == 'wrong_winner' else rules)
-        if n != 2 or revision != 'missing_dependency':
-            proposal.arguments['dependency'] = {'field': 'molecular_weight',
-                'order': 'max' if n == 2 and revision == 'wrong_order' else 'min',
-                'subject_ids': ['smiles:1', 'smiles:2']}
+        proposal.arguments['dependency'] = {'field': 'molecular_weight',
+            'order': 'max' if n == 2 and revision == 'wrong_order' else 'min',
+            'subject_ids': ['smiles:1', 'smiles:2']}
         return proposal
 
     answer = asyncio.run(run(state, Model(decide), tools, calls=4))
     assert (answer['status'], tools.calls) == ('completed', [batch, rules]), answer
     assert [r['id'] for r in state.completed_observations.values()] == ['r1', 'r2']
+
+
+@pytest.mark.parametrize('case', ['lighter', 'heavier', 'wrong_row', 'tie', 'stale', 'wrong_order', 'ambiguous'])
+def test_single_rule_proposal_can_bind_directly_to_the_published_rank_operand(case):
+    tools = Tools()
+    batch = {'smiles': ['CCO', 'CCN']}
+    key = tools.bind(PROPERTY[0], batch, user_texts=batch['smiles']).key
+    values = [dict(smiles=s, molecular_weight=w) for s, w in zip(batch['smiles'], (46, 46 if case == 'tie' else 45))]
+    prior = {key: dict(tool_name=PROPERTY[0], arguments=batch, ok=True, facts=values, message='verified',
+                      source_trace_id='published', source_evidence_id='original')}
+    query = '只给较轻的那个查 Lipinski，另一个沿用刚才的结果，标出你选中了谁。'
+    if case in ('heavier', 'ambiguous'):
+        query = query.replace('较轻', '较重' if case == 'heavier' else '较高')
+    state = GoalState(query, prior)
+    order = batch['smiles'][::-1] if case == 'wrong_order' else batch['smiles']
+    state.rank_subjects = {f'smiles:{i}': s for i, s in enumerate(order, 1)}
+    if case == 'stale':
+        tools.version += 1
+    proposed = (RULES[0], {'smiles': ['CCO' if case in ('heavier', 'wrong_row') else 'CCN']})
+    async def decide(payload, n):
+        return plan(proposed) if n == 1 else finish('p1', 'r1')
+    answer = asyncio.run(run(state, Model(decide), tools, calls=2))
+    valid = case in ('lighter', 'heavier')
+    assert (answer['status'] == 'completed') is valid
+    assert tools.calls == ([proposed] if valid else [])
+    if valid:
+        assert state.completed_observations[key]['source_evidence_id'] == 'original'
+        assert len(state.receipts) == 1
 
 
 def test_goal_uses_the_replacement_batch_when_the_plan_requests_a_comparison():

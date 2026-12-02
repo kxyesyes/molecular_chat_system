@@ -966,6 +966,18 @@ class _GoalRun:
                     del args['replace_candidate_batch']
                     decision = decision.model_copy(update={'arguments': args})
                 steps, difference = _bind_plan(decision, self.tools, self.binding_inputs, self.tool_budget, self.state.goal)
+                if (revision == 1 and self._review_rule_scope() and len(steps) == 1
+                        and steps[0].tool_name == 'drug_likeness_assessment' and len(steps[0].arguments['smiles']) == 1):
+                    from .default_tool_selection import bind_rule_dependency
+                    subjects = [v for k, v in self.review_subjects.items() if k.startswith('smiles:')]
+                    batches = [r for r in self.observations.values() if r['tool_name'] == 'property_calculator' and r['ok']]
+                    if (len(batches) == 1 and batches[0]['arguments']['smiles'] == subjects
+                            and [row['smiles'] for row in batches[0]['facts']] == subjects):
+                        dependency = bind_rule_dependency(None, self.review_subjects, self.review_query, infer_explicit=True)
+                        if dependency is not None:
+                            self.rule_dependency = dependency
+                            self.rule_subjects = self.review_subjects
+                            self.rule_goal = self.state.goal.strip()
                 for step in steps:
                     if step.tool_name in self.forbidden_checks:
                         raise ValueError
