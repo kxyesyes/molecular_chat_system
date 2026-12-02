@@ -32,6 +32,7 @@ class GoalState:
         self.sealed = False
         self.receipts = []
         self.rule_dependency = None
+        self.rank_subjects = None
         self.previous_condition = previous_condition
         self.condition = None
         self.model_requests = 0
@@ -92,7 +93,7 @@ verified observation arrives, propose drug_likeness_assessment for the single ro
 selected by its field and min/max order. Compare raw_properties when available; only a tie at the available
 precision requires asking which molecule to use. Send just steps
 while this dependency remains bound. If you repeat dependency, keep its field, order and ordered subjects unchanged.
-If review_rule_subjects is present, the user revised a previously ranked goal. In the same plan_goal
+If review_rule_subjects is present, bind the user's current ranking request to those verified subjects. In the same plan_goal
 arguments as steps include dependency: {"field":"molecular_weight" or "logp","order":"min" or "max",
 "subject_ids":[all offered smiles IDs in supplied order]}, or null for an independent new goal.
 Use only these subjects. After the revision is accepted, submit ordinary steps again.
@@ -300,12 +301,12 @@ class _GoalRun:
         self.steps = []
         self.plan_revision = 0
         self.rejected_plan_revision = 0
-        self.rule_goal = state.user_texts[0].strip()
+        self.rule_goal = '' if state.rank_subjects else state.user_texts[0].strip()
         self.rule_dependency = state.rule_dependency
         self.numeric_condition = False
         self.required_checks = {}
         self.forbidden_checks = set()
-        self.rule_subjects = None
+        self.rule_subjects = state.rank_subjects
         self.difference = None
         self.previous_inputs = []
         self.observations = {}
@@ -440,6 +441,14 @@ class _GoalRun:
 
     def _with_verified_steps(self, proposed, difference):
         carried = []
+        if self.rule_dependency and not any(step.tool_name == 'property_calculator' for step in proposed):
+            values = self.rule_dependency['smiles']
+            try:
+                batch = self.tools.bind('property_calculator', {'smiles': values}, user_texts=self.binding_inputs)
+            except ValueError:
+                batch = None
+            if batch is not None and self.observations.get(batch.key, {}).get('ok'):
+                proposed = [batch, *proposed]
         for step in self._current_steps():
             if not self.observations.get(step.key, {}).get('ok'):
                 continue
@@ -511,7 +520,7 @@ class _GoalRun:
                     len(rules) != 1 or not expected or rules[0].arguments['smiles'] != expected):
                 raise ValueError('类药检查的候选与本轮筛选结果或请求的操作不一致。')
             return steps
-        if self.state.rule_dependency and self.rule_goal != self.state.goal.strip():
+        if self._review_rule_scope():
             raise ValueError('请明确新目标的比较条件及要检查的候选。')
         dependency = self.rule_dependency
         rules = [s for s in steps if s.tool_name == 'drug_likeness_assessment']
@@ -629,6 +638,10 @@ class _GoalRun:
         self.required_checks = requested_goal_checks(text, referenced_smiles=refs)
         self.forbidden_checks = set(named_analysis_tools(text)) - self.required_checks.keys()
 
+    def _review_rule_scope(self):
+        return (self.rule_goal != self.state.goal.strip()
+                and (self.state.rule_dependency is not None or self.rule_subjects is not None))
+
     def _plan_messages(self, payload):
         request = dict(goal=self.state.goal, revision=self.proposal_revision, previous_goals=self.state.user_texts[:-1],
             catalog=self.tools.catalog, plan_revision=self.plan_revision,
@@ -647,7 +660,7 @@ class _GoalRun:
                         if record['ok']:
                             request['verified_selection'] = self.state.condition.selected(record['facts'])
                         break
-        if self.state.rule_dependency and self.rule_goal != self.state.goal.strip():
+        if self._review_rule_scope():
             from .default_tool_selection import selection_subjects
             previous_rows = (self.rule_dependency['smiles'] if self.rule_dependency else
                              [v for k, v in self.rule_subjects.items() if k.startswith('smiles:')])
@@ -842,14 +855,16 @@ class _GoalRun:
             else:
                 self.feedback = 'Finish rejected: replan missing checks; cite exactly the current matching receipts.'
         elif isinstance(decision, ToolDecision):
-            if self.state.rule_dependency and self.rule_goal != self.state.goal.strip():
-                from .default_tool_selection import bind_rule_dependency
+            if self._review_rule_scope():
+                from .default_tool_selection import bind_rule_dependency, requests_ranked_rule_check
                 args = dict(decision.arguments)
                 if decision.tool_name != 'plan_goal' or 'dependency' not in args:
                     return self._stop('请明确新目标的比较条件及要检查的候选。')
                 try:
                     self.rule_dependency = bind_rule_dependency(args.pop('dependency'), self.review_subjects,
                                                                 self.review_query)
+                    if self.rule_dependency is None and requests_ranked_rule_check(self.review_query):
+                        raise ValueError('请选择比较的性质和方向，再对符合条件的候选检查规则。')
                 except ValueError as exc:
                     return self._stop(str(exc))
                 self.rule_goal = self.state.goal.strip()
@@ -1005,7 +1020,8 @@ class _GoalRun:
         audit = dict(revision=revision, ok=result['ok'], tool_name=step.tool_name,
                      **{'provenance': result.get('provenance', {}), 'tool_version': result.get('tool_version')})
         self.state.receipts.append(audit)
-        record = dict(tool_name=step.tool_name, arguments=step.arguments, revision=revision, ok=result['ok'],
+        record = dict(tool_name=step.tool_name, tool_version=result.get('tool_version'),
+                      arguments=step.arguments, revision=revision, ok=result['ok'],
                       facts=result['facts'], message=result['message'])
         if record['ok']:
             record['id'] = audit['id'] = 'r' + str(len(self.state.receipts))

@@ -430,9 +430,23 @@ def accepted_batch_property_evidence(result, query, session_id):
     for identity in identities:
         if identity.smiles in labels:
             rows[identity.canonical_smiles]['molecule_label'] = labels[identity.smiles]
-    return {'session_id': session_id, 'trace_id': result['trace_id'],
-            'evidence_id': sequence[0]['quality']['evidence_id'],
-            'rows': [{'smiles': smiles, **values} for smiles, values in rows.items()]}
+    batch = {'session_id': session_id, 'trace_id': result['trace_id'],
+             'evidence_id': sequence[0]['quality']['evidence_id'],
+             'rows': [{'smiles': smiles, **values} for smiles, values in rows.items()]}
+    provenance = sequence[0]['provenance']
+    version = provenance.get('tool_version')
+    from src.agent.evidence import EvidenceLedger
+    if (isinstance(version, str) and version and provenance.get('demo_mode') is False
+            and provenance.get('fallback_used') is False
+            and provenance.get('output_digest') in (None, EvidenceLedger.output_digest(data))
+            and all(all(finite_number(row['properties'].get(key)) for key in ('qed', 'tpsa', 'rotatable_bonds'))
+                    for row in data)):
+        from .goal_tools import molecular_facts
+        facts, _ = molecular_facts('property_calculator', data)
+        batch['tool_version'] = version
+        for fact, saved in zip(facts, batch['rows']):
+            saved.update(fact, smiles=saved['smiles'])
+    return batch
 
 
 def batch_property_followup(query, history, session_id) -> tuple[dict, dict] | None:

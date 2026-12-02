@@ -24,6 +24,35 @@ def valid_goal_text(value, limit):
     return True
 
 
+def inherit_property_batch(state, history, owner, tools):
+    """Hand the last delivered descriptor table to Pi under its producing version."""
+    from .default_tool_selection import requests_ranked_rule_check, selection_subjects
+    from .decision_chat import property_table
+    from .property_comparison import descriptor_context
+    if state.revision != 1 or state.previous or state.pending_candidate or state.referenced_smiles:
+        return
+    batch = descriptor_context(history, owner).get('batch_property_evidence')
+    if not batch or not batch.get('tool_version'):
+        return
+    facts = batch['rows']
+    values = [row['smiles'] for row in facts]
+    explicit = list(selection_subjects(state.goal).values())
+    if explicit and explicit != values:
+        return
+    arguments = {'smiles': values}
+    try:
+        step = tools.bind('property_calculator', arguments, user_texts=values)
+    except ValueError:
+        return
+    if step.version != batch['tool_version']:
+        return
+    state.previous = {step.key: dict(tool_name=step.tool_name, arguments=arguments, ok=True,
+        facts=facts, message=property_table([(row['smiles'], row) for row in facts], ()),
+        tool_version=step.version, source_trace_id=batch['trace_id'], source_evidence_id=batch['evidence_id'])}
+    if not state.rule_dependency and requests_ranked_rule_check(state.goal):
+        state.rank_subjects = {f'smiles:{i}': value for i, value in enumerate(values, 1)}
+
+
 async def execute_chat_goal(runtime, handler, sender, turn, destination, *, referenced_smiles=(), dependency=None):
     """Continue a normal chat under the model lease that selected the planner."""
     from .goal_planning import GoalState
@@ -54,6 +83,8 @@ async def execute_goal(runtime, handler, sender, turn, destination, *, model_hel
     prior_read = state.prior_read
     trace = turn.trace_id
     owner = sender.scope['agent_session_id']
+    tools = GoalTools(runtime.registry)
+    inherit_property_batch(state, turn.scientific_update, owner, tools)
     from_chat = turn.payload.get('type', 'chat') == 'chat'
     deadline = time.monotonic() + runtime.timeout_seconds
     async def write(method, *args, **kwargs):
@@ -78,7 +109,7 @@ async def execute_goal(runtime, handler, sender, turn, destination, *, model_hel
             await runtime.application._refresh_llm_config_from_env()
         async with (nullcontext() if model_held else runtime._model_request(turn)):
             answer = await run_goal(state, model=runtime.application.model, mode=runtime.wire_mode,
-                tools=GoalTools(runtime.registry), progress=progress, cancelled=turn.cancel_event.is_set,
+                tools=tools, progress=progress, cancelled=turn.cancel_event.is_set,
                 input_limit=handler._input_limit(),
                 max_model_requests=runtime.max_model_requests - int(model_held or bool(prior_read)),
                 max_tool_attempts=12, worker_owner=turn.worker_owner, deadline=deadline)
@@ -111,11 +142,14 @@ async def execute_goal(runtime, handler, sender, turn, destination, *, model_hel
                     session_id=owner, trace_id=trace, evidence_id=properties[0]['id'], smiles=row['smiles'],
                     canonical_smiles=Chem.CanonSmiles(row['smiles']), molecular_weight=row['molecular_weight'],
                     logp=row['logp'])
-            batches = [record for record in properties if len(record['facts']) > 1]
+            batches = [r for r in state.completed_observations.values() if r['tool_name'] == 'property_calculator'
+                       and len(r['facts']) > 1 and (r['revision'] > 0 or r.get('source_trace_id'))]
             if from_chat and len(batches) == 1:
                 batch, = batches
                 turn.scientific_update[0]['batch_property_evidence'] = dict(
-                    session_id=owner, trace_id=trace, evidence_id=batch['id'], rows=batch['facts'])
+                    session_id=owner, trace_id=batch.get('source_trace_id', trace),
+                    evidence_id=batch.get('source_evidence_id', batch['id']), rows=batch['facts'],
+                    tool_version=batch.get('tool_version'))
         if from_chat and state.next_candidate_question:
             turn.scientific_update[0]['chat_goal_waiting'] = True
         for frame in (dict(type='agent_result', final_answer=answer['text'], display_answer=answer['text'], metadata={}),

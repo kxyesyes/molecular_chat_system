@@ -1522,7 +1522,19 @@ class WebDecisionRuntime:
         if not only_prediction and batch and (not explicit or positions and set(explicit.values()) <= row_by_smiles.keys()):
             table = {'rows': [{k: r[k] for k in ('smiles', 'molecular_weight', 'logp')} for r in batch['rows']],
                      'selected_smiles': row['smiles'] if row else prior.get('property_evidence', {}).get('canonical_smiles')}
+        previous_batch = False
+        if not subjects and table and not only_prediction:
+            from .goal_delivery import inherit_property_batch
+            from .goal_planning import GoalState
+            state = GoalState(query)
+            inherit_property_batch(state, projection.history, envelope.session_id, GoalTools(self.registry))
+            previous_batch = bool(state.previous)
+            if previous_batch:
+                subjects = {f'smiles:{i}': row['smiles'] for i, row in enumerate(rows, 1)}
         catalog = chat_tool_catalog(self.registry) if subjects else {}
+        if previous_batch:
+            catalog = {name: entry for name, entry in catalog.items()
+                       if name in {'property_calculator', 'drug_likeness_assessment'}}
         if only_prediction:
             catalog = {name: entry for name, entry in catalog.items() if name == only_prediction}
         if not catalog and not table:
@@ -1544,6 +1556,9 @@ class WebDecisionRuntime:
                 raise DecisionAdmissionError('request_clarification_required')
             return prepared
         if only_prediction and proposal.tool_name != only_prediction:
+            raise DecisionAdmissionError('request_clarification_required')
+        if previous_batch and not (proposal.tool_name == 'compare_recorded_values'
+                or proposal.tool_name == 'plan_goal' and proposal.arguments.get('dependency')):
             raise DecisionAdmissionError('request_clarification_required')
         if conditional and (proposal.tool_name != 'plan_goal' or not proposal.arguments.get('dependency')):
             raise DecisionAdmissionError('request_clarification_required')
@@ -2213,14 +2228,25 @@ class WebDecisionRuntime:
                 execution_payload = {**turn.payload, 'message': (
                     quantity_prediction.prediction or quantity_prediction.pending_prediction)}
             # A flat workflow cannot bind a later check to the winner of an earlier comparison.
-            from .default_tool_selection import requests_ranked_rule_check, selection_subjects
+            from .default_tool_selection import eligible_default_question, requests_ranked_rule_check, selection_subjects
             if (not turn.tool_free_consultation and envelope.enable_tools and envelope.reference is None
                     and envelope.selection is None
                     and requests_ranked_rule_check(envelope.query)
                     and (turn.scientific_plan is None or turn.scientific_plan.missing_fields == ('smiles',)
                          or turn.scientific_plan.status == 'ready' and
                          set(turn.scientific_plan.required_tools) <= {'property_calculator', 'drug_likeness_assessment'})):
-                conditional_selection = len(selection_subjects(envelope.query)) > 1
+                subjects = selection_subjects(envelope.query)
+                conditional_selection = len(subjects) > 1
+                if not subjects and eligible_default_question(envelope.query):
+                    from .goal_delivery import execute_goal, inherit_property_batch
+                    from .goal_planning import GoalState
+                    from .goal_tools import GoalTools
+                    state = GoalState(envelope.query)
+                    inherit_property_batch(state, projection.history, envelope.session_id, GoalTools(self.registry))
+                    if state.previous:
+                        turn.goal = state
+                        await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
+                        return
         await self.application._refresh_llm_config_from_env()
         self._credit(turn)
         async with self._model_request(turn):

@@ -18,6 +18,37 @@ def tools():
         registry.close()
 
 
+def test_ordinary_property_batch_is_reusable_only_for_its_owner_revision_and_version(tools):
+    from src.web.goal_delivery import inherit_property_batch
+    from src.web.goal_planning import GoalState
+    from src.web.property_comparison import accepted_batch_property_evidence
+    values = ['CCO', 'CCN']
+    adapter = tools.registry.resolve('property_calculator')
+    item = adapter.execute({'query': '\n'.join(values)})
+    result = {'trace_id': 'prior', 'tool_result_sequence': [
+        dict(tool_name=item.tool_name, success=True, status='succeeded', data=item.data,
+             provenance=dict(tool_name=item.tool_name, demo_mode=False, fallback_used=False,
+                             input_digest='verified-input', tool_version=adapter.spec.version),
+             quality={'evidence_id': 'prior-result', 'validated': True})]}
+    batch = accepted_batch_property_evidence(result, '比较 CCO 和 CCN 的分子量。', 'owner')
+    query = '只给较轻的那个查 Lipinski 规则。'
+    def restore(history, owner='owner', goal=query):
+        state = GoalState(goal)
+        inherit_property_batch(state, history, owner, tools)
+        return state
+    history = [{'batch_property_evidence': batch}]
+    state = restore(history)
+    step = tools.bind('property_calculator', {'smiles': values}, user_texts=values)
+    record = state.previous[step.key]
+    assert record['source_evidence_id'] == 'prior-result' and record['arguments']['smiles'] == values
+    assert [r['raw_properties'] for r in record['facts']] == [r['raw_properties'] for r in item.data]
+    assert list(state.rank_subjects.values()) == values
+    assert not restore(history, 'other').previous
+    assert not restore(history + [{}]).previous
+    assert not restore(history, goal='比较 CO 和 CCC，给较轻者查规则。').previous
+    assert not restore([{'batch_property_evidence': {**batch, 'tool_version': 'retired'}}]).previous
+
+
 def test_goal_catalog_and_dispatch_use_only_healthy_readonly_registry_capabilities(monkeypatch):
     from src.web.default_tool_selection import chat_tool_catalog
     from src.web.goal_tools import GoalTools

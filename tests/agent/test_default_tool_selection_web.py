@@ -138,6 +138,62 @@ def test_default_chat_selects_only_the_missing_real_check_and_keeps_the_batch(ac
     asyncio.run(run())
 
 
+def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_goal_mode(actual_app):
+    from src.agent.evidence import EvidenceLedger
+
+    async def run():
+        followup = '只给较轻的那个查 Lipinski 规则。'
+        async def respond(payload):
+            prompt = json.loads(payload['messages'][-1]['content'])
+            if 'subjects' in prompt:
+                ids = list(prompt['subjects'])
+                if prompt['query'] == followup:
+                    return dict(version='1', action='tool', tool_name='plan_goal', purpose='按质量选择分子',
+                                arguments={'dependency': dict(field='molecular_weight', order='min', subject_ids=ids)})
+                return dict(version='1', action='tool', tool_name='property_calculator', purpose='比较质量',
+                            arguments={'subject_ids': ids})
+            observations = prompt.get('observations', [])
+            if not observations:
+                return dict(version='1', action='clarify', question='请提供要比较的分子。', missing_fields=['smiles'])
+            properties = next(r for r in observations if r['tool_name'] == 'property_calculator')
+            if any(row['tool_name'] == 'drug_likeness_assessment' for row in observations):
+                return dict(version='1', action='finish', response_kind='scientific', text='完成',
+                            evidence_ids=[row['id'] for row in observations])
+            rows = properties['facts']
+            winner = min(rows, key=lambda r: r['raw_properties']['molecular_weight'])['smiles']
+            args = {'steps': [
+                dict(tool_name='property_calculator', arguments={'smiles': [r['smiles'] for r in rows]}),
+                dict(tool_name='drug_likeness_assessment', arguments={'smiles': [winner]}),
+            ]}
+            if 'review_rule_subjects' in prompt:
+                args['dependency'] = dict(field='molecular_weight', order='min',
+                                          subject_ids=list(prompt['review_rule_subjects']))
+            return dict(version='1', action='tool', tool_name='plan_goal', purpose='只检查较轻分子', arguments=args)
+
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            store = bundle.app.agent_state_store
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                for mode, batch, winner in [('chat', ['CCO', 'CCN'], 'CCN'), ('goal_start', ['CO', 'CCC'], 'CO')]:
+                    first = result_of(await socket.turn({'type': 'chat', 'enable_tools': True,
+                        'message': f'比较 {batch[0]} 和 {batch[1]} 的分子量。'}))
+                    assert first['status'] == 'completed', first['final_answer']
+                    assert [r['tool_name'] for r in store.get_tool_executions(first['trace_id'])] == ['property_calculator']
+                    frames = await socket.turn({'type': mode, 'message': followup, 'enable_tools': True})
+                    result = result_of(frames)
+                    assert result['status'] == 'completed', result['final_answer']
+                    assert [f['tool'] for f in frames if f.get('phase') == 'running'] == ['drug_likeness_assessment']
+                    receipt, = store.get_run(result['trace_id'])['metadata']['goal_receipts']
+                    assert receipt['provenance']['input_digest'] == EvidenceLedger.output_digest(
+                        ['drug_likeness_assessment', receipt['tool_version'], {'query': winner}])
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as fresh:
+                await fresh.ready()
+                frames = await fresh.turn({'type': 'goal_start', 'message': followup, 'enable_tools': True})
+                assert result_of(frames)['status'] != 'completed'
+                assert not [f for f in frames if f.get('phase') == 'running']
+    asyncio.run(run())
+
+
 def test_colloquial_comparison_displays_units_then_reads_the_recorded_difference(actual_app):
     async def run():
         async def respond(payload):
