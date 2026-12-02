@@ -1903,6 +1903,9 @@ class WebDecisionRuntime:
                         activity_history=activity_history,
                         resolve_selection=resolve_selection if envelope.selection is not None else None),
                     worker_owner=turn.worker_owner)
+            if followup and followup.get('research_question') and 'papers' in initial_catalog:
+                # A new search and a read of a published article can use the same vocabulary.
+                followup = None
             read = None
             if followup is None:
                 from .result_readback import (available_reads, clarify_paper_reference, independent_read_clause,
@@ -1935,6 +1938,10 @@ class WebDecisionRuntime:
                     new_work = bool(read and read['source'] == 'new_work')
                     if new_work:
                         read = None
+                        if not card and not turn.tool_free_consultation:
+                            from src.agent.planning.request_parsing import positive_intent_text
+                            followup = projection.literature_search_offer(envelope.enable_tools,
+                                                                        positive_intent_text(envelope.query))
                     if read and read.pop('batch', None) == 'previous':
                         read_projection = prior_projection
                         historical = True
@@ -2008,6 +2015,16 @@ class WebDecisionRuntime:
                 elif historical and available_reads(projection):
                     projection._retain_acknowledged_results()
                     followup = {'content': '没有可核对的上一批记录。', 'status': 'partial'}
+            if followup and followup.get('research_question'):
+                from src.literature.research import request_search_plan
+                await self.application._refresh_llm_config_from_env()
+                self._credit(turn)
+                plan = await self._literature_model_request(handler, turn, request_search_plan,
+                    followup['research_question'], max_tokens=600)
+                if plan and plan.get('other'):
+                    followup = None
+                elif plan:
+                    followup.update(plan)
             from .activity_quantity import request_activity_intent, review_activity_request
             if (followup is None and envelope.reference is None and envelope.selection is None
                     and not turn.tool_free_consultation and not projection.mixed_execution_query
@@ -2037,13 +2054,10 @@ class WebDecisionRuntime:
                 destination = allocation_sender or _TurnSender(sender, turn)
                 if followup.get('research_question'):
                     from src.literature.europe_pmc import EuropePMCClient
-                    from src.literature.research import request_search_query, request_research_synthesis, select_research_sources
+                    from src.literature.research import request_research_synthesis, select_research_sources
                     from src.target_search.remote_clients import BoundedJsonClient, RemoteSourceError
                     question = followup['research_question']
-                    await self.application._refresh_llm_config_from_env()
-                    self._credit(turn)
-                    search_query = await self._literature_model_request(
-                        handler, turn, request_search_query, question, max_tokens=600)
+                    search_query = followup.get('query')
                     if search_query:
                         attempts = []
                         interpretations = []

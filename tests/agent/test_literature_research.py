@@ -318,6 +318,99 @@ def test_literature_summary_does_not_swallow_inline_calculation():
     assert WebTurnProjection(query, 's', []).followup(enable_tools=True) is None
 
 
+def test_new_literature_wording_uses_pi_search_and_the_requested_publication_type(monkeypatch, tmp_path):
+    from src.agent.contracts.decision import FinishDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.literature.europe_pmc import EuropePMCClient
+    from pi_web_support import make_web_handler, run_web_turn
+
+    question = '关于 EGFR T790M 的一手证据，能从同行评审的文章里找出可核验的出处吗？'
+    queries = []
+    class Model:
+        async def decide(self, messages, **kwargs):
+            assert messages[-1]['content'] == question
+            value = {'terms': ['EGFR', 'T790M'], 'title_terms': [], 'primary_ref': '一手证据'}
+            return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                text=json.dumps(value, ensure_ascii=False), evidence_ids=[]), None, 'research', {})
+    def search(self, query, **kwargs):
+        queries.append(query)
+        return {'hit_count': 0, 'articles': []}
+    monkeypatch.setattr(EuropePMCClient, 'search', search)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'paper-intent.sqlite'), model=Model())
+    result, _ = run_web_turn(handler, question)
+    assert len(queries) == 2
+    assert all('"T790M"' in query and 'PUB_TYPE:research-article' in query for query in queries)
+    assert 'Europe PMC' in result['content'] and '0 条' in result['content']
+
+
+def test_literature_selector_can_decline_a_conceptual_or_mixed_question():
+    from src.literature.research import research_plan
+    assert research_plan('同行评审是什么意思？', {'route': 'other'}) == {'other': True}
+    request = '纳入 EGFR T790M 的同行评审论文，也接受综述。'
+    assert research_plan(request, {'terms': ['EGFR', 'T790M'], 'title_terms': [],
+                                  'primary_ref': '仅原始文献'}) is None
+    assert research_plan(request, {'terms': ['EGFR'], 'title_terms': [], 'primary_ref': ''}) is None
+
+
+def test_new_search_after_displayed_papers_can_change_subject(monkeypatch, tmp_path):
+    from src.agent.contracts.decision import FinishDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.literature.europe_pmc import EuropePMCClient
+    from pi_web_support import make_web_handler, run_web_turn
+
+    history = [{'literature_research': {'session_id': 's', 'candidates': [
+        {'pmid': '123', 'title': 'Old EGFR result'}], 'attempts': []}}]
+    question = '另起一题，KRAS 有哪些一手证据？'
+    calls = []
+    requests = []
+    class Model:
+        async def decide(self, messages, **kwargs):
+            prompt = messages[-1]['content']
+            requests.append(prompt)
+            if prompt == question:
+                value = {'terms': ['KRAS'], 'title_terms': [], 'primary_ref': '一手证据'}
+            else:
+                assert json.loads(prompt)['catalog']['papers']['pmids'] == ['123']
+                value = {'route': 'new_work'}
+            return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                text=json.dumps(value, ensure_ascii=False), evidence_ids=[]), None, 'research', {})
+    def search(self, query, **kwargs):
+        calls.append(query)
+        return {'hit_count': 0, 'articles': []}
+    monkeypatch.setattr(EuropePMCClient, 'search', search)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'new-subject.sqlite'), model=Model())
+    result, _ = run_web_turn(handler, question, history=history, session='s')
+    assert len(requests) == len(calls) == 2
+    assert all('KRAS' in query and 'EGFR' not in query for query in calls)
+    assert 'Europe PMC' in result['content'] and '123' not in result['content']
+
+
+def test_literature_selector_abstention_runs_no_search_and_allows_the_conversation(monkeypatch, tmp_path):
+    from src.agent.contracts.decision import FinishDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.literature.europe_pmc import EuropePMCClient
+    from pi_web_support import PlannedWebModel, make_web_handler, run_web_turn
+
+    calls = []
+    questions = []
+    question = '同行评审这四个字是什么意思？'
+    class Model(PlannedWebModel):
+        async def decide(self, messages, **kwargs):
+            if 'Decide whether the complete user question' in messages[0]['content']:
+                questions.append(messages[-1]['content'])
+                return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                    text='{"route":"other"}', evidence_ids=[]), None, 'no-search', {})
+            return await super().decide(messages, **kwargs)
+    monkeypatch.setattr(EuropePMCClient, 'search', lambda *a, **kw: calls.append(1))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'concept.sqlite'), model=Model())
+    result, _ = run_web_turn(handler, question)
+    assert questions == [question] and not calls
+    assert '文献证据暂不可用' not in result['content']
+
+
 def test_web_runtime_research_uses_configured_model_and_verified_source(monkeypatch, tmp_path):
     from src.agent.contracts.decision import FinishDecision
     from src.agent.decision_transport import DecisionResponse
@@ -409,12 +502,12 @@ def test_final_query_budget_accounts_for_filters_and_field_prefixes(monkeypatch,
     # The proposal has eight terms, the assembled searches include publication filters.
     proposal = {"terms": terms, "title_terms": []}
     async def propose(model, mode, question, **kwargs):
-        return research.build_search_query(question, proposal)
+        return research.research_plan(question, proposal)
     calls = []
     def search(self, query, **kwargs):
         calls.append(query)
         return {"hit_count": 0, "articles": []}
-    monkeypatch.setattr(research, "request_search_query", propose)
+    monkeypatch.setattr(research, "request_search_plan", propose)
     monkeypatch.setattr(EuropePMCClient, "search", search)
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / "query-budget.sqlite"))
     complete, _ = run_web_turn(handler, "请检索原始研究文献，分析 EGFR 对 ATP 竞争的影响。")

@@ -114,8 +114,7 @@ def available_reads(projection, *, separate_action=False):
         catalog['properties'] = {'field': 'origin', 'positions': 1,
                                  'smiles': descriptor.get('canonical_smiles')}
     papers = displayed_papers(previous, projection.session_id)
-    if (papers and isinstance(papers.get('candidates'), list) and papers['candidates']
-            and re.search(r'摘要|论文|文献|篇|abstract|paper|article', question, re.I)):
+    if papers and isinstance(papers.get('candidates'), list) and papers['candidates']:
         catalog['papers'] = {'field': 'abstract', 'positions': len(papers['candidates']),
                              'pmids': [row['pmid'] for row in papers['candidates']]}
     rank = previous.get('reverse_target_evidence')
@@ -220,6 +219,9 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if any(key.startswith('list_') for key in catalog):
         prompt += (' A list_ source has original displayed row identities in its named table. '
                    'Select field identity and the requested one-based position only for this table.')
+    if 'papers' in catalog:
+        prompt += (' For an independent new search instead of a read of an article already listed, '
+                   'return {"route":"new_work"}. Never select an earlier paper to answer a different topic.')
     if displayed_science.SOURCES.intersection(catalog):
         prompt += ' ' + displayed_science.INSTRUCTION
     if 'previous_tables' in catalog:
@@ -233,7 +235,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
     if read is None:
         return None
-    if read == {'route': 'new_work'} and displayed_science.SOURCES.intersection(catalog):
+    if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or 'papers' in catalog):
         return {'source': 'new_work', 'remaining': ''}
     previous = read.pop('batch', None) if isinstance(read, dict) else None
     if previous is not None:

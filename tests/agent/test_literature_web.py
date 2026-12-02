@@ -56,14 +56,11 @@ def test_literature_title_that_looks_like_path_does_not_hide_all_results(monkeyp
     assert not public_scientific_data(content)[1]
 
 
-def test_open_ended_literature_request_explains_current_keyword_capability():
-    from src.web.agent_result_presentation import failure_claim_risk
+def test_open_ended_literature_request_offers_the_original_question_to_pi():
     query = '请给我支持 EGFR T790M 结论的论文来源。'
     answer = WebTurnProjection(query, 's', []).followup(enable_tools=True)
-    assert answer['status'] == 'not_calculated'
-    assert '检索文献：' in answer['content'] and '未执行' in answer['content']
-    assert '总结 PMID' in answer['content'] and '摘要' in answer['content']
-    assert not failure_claim_risk(answer['content'])
+    assert answer['research_question'] == query
+    assert answer['status'] != 'completed'
 
 
 def test_literature_ordinal_uses_only_owned_search_results(monkeypatch):

@@ -1088,41 +1088,9 @@ class WebTurnProjection:
             heading = f"第 {index} 篇：[{article['title']}]({article['url']})（{article['year']}；{article['types']}）。"
             return {'content': heading + detail + ' 本次未自动总结全文；发表类型以数据库记录为准。',
                     'status': 'partial', 'summary_source': article.get('summary_source'), 'summary_heading': heading}
-        literature_requested = bool(re.search(r'文献|论文|期刊|\b(?:literature|papers?|publications?)\b', positive, re.I))
-        if literature_requested and re.search(
-                r'(?:^|[。；;，,]|并|再|然后)\s*(?:(?:请|再|并|然后)\s*)*'
-                r'(?:计算|预测|运行|执行|生成|设计|对接)\s*',
-                self.query, re.I):
-            return None
-        literature_research = re.fullmatch(
-            r'\s*(?:请)?(?:检索|搜索|查找)(?:相关原始研究|原始研究|原始|相关)?'
-            r'(?:文献|论文)[，,]\s*(?:分析|解释|说明)[^。；;\n]{1,300}[。]?[\s]*', self.query, re.I)
-        subject_first_research = re.fullmatch(
-            r'\s*(?:请)?(?:检索|搜索|查找)\s*[^。；;，,\n]{1,200}(?:文献|论文)[，,]\s*'
-            r'列出(?:论文)?题目[、,，]\s*年份[、,，]\s*PMID\s*(?:和|与|及)来源[，,]\s*'
-            r'(?:并)?(?:概括|总结|说明)摘要支持的(?:主要)?结论'
-            r'(?:[；;]\s*(?:没有|未)核验的实验数值请明确说明)?[。.!！]?\s*', self.query, re.I)
-        summary_research = re.fullmatch(
-            r'\s*(?:请)?(?:检索|搜索|查找|查询)\s*[^。；;，,\n]{1,200}(?:文献|论文)'
-            r'(?:[，,]\s*|并\s*)(?:并)?(?:总结|概括|分析|梳理)'
-            r'(?:这些|其|论文的)?摘要(?:中的|中|的)?(?:主要|关键|相关|实验|研究)*'
-            r'(?:发现|结果|结论|内容)'
-            r'(?:[，,]\s*(?:并)?(?:附上|提供|列出)\s*(?:论文)?'
-            r'(?:题目|标题|年份|PMID|DOI|来源|出处|链接)'
-            r'(?:\s*(?:和|与|及|、|，|,)\s*(?:论文)?(?:题目|标题|年份|PMID|DOI|来源|出处|链接))*)?'
-            r'[。.!！]?\s*', self.query, re.I)
-        if literature_research or subject_first_research or summary_research:
-            if not enable_tools:
-                return {'content': '当前工具未启用，本次未检索文献。', 'status': 'not_calculated'}
-            return {'content': '文献证据暂不可用，本次未生成有来源的结论。', 'status': 'partial',
-                    'research_question': self.query, 'primary_only': '原始' in self.query}
-        if (literature_requested
-                and re.search(r'检索|搜索|查找|查询|给出|列出|提供|来源|出处|引用|'
-                              r'\b(?:search|find|retrieve|cite|references?|sources?)\b', positive, re.I)):
-            return {'content': '目前尚不能自动检索并分析文献回答这一问题，本次未执行文献检索。'
-                    '文献检索格式：检索文献：EGFR T790M ATP。'
-                    '也可输入“总结 PMID”后加文献编号，再加“的摘要”。',
-                    'status': 'not_calculated'}
+        literature_offer = self.literature_search_offer(enable_tools, positive)
+        if literature_offer:
+            return literature_offer
         if self.concept_history is not None:
             return None  # The concept still needs an ordinary model response.
         from src.agent.candidate_evidence_followup import (endpoint_explanation_followup,
@@ -2112,6 +2080,20 @@ class WebTurnProjection:
                 f"logP 为 {evidence['logp']:.2f}。两者由 RDKit 根据输入结构计算；"
                 'logP 是结构估算值，不是实验测得的分配系数。本轮未重新计算。'),
                 'status': 'completed'}
+
+    def literature_search_offer(self, enable_tools, positive):
+        # This advertises an available capability. Only Pi's validated search proposal starts retrieval.
+        if not re.search(r'文献|论文|期刊|同行评审|一手证据|原始研究|'
+                         r'\b(?:literature|papers?|publications?|peer.reviewed|primary studies|PubMed|Europe PMC)\b',
+                         positive, re.I):
+            return None
+        if re.search(r'(?:^|[。；;，,]|并|再|然后)\s*(?:(?:请|再|并|然后)\s*)*'
+                     r'(?:计算|预测|运行|执行|生成|设计|对接)\s*', positive, re.I):
+            return None
+        if not enable_tools:
+            return {'content': '当前工具未启用，本次未检索文献。', 'status': 'not_calculated'}
+        return {'content': '文献证据暂不可用，本次未生成有来源的结论。', 'status': 'partial',
+                'research_question': self.query, 'primary_only': '原始' in positive}
 
     def paper_abstract(self, index, *, fetch=False, refresh=False):
         evidence = displayed_papers(self.history[-1], self.session_id) if self.history else None

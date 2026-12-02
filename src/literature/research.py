@@ -42,14 +42,37 @@ def build_search_query(question, proposal):
     return ' AND '.join(('TITLE:' if term.casefold() in titles else '') + f'"{term}"' for term in terms)
 
 
-async def request_search_query(model, mode, question, *, timeout_seconds=45, max_tokens=600, input_budget=None):
+def research_plan(question, proposal):
+    if proposal == {'route': 'other'}:
+        return {'other': True}
+    if not isinstance(proposal, dict):
+        return None
+    proposal = dict(proposal)
+    primary_ref = proposal.pop('primary_ref', None)
+    from src.agent.planning.request_parsing import positive_intent_text
+    positive = positive_intent_text(question)
+    if primary_ref is not None and (not isinstance(primary_ref, str) or len(primary_ref) > 80
+                                    or primary_ref not in positive):
+        return None
+    query = build_search_query(question, proposal)
+    if query:
+        return {'query': query, 'primary_only': bool(primary_ref) if primary_ref is not None else '原始' in positive}
+    return None
+
+
+async def request_search_plan(model, mode, question, *, timeout_seconds=45, max_tokens=600, input_budget=None):
     if (not isinstance(question, str) or not question.strip() or len(question) > 4000
             or contains_secret_material(question)):
         return None
     system = {'role': 'system', 'content': (
-        'Create a Europe PMC literature search proposal for the user question, without answering it. '
+        'Decide whether the complete user question asks you to retrieve biomedical publications or evidence '
+        'from published studies now. For explanation, hypothetical search, excluded search, reading an existing '
+        'article/list, or independent additional work the search cannot deliver, return {"route":"other"}. '
+        'Otherwise create a Europe PMC search proposal. Do not answer the question. '
         'Return a finish decision with response_kind chat, empty evidence_ids, and text containing only JSON: '
-        '{"terms":["term"],"title_terms":["term"]}. Use 2 to 8 concise English biomedical terms. '
+        '{"terms":["term"],"title_terms":["term"],"primary_ref":""}. Use 2 to 8 concise English biomedical terms. '
+        'Set primary_ref to the verbatim phrase that affirmatively requests primary studies/first-hand evidence, '
+        'or leave it empty when reviews are allowed or the publication type is unspecified. '
         'Include every explicit scientific identifier in the question and translate named drugs when clear. '
         'Do not include citation output labels such as PMID or DOI as search terms. '
         'Each term should preferably be a single word or identifier, not a sentence. '
@@ -67,7 +90,7 @@ async def request_search_query(model, mode, question, *, timeout_seconds=45, max
     except DecisionProtocolError:
         logger.info('Literature query proposal unavailable: invalid JSON')
         return None
-    result = build_search_query(question, proposal)
+    result = research_plan(question, proposal)
     if result is None:
         terms = proposal.get('terms') if isinstance(proposal, dict) else None
         title_terms = proposal.get('title_terms') if isinstance(proposal, dict) else None
@@ -86,6 +109,11 @@ async def request_search_query(model, mode, question, *, timeout_seconds=45, max
                         sum(isinstance(term, str) and ('(' in term or ')' in term) for term in terms),
                         sum(isinstance(term, str) and '/' in term for term in terms))
     return result
+
+
+async def request_search_query(model, mode, question, **options):
+    plan = await request_search_plan(model, mode, question, **options)
+    return plan.get('query') if plan else None
 
 
 def validate_research_claims(raw, sources, question):
