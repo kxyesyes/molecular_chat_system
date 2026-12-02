@@ -518,7 +518,7 @@ class WebTurnProjection:
         from src.agent.admet_readback import admet_read_catalog
         catalog = admet_read_catalog(evidence, self.session_id)
         if catalog:
-            context['admet_reads'] = {'endpoints': catalog['endpoints'], 'focus': evidence.get('read_focus', {})}
+            context['admet_reads'] = {key: catalog[key] for key in ('endpoints', 'focus', 'previous_operation')}
         return context
 
     def model_activity_context(self, *, implicit=False):
@@ -586,11 +586,25 @@ class WebTurnProjection:
         rows = record.get('candidates')
         return record, rows if isinstance(rows, list) else []
 
-    def read_admet(self, operation, endpoints, positions, *, quoted_values=None, query=None):
+    def admet_read_result(self, read, *, query=None):
+        if 'field' not in read:
+            return self._clarify_admet_read('请说明要查看的候选、ADMET 端点和所需结果。')
+        return self.read_admet(read['field'], read['endpoints'], read['positions'], query=query,
+                               minuend=read.get('minuend'), subtrahend=read.get('subtrahend'),
+                               include_explanation=read.get('include_explanation', False))
+
+    def _clarify_admet_read(self, message):
+        evidence, rows = self._prior_candidate_rows()
+        if rows:
+            self.entry['candidate_evidence'] = deepcopy(evidence)
+        return {'content': message, 'status': 'partial', 'awaiting_admet_clarification': True}
+
+    def read_admet(self, operation, endpoints, positions, *, minuend=None, subtrahend=None,
+                   include_explanation=False, quoted_values=None, query=None):
         from src.agent.admet_readback import (
             ENDPOINT_ALIASES, PAIR_DIFFERENCES, admet_read_catalog, read_admet_evidence,
         )
-        from src.agent.contracts.displayed_row import descriptor_positions
+        from src.agent.contracts.displayed_row import descriptor_positions, separate_row_subtraction
         from src.agent.planning.request_parsing import positive_intent_text
         from .default_tool_selection import selection_subjects
         from .decision_request import DecisionAdmissionError
@@ -601,11 +615,19 @@ class WebTurnProjection:
                      r'\b(?:rerun|repredict|predict again)\b', positive, re.I):
             return {'content': '当前操作只能读取已有预测，本次尚未执行新的预测。', 'status': 'not_calculated'}
         focus = evidence.get('read_focus', {})
+        display_query, literal = query, None
+        if operation == 'subtract':
+            try:
+                display_query, literal = separate_row_subtraction(positive, len(rows))
+            except ValueError as exc:
+                if str(exc) == 'multiple_subtraction_directions':
+                    return self._clarify_admet_read('这些端点要求的求差方向不同，请按同一方向分开提问。')
+                return self._clarify_admet_read('请核对算式中的候选编号。')
         try:
-            named_positions = descriptor_positions(query, len(rows))
+            named_positions = descriptor_positions(display_query, len(rows))
             named = [subject for key, subject in selection_subjects(positive).items() if key.startswith('smiles:')]
         except (ValueError, DecisionAdmissionError):
-            return {'content': '请确认要读取的候选编号。', 'status': 'needs_clarification'}
+            return self._clarify_admet_read('请确认要读取的候选编号。')
         explicit_rows = named_positions
         if named:
             display = [row['canonical_smiles'] for row in rows]
@@ -613,13 +635,17 @@ class WebTurnProjection:
                 return {'content': '本批 ADMET 记录中没有所指定的结构。', 'status': 'not_calculated'}
             named_rows = [display.index(subject) + 1 for subject in named]
             if named_positions and named_rows != named_positions:
-                return {'content': '所给结构与候选编号不一致，请核对。', 'status': 'needs_clarification'}
+                return self._clarify_admet_read('所给结构与候选编号不一致，请核对。')
             explicit_rows = named_rows
-        if operation in PAIR_DIFFERENCES:
-            # Mention order can differ from operand order ("subtract B from A").
-            # The server verifies membership against explicit rows before accepting the plan.
+        if literal:
+            minuend, subtrahend = literal
+            positions = list(dict.fromkeys(explicit_rows or positions or literal))
+            if len(positions) == 1 and positions[0] in literal:
+                positions.extend(row for row in literal if row not in positions)
+        elif operation in PAIR_DIFFERENCES:
+            # Keep display order independent of arithmetic roles.
             if any(position not in positions for position in explicit_rows):
-                return {'content': '请核对要相减的两个候选及其顺序。', 'status': 'needs_clarification'}
+                return self._clarify_admet_read('请核对要相减的两个候选及其顺序。')
         elif explicit_rows and (named or operation != 'compare' or len(explicit_rows) > 1):
             positions = explicit_rows
         catalog = admet_read_catalog(evidence, self.session_id)
@@ -640,13 +666,18 @@ class WebTurnProjection:
         values_only = re.search(r'(?:只|仅)(?:列出?|显示|给出?|要)\s*(?:[\w-]+\s*)?(?:数值|原值|数表)|'
                                 r'(?:不要|无需|不用)比较|\bvalues only\b', query, re.I)
         answer = read_admet_evidence(evidence, self.session_id, operation=operation,
-                                     endpoints=endpoints, positions=positions, quoted_values=quoted_values,
+                                     endpoints=endpoints, positions=positions, minuend=minuend, subtrahend=subtrahend,
+                                     quoted_values=quoted_values, include_explanation=include_explanation,
                                      full_precision=bool(full_precision), values_only=bool(values_only))
+        if answer['status'] == 'needs_clarification':
+            return self._clarify_admet_read(answer['content'])
         if answer.pop('reused_evidence', None) is not None:
             record = deepcopy(evidence)
             record['read_focus'] = {'positions': positions or list(range(1, len(rows) + 1)), 'endpoints': endpoints}
             if operation in PAIR_DIFFERENCES:
                 record['read_focus']['field'] = operation
+            if operation == 'subtract':
+                record['read_focus'].update(minuend=minuend, subtrahend=subtrahend)
             self.entry['candidate_evidence'] = record
         return answer
 
@@ -2430,7 +2461,7 @@ class WebTurnProjection:
                         read = None
                     if isinstance(read, dict) and read.get('source') == 'admet':
                         if valid_admet_read(read) and not read['remaining']:
-                            reply = self.read_admet(read['field'], read['endpoints'], read['positions'])
+                            reply = self.admet_read_result(read)
                         else:
                             reply = {'content': '请确认要读取的候选和端点。', 'status': 'partial'}
                         return {'final_answer': reply['content'], 'summary_answer': reply['content'],

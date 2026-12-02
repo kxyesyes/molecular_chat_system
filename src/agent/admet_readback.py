@@ -16,18 +16,30 @@ READ_INSTRUCTION = (
     'For a simple ADMET read, return finish/chat with text containing only '
     '{"source":"admet","field":"...","positions":[],"endpoints":[],'
     '"scope":"existing","remaining":""}. Return the matching field, exact endpoint IDs and '
-    '1-based candidate positions in requested order; the server supplies the values. '
-    'Choose value for numbers, explain for meanings, compare for extrema or ordering. '
-    'For the signed difference A minus B, including "subtract B from A", choose subtract and positions [A,B] '
-    'in operand order. For how far apart two scores are choose absolute_difference. Both difference fields '
-    'also report the values and which is higher. For missing operands use only unambiguous prior focus. '
-    'Reuse focus for omitted subjects and endpoints. Include all positions for the whole batch. '
+    '1-based positions in the requested table display order; the server supplies the values. '
+    'Choose the field from the current question: value for numbers, explain for meanings, '
+    'compare for extrema or ordering, absolute_difference for how far apart two scores are. '
+    'Ordering alone never asks for subtraction. If the user wants the gap as well as the winner, '
+    'choose a difference field: it already returns the winner. For a numeric read that also asks '
+    'for interpretation, meaning or causes, add include_explanation:true. Do not drop either request. '
+    'For signed change, choose subtract and add two named integer row references to this JSON: '
+    'minuend (the value from which another is taken, the final value for a change) and '
+    'subtrahend (the amount taken away, the starting value for a change). '
+    'The server calculates minuend minus subtrahend. Assign the roles by meaning independently of '
+    'which row is mentioned or displayed first. Leave uncertain roles null. Each endpoint in this read '
+    'uses the same two roles; leave them null if the requested directions differ across endpoints. '
+    'Use focus to resolve omitted subjects and endpoints. previous_operation is historical: reuse it only '
+    'when the current question also omits the action. An explicit new request replaces that operation. '
+    'Include all positions for the whole batch. '
     'Leave ambiguous singular references empty. Never turn a rerun or a new molecule into a read.')
 
 
 def valid_admet_read(read):
-    return (set(read) == {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'}
+    return (set(read) - {'minuend', 'subtrahend', 'include_explanation'}
+            == {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'}
             and read['source'] == 'admet' and read['field'] in READ_FIELDS
+            and all(read.get(role) is None or type(read[role]) is int for role in ('minuend', 'subtrahend'))
+            and type(read.get('include_explanation', False)) is bool
             and read['scope'] in ('current', 'existing') and isinstance(read['remaining'], str)
             and isinstance(read['positions'], list) and all(type(i) is int for i in read['positions'])
             and isinstance(read['endpoints'], list)
@@ -68,8 +80,10 @@ def admet_read_catalog(evidence, session_id):
         endpoints.update(prediction.get('invalid_endpoints', []))
     if not endpoints:
         return None
+    saved = evidence.get('read_focus', {})
     return {'rows': [{'position': i, 'smiles': row['canonical_smiles']} for i, row in enumerate(rows, 1)],
-            'endpoints': sorted(endpoints)}
+            'endpoints': sorted(endpoints), 'focus': {k: saved[k] for k in ('positions', 'endpoints') if k in saved},
+            'previous_operation': {k: saved[k] for k in ('field', 'minuend', 'subtrahend') if k in saved}}
 
 
 def _endpoint_value(name, detail):
@@ -89,8 +103,8 @@ def _endpoint_value(name, detail):
     return value
 
 
-def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions, quoted_values=None,
-                        full_precision=False, values_only=False):
+def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions, minuend=None, subtrahend=None,
+                        include_explanation=False, quoted_values=None, full_precision=False, values_only=False):
     """Render trusted endpoint values. Arguments describe what to read; they carry no measurements."""
     rows = _rows(evidence, session_id)
     if not rows or not any(_prediction(row) for row in rows):
@@ -102,6 +116,9 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
         return {'content': f'本批有 {len(rows)} 个候选，请核对编号。', 'status': 'needs_clarification'}
     if operation in PAIR_DIFFERENCES and (len(positions) != 2 or positions[0] == positions[1]):
         return {'content': '请指定求差的两个不同候选及其顺序。', 'status': 'needs_clarification'}
+    if operation == 'subtract' and (type(minuend) is not int or type(subtrahend) is not int
+                                    or {minuend, subtrahend} != set(positions)):
+        return {'content': '请说明从哪个候选的值中减去哪一个。', 'status': 'needs_clarification'}
     if not positions and len(rows) > 1 and operation != 'compare':
         return {'content': '想查看本批的哪个候选？请提供编号或结构。', 'status': 'needs_clarification'}
     positions = list(dict.fromkeys(positions or range(1, len(rows) + 1)))
@@ -111,12 +128,13 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     lines, missing = [], False
     scores = {key: [] for key in endpoints}
     explanations = {}
+    explain = operation == 'explain' or include_explanation
     for i in positions:
         row = rows[i - 1]
         subject = row['canonical_smiles']
         prediction = _prediction(row)
         version = prediction.get('model_version')
-        model = f'（ADMET-AI {version}）' if version and operation == 'explain' else ''
+        model = f'（ADMET-AI {version}）' if version and explain else ''
         lines.append(f'候选 {i} `{subject}`{model}')
         for key, values in scores.items():
             detail = prediction.get('endpoints', {}).get(key)
@@ -138,7 +156,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                     label = '分类预测' if kind == 'classification' else '回归预测'
                     suffix = f' {unit}' if unit != '-' else ''
                     lines.append(f'{key}（{label}）为 {display}{suffix}。')
-                if operation == 'explain':
+                if explain:
                     name = _KNOWN.get(key, (None, key, None))[1]
                     if kind == 'classification':
                         explanations[key] = f'{name}的分类分数是模型输出。'
@@ -154,13 +172,15 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                 missing = True
                 continue
             if operation in PAIR_DIFFERENCES:
-                left, right = (Decimal(str(value)) for value, _, _ in values)
-                delta = left - right
+                numbers = {position: Decimal(str(item[0])) for position, item in zip(positions, values)}
+                if operation == 'subtract':
+                    label = f'记录值差（第 {minuend} 项 − 第 {subtrahend} 项）'
+                    delta = numbers[minuend] - numbers[subtrahend]
+                else:
+                    label = '记录值的绝对差'
+                    delta = abs(numbers[positions[0]] - numbers[positions[1]])
                 unit = values[0][2][1]
                 suffix = f' {unit}' if unit not in ('-', 'probability') else ''
-                label = f'记录值差（第 {positions[0]} 项 − 第 {positions[1]} 项）'
-                if operation == 'absolute_difference':
-                    label, delta = '记录值的绝对差', abs(delta)
                 displayed = format(delta, 'g' if full_precision else '.8g') if delta else '0'
                 lines.append(f'{key} {label} = {displayed}{suffix}。')
                 if values_only:
@@ -176,4 +196,6 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     if operation == 'value' and len(scores) > 1 and not missing:
         lines.append('所请求的端点均已返回。')
     lines.extend(explanations.values())
+    if include_explanation and explanations and len(positions) > 1:
+        lines.append('单凭这些预测值无法确定候选差异的成因或分子机制。')
     return {'content': '\n'.join(lines), 'status': 'partial' if missing else 'completed', 'reused_evidence': evidence}

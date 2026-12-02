@@ -49,7 +49,7 @@ def displayed_papers(previous, owner):
             'attempts': [{'sources': [row['summary_source'] for row in rows if row.get('summary_source')]}]}
 
 
-def available_reads(projection):
+def available_reads(projection, *, separate_action=False):
     if (not projection.session_id or not projection.history or projection.acknowledgement
             or SOCIAL_TURN.fullmatch(projection.query) or projection.mixed_execution_query):
         return {}
@@ -67,11 +67,10 @@ def available_reads(projection):
             multiple_rows = len(descriptor_positions(question, len(admet['rows']))) > 1
         except ValueError:
             multiple_rows = False
-        focus = candidate.get('read_focus', {})
-        needs_table = previous_batch_requested(question) or multiple_rows or bool(focus)
+        needs_table = separate_action or previous_batch_requested(question) or multiple_rows or bool(admet['focus'])
         if ((needs_table and not is_concept_explanation(question))
                 or not projection.readback_contexts.get('prior_candidate_context')):
-            catalog['admet'] = {**admet, 'fields': list(READ_FIELDS), 'focus': focus}
+            catalog['admet'] = {**admet, 'fields': list(READ_FIELDS)}
     # These are domains with live evidence, not complete question templates.
     descriptor = descriptor_context(projection.history, projection.session_id).get('property_evidence')
     if descriptor and re.search(r'测|来源|出处|实验|怎么算|怎么得|origin|measur|experiment|derived', question, re.I):
@@ -137,7 +136,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         return None
     if read['source'] == 'admet':
         from src.agent.admet_readback import valid_admet_read
-        if not valid_admet_read(read):
+        if read.get('scope') not in ('existing', 'current'):
             return None
     elif (set(read) != {'source', 'field', 'position', 'scope', 'remaining'} or read['field'] != source['field']
             or type(read['position']) is not int or read['position'] < 1
@@ -158,6 +157,9 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                    r'(?:计算|评估|训练|保存|启动|对接|提交|运行|预测|生成|calculate|execute|predict)', question, re.I):
         return None
     if read['source'] == 'admet':
+        if not valid_admet_read(read):
+            # Stay with the named table. Carry only a validated independent suffix.
+            return {'source': 'admet', 'remaining': remaining}
         return read  # Multirow ordinals and explicit structures are bound together by read_admet.
     positions = []
     for ordinal in re.finditer(r'(?P<back>倒数)?第\s*(?P<n>' + ORDINAL + r')', read_part):
@@ -207,7 +209,7 @@ def read_result(projection, read, *, enable_tools, resolve_selection=None):
         query = projection.query
         if read.get('remaining') and query.endswith(read['remaining']):
             query = query[:-len(read['remaining'])]
-        return projection.read_admet(read['field'], read['endpoints'], read['positions'], query=query)
+        return projection.admet_read_result(read, query=query)
     position = read['position']
     if source == 'papers':
         return projection.paper_abstract(position, fetch=enable_tools and read['scope'] != 'existing',

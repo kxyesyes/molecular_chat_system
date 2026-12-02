@@ -1746,7 +1746,7 @@ class WebDecisionRuntime:
                 read_question, next_action = independent_read_clause(envelope.query)
                 historical = not card and previous_batch_requested(read_question)
                 read_projection = prior_catalog_projection(projection, activity_history) if historical else projection
-                catalog = available_reads(read_projection)
+                catalog = available_reads(read_projection, separate_action=bool(next_action))
                 if card:
                     catalog = {key: record for key, record in catalog.items() if key == 'properties'}
                 if catalog:
@@ -2026,12 +2026,15 @@ class WebDecisionRuntime:
                             followup['status'] = 'completed'
                     else:
                         followup['content'] += ' 模型摘要不可用，以上仅为来源摘录。'
-                if read and read['remaining'] and not turn.tool_free_consultation:
+                if read and read['remaining'] and not turn.tool_free_consultation and not followup.get('awaiting_admet_clarification'):
                     projection.mixed_history_view = followup
                     projection.mixed_execution_query = read['remaining']
                 else:
                     if read and read['remaining']:
-                        followup['content'] += '\n\n本轮要求只读，追加的操作尚未执行。'
+                        if followup.get('awaiting_admet_clarification'):
+                            followup['content'] += '\n\n请先明确要读的结果，追加的操作尚未执行。'
+                        else:
+                            followup['content'] += '\n\n本轮要求只读，追加的操作尚未执行。'
                         followup['status'] = 'partial'
                     # A read-only view does not replace the last accepted molecule
                     # observations. Keep them distinct from newly retrieved prose;
