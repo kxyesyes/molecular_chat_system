@@ -398,6 +398,48 @@ def test_goal_revision_to_a_concept_uses_only_the_new_question():
         registry.close()
 
 
+def test_goal_can_choose_an_admet_batch_after_an_observation_and_recheck_its_source():
+    from src.admet.predictor import ADMETPredictor
+    from src.agent.tooling.factory import build_tool_registry
+    from src.agent.tools.property_calculator import PropertyCalculator
+    from src.web.goal_tools import GoalTools
+    from test_admet_ai_integration import FakeBackend
+
+    backend = FakeBackend()
+    registry = build_tool_registry([PropertyCalculator(), ADMETPredictor(backend=backend)])
+    tools = GoalTools(registry)
+    values = ['CCN', 'CCO']
+    props = ('property_calculator', {'smiles': values})
+    predict = ('admet_predictor', {'smiles': values})
+    async def decide(current, turn):
+        if turn == 1:
+            assert predict[0] in current['catalog']
+            return plan(props)
+        if turn == 2:
+            assert current['observations'][0]['facts'][0]['molecular_weight'] < 46
+            return plan(predict)
+        assert len(current['observations']) == 2
+        return finish('r1', 'r2')
+
+    async def inspect_previous(current, turn):
+        records = current['observations']
+        assert {row['tool_name'] for row in records} == {'property_calculator'}
+        return plan(props) if turn == 1 else finish(records[0]['id'])
+
+    try:
+        state = GoalState('比较 CCN、CCO 的分子量，并给出它们的 ADMET 预测。')
+        answer = asyncio.run(run(state, Model(decide), tools))
+        assert answer['status'] == 'completed' and 'HIA_Hou' in answer['text']
+        assert '0.91' in answer['text'] and 'ADMET-AI' in answer['text']
+        backend.weights_id = 'sha256:' + 'f' * 64
+        next_state = GoalState('再看 CCN、CCO 的分子量。', previous=state.completed_observations)
+        result = asyncio.run(run(next_state, Model(inspect_previous), tools))
+        assert result['status'] == 'completed' and 'HIA_Hou' not in result['text']
+        assert backend.calls == [(values, ['molecule-001', 'molecule-002'])]
+    finally:
+        registry.close()
+
+
 @pytest.mark.parametrize("repair", [False, True])
 def test_goal_finish_covers_original_operations_even_when_model_omits_rules(repair):
     state = GoalState("计算 CCO 的性质，并检查 Lipinski。")

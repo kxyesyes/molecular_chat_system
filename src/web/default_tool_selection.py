@@ -24,11 +24,7 @@ from .property_comparison import difference_metric
 
 def chat_tool_catalog(registry):
     """Include registered Web predictors alongside tools supported by goal analysis."""
-    catalog = GoalTools(registry).catalog
-    for name, adapter in registry.as_mapping().items():
-        if name in PREDICTION_SKILLS and adapter.health()['available'] is not False:
-            catalog[name] = {'description': adapter.spec.description}
-    return catalog
+    return GoalTools(registry).available_catalog(PREDICTION_SKILLS)
 
 
 _IDENTIFIER = re.compile(r"(?<![A-Za-z0-9_./-])(?:UniProt(?:\s+ID)?\s*[:：=]?\s*)?"
@@ -271,6 +267,8 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
         if available.keys() == {'target_database_search'} and len(subjects) > 1:
             return unavailable
         if not decision.arguments:
+            if len(available) == 1 and available.keys() <= PREDICTION_SKILLS.keys():
+                return unavailable  # A lone Web predictor already has its own subject-bound action.
             return decision if available.keys() & GOAL_TOOL_NAMES else unavailable
         rule = decision.arguments.get("dependency")
         if (set(decision.arguments) != {"dependency"} or rule is None

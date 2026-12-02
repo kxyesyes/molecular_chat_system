@@ -184,7 +184,8 @@ def test_model_cannot_narrow_an_explicit_whole_batch_rules_check():
 def test_web_target_description_covers_real_function_lookup():
     from src.web.goal_tools import GoalTools
 
-    registry = SimpleNamespace(resolve=lambda *a, **k: SimpleNamespace(health=lambda: {"available": True}))
+    registry = SimpleNamespace(resolve=lambda name, **k: SimpleNamespace(
+        spec=SimpleNamespace(description=name, side_effects='none'), health=lambda: {"available": True}))
     model, result = run_proposal(proposal("target_database_search", {"subject_ids": ["uniprot:1"]}),
         catalog=GoalTools(registry).catalog, query="P02768 平时做什么？", subjects={"uniprot:1": "P02768"})
     prompt = json.loads(model.messages[-1]["content"])

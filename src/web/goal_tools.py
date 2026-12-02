@@ -22,6 +22,7 @@ _CATALOG = {
                                 "arguments": _MOLECULE_ARGS},
     "target_database_search": {"description": "Look up a UniProt accession, recorded structure counts and up to 20 experimental PDB structures with the best measured resolution.",
                                "arguments": {"uniprot_id": "one literal user-supplied UniProt accession"}},
+    "admet_predictor": {"arguments": _MOLECULE_ARGS},
 }
 GOAL_TOOL_NAMES = frozenset(_CATALOG)
 WEB_TARGET_FUNCTION = "Homepage chat can retrieve public UniProt function annotations for several accessions in one lookup."
@@ -48,14 +49,18 @@ class GoalTools:
 
     @property
     def catalog(self):
+        return self.available_catalog()
+
+    def available_catalog(self, extra_names=()):
         available = {}
-        for name, description in _CATALOG.items():
+        for name in dict.fromkeys((*_CATALOG, *extra_names)):
             try:
-                adapter = self.registry.resolve(name, require_available=False)
-            except KeyError:
+                adapter = self._readonly_adapter(name)
+            except ValueError:
                 continue
-            if adapter.health()["available"] is not False:
-                available[name] = description
+            entry = dict(_CATALOG.get(name, {}))
+            entry['description'] = ' '.join(filter(None, (adapter.spec.description, entry.get('description'))))
+            available[name] = entry
         return available
 
     @property
@@ -73,13 +78,27 @@ class GoalTools:
         key = EvidenceLedger.output_digest([adapter.spec.name, version, arguments])
         return BoundStep(adapter.spec.name, version, json.dumps(arguments), json.dumps(arguments), key)
 
+    def _readonly_adapter(self, name):
+        try:
+            adapter = self.registry.resolve(name, require_available=False)
+        except KeyError:
+            raise ValueError("指定工具不可用。") from None
+        if adapter.spec.side_effects != 'none' or adapter.health()['available'] is False:
+            raise ValueError("指定的只读工具当前不可用。")
+        return adapter
+
+    def admet_source_is_current(self, facts):
+        from .goal_admet import current_source
+        try:
+            adapter = self._readonly_adapter('admet_predictor')
+        except ValueError:
+            return False
+        return current_source(facts, getattr(adapter.tool, 'backend', None))
+
     def bind(self, tool_name, arguments, *, user_texts):
         if tool_name not in _CATALOG or type(arguments) is not dict:
             raise ValueError("目标分析不支持这项操作。")
-        try:
-            adapter = self.registry.resolve(tool_name, require_available=False)
-        except KeyError:
-            raise ValueError("指定工具不可用。") from None
+        adapter = self._readonly_adapter(tool_name)
         fields = set()
         for text in user_texts:
             for field in _DELIMITERS.split(_ACCESSION_LABEL.sub(" ", _MARKER.sub(" ", text))):
@@ -105,15 +124,19 @@ class GoalTools:
             parsed = parse_molecular_smiles(query, BaseMolecularTool("goal_inputs", ""))
             if parsed != values:
                 raise ValueError("配体输入未通过完整结构校验。")
-            payload = {"query": query}
+            payload = {"query": {"smiles": values} if tool_name == 'admet_predictor' else query}
         version = adapter.spec.version
         key = EvidenceLedger.output_digest([tool_name, version, payload])
         return BoundStep(tool_name, version, json.dumps(arguments), json.dumps(payload), key)
 
     def execute(self, step, *, dispatch_guard=None):
-        adapter = self.registry.resolve(step.tool_name, require_available=False)
         receipt = dict(ok=False, tool_name=step.tool_name, tool_version=step.version,
                        facts=[], provenance={}, message="工具未返回与本次输入匹配的完整结果。")
+        try:
+            adapter = self._readonly_adapter(step.tool_name)
+        except ValueError as exc:
+            receipt['message'] = str(exc)
+            return receipt
         if adapter.spec.version != step.version:
             receipt["message"] = "工具版本已变更，请重新规划。"
             return receipt
@@ -155,7 +178,7 @@ class GoalTools:
                                   or result.provenance.tool_version != step.version
                                   or result.provenance.output_digest not in (None, output_digest)):
             return receipt
-        provenance = EvidenceLedger(step.key).prepare_provenance(step.key, result)
+        provenance = result.provenance or EvidenceLedger(step.key).prepare_provenance(step.key, result)
         if provenance.demo_mode or provenance.fallback_used:
             return receipt
         complete = True
@@ -171,6 +194,12 @@ class GoalTools:
             if not message:
                 return receipt
             complete = result.status == ObservationStatus.SUCCEEDED
+        elif step.tool_name == 'admet_predictor':
+            from .goal_admet import checked_prediction
+            facts = checked_prediction(result, step.arguments['smiles'], getattr(adapter.tool, 'backend', None))
+            if not facts:
+                return receipt
+            message = '已取得所列分子的 ADMET-AI 预测。'
         elif step.tool_name == "target_database_search":
             accession = step.arguments["uniprot_id"]
             if (len(result.data) != 1 or result.data[0].get("uniprot_id") != accession

@@ -1,4 +1,5 @@
 from dataclasses import replace
+import json
 
 import pytest
 
@@ -13,6 +14,85 @@ def tools():
     registry = build_tool_registry([PropertyCalculator(), DrugLikenessAssessment()])
     try:
         yield GoalTools(registry)
+    finally:
+        registry.close()
+
+
+def test_goal_catalog_and_dispatch_use_only_healthy_readonly_registry_capabilities(monkeypatch):
+    from src.web.default_tool_selection import chat_tool_catalog
+    from src.web.goal_tools import GoalTools
+    from src.admet.predictor import ADMETPredictor
+    from test_admet_ai_integration import FakeBackend
+    model = FakeBackend()
+    detector = ADMETPredictor(backend=model)
+    registry = build_tool_registry([detector])
+    try:
+        tools = GoalTools(registry)
+        adapter = registry.resolve('admet_predictor', require_available=False)
+        assert tools.catalog['admet_predictor'] == chat_tool_catalog(registry)['admet_predictor']
+        assert detector.description in tools.catalog['admet_predictor']['description']
+        values = ['CCN', 'CCO']
+        step = tools.bind('admet_predictor', {'smiles': values}, user_texts=values)
+        assert json.loads(step._input_json) == {'query': {'smiles': values}}
+        assert not model.calls
+        result = tools.execute(step)
+        assert result['ok'] and [row['smiles'] for row in result['facts']] == values
+        assert result['facts'][1]['admet']['endpoints']['HIA_Hou']['value'] == .91
+        assert model.calls == [(values, ['molecule-001', 'molecule-002'])]
+        for field in ('weights_id', 'data_version'):
+            assert result['facts'][1]['admet'][field] == getattr(model, field)
+        with pytest.raises(ValueError):
+            tools.bind('admet_predictor', {'smiles': ['CO']}, user_texts=values)
+        for kind in ('unavailable', 'side_effects'):
+            with monkeypatch.context() as patch:
+                if kind == 'unavailable':
+                    patch.setattr(adapter, 'health', lambda: {'available': False})
+                else:
+                    patch.setattr(adapter, 'spec', replace(adapter.spec, side_effects='filesystem'))
+                assert 'admet_predictor' not in tools.catalog
+                assert 'admet_predictor' not in chat_tool_catalog(registry)
+                with pytest.raises(ValueError):
+                    tools.bind('admet_predictor', {'smiles': values}, user_texts=values)
+                assert not tools.execute(step)['ok']
+        assert len(model.calls) == 1
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize('change', ['swapped_rows', 'wrong_molecule_id', 'wrong_weights',
+                                    'wrong_data_version', 'wrong_input_digest', 'wrong_evidence', 'partial'])
+def test_admet_goal_requires_complete_matching_model_evidence(change, monkeypatch):
+    from src.admet.predictor import ADMETPredictor
+    from src.agent.evidence import EvidenceLedger
+    from src.web.goal_tools import GoalTools
+    from test_admet_ai_integration import FakeBackend
+    model = FakeBackend(fail_ids={'molecule-002'} if change == 'partial' else None)
+    registry = build_tool_registry([ADMETPredictor(backend=model)])
+    try:
+        tools = GoalTools(registry)
+        adapter = registry.resolve('admet_predictor', require_available=False)
+        original = adapter.execute
+        def changed_result(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if change == 'swapped_rows':
+                result.data.reverse()
+            elif change == 'wrong_molecule_id':
+                result.data[0]['molecule_id'] = 'foreign'
+            elif change in ('wrong_weights', 'wrong_data_version'):
+                field = 'weights_id' if change == 'wrong_weights' else 'data_version'
+                result.data[0]['admet'][field] = 'sha256:' + '0' * 64
+            elif change == 'wrong_input_digest':
+                result.provenance = replace(result.provenance, input_digest='0' * 64)
+            elif change == 'wrong_evidence':
+                result.evidence = []
+            result.provenance = replace(result.provenance, output_digest=EvidenceLedger.output_digest(result.data))
+            return result
+        monkeypatch.setattr(adapter, 'execute', changed_result)
+        values = ['CCO', 'CCN']
+        step = tools.bind('admet_predictor', {'smiles': values}, user_texts=values)
+        receipt = tools.execute(step)
+        assert not receipt['ok'] and not receipt['facts']
+        assert len(model.calls) == 1
     finally:
         registry.close()
 

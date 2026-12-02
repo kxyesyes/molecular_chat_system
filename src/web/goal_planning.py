@@ -253,6 +253,9 @@ def _checked_report(steps, observations, *, notice='', status='completed', diffe
                   and all('lipinski_violations' in row and 'smiles' in row for row in observation['facts'])):
                 paragraphs.append('\n'.join(f"{row['smiles']}：Lipinski 违反 {row['lipinski_violations']} 项。"
                                             for row in observation['facts']))
+            elif observation['ok'] and step.tool_name == 'admet_predictor':
+                from .decision_chat import _admet_display_answer
+                paragraphs.append(_admet_display_answer(observation['facts']))
             elif not observation['ok']:
                 name = 'Lipinski 规则检查' if lipinski and step.tool_name == 'drug_likeness_assessment' else TOOL_LABELS[step.tool_name]
                 subjects = step.arguments.get('smiles', [step.arguments.get('uniprot_id')])
@@ -304,7 +307,7 @@ class _GoalRun:
                 step = tools.bind(record['tool_name'], args, user_texts=inputs)
             except ValueError:
                 continue
-            if step.key == key:
+            if step.key == key and self._source_current(record):
                 self.previous_inputs.extend(inputs)
                 self.observations[key] = dict(record, revision=0, id=f'p{len(self.observations)+1}')
         self.reported_reuse = set()
@@ -416,6 +419,15 @@ class _GoalRun:
             if step.key == matched.key:
                 valid.append(step)
         return valid
+
+    def _source_current(self, record):
+        return (record['tool_name'] != 'admet_predictor' or not record['ok']
+                or self.tools.admet_source_is_current(record['facts']))
+
+    def _drop_stale_predictions(self):
+        for key, record in list(self.observations.items()):
+            if not self._source_current(record):
+                del self.observations[key]
 
     def _with_verified_steps(self, proposed, difference):
         carried = []
@@ -611,7 +623,7 @@ class _GoalRun:
         request = dict(goal=self.state.goal, revision=self.proposal_revision, previous_goals=self.state.user_texts[:-1],
             catalog=self.tools.catalog, plan_revision=self.plan_revision,
             plan=[dict(tool_name=s.tool_name, arguments=s.arguments) for s in self.steps],
-            observations=list(self.observations.values()), feedback=self.feedback,
+            observations=self._planning_observations(), feedback=self.feedback,
             requested_checks=self.required_checks)
         if self.numeric_condition:
             request['numeric_condition'] = True
@@ -646,6 +658,7 @@ class _GoalRun:
 
     async def request_model(self, payload):
         self._check_cancel()
+        self._drop_stale_predictions()
         if self.proposal_revision != self.state.revision:
             from .activity_quantity import ActivityRequestReview, quantity_scope
             await self.progress(self.state.revision, 'planning', '正在根据目标和已有结果选择下一步。')
@@ -723,8 +736,15 @@ class _GoalRun:
         self.expected_call = call['toolCall']
         return call
 
+    def _planning_observations(self):
+        from src.agent.scientific_session.decision_policy import _web_admet_model_data
+        return [dict(record, facts=_web_admet_model_data(record['facts']))
+                if record['tool_name'] == 'admet_predictor' and record['ok'] else record
+                for record in self.observations.values()]
+
     async def execute_tool(self, call):
         self._check_cancel()
+        self._drop_stale_predictions()
         if call != self.expected_call or self.expected_call is None:
             raise ValueError('goal_callback_mismatch')
         self.expected_call = None
