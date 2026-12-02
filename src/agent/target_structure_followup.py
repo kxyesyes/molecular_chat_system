@@ -59,16 +59,21 @@ def target_batch_followup(query, history, session_id):
             return None
         return {'content': '请说明这个编号指的是哪一项，或提供要查询的清单。', 'status': 'partial'}
     position = ordinal_number(question['number'])
+    topic = question.lastgroup if question.lastgroup in ('structure', 'function') else batch['topic']
+    return target_batch_row(batch, position, topic)
+
+
+def target_batch_row(batch, position, topic):
+    """Read one field from the published accession order without making a new lookup."""
     if not 1 <= position <= len(batch['rows']):
         return {'content': f"本批只有 {len(batch['rows'])} 个靶点，请选择其中的编号。", 'status': 'partial',
                 'batch': batch}
     row = batch['rows'][position - 1]
     accession = row['uniprot_id']
-    topic = question.lastgroup if question.lastgroup in ('structure', 'function') else batch['topic']
     if row['status'] not in ('annotated', 'missing_annotation'):
         view = {'content': f"{accession}：{FUNCTION_LOOKUP_LIMITATIONS[row['status']]}。", 'status': 'partial'}
     elif topic == 'function':
-        view = _target_summary(query, None, row, function_question=True, docking_choice=False)
+        view = _target_summary('', None, row, function_question=True, docking_choice=False)
     elif row['experimental'] is None:
         view = {'content': f'{accession} 的实验结构未能从本批记录中核实。', 'status': 'partial'}
     else:

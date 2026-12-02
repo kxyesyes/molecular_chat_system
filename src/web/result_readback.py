@@ -8,6 +8,7 @@ from src.agent.pi_runtime.provider import ModelProviderAdapter
 from src.agent.routing.reverse_request import _fresh_molecule_reverse_request
 from src.system.redaction import contains_secret_material
 from .decision_request import SOCIAL_TURN
+from . import displayed_science
 from .property_comparison import descriptor_context
 from .ranked_target_structures import read_first_rank_structures
 
@@ -84,7 +85,7 @@ def available_reads(projection, *, separate_action=False):
         return {}
     previous = projection.history[-1]
     question = projection.query
-    catalog = {}
+    catalog = displayed_science.catalog(projection)
     from src.agent.admet_readback import READ_FIELDS, admet_read_catalog
     candidate = previous.get('candidate_evidence')
     admet = admet_read_catalog(candidate, projection.session_id)
@@ -216,6 +217,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if contains_secret_material(question):
         return None
     prompt = _PROMPT
+    if displayed_science.SOURCES.intersection(catalog):
+        prompt += ' ' + displayed_science.INSTRUCTION
     if 'admet' in catalog:
         from src.agent.admet_readback import READ_INSTRUCTION
         prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
@@ -231,7 +234,10 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         read.setdefault('remaining', '')
     if not source or not isinstance(read.get('remaining'), str):
         return None
-    if read['source'] == 'admet':
+    if read['source'] in displayed_science.SOURCES:
+        if not displayed_science.valid(read, source):
+            return None
+    elif read['source'] == 'admet':
         from src.agent.admet_readback import valid_admet_read
         if read.get('scope') not in ('existing', 'current'):
             return None
@@ -259,6 +265,9 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     elif _NEXT_ACTION.search(question) or re.search(r'(?:然后|接着|然后再|并且?|再|\bthen\b)\s*(?:请)?\s*'
                    r'(?:计算|评估|训练|保存|启动|对接|提交|运行|预测|生成|calculate|execute|predict)', question, re.I):
         return None
+    if read['source'] in displayed_science.SOURCES:
+        from src.agent.planning.request_parsing import positive_intent_text
+        return None if displayed_science.FRESH.search(positive_intent_text(read_part)) else read
     if read['source'] == 'rank_list':
         return read
     if read['source'] == 'admet':
@@ -310,6 +319,8 @@ def clarify_paper_reference(question, catalog):
 
 def read_result(projection, read, *, enable_tools, resolve_selection=None):
     source = read['source']
+    if source in displayed_science.SOURCES:
+        return displayed_science.read_displayed(projection, read)
     if source == 'rank_list':
         pointer = projection.history[-1].get('reverse_target_evidence')
         content = projection.reverse_boundary.render_prefix(pointer, session_id=projection.session_id,
@@ -373,10 +384,29 @@ def prior_catalog_projection(projection, history):
             return tuple(row['pmid'] for row in data.get('candidates', [])) or None
         return data.get('result_digest')
     latest, prior = {}, {}
+    def previous_group(group, identity, fields):
+        if group not in groups and identity and identity != latest.setdefault(group, identity):
+            groups.add(group)
+            prior.update(fields)
+
+    groups = set()
     for entry in reversed(history):
         descriptor = descriptor_context([entry], owner)
-        records = dict(property_evidence=descriptor.get('property_evidence'),
-                       candidate_evidence=entry.get('candidate_evidence'),
+        if descriptor:
+            from .property_rows import table_identity
+            table = descriptor.get('batch_property_evidence') or descriptor['property_evidence']
+            previous_group('descriptors', (table['trace_id'], table_identity(table)), {'descriptor_carry': descriptor})
+        activity = entry.get('activity_evidence')
+        if isinstance(activity, dict) and activity.get('session_id') == owner:
+            previous_group('activity', activity.get('trace_id'), {key: entry[key] for key in ('activity_evidence',
+                'activity_display_order', 'activity_position', 'activity_conversion', 'activity_brief') if key in entry})
+        targets = WebTurnProjection._target_facts(entry, owner)
+        if targets:
+            batch = targets.get('target_batch_evidence', {})
+            structures = targets.get('target_structure_evidence', {})
+            function = targets.get('target_function_evidence', {})
+            previous_group('target', batch.get('evidence_id') or structures.get('trace_id') or function.get('uniprot_id'), targets)
+        records = dict(candidate_evidence=entry.get('candidate_evidence'),
                        literature_research=displayed_papers(entry, owner),
                        reverse_target_evidence=entry.get('reverse_target_evidence'))
         for key, data in records.items():

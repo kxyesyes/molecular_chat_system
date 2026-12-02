@@ -1596,6 +1596,11 @@ class WebDecisionRuntime:
         smiles = bound.arguments['smiles']
         if smiles != [value for key, value in subjects.items() if key.startswith('smiles:')]:
             raise DecisionAdmissionError('request_clarification_required')
+        from .displayed_science import overlaps_property_rows
+        if bound.tool_name == 'property_calculator' and overlaps_property_rows(projection, smiles):
+            from .goal_delivery import execute_chat_goal
+            await execute_chat_goal(self, handler, sender, turn, destination)
+            return None
         structures = '、'.join(smiles)
         prompt = (f"计算 {structures} 的分子量、logP、TPSA、HBA、HBD、可旋转键数和 QED。"
                   if bound.tool_name == 'property_calculator' else f"只检查 {structures} 的 Lipinski 规则。")
@@ -1783,6 +1788,18 @@ class WebDecisionRuntime:
                 turn.scientific_update or [], reverse_boundary=handler._ranked_reverse_evidence())
             turn.scientific_projection = projection
 
+            from .default_tool_selection import selection_subjects
+            from .displayed_science import SOURCES, overlaps_property_rows, receipt_backed
+            from src.agent.scientific_session.web_requirements import named_analysis_tools
+            if (envelope.enable_tools and not turn.tool_free_consultation and not (envelope.selection or envelope.reference)
+                    and named_analysis_tools(envelope.query) == ('property_calculator',)
+                    and overlaps_property_rows(projection, tuple(selection_subjects(envelope.query).values()))):
+                from .goal_delivery import execute_goal
+                from .goal_planning import GoalState
+                turn.goal = GoalState(envelope.query)
+                await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
+                return
+
             # The last slot is this turn's pending delivery marker. Older turns may
             # only be consulted by a readback explicitly scoped to a named batch.
             activity_history = (sender.scientific_memory[:-1]
@@ -1806,10 +1823,18 @@ class WebDecisionRuntime:
                         if (choice and choice['position'] == table_question['position'] and not choice['remaining']
                                 and choice['scope'] == 'current'):
                             followup = await settle_owned_call(lambda: read_table(choice['source']), worker_owner=turn.worker_owner)
-            if (followup is None and envelope.reference is None and envelope.selection is None
+            from .result_readback import available_reads, independent_read_clause
+            initial_catalog = available_reads(projection) if followup is None and not (
+                envelope.selection or envelope.reference or table_question) else {}
+            # A phrase-only shortcut cannot decide which of two published tables the user meant,
+            # nor declare a composite complete after its read. Resolve those turns with Pi first.
+            competing = len(SOURCES.intersection(initial_catalog)) > 1
+            separate_clause = bool(initial_catalog and independent_read_clause(envelope.query)[1])
+            model_first = competing or separate_clause or bool(initial_catalog and receipt_backed(projection, initial_catalog))
+            if (followup is None and not model_first and envelope.reference is None and envelope.selection is None
                     and selected_activity_values_requested(envelope.query)):
                 followup = await settle_owned_call(projection.selected_activity_values, worker_owner=turn.worker_owner)
-            elif followup is None and not turn.tool_free_consultation:
+            elif followup is None and not model_first and not turn.tool_free_consultation:
                 followup = await settle_owned_call(
                     lambda: projection.followup(enable_tools=envelope.enable_tools, enable_rag=envelope.enable_rag,
                         activity_history=activity_history,
@@ -1824,7 +1849,8 @@ class WebDecisionRuntime:
                 read_question, next_action = independent_read_clause(envelope.query)
                 historical = not card and previous_batch_requested(read_question)
                 read_projection = prior_catalog_projection(projection, activity_history) if historical else projection
-                catalog = available_reads(read_projection, separate_action=bool(next_action))
+                catalog = (available_reads(read_projection, separate_action=bool(next_action))
+                           if historical or next_action or card or table_question else initial_catalog)
                 if card:
                     catalog = {key: record for key, record in catalog.items() if key == 'properties'}
                 if catalog:

@@ -1,0 +1,188 @@
+"""Direct and paraphrased reads of accepted rows through the normal homepage."""
+from copy import deepcopy
+
+import pytest
+
+from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+from tests.agent.pi_web_support import make_web_handler, run_web_turn, cleanup_web_handlers
+from tests.agent.test_result_readback import ReadModel
+
+
+def descriptor_table():
+    return {'agent_used': True, 'batch_property_evidence': {
+        'session_id': 'owner', 'trace_id': 'batch', 'evidence_id': 'p1',
+        'rows': [{'smiles': 'CCO', 'molecular_weight': 46.07, 'logp': -0.001,
+                  'raw_properties': {'logp': -0.0014}},
+                 {'smiles': 'CCN', 'molecular_weight': 45.08, 'logp': -0.035,
+                  'raw_properties': {'logp': -0.0348}}]}}
+
+
+def saved(table, operation, positions=(), **options):
+    return {'source': table, 'operation': operation, 'positions': list(positions),
+            'scope': 'existing', 'remaining': '', **options}
+
+
+@pytest.mark.parametrize('query', ['这一排谁最轻？', 'Of the entries on screen, who tips the scales least?'])
+def test_model_ranks_owned_descriptor_rows_without_scientific_execution(tmp_path, query):
+    model = ReadModel(saved('descriptors', 'lowest', field='molecular_weight'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'saved.sqlite'), model)
+    history = [descriptor_table()]
+    complete, frames = run_web_turn(handler, query, history, 'owner')
+    assert complete['status'] == 'completed' and 'CCN' in complete['content'] and '45.08' in complete['content'], complete
+    assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+    assert 'property_evidence' not in history[-1]  # a ranking does not select its winner
+
+
+def test_model_reads_selected_activity_row_in_display_order(tmp_path):
+    from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
+    snapshot = accepted_snapshot()
+    model = ReadModel(saved('activity', 'conversion', [1], unit='μM', row_ref='榜首'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'saved.sqlite'), model)
+    history = [{'activity_evidence': snapshot, 'activity_display_order': ['CCN', 'CCO']}]
+    complete, frames = run_web_turn(handler, '帮我把榜首的效力用微摩尔写给同事。', history, SESSION)
+    assert 'CCN' in complete['content'] and '0.1995' in complete['content'] and 'μM' in complete['content'], complete
+    assert history[-1]['activity_conversion']['unit'] == 'μM' and history[-1]['activity_position'] == 1
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+def test_model_reads_target_function_and_resolution_as_one_request(tmp_path):
+    model = ReadModel(saved('target', 'lookup', fields=['function','resolution']))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'saved.sqlite'), model)
+    history = [{'target_function_evidence': {'session_id':'owner','uniprot_id':'P27815','function':'Fixture annotation.'},
+                'target_structure_evidence': {'session_id':'owner','trace_id':'t','structures':[
+                    {'structure_id':'2QYK','resolution':2.1, 'uniprot_id':'P27815'}]}}]
+    complete, frames = run_web_turn(handler, 'Give me the annotation and the finest structural detail available in that lookup.', history, 'owner')
+    assert complete['status'] == 'completed' and all(s in complete['content'] for s in ('Fixture annotation.', '2QYK', '2.1')), complete
+    assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+def test_semantic_read_checks_explicit_positions_and_owner():
+    from src.web.result_readback import available_reads, read_result
+    from src.web.web_business import WebTurnProjection
+    prior = descriptor_table()
+    view = WebTurnProjection('请读第二行的数据。', 'owner', [prior])
+    other = WebTurnProjection(view.query, 'foreign', [prior])
+    assert 'descriptors' not in available_reads(other)
+    result = read_result(view, saved('descriptors','values',[1],field='logp'),enable_tools=True)
+    assert result['status'] == 'partial' and 'CCO' not in result['content']
+
+
+def test_rank_uses_raw_logp_and_reports_recorded_ties():
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    data = descriptor_table()
+    rows = data['batch_property_evidence']['rows']
+    for row, raw in zip(rows, (.1002, .1004)):
+        row.update(logp=.1, raw_properties={'logp':raw})
+    request = saved('descriptors', 'highest', field='logp')
+    def answer():
+        return read_result(WebTurnProjection('哪一项更靠上？','owner',[deepcopy(data)]), request, enable_tools=True)
+    assert 'CCN' in answer()['content'] and 'CCO' not in answer()['content']
+    rows[0]['raw_properties']['logp'] = .1004
+    assert all(s in answer()['content'] for s in ('CCO','CCN'))
+
+
+def test_normal_chat_dispatches_an_overlapping_descriptor_batch_to_goal_executor(monkeypatch, tmp_path):
+    from src.agent.tools.property_calculator import PropertyCalculator
+    from src.web import goal_delivery
+
+    seen = []
+    async def observe(runtime, handler, sender, turn, destination, **kwargs):
+        seen.append(turn.goal.goal)
+        await destination.send_text(__import__('json').dumps({
+            'type': 'complete', 'trace_id':turn.trace_id,'content':'routed','status':'completed'}))
+    monkeypatch.setattr(goal_delivery, 'execute_goal', observe)
+    handler = make_web_handler([PropertyCalculator()], SQLiteAgentStateStore(tmp_path / 'normal.sqlite'))
+    prior = descriptor_table()
+    prior['batch_property_evidence'].update(tool_version='1', row_sources=[{'position': 1}, {'position': 2}])
+    query = '比较 CCN、CO 和 CCO 的分子量。'
+    run_web_turn(handler, query, [prior], 'owner')
+    assert seen == [query]
+
+
+def test_similarly_worded_choice_resolves_the_active_table_with_pi_before_legacy_routes(tmp_path):
+    from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
+    model = ReadModel(saved('activity', 'inspect', [2]))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'collision.sqlite'), model)
+    prior = descriptor_table()
+    prior['batch_property_evidence']['session_id'] = SESSION
+    prior.update(descriptor_metric='logp', activity_evidence=accepted_snapshot(),
+                 activity_display_order=['CCO', 'CCN'], activity_brief=True)
+    result, _ = run_web_turn(handler, '那第二个呢？', [prior], SESSION)
+    assert 'pIC50' in result['content'] and 'CCN' in result['content'] and len(model.calls) == 1
+
+
+def test_real_receipt_always_asks_pi_before_the_old_single_table_shortcut(tmp_path):
+    model = ReadModel(saved('descriptors', 'values', [2], field='logp'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'signed.sqlite'), model)
+    prior = descriptor_table()
+    prior.update(descriptor_metric='logp')
+    prior['batch_property_evidence']['tool_version'] = '1'
+    complete, _ = run_web_turn(handler, '那第二个呢？', [prior], 'owner')
+    assert 'CCN' in complete['content'] and len(model.calls) == 1
+
+
+def test_versioned_read_cannot_take_over_a_new_calculation(tmp_path):
+    from src.web.result_readback import propose_read
+    import asyncio
+    question = '重新计算 CCN 的 logP。'
+    supplied = saved('descriptors','values',[2],field='logp')
+    model = ReadModel(supplied)
+    result = asyncio.run(propose_read(model, 'native', question,
+        {'descriptors':{'rows':['CCO','CCN'],'fields':['logp']}}, timeout_seconds=3,
+        max_tokens=400, input_budget={'max_chars':3200,'history_max_chars':0,'history':[]}))
+    assert result is None
+
+
+def test_semantic_read_cannot_invent_an_unselected_activity_candidate():
+    from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    after = WebTurnProjection('换算成 nM 呢？', SESSION, [{'activity_evidence': accepted_snapshot()}])
+    view = read_result(after, saved('activity','conversion',[2],unit='nM'), enable_tools=False)
+    assert view['status'] == 'partial' and 'CCN' not in view['content']
+    assert 'activity_position' not in after.entry
+
+
+def test_target_batch_read_binds_multiple_fields_to_original_position(tmp_path):
+    model = ReadModel(saved('target_batch','lookup',[2],fields=['function','experimental']))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'target-table.sqlite'), model)
+    rows = [{'uniprot_id': acc, 'function': note, 'experimental': has, 'status':'annotated',
+             'example_pdb': None} for acc, note, has in [('P27815','First annotation.',True), ('P00533','Second annotation.',False)]]
+    history = [{'target_batch_evidence': {'session_id':'owner','evidence_id':'db1', 'rows':rows,'topic':'function'}}]
+    complete, _ = run_web_turn(handler, 'For the second one, summarize both what it does and whether the lookup reported a solved structure.', history, 'owner')
+    assert complete['status'] == 'completed' and all(s in complete['content'] for s in ('Second annotation.', '未返回实验结构'))
+    assert 'P27815' not in complete['content']
+
+
+def test_historical_descriptor_read_keeps_the_current_table_and_focus(tmp_path):
+    previous, current = descriptor_table(), descriptor_table()
+    current['batch_property_evidence'].update(evidence_id='p2',trace_id='next')
+    current['batch_property_evidence']['rows'] = [{'smiles':'CO','molecular_weight':32.04},
+                                                 {'smiles':'C','molecular_weight':16.04}]
+    model = ReadModel(saved('descriptors','lowest',field='molecular_weight'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'historic.sqlite'), model)
+    history = [previous, current]
+    result, _ = run_web_turn(handler, '回看上一批，哪一项最轻？', history, 'owner')
+    assert 'CCN' in result['content'] and '45.08' in result['content']
+    assert history[-1]['descriptor_carry']['batch_property_evidence']['evidence_id'] == 'p2'
+
+
+def test_explicit_pdb_limits_scope_even_when_table_contains_higher_resolution():
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    prior = {'target_structure_evidence':{'session_id':'owner','trace_id':'s','structures':[
+        {'structure_id':'2QYK','resolution':2.1},{'structure_id':'1M17','resolution':1.9},
+        {'structure_id':'1IVO','resolution':1.3}]}}
+    view = WebTurnProjection('只比 2QYK 和 1M17，两者哪个分辨率更高？','owner',[prior])
+    result = read_result(view, saved('target','lookup',fields=['resolution']),enable_tools=True)
+    assert '1M17' in result['content'] and '1IVO' not in result['content']
+
+
+def test_wrong_head_position_rejected_even_with_verbatim_row_reference():
+    from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    after = WebTurnProjection('把榜首的预测值换算成 nM。', SESSION, [{'activity_evidence': accepted_snapshot()}])
+    result = read_result(after, saved('activity','conversion',[2],unit='nM',row_ref='榜首'), enable_tools=False)
+    assert 'activity_position' not in after.entry and 'CCN' not in result['content']
