@@ -86,7 +86,7 @@ async def interpret_waiting_choice(runtime, handler, turn):
     state = turn.goal
     if not (state and state.revision == 1 and isinstance(state.pending_candidate, tuple)):
         return
-    key, pending_goal = state.pending_candidate
+    key, _ = state.pending_candidate
     if record := state.previous.get(key):
         rows = record['arguments']['smiles']
         if short_reply(state.goal, rows) is not None:
@@ -94,7 +94,7 @@ async def interpret_waiting_choice(runtime, handler, turn):
         await runtime.application._refresh_llm_config_from_env()
         state.model_requests += 1
         interpretation = await runtime._literature_model_request(
-            handler, turn, propose_reply, state.goal, pending_goal, rows, timeout_seconds=25, max_tokens=500)
+            handler, turn, propose_reply, state.goal, rows, timeout_seconds=25, max_tokens=500)
         if state.revision != 1:
             return
         state.candidate_reply = interpretation or CandidateReply('clarify')
@@ -103,6 +103,32 @@ async def interpret_waiting_choice(runtime, handler, turn):
             if turn.payload.get('type', 'chat') == 'chat':
                 turn.selection_model_requests += state.model_requests
                 turn.goal = None
+
+
+async def bind_candidate_workflow(runtime, handler, turn, query):
+    """Hand a clause-verified, user-selected dependency to the goal loop."""
+    from .pending_candidate import candidate_workflow_clauses, propose_candidate_workflow
+    from .goal_planning import GoalState
+    scope = candidate_workflow_clauses(query)
+    if scope is None:
+        return False
+    clauses, table = scope
+    if turn.selection_model_requests >= runtime.max_model_requests:
+        return False
+    await runtime.application._refresh_llm_config_from_env()
+    turn.selection_model_requests += 1
+    if turn.goal:
+        turn.goal.model_requests += 1
+    if not await runtime._literature_model_request(handler, turn, propose_candidate_workflow, clauses,
+                                                   timeout_seconds=25, max_tokens=160):
+        return False
+    if turn.goal is not None and turn.goal.revision != 1:
+        return False
+    if turn.goal is None:
+        turn.goal = GoalState(query)
+        turn.goal.model_requests = turn.selection_model_requests
+    turn.goal.choice_after_table = (table, clauses[-1])
+    return True
 
 
 async def execute_goal(runtime, handler, sender, turn, destination, *, model_held=False):

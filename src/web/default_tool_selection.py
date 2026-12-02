@@ -50,6 +50,10 @@ def requests_ranked_rule_check(query):
                 and not _WHOLE_BATCH_RULES.search(query))
 
 
+def all_rule_subjects_requested(query):
+    return bool(_WHOLE_BATCH_RULES.search(positive_intent_text(query)))
+
+
 def eligible_default_question(query):
     operation = readonly_operation_text(query)
     return bool(operation and not re.search(r'只(?:解释|解读)|不(?:要)?计算', operation)

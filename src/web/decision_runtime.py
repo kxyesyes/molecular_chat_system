@@ -1743,7 +1743,9 @@ class WebDecisionRuntime:
         """The lease and all physical settlement stay inside the supervised child."""
         self._credit(turn)
         if self.full_web and turn.goal is not None:
-            from .goal_delivery import interpret_waiting_choice
+            from .goal_delivery import bind_candidate_workflow, interpret_waiting_choice
+            if turn.goal.revision == 1 and not turn.goal.pending_candidate:
+                await bind_candidate_workflow(self, handler, turn, turn.goal.goal)
             await interpret_waiting_choice(self, handler, turn)
         if turn.goal is not None:
             from .goal_delivery import execute_goal
@@ -2418,6 +2420,12 @@ class WebDecisionRuntime:
                 # such as "解释 LogP 是什么" remains ordinary Pi chat.
                 compiler = ScientificObligationCompiler()
                 turn.scientific_plan = compiler.compile(compile_query)
+                if (turn.scientific_plan.missing_capabilities == ('metric:unreviewed',)
+                        and compile_query == envelope.query and not (envelope.reference or envelope.selection)):
+                    from .goal_delivery import bind_candidate_workflow, execute_goal
+                    if await bind_candidate_workflow(self, handler, turn, envelope.query):
+                        await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
+                        return
                 if (turn.scientific_plan.missing_fields == ('smiles',) and envelope.reference is None
                         and envelope.selection is None):
                     from .property_comparison import descriptor_context, referenced_descriptor_row

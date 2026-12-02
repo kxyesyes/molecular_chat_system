@@ -7,6 +7,48 @@ import pytest
 from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, cookie_for, result_of
 
 
+@pytest.mark.parametrize('query', [
+    '请比较 CCO、CCN、CO 的分子量及 FooMetric，先让我选，再对我选中的一个做 Lipinski 检查。',
+    '请比较 CCO、CCN、CO 的分子量，先预测 FooMetric 再让我选，再对我选中的一个做 Lipinski 检查。',
+    '请比较 CCO、CCN、CO 的分子量，FooMetric，再对我选中的一个做 Lipinski 检查。',
+    '请比较 CCO、CCN、CO 的分子量，先让我选，再对我选中的一个做 Lipinski 和 FooMetric 检查。',
+])
+def test_choice_cannot_consume_an_unknown_scientific_obligation(query):
+    from src.web.decision_request import DecisionAdmissionError
+    from src.web.pending_candidate import candidate_workflow_clauses
+    with pytest.raises(DecisionAdmissionError, match='unsupported_scientific_request'):
+        candidate_workflow_clauses(query)
+
+
+def test_an_unattributed_independent_instruction_is_not_a_candidate_confirmation():
+    from src.web.pending_candidate import candidate_workflow_clauses
+    assert candidate_workflow_clauses('请比较 CCO、CCN、CO 的分子量，另测轨道能量，再对我选中的一个做 Lipinski 检查。') is None
+
+
+def test_unfamiliar_human_choice_wording_preserves_both_original_operands():
+    from src.web.pending_candidate import candidate_workflow_clauses
+    query = '请比较 CCO、CCN、CO 的分子量；等我亲自拍板；我点名的那条才做 Lipinski 检查。'
+    clauses, table = candidate_workflow_clauses(query)
+    assert ''.join(clauses) == query and table.smiles.splitlines() == ['CCO', 'CCN', 'CO']
+    assert table.metrics == ('mw',)
+
+
+@pytest.mark.parametrize('mode', ['chat', 'goal_start'])
+def test_seed_request_with_an_unknown_metric_never_dispatches_partial_measurements(actual_app, mode):
+    async def scenario():
+        async def propose_only_known_part(payload):
+            return dict(version='1', action='tool', tool_name='plan_goal', purpose='只测量已知部分', arguments={
+                'steps': [dict(tool_name='property_calculator', arguments={'smiles':['CCO','CCN']})]})
+        async with actual_app(ordinary_policy=None, respond=propose_only_known_part) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                frames = await socket.turn(dict(type=mode, enable_tools=True,
+                    message='请比较 CCO、CCN 的分子量和 FooMetric，等我亲自拍板，再对我选中的一个做 Lipinski 检查。'))
+                assert not [f for f in frames if f.get('phase') == 'running']
+                assert result_of(frames)['status'] in ('rejected','not_calculated')
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("text,selector,position", [
     ("那就请用排在中间那条", {"quote": "2"}, 0),
     ("我想挑第十二项", {"quote": "二"}, 0),
@@ -33,14 +75,19 @@ def test_spoken_middle_choice_binds_only_a_unique_displayed_row(actual_app, rows
 
         async def respond(payload):
             msg = json.loads(payload['messages'][-1]['content'])
+            if 'candidate_workflow_clauses' in msg:
+                return dict(version='1', action='finish', response_kind='chat', evidence_ids=[],
+                            text=json.dumps(dict(table=1, choice_by='user', check=3)))
             if 'pending_candidate_reply' in msg:
-                assert msg['pending_candidate_reply'] == reply and msg['choices'] == rows
+                assert msg['pending_candidate_reply'] == reply and 'choices' not in msg
                 return dict(version='1', action='finish', response_kind='chat', evidence_ids=[],
                             text=json.dumps(dict(action='select', selector='middle', request_ref=reply)))
             if 'subjects' in msg:
                 return dict(version='1', action='tool', tool_name='plan_goal', arguments={}, purpose='分步检查')
             if choice := msg.get('candidate_selection'):
                 assert choice['position'] == 2 and choice['smiles'] == 'CCN'
+                assert 'available_rule_subjects' not in msg and 'review_rule_subjects' not in msg
+                assert msg['requested_checks'] == {'drug_likeness_assessment': ['CCN']}
                 checks = [r for r in msg['observations'] if r['tool_name'] == 'drug_likeness_assessment']
                 if checks:
                     return dict(version='1', action='finish', response_kind='scientific',
@@ -53,11 +100,12 @@ def test_spoken_middle_choice_binds_only_a_unique_displayed_row(actual_app, rows
         async with actual_app(ordinary_policy=None, respond=respond) as bundle:
             async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as ws:
                 await ws.ready()
-                start = {'message': '、'.join(rows) + '，哪种块头更大？接着让我选一个再检查。'}
+                start = {'message': '请比较 ' + '、'.join(rows) + ' 的分子量，先让我选择，再对我选中的一个做 Lipinski 检查。'}
                 if expected is None:
                     start.update(type='goal_start', enable_tools=True)
                 first = await ws.turn(start)
-                assert result_of(first)['status'] == 'waiting_for_input'
+                assert result_of(first)['status'] == 'waiting_for_input', result_of(first)['final_answer']
+                assert [f['tool'] for f in first if f.get('phase') == 'running'] == ['property_calculator']
                 frames = await ws.turn({'message': reply})
                 calls = [f['tool'] for f in frames if f.get('phase') == 'running']
                 assert result_of(frames)['status'] == ('completed' if expected else 'waiting_for_input')

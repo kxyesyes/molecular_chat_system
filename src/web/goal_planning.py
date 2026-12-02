@@ -42,6 +42,7 @@ class GoalState:
         self.completed_observations = {}
         self.pending_candidate = pending_candidate
         self.candidate_reply = None
+        self.choice_after_table = None
         self.next_candidate_question = None
 
     @property
@@ -787,7 +788,7 @@ class _GoalRun:
         return {'content': json.dumps({'status': status}), 'terminate': True}
 
     def _plan_requirements(self):
-        from .default_tool_selection import requested_goal_checks, requests_ranked_rule_check, selection_subjects
+        from .default_tool_selection import all_rule_subjects_requested, requested_goal_checks, requests_ranked_rule_check, selection_subjects
         from src.agent.scientific_session.web_requirements import named_analysis_tools
         selection = self.selection if self.state.revision == 1 else None
         text = selection['goal'] if selection else self.state.goal
@@ -796,7 +797,7 @@ class _GoalRun:
             self.state.previous_condition = self.state.condition
         self.state.condition = None
         self.numeric_condition = threshold_request(text, self.state.previous_condition)
-        if not self.numeric_condition and not self.rule_dependency and requests_ranked_rule_check(text):
+        if not selection and not self.numeric_condition and not self.rule_dependency and requests_ranked_rule_check(text):
             subjects = selection_subjects(positive_intent_text(text), referenced_smiles=refs)
             if sum(slot.startswith('smiles:') for slot in subjects) >= 2:
                 self.rule_subjects = subjects
@@ -810,11 +811,20 @@ class _GoalRun:
                 self.previous_inputs.clear()
                 self.steps.clear()
         self.required_checks = requested_goal_checks(text, referenced_smiles=refs)
+        self.forbidden_checks = set(named_analysis_tools(text)) - self.required_checks.keys()
+        if selection:
+            key, _ = self.state.pending_candidate
+            verified = self.observations[key]
+            if (verified['ok'] and verified['tool_name'] == 'property_calculator'
+                    and self.required_checks.get('property_calculator') == verified['arguments']['smiles']):
+                del self.required_checks['property_calculator']
+            if 'drug_likeness_assessment' in self.required_checks:
+                self.required_checks['drug_likeness_assessment'] = [selection['smiles']]
         batch = self.required_checks.get('property_calculator', [])
         self.offered_rule_subjects = (
             {f'smiles:{i}': value for i, value in enumerate(batch, 1)}
-            if len(batch) >= 2 and batch == self.required_checks.get('drug_likeness_assessment') else {})
-        self.forbidden_checks = set(named_analysis_tools(text)) - self.required_checks.keys()
+            if len(batch) >= 2 and batch == self.required_checks.get('drug_likeness_assessment')
+            and not all_rule_subjects_requested(text) else {})
 
     def _review_rule_scope(self):
         return (self.rule_goal != self.state.goal.strip()
@@ -1369,6 +1379,21 @@ async def run_goal(state, *, model, mode, tools, progress, cancelled, input_limi
                    max_model_requests, max_tool_attempts, worker_owner, deadline)
     if run.answer is not None:
         return run.answer
+    if state.choice_after_table and state.revision == 1:
+        table, pending_goal = state.choice_after_table
+        values = table.smiles.splitlines()
+        step = tools.bind('property_calculator', {'smiles': values}, user_texts=values)
+        run.proposal_revision = 1
+        await run._advance(1, [step])
+        if state.revision == 1:
+            record = run.observations.get(step.key)
+            if record and record['ok']:
+                from .decision_chat import property_table
+                summary = property_table([(row['smiles'], row) for row in record['facts']], table.metrics)
+                run._ask_candidate(step.key, pending_goal, {step.key: record}, summary)
+            elif run.answer is None:
+                run._stop('性质表尚未通过核验，无法开始候选选择。')
+            return run.answer
     await PiRuntimeBridge().run({'model': {'id': 'medchat-controlled', 'contextWindow': 128000, 'maxTokens': 900},
         'systemPrompt': _INSTRUCTION, 'prompt': state.goal, 'maxModelCalls': max_model_requests,
         'tools': tool_definitions(['plan_goal', 'refresh_goal', 'interpret_activity', 'existing_workflow'])},
