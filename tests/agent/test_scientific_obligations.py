@@ -389,6 +389,15 @@ def test_named_labeled_structures_are_compared():
     assert set(plan.metrics) == {'mw', 'logp', 'tpsa'}
 
 
+@pytest.mark.parametrize(('subjects', 'expected'), [
+    ('CCO、CCN 二者', ['CCO', 'CCN']), ('CCO、CCN、CO 三者', ['CCO', 'CCN', 'CO']),
+    ('CCO、CCN 三者', []), ('CCO、阿司匹林 两者', []), ('CCO、CCN$bad 二者', []),
+])
+def test_a_collective_subject_count_checks_the_complete_structure_list(subjects, expected):
+    plan = ScientificObligationCompiler().compile(f'请比较 {subjects} 的分子量。')
+    assert (plan.smiles.splitlines() if plan.status == 'ready' else []) == expected
+
+
 def test_oral_significance_explanation_retains_both_calculation_and_explanation():
     from src.web.web_business import WebTurnProjection
     query = ('比较阿司匹林（CC(=O)Oc1ccccc1C(=O)O）和布洛芬（CC(C)Cc1ccc(C(C)C(=O)O)cc1）'

@@ -48,7 +48,14 @@ def _whole_subject_list(text):
     # Finding structures in prose is not proof that the prose is only a list.
     # Split once and validate each complete field. Building repeated regex
     # alternatives from candidates causes exponential backtracking on duplicates.
-    for member in re.split(r'和|与|及|、|，|,|\band\b', text, flags=re.I):
+    members = re.split(r'和|与|及|、|，|,|\band\b', text, flags=re.I)
+    collective = re.search(r'([一二两三四五六七八九十]+|[0-9]+)者\s*$', members[-1])
+    if collective:
+        from src.agent.contracts.displayed_row import ordinal_number
+        if ordinal_number(collective[1]) != len(members):
+            return False
+        members[-1] = members[-1][:collective.start()]
+    for member in members:
         value = member.strip()
         named_structure = re.fullmatch(r'[\u4e00-\u9fff]{1,32}\s*（(.+)）', value)
         if named_structure:
