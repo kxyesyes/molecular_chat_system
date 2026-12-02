@@ -86,6 +86,35 @@ def test_pi_can_propose_a_verified_filter_without_a_named_rules_tool():
     assert tools.calls == [('property_calculator', {'smiles': smiles})]
 
 
+@pytest.mark.parametrize('selected', ['CCN', 'CCO'])
+def test_direct_catalog_continuation_still_checks_membership_before_dispatch(selected):
+    import asyncio
+    from src.agent.contracts.decision import ToolDecision
+    from src.web.goal_planning import GoalState
+    from tests.agent.test_goal_planning import Model, Tools, finish, plan, run
+    smiles = ['CCO', 'CCN']
+    tools = Tools()
+    measure = ('property_calculator', {'smiles': smiles})
+    tools.execute_hook = lambda step: dict(ok=True, message='checked', facts=(
+        [dict(smiles=s, molecular_weight=m) for s, m in zip(smiles, [46.07, 45.08])]
+        if step.tool_name == measure[0] else [dict(smiles=selected)]))
+    async def decide(payload, _):
+        seen = payload['observations']
+        if len(seen) == 2:
+            return finish(*(row['id'] for row in seen))
+        if seen:
+            return ToolDecision(version='1', action='tool', tool_name='drug_likeness_assessment',
+                                arguments={'smiles': [selected]}, purpose='check the qualifying row')
+        result = plan(measure)
+        result.arguments['condition'] = condition(smiles=smiles, threshold=45.5, operator='<')
+        return result
+    state = GoalState('请比较 CCO、CCN 的分子量，把 45.5 Da > 分子量 当作入选条件。只给入选者检查 Lipinski。')
+    result = asyncio.run(run(state, Model(decide), tools))
+    assert (result['status'] == 'completed') == (selected == 'CCN')
+    assert tools.calls == ([measure, ('drug_likeness_assessment', {'smiles': ['CCN']})]
+                           if selected == 'CCN' else [measure])
+
+
 @pytest.mark.parametrize('echo,expected', [(None, True), ('CCO', True), (['CCO'], True),
                                            ('CO', False), (['CO', 'CCO'], False)])
 def test_subjects_come_from_the_server_and_model_echo_must_match(echo, expected):

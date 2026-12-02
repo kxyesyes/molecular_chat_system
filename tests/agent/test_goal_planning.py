@@ -10,6 +10,35 @@ from src.agent.decision_transport import DecisionResponse
 from src.web.goal_planning import GoalState, _requested_batch_change, run_goal
 
 
+@pytest.mark.parametrize('initial_dependency', [True, False])
+def test_model_can_bind_a_rule_to_an_ordered_table_before_a_winner_exists(initial_dependency):
+    query = '请给 CCO 和 CCN 做一张分子量从小到大的表。排头的那一行单独交去做 Lipinski，这两部分都给我。'
+    smiles = ['CCO', 'CCN']
+    measurement = ('property_calculator', {'smiles': smiles})
+    check = ('drug_likeness_assessment', {'smiles': ['CCN']})
+    tools = Tools()
+    def observed(step):
+        facts = ([dict(smiles=s, molecular_weight=v) for s, v in zip(smiles, [46.07, 45.08])]
+                 if step.tool_name == measurement[0] else [dict(smiles='CCN')])
+        return dict(ok=True, message='verified', facts=facts)
+    tools.execute_hook = observed
+    async def decide(payload, _):
+        observations = payload['observations']
+        if not observations or payload.get('review_rule_subjects'):
+            proposed = plan(measurement)
+            if initial_dependency or payload.get('review_rule_subjects'):
+                proposed.arguments['dependency'] = dict(field='molecular_weight', order='min',
+                                                       subject_ids=['smiles:1', 'smiles:2'])
+            return proposed
+        if len(observations) == 1:
+            return plan(measurement, check)
+        return finish(*(row['id'] for row in observations))
+
+    result = asyncio.run(run(GoalState(query), Model(decide), tools))
+    assert tools.calls == [measurement, check]
+    assert result['status'] == 'completed'
+
+
 @pytest.mark.parametrize("query,rows,expected", [
     ("换批之前，先告诉我 CO 的分子量是多少？", ["CO"], False),
     ("先别选，CO 的分子量是多少？", ["CO"], False),

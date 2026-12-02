@@ -105,6 +105,9 @@ If review_rule_subjects is present, bind the user's current ranking request to t
 arguments as steps include dependency: {"field":"molecular_weight" or "logp","order":"min" or "max",
 "subject_ids":[all offered smiles IDs in supplied order]}, or null for an independent new goal.
 Use only these subjects. After the revision is accepted, submit ordinary steps again.
+When a rule is requested only for one end of an ordered table, declare this same dependency
+with the original subject IDs even before review_rule_subjects is set. A rule check on
+the first ranked row is not a request to check the remaining rows.
 A first plan may measure the complete requested property batch before declaring the ranking.
 Once its observation is available, include the dependency with the requested rule on the winning row.
 The server executes just the first missing step per proposal. Each time an observation arrives, reconsider
@@ -345,6 +348,7 @@ class _GoalRun:
         self.rule_dependency = state.rule_dependency
         self.numeric_condition = False
         self.required_checks = {}
+        self.offered_rule_subjects = {}
         self.forbidden_checks = set()
         self.rule_subjects = state.rank_subjects
         self.difference = None
@@ -743,6 +747,10 @@ class _GoalRun:
                 self.previous_inputs.clear()
                 self.steps.clear()
         self.required_checks = requested_goal_checks(text, referenced_smiles=refs)
+        batch = self.required_checks.get('property_calculator', [])
+        self.offered_rule_subjects = (
+            {f'smiles:{i}': value for i, value in enumerate(batch, 1)}
+            if len(batch) >= 2 and batch == self.required_checks.get('drug_likeness_assessment') else {})
         self.forbidden_checks = set(named_analysis_tools(text)) - self.required_checks.keys()
 
     def _review_rule_scope(self):
@@ -791,6 +799,8 @@ class _GoalRun:
             request['review_rule_subjects'] = self.review_subjects
         elif self.rule_dependency:
             request['rule_dependency'] = self.rule_dependency
+        elif self.offered_rule_subjects and not self.numeric_condition:
+            request['available_rule_subjects'] = self.offered_rule_subjects
         if self.state.referenced_smiles:
             request['referenced_smiles'] = self.state.referenced_smiles
         if self.selection and self.proposal_revision == 1:
@@ -869,6 +879,14 @@ class _GoalRun:
                     self.stop_notice = DECISION_FAILURE_MESSAGES[model_failure_reason(response.error)]
         self._check_cancel()
         proposal = self.decision
+        if (not self.resolve_quantity and isinstance(proposal, ToolDecision)
+                and proposal.tool_name in self.tools.catalog and self._current_steps()
+                and self.proposal_revision == self.state.revision
+                and any(self.observations.get(step.key, {}).get('ok') for step in self._current_steps())):
+            # A direct catalog call after an observation proposes one next step.
+            # It passes through the same plan binding, budget and dispatch guard.
+            self.decision = proposal = proposal.model_copy(update={'tool_name': 'plan_goal', 'arguments': {
+                'steps': [{'tool_name': proposal.tool_name, 'arguments': proposal.arguments}]}})
         operations = ('interpret_activity', 'existing_workflow') if self.resolve_quantity else ('plan_goal',)
         if (self.proposal_revision != self.state.revision or proposal is None or self.stop_notice
                 or isinstance(proposal, ToolDecision) and proposal.tool_name not in operations):
@@ -984,18 +1002,22 @@ class _GoalRun:
             else:
                 self.feedback = 'Finish rejected: replan missing checks; cite exactly the current matching receipts.'
         elif isinstance(decision, ToolDecision):
-            if self._review_rule_scope() and decision.tool_name == 'plan_goal' and 'dependency' in decision.arguments:
+            reviewing = self._review_rule_scope()
+            if (decision.tool_name == 'plan_goal' and 'dependency' in decision.arguments
+                    and (reviewing or self.offered_rule_subjects and not (self.rule_dependency or self.numeric_condition))):
                 from .default_tool_selection import bind_rule_dependency, requests_ranked_rule_check
                 args = dict(decision.arguments)
+                subjects = self.review_subjects if reviewing else self.offered_rule_subjects
+                query = self.review_query if reviewing else self.state.goal
                 try:
-                    dependency = bind_rule_dependency(args.pop('dependency'), self.review_subjects, self.review_query)
-                    if dependency is None and requests_ranked_rule_check(self.review_query):
+                    dependency = bind_rule_dependency(args.pop('dependency'), subjects, query)
+                    if dependency is None and requests_ranked_rule_check(query):
                         raise ValueError('请选择比较的性质和方向，再对符合条件的候选检查规则。')
                 except ValueError as exc:
                     return self._revise_rank_plan(str(exc))
                 self.rule_dependency = dependency
                 self.rule_goal = self.state.goal.strip()
-                self.rule_subjects = self.review_subjects
+                self.rule_subjects = subjects
                 decision = decision.model_copy(update={'arguments': args})
             elif decision.tool_name == 'plan_goal' and self.rule_dependency and 'dependency' in decision.arguments:
                 args = dict(decision.arguments)
@@ -1044,6 +1066,14 @@ class _GoalRun:
                 steps, difference = _bind_plan(decision, self.tools, self.binding_inputs, self.tool_budget,
                     self.state.goal, verified_batch=self._current_difference_batch() if carries_difference else None,
                     previous_difference=self.difference)
+                if (self.offered_rule_subjects and not (self.numeric_condition or self.rule_subjects or self.rule_dependency)
+                        and any(s.tool_name == 'drug_likeness_assessment'
+                                and s.arguments['smiles'] != list(self.offered_rule_subjects.values()) for s in steps)):
+                    # A narrower step may depend on the observed order. Resolve its
+                    # scope before dispatch or checking the entire batch for completion.
+                    self.rule_subjects = self.offered_rule_subjects
+                    self.rule_goal = ''
+                    return self._revise_rank_plan('请用 dependency 说明规则检查与排序的关系，再使用原批次的编号。')
                 if (revision == 1 and self._review_rule_scope() and len(steps) == 1
                         and steps[0].tool_name == 'drug_likeness_assessment' and len(steps[0].arguments['smiles']) == 1):
                     from .default_tool_selection import bind_rule_dependency
