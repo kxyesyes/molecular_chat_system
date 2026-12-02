@@ -177,6 +177,57 @@ def _requested_admet_endpoints(query):
     return tuple(dict.fromkeys('BBB_Martins' if name.casefold() == 'bbb' else name for name in names))
 
 
+def focused_admet_table(rows, requested_endpoints, *, details_available):
+    """Render named model predictions in subject order and track coverage of every cell."""
+    lines = ['## ADMET 预测结果', '',
+             '| 端点 | ' + ' | '.join(f"`{_display_cell(row.get('smiles'))}`" for row, _, _ in rows) + ' |',
+             '|---|' + '---|' * len(rows)]
+    complete = True
+    for name in requested_endpoints:
+        values = []
+        for _, admet, endpoints in rows:
+            if not admet:
+                complete = False
+                values.append('该分子预测失败')
+                continue
+            endpoint = next((value for key, value in endpoints.items() if key.casefold() == name.casefold()), None)
+            if not isinstance(endpoint, dict) or endpoint.get('source') != 'admet_ai_model':
+                complete = False
+                values.append('未返回可用预测')
+            elif endpoint.get('validity') == 'out_of_range':
+                complete = False
+                values.append('超出物理范围，预测不可用')
+            else:
+                kind = {'classification': '分类', 'regression': '回归'}.get(endpoint.get('task_type'), '未标明')
+                number = endpoint.get('value')
+                display_value = _display_prediction_value(number)
+                if name.casefold() in {'herg', 'dili'} and endpoint.get('task_type') == 'classification':
+                    threshold = admet.get('risk_threshold')
+                    if (type(threshold) in (int, float) and math.isfinite(threshold) and 0 <= threshold <= 1
+                            and type(number) in (int, float) and math.isfinite(number) and 0 <= number <= 1):
+                        hit = number >= threshold
+                        if (float(display_value) >= threshold) != hit:
+                            display_value = str(number)
+                        verdict = ('命中（≥ ' if hit else '未命中（< ') + str(threshold) + '）'
+                    else:
+                        verdict = '阈值判定未提供'
+                    values.append(f'{display_value}；{verdict}')
+                else:
+                    values.append(f"{display_value} ({_display_cell(endpoint.get('unit'))}, {kind})")
+        label = {'Solubility_AqSolDB': '水溶解度',
+                 'BBB_Martins': '血脑屏障通透性（分类分数）'}.get(name, name)
+        lines.append('| ' + _display_cell(label) + ' | ' + ' | '.join(values) + ' |')
+    toxicity_names = [name for name in requested_endpoints if name.casefold() in {'herg', 'dili'}]
+    if toxicity_names:
+        lines.append('\n' + '、'.join(toxicity_names) + ' 数值为模型分类分数，不是人体发生率；阈值命中仅表示筛查信号。')
+    if details_available:
+        lines.append('\n其他预测及异常见明细。')
+    else:
+        first = next(admet for _, admet, _ in rows if admet)
+        lines.append(f"\n模型：{_display_cell(first.get('model_name'))} {_display_cell(first.get('model_version'))}。")
+    return '\n'.join(lines), complete
+
+
 def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_endpoints=(), focused_only=False):
     """Render only validated ADMET-AI fields for the Web result card."""
     rows = []
@@ -200,45 +251,7 @@ def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_en
         return ''
 
     if focused_only and concise and requested_endpoints:
-        lines = ['## ADMET 预测结果', '',
-                 '| 端点 | ' + ' | '.join(f"`{_display_cell(row.get('smiles'))}`" for row, _, _ in rows) + ' |',
-                 '|---|' + '---|' * len(rows)]
-        for name in requested_endpoints:
-            values = []
-            for _, admet, endpoints in rows:
-                if not admet:
-                    values.append('该分子预测失败')
-                    continue
-                endpoint = next((value for key, value in endpoints.items() if key.casefold() == name.casefold()), None)
-                if not isinstance(endpoint, dict) or endpoint.get('source') != 'admet_ai_model':
-                    values.append('未返回可用预测')
-                elif endpoint.get('validity') == 'out_of_range':
-                    values.append('超出物理范围，预测不可用')
-                else:
-                    kind = {'classification': '分类', 'regression': '回归'}.get(endpoint.get('task_type'), '未标明')
-                    number = endpoint.get('value')
-                    display_value = _display_prediction_value(number)
-                    if name.casefold() in {'herg', 'dili'} and endpoint.get('task_type') == 'classification':
-                        threshold = admet.get('risk_threshold')
-                        if (type(threshold) in (int, float) and math.isfinite(threshold) and 0 <= threshold <= 1
-                                and type(number) in (int, float) and math.isfinite(number) and 0 <= number <= 1):
-                            hit = number >= threshold
-                            if (float(display_value) >= threshold) != hit:
-                                display_value = str(number)
-                            verdict = ('命中（≥ ' if hit else '未命中（< ') + str(threshold) + '）'
-                        else:
-                            verdict = '阈值判定未提供'
-                        values.append(f'{display_value}；{verdict}')
-                    else:
-                        values.append(f"{display_value} ({_display_cell(endpoint.get('unit'))}, {kind})")
-            label = {'Solubility_AqSolDB': '水溶解度',
-                     'BBB_Martins': '血脑屏障通透性（分类分数）'}.get(name, name)
-            lines.append('| ' + _display_cell(label) + ' | ' + ' | '.join(values) + ' |')
-        toxicity_names = [name for name in requested_endpoints if name.casefold() in {'herg', 'dili'}]
-        if toxicity_names:
-            lines.append('\n' + '、'.join(toxicity_names) + ' 数值为模型分类分数，不是人体发生率；阈值命中仅表示筛查信号。')
-        lines.append('\n其他预测及异常见明细。')
-        return '\n'.join(lines)
+        return focused_admet_table(rows, requested_endpoints, details_available=True)[0]
 
     model_name = _display_cell(first.get('model_name'))
     model_version = _display_cell(first.get('model_version'))

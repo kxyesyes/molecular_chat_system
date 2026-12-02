@@ -440,6 +440,39 @@ def test_goal_can_choose_an_admet_batch_after_an_observation_and_recheck_its_sou
         registry.close()
 
 
+@pytest.mark.parametrize('second,expected', [('valid', 'completed'), ('absent', 'partial'),
+    ('out_of_range', 'partial'), ('calculated', 'partial')])
+def test_goal_shows_the_requested_prediction_at_the_end_of_a_long_endpoint_table(second, expected):
+    from src.web.goal_planning import _checked_report
+    name = 'Solubility_AqSolDB'
+    table = {f'Other_{i}': dict(value=i, unit='-', task_type='regression', source='admet_ai_model')
+             for i in range(48)}
+    endpoint = dict(value=-1.25, unit='log(mol/L)', task_type='regression', source='admet_ai_model')
+    rows = []
+    for smiles, state in [('CCN', 'valid'), ('CCO', second)]:
+        endpoints = dict(table)
+        if state != 'absent':
+            endpoints[name] = dict(endpoint)
+            if state == 'calculated':
+                endpoints[name]['source'] = 'rdkit_calculation'
+            elif state == 'out_of_range':
+                endpoints[name]['validity'] = 'out_of_range'
+        rows.append(dict(smiles=smiles, admet=dict(prediction_method='admet_ai', model_name='ADMET-AI',
+            model_version='1.4.0', endpoints=endpoints)))
+    step = SimpleNamespace(key='admet', tool_name='admet_predictor')
+    record = {'facts': rows, 'ok': True, 'revision': 1}
+    answer = _checked_report([step], {step.key: record}, query='请预测 CCN、CCO 的水溶解度。')
+    assert answer['status'] == expected
+    text = answer['text']
+    assert '水溶解度' in text and '-1.25 (log(mol/L)' in text and 'ADMET-AI' in text
+    assert text.index('CCN') < text.index('CCO')
+    assert 'Other_0' not in text and '见明细' not in text
+    if second == 'out_of_range':
+        assert '超出物理范围' in text
+    elif second != 'valid':
+        assert '未返回可用预测' in text
+
+
 @pytest.mark.parametrize("repair", [False, True])
 def test_goal_finish_covers_original_operations_even_when_model_omits_rules(repair):
     state = GoalState("计算 CCO 的性质，并检查 Lipinski。")

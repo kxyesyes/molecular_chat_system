@@ -254,8 +254,17 @@ def _checked_report(steps, observations, *, notice='', status='completed', diffe
                 paragraphs.append('\n'.join(f"{row['smiles']}：Lipinski 违反 {row['lipinski_violations']} 项。"
                                             for row in observation['facts']))
             elif observation['ok'] and step.tool_name == 'admet_predictor':
-                from .decision_chat import _admet_display_answer
-                paragraphs.append(_admet_display_answer(observation['facts']))
+                from .decision_chat import _admet_display_answer, _requested_admet_endpoints, focused_admet_table
+                requested = _requested_admet_endpoints(query)
+                facts = observation['facts']
+                if requested:
+                    rows = [(row, row['admet'], row['admet']['endpoints']) for row in facts]
+                    table, complete = focused_admet_table(rows, requested, details_available=False)
+                    paragraphs.append(table)
+                    if not complete and status == 'completed':
+                        status = 'partial'
+                else:
+                    paragraphs.append(_admet_display_answer(facts))
             elif not observation['ok']:
                 name = 'Lipinski 规则检查' if lipinski and step.tool_name == 'drug_likeness_assessment' else TOOL_LABELS[step.tool_name]
                 subjects = step.arguments.get('smiles', [step.arguments.get('uniprot_id')])
@@ -573,6 +582,7 @@ class _GoalRun:
         status = 'completed' if completed else 'partial' if partial else 'not_calculated'
         self.answer = _checked_report(steps, self.observations, notice=notice, status=status,
                                       difference=self.difference, query=self.state.goal)
+        status = self.answer['status']
         if bounds:
             self.answer['text'] = '\n\n'.join(filter(None, (self.answer['text'], bounds[0])))
         if status in {'completed', 'partial'}:
@@ -582,7 +592,7 @@ class _GoalRun:
             batches = [k for k, r in prior.items() if r['tool_name'] == 'property_calculator']
             # A narrower rule check still belongs to the displayed batch. A new
             # property batch (including a reordered one) starts its own context.
-            if completed and len(batches) == 1:
+            if status == 'completed' and len(batches) == 1:
                 batch = prior[batches[0]]
                 if all(s.key == batches[0] or (s.tool_name == 'drug_likeness_assessment'
                        and set(s.arguments['smiles']) <= set(batch['arguments']['smiles'])) for s in steps):
