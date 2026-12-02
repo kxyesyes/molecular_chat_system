@@ -71,12 +71,58 @@ def test_ordinary_conversion_and_an_independent_prediction_are_both_delivered(tm
 
 @pytest.mark.parametrize('query', [MEASURED, CONCEPT])
 def test_finish_cannot_supply_an_unverified_endpoint_result(tmp_path, query):
-    model = QuantityModel([FinishDecision(version='1', action='finish', response_kind='chat',
-                                          text='实测 pIC50 为 9.987。', evidence_ids=[])])
+    claim = FinishDecision(version='1', action='finish', response_kind='chat',
+                           text='实测 pIC50 为 9.987。', evidence_ids=[])
+    model = QuantityModel([claim, claim])
     activity = SyntheticActivity([])
     handler = make_web_handler([activity], SQLiteAgentStateStore(tmp_path / 'claim.sqlite'), model=model)
     response, _ = run_web_turn(handler, query)
     assert '9.987' not in response['content'] and not activity.calls
+
+
+@pytest.mark.parametrize('query,reading,expected', [
+    ('测得的是 IC50 大于 25 nM。对应的 pIC50 边界怎么写？', '>25 nM', 'pIC50 < 7.6021'),
+    ('我的检测记录是 IC50 < 100 nM。放到负对数标度上，应该报哪一边的界限？', '<100 nM', 'pIC50 > 7.0000'),
+])
+@pytest.mark.parametrize('repeated_finish', [False, True])
+def test_numeric_finish_cannot_hide_a_bound_or_supply_its_value(tmp_path, query, reading, expected, repeated_finish):
+    draft = FinishDecision(version='1', action='finish', response_kind='chat',
+                           text='据此 pIC50 = 9.987。', evidence_ids=[])
+    second = draft if repeated_finish else interpret(measurement=dict(quantity='IC50', reading=reading, output='pIC50'))
+    model = QuantityModel([draft, second])
+    activity = SyntheticActivity([])
+    handler = make_web_handler([activity], SQLiteAgentStateStore(tmp_path / 'bound.sqlite'), model=model)
+    answer, _ = run_web_turn(handler, query)
+    assert answer['status'] == 'completed' and expected in answer['content'] and '9.987' not in answer['content']
+    assert len(model.intent_calls) == 2 and not activity.calls
+    assert query in str(model.intent_calls[1]) and '9.987' not in str(model.intent_calls[1])
+
+
+def test_reviewing_numeric_finish_preserves_an_independent_prediction(tmp_path):
+    query = f'实验 IC50 是 25 nM，请换成 pIC50；同时{PREDICT}。'
+    draft = FinishDecision(version='1', action='finish', response_kind='chat', text='pIC50 为 9.987。', evidence_ids=[])
+    model = QuantityModel([draft, interpret(measurement=dict(quantity='IC50', reading='25 nM', output='pIC50'),
+                                            prediction=PREDICT)])
+    activity = SyntheticActivity([prediction('CCO', 4.8)])
+    handler = make_web_handler([activity], SQLiteAgentStateStore(tmp_path / 'mixed-finish.sqlite'), model=model)
+    answer, _ = run_web_turn(handler, query, result_format='summary_details_v1')
+    assert answer['status'] == 'completed' and '7.6021' in answer['content'] and '4.8' in answer['content']
+    assert len(activity.calls) == 1 and len(model.intent_calls) == 2 and '9.987' not in answer['content']
+
+
+@pytest.mark.parametrize('query,draft', [
+    ('测得 IC50 为 25 nM，换算成 pIC50。', '答案是 9.987。'),
+    ('实验 IC50 为 25 nM，换成 pIC50；同时预测另一个分子的活性。', 'pIC50 = 9.987。'),
+])
+def test_repeated_finish_does_not_drop_unresolved_work(tmp_path, query, draft):
+    claim = FinishDecision(version='1', action='finish', response_kind='chat', text=draft, evidence_ids=[])
+    model = QuantityModel([claim, claim])
+    activity = SyntheticActivity([])
+    handler = make_web_handler([activity], SQLiteAgentStateStore(tmp_path / 'unresolved.sqlite'), model=model)
+    answer, _ = run_web_turn(handler, query)
+    assert answer['status'] == 'partial' and '7.6021' not in answer['content'] and '9.987' not in answer['content']
+    assert len(model.intent_calls) == 2 and not activity.calls
+
 
 @pytest.mark.parametrize('entry', ['ordinary', 'goal'])
 @pytest.mark.parametrize('repeat_error', [False, True])

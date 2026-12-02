@@ -569,11 +569,18 @@ class _GoalRun:
             except asyncio.TimeoutError:
                 self.stop_notice = '模型未在时间上限内返回下一步。'
             else:
-                if response.success:
-                    self.decision = response.decision
-                elif not self.repair_used and (correction := schema_correction(response)):
+                correction = None
+                if not self.repair_used and self.proposal_revision == self.state.revision:
+                    if response.success and self.resolve_quantity:
+                        from .activity_quantity import quantity_decision_correction
+                        correction = quantity_decision_correction(response.decision, self.state.goal)
+                    elif not response.success:
+                        correction = schema_correction(response)
+                if correction:
                     self.repair_used = True
                     self.feedback = correction
+                elif response.success:
+                    self.decision = response.decision
                 else:
                     from src.agent.decision_transport import model_failure_reason
                     from src.agent.scientific_session.decision_clarification import DECISION_FAILURE_MESSAGES

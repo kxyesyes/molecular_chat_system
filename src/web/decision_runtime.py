@@ -1645,7 +1645,8 @@ class WebDecisionRuntime:
             turn.model_generation = generation
             yield
 
-    async def _read_only_model_request(self, handler, turn, request, *inputs, timeout_seconds=45, max_tokens=1200):
+    async def _literature_model_request(self, handler, turn, request, *inputs, timeout_seconds=45, max_tokens=1200):
+        """Run a read-only model callback within this turn’s model lease and time budget."""
         try:
             async with self._model_request(turn):
                 self._credit(turn)
@@ -1728,7 +1729,7 @@ class WebDecisionRuntime:
                     and review_activity_request(envelope.query)):
                 await self.application._refresh_llm_config_from_env()
                 turn.default_selection_requested = True
-                intent = await self._read_only_model_request(handler, turn, request_activity_intent, envelope.query)
+                intent = await self._literature_model_request(handler, turn, request_activity_intent, envelope.query)
                 if intent is None:
                     raise DecisionAdmissionError('task_deadline_exceeded')
                 if not intent.other:
@@ -1753,7 +1754,7 @@ class WebDecisionRuntime:
                     question = followup['research_question']
                     await self.application._refresh_llm_config_from_env()
                     self._credit(turn)
-                    search_query = await self._read_only_model_request(
+                    search_query = await self._literature_model_request(
                         handler, turn, request_search_query, question, max_tokens=600)
                     if search_query:
                         attempts = []
@@ -1791,7 +1792,7 @@ class WebDecisionRuntime:
                             attempts.append({'search_query': candidate_query, 'hit_count': literature['hit_count'],
                                              'sources': deepcopy(sources), 'candidates': candidates})
                             if sources:
-                                interpretation = await self._read_only_model_request(
+                                interpretation = await self._literature_model_request(
                                     handler, turn, request_research_synthesis, question, sources)
                                 if interpretation and interpretation not in interpretations:
                                     interpretations.append(interpretation)
@@ -1912,7 +1913,7 @@ class WebDecisionRuntime:
                             else:
                                 await self.application._refresh_llm_config_from_env()
                                 self._credit(turn)
-                                interpretation = await self._read_only_model_request(
+                                interpretation = await self._literature_model_request(
                                     handler, turn, request_fulltext_analysis, question, pmcid, passages,
                                     timeout_seconds=55)
                                 followup['content'] = interpretation or (f'已检索 [PMC 开放全文]({url}) 的部分正文；'
@@ -1968,7 +1969,7 @@ class WebDecisionRuntime:
                     from src.literature.research import request_research_synthesis
                     await self.application._refresh_llm_config_from_env()
                     self._credit(turn)
-                    interpretation = await self._read_only_model_request(
+                    interpretation = await self._literature_model_request(
                         handler, turn, request_research_synthesis, followup['source_research_question'],
                         [followup['research_summary_source']])
                     if interpretation:
@@ -1977,7 +1978,7 @@ class WebDecisionRuntime:
                     from src.literature.summary_evidence import request_abstract_interpretation
                     await self.application._refresh_llm_config_from_env()
                     self._credit(turn)
-                    interpretation = await self._read_only_model_request(
+                    interpretation = await self._literature_model_request(
                         handler, turn, request_abstract_interpretation, followup['summary_source'])
                     if interpretation:
                         followup['content'] = followup['summary_heading'] + '\n\n' + interpretation

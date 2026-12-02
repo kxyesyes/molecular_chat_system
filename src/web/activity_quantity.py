@@ -65,9 +65,13 @@ async def request_activity_intent(model, mode, query, *, timeout_seconds, max_to
             system_message={'role': 'system', 'content': instruction},
             temperature=0, max_tokens=max_tokens, input_budget=input_budget)
         if response.success:
-            return interpret_quantity(response.decision, query)
-        if attempt or not (correction := schema_correction(response)):
-            raise DecisionAdmissionError(model_failure_reason(response.error))
+            correction = quantity_decision_correction(response.decision, query)
+            if attempt or not correction:
+                return interpret_quantity(response.decision, query)
+        else:
+            correction = schema_correction(response)
+            if attempt or not correction:
+                raise DecisionAdmissionError(model_failure_reason(response.error))
         instruction += '\n' + correction
 
 
@@ -79,16 +83,41 @@ class ActivityIntent:
     other: bool = False
 
 
+def quantity_decision_correction(decision, query):
+    from src.agent.scientific_session.ordinary_chat_policy import scan_claim_risks
+    from .activity_measurement import has_concentration_reading
+    if not isinstance(decision, FinishDecision) or not has_concentration_reading(query):
+        return None
+    # A finish can explain a concept. Its numbers cannot stand in for a bound
+    # measurement or an independently requested prediction.
+    if (decision.response_kind == 'scientific' or _contains_unbound_number(decision.text)
+            or scan_claim_risks(decision.text)):
+        return ('The previous finish cannot verify a quantitative answer. Re-read the original request. '
+                'If a result or a bound on the negative-log scale is requested, return interpret_activity '
+                'and copy the user\'s source reading. Include every separate prediction clause in the same '
+                'arguments. If the number is only context for a conceptual question, finish with a qualitative '
+                'explanation. For additional operations use existing_workflow. Do not repeat a calculated value.')
+    return None
+
+
+def _contains_unbound_number(text):
+    return re.search(r'(?<![A-Za-z0-9_])\d', _ENDPOINT.sub('', text)) is not None
+
+
 def interpret_quantity(decision, query):
     unclear = ActivityIntent('请明确要解释的概念、要换算的实验读数，或要预测的分子和靶点。', 'partial')
     if isinstance(decision, (FinishDecision, ClarifyDecision)):
         from src.agent.scientific_session.ordinary_chat_policy import scan_claim_risks
-        from .activity_measurement import has_concentration_reading
+        from .activity_measurement import has_concentration_reading, recover_single_conversion
+        if quantity_decision_correction(decision, query):
+            recovered = recover_single_conversion(query, decision.text)
+            if recovered:
+                return ActivityIntent(*recovered)
         if isinstance(decision, FinishDecision) and decision.response_kind != 'chat':
             return unclear
         clarifying = isinstance(decision, ClarifyDecision)
         text, changed = public_scientific_data(decision.question if clarifying else decision.text)
-        has_unbound_value = not clarifying and re.search(r'(?<![A-Za-z0-9_])\d', _ENDPOINT.sub('', text))
+        has_unbound_value = not clarifying and _contains_unbound_number(text)
         if changed or has_unbound_value or scan_claim_risks(text):
             if not clarifying and _ENDPOINT.search(query) and not has_concentration_reading(query):
                 return ActivityIntent('pIC50 是以 mol/L 表示的 IC50 的负常用对数。'

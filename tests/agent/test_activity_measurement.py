@@ -115,3 +115,45 @@ def test_unicode_minus_in_exponent_binds_the_entire_scientific_notation():
     assert status == 'completed' and '7.6021' in text
     _, status = convert(query, '8 M')
     assert status != 'completed'
+
+
+@pytest.mark.parametrize('query,expected', [
+    ('测得的是 IC50 大于 25 nM。对应的 pIC50 边界怎么写？', 'pIC50 < 7.6021'),
+    ('我的检测记录是 IC50 < 100 nM。放到负对数标度上，应该报哪一边的界限？', 'pIC50 > 7.0000'),
+    ('这份实验把半数抑制浓度记成 25 nM，换成 pIC50 写多少？', '7.6021'),
+    ('实验 IC50 大于 25 nM，换算成 pIC50', 'pIC50 < 7.6021'),
+])
+def test_recovers_a_single_measured_scalar_or_bound(query, expected):
+    from src.web.activity_measurement import recover_single_conversion
+
+    text, status = recover_single_conversion(query, '据此 pIC50 = 9.987。')
+    assert status == 'completed' and expected in text
+    assert '9.987' not in text
+
+
+@pytest.mark.parametrize('query', [
+    'IC50 为 25 nM。为什么 pIC50 随浓度升高而降低？',
+    'IC50 为 25 nM。别换算成 pIC50；只解释为什么是反向的。',
+    'IC50 为 25 nM。不要写 pIC50 边界。',
+    'IC50 为 25 nM。对应的 pIC50 边界怎么写？同时预测 CCO 对 BuChE 的活性。',
+    'IC50 为 25 nM。计算 pIC50 并拟写一份采购单。',
+    '请评估治疗方案。IC50 大于 25 nM，对应的 pIC50 边界怎么写？',
+    'IC50 为 25 nM 和 50 nM。对应的 pIC50 界限是多少？',
+    'IC50 为 25，求 pIC50 数值。',
+    'Ki 为 25 nM。对应的 pIC50 是多少？',
+    '实验测得 IC50 为 25 nM。检测表也有 pIC50 这一栏。',
+    '实验测得 IC50 为 25 nM。请给 pIC50 量表取个名字。',
+    '实验测得 IC50 为 25 nM。对应的 pIC50 边界有可引用的文献吗？',
+])
+def test_recovery_leaves_extra_tasks_and_unbound_requests_to_the_caller(query):
+    from src.web.activity_measurement import recover_single_conversion
+
+    assert recover_single_conversion(query, '据此 pIC50 = 9.987。') is None
+
+
+@pytest.mark.parametrize('draft', ['文献有 7 项。', 'pIC50 与浓度相关，有 7 项研究。',
+                                    'pIC50 = 7，另一个 pIC50 = 8。'])
+def test_recovery_needs_a_single_typed_output_in_the_model_proposal(draft):
+    from src.web.activity_measurement import recover_single_conversion
+
+    assert recover_single_conversion('IC50 = 25 nM，换算成 pIC50', draft) is None

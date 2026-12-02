@@ -34,6 +34,49 @@ def has_concentration_reading(query: str) -> bool:
     return any(match['unit'] for match in _READING.finditer(query.replace('−', '-')))
 
 
+_SOURCE_IC50 = re.compile(r'(?<![A-Za-z0-9_])IC(?:50|₅₀)(?![A-Za-z0-9_])|半数抑制浓度', re.I)
+_PIC50_SCALE = re.compile(r'(?<![A-Za-z0-9_])pIC(?:50|₅₀)(?![A-Za-z0-9_])|负对数(?:标度|尺度)?', re.I)
+_PROPOSED_PIC50 = re.compile(
+    rf'(?<![A-Za-z0-9_])pIC(?:50|₅₀)\s*(?:{_OPERATOR})\s*(?:{_NUMBER}|[-−]\s*log(?:10|₁₀)?\s*[(（])', re.I)
+
+
+def recover_single_conversion(query: str, proposed_text: str) -> tuple[str, str] | None:
+    """A repeated typed scalar is an operation proposal. Only the user's reading supplies its value."""
+    from src.agent.contracts.concept_request import is_concept_explanation
+    from src.agent.contracts.property_ranking_request import _SEPARATOR
+    from src.agent.planning.request_parsing import _CLAUSE_END, positive_intent_text
+    from src.agent.scientific_session.web_requirements import external_operation_requested, named_analysis_tools
+    from .decision_request import _EXPLAIN, _RISK_SCAN
+
+    if len(_PROPOSED_PIC50.findall(proposed_text.replace('−', '-'))) != 1:
+        return None
+    query = query.strip().replace('−', '-')
+    readings = list(_READING.finditer(query))
+    if len(readings) != 1 or not readings[0]['unit'] or positive_intent_text(query) != query:
+        return None
+    operand = readings[0]
+    premise = query[:operand.start()]
+    request = query[operand.end():].strip(' ,，;；。.')
+    scale = _PIC50_SCALE.search(request)
+    if (len(_SOURCE_IC50.findall(premise)) != 1 or re.search(_CLAUSE_END, premise)
+            or not scale or _PIC50_SCALE.search(request, scale.end()) or _OUTPUT_UNIT.search(request)):
+        return None
+    # An explicitly named output can end a command. A longer tail must be a
+    # single question, with no independent coordinated request or subject.
+    if request[scale.end():].strip() and not request.endswith(('?', '？')):
+        return None
+    if (re.search(r'[;；。!?！？\n]', request.rstrip('?？'))
+            or any(match.start() and match[0].strip(' ,，;；。.!！') for match in _SEPARATOR.finditer(request))
+            or is_concept_explanation(request) or _EXPLAIN.match(request)):
+        return None
+    other = request[:scale.start()] + ' ' + request[scale.end():]
+    if ('浓度' in other or _ENDPOINT.search(other) or external_operation_requested(query)
+            or named_analysis_tools(other) or any(token.lastgroup in {'asset', 'nominal'}
+                for token in _RISK_SCAN.finditer(other.casefold()))):
+        return None
+    return convert_measurement(query, quantity='IC50', reading=operand[0], output='pIC50')
+
+
 def convert_measurement(query: str, *, quantity: str, reading: str, output: str) -> tuple[str, str]:
     """Bind the entire number and unit before using the model's requested conversion."""
     if not all(isinstance(field, str) for field in (query, quantity, reading, output)):

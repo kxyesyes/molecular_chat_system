@@ -165,6 +165,93 @@ def test_goal_is_available_with_only_activity_prediction_registered():
     assert goal_available({'activity_predictor'})
 
 
+@pytest.mark.parametrize('kind', ['mixed', 'repeat', 'bare_repeat', 'schema_then_finish', 'concept'])
+def test_goal_quantity_rechecks_a_numeric_finish_before_dispatch(kind):
+    from src.agent.contracts import AgentErrorCode, AgentExecutionError
+    from src.agent.tooling.factory import build_tool_registry
+    from src.web.goal_tools import GoalTools
+    from tests.agent.test_browser_evidence_followup import SyntheticActivity, prediction
+
+    measurement = '实验 IC50 大于 25 nM，换算成 pIC50'
+    prediction_clause = '预测 CCO 对 BuChE 的 pIC50'
+    query = {
+        'mixed': measurement + '；另外' + prediction_clause,
+        'concept': '只解释 pIC50 定义中以 10 为底的含义',
+    }.get(kind, measurement)
+    explanation = 'pIC50 使用以十为底的负常用对数。'
+    wrong = FinishDecision(version='1', action='finish', response_kind='chat', evidence_ids=[],
+                           text='换算结果是 9.87654。' if kind == 'bare_repeat' else 'pIC50 = 9.87654。')
+    prompts = []
+
+    class Provider:
+        async def decide(self, messages, **kwargs):
+            prompts.append(messages)
+            assert json.loads(messages[-1]['content'])['query'] == query
+            if kind == 'schema_then_finish' and len(prompts) == 1:
+                error = AgentExecutionError(AgentErrorCode.INVALID_OUTPUT, 'invalid plan', {'reason': 'invalid_decision_json'})
+                return DecisionResponse(None, error, None, {'mode': 'native', 'native_response_shape': {
+                    'call_count': 1, 'content_present': False, 'function_name_valid': True, 'call_id_valid': True}})
+            if kind == 'concept':
+                choice = FinishDecision(version='1', action='finish', response_kind='chat',
+                                        text=explanation, evidence_ids=[])
+            elif kind == 'mixed' and len(prompts) == 2:
+                choice = ToolDecision(version='1', action='tool', tool_name='interpret_activity',
+                    arguments={'measurement': dict(quantity='IC50', reading='大于 25 nM', output='pIC50'),
+                               'prediction': prediction_clause}, purpose='完成实验换算和所请求的新预测')
+            else:
+                choice = wrong
+            return DecisionResponse(choice, None, 'intent', {})
+
+    activity = SyntheticActivity([prediction('CCO', 4.3)])
+    registry = build_tool_registry([activity])
+    try:
+        state = GoalState(query)
+        answer = asyncio.run(run(state, Provider(), GoalTools(registry)))
+        assert state.model_requests == len(prompts) == (1 if kind == 'concept' else 2)
+        assert len(activity.calls) == int(kind == 'mixed')
+        assert '9.87654' not in answer['text']
+        if kind == 'concept':
+            assert answer == {'status': 'completed', 'text': explanation}
+        else:
+            first, second = [p[0]['content'] for p in prompts]
+            assert second.startswith(first) and len(second) > len(first)
+            assert '9.87654' not in second
+            if kind == 'mixed':
+                assert answer['status'] == 'completed'
+                assert all(value in answer['text'] for value in ('< 7.6021', '4.3', 'CCO'))
+            elif kind == 'bare_repeat':
+                assert answer['status'] == 'partial' and '7.6021' not in answer['text'] and not state.receipts
+            else:
+                assert answer['status'] == 'completed' and '< 7.6021' in answer['text'] and not state.receipts
+    finally:
+        registry.close()
+
+
+def test_stale_quantity_finish_preserves_the_correction_for_the_current_goal():
+    from tests.agent.test_activity_quantity_chat import interpret
+
+    old_goal = 'IC50 是 40 nM，换算成 pIC50'
+    current_goal = 'IC50 是 25 nM，换算成 pIC50'
+    state = GoalState(old_goal)
+    tools = Tools()
+    tools.activity_available = False
+
+    async def decide(request, index):
+        if index == 1:
+            assert request['query'] == old_goal
+            state.revise(current_goal)
+        else:
+            assert request['query'] == current_goal
+        if index < 3:
+            return FinishDecision(version='1', action='finish', response_kind='chat',
+                                  text='换算得 9.87654。', evidence_ids=[])
+        return interpret(measurement={'quantity': 'IC50', 'reading': '25 nM', 'output': 'pIC50'})
+
+    answer = asyncio.run(run(state, Model(decide), tools))
+    assert state.model_requests == 3 and not tools.calls
+    assert answer['status'] == 'completed' and '7.6021' in answer['text'] and '9.87654' not in answer['text']
+
+
 def test_goal_revision_to_a_concept_uses_only_the_new_question():
     from src.agent.tooling.factory import build_tool_registry
     from src.web.goal_tools import GoalTools
