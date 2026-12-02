@@ -1,0 +1,84 @@
+"""Bind a requested descriptor extremum before reading or displaying any winner."""
+import asyncio
+import json
+import re
+
+from src.agent.contracts.decision import DecisionProtocolError, FinishDecision, ToolDecision, decode_protocol_json
+from src.agent.pi_runtime.provider import ModelProviderAdapter
+from src.agent.planning.request_parsing import positive_intent_text
+from src.system.redaction import contains_secret_material
+from .scientific_obligations import DESCRIPTOR_COMPARATIVE, ScientificObligationCompiler, requested_descriptor_metrics
+
+
+_FIELD = {'mw': 'molecular_weight'}
+
+
+def extremum_basis(text, field, order):
+    """True/False for explicit compatible/conflicting operands, None for a semantic review."""
+    clause = positive_intent_text(text).strip(' \t\r\n，,。.!！?？；;')
+    matches = list(DESCRIPTOR_COMPARATIVE.finditer(clause))
+    metrics = {_FIELD.get(m, m) for m in requested_descriptor_metrics(clause)}
+    if len(metrics) == 1 and field not in metrics:
+        return False
+    if not matches:
+        if ScientificObligationCompiler.is_bare_generic_molecule_request(clause):
+            return False
+        return None
+    if len(matches) != 1:
+        return None
+    word = (matches[0][1] or matches[0][2]).lower()
+    if word in ('轻','重') or word.startswith(('light','heav')):
+        metrics.add('molecular_weight')
+    if word in ('亲油','亲脂','疏水'):
+        metrics.add('logp')
+    direction = 'min' if word in ('轻','小','低','lighter','lightest','lower','lowest') else 'max'
+    if order != direction or metrics and field not in metrics:
+        return False
+    # Conditional or negated comparisons may describe an example without requesting the winner.
+    if clause != text.strip(' \t\r\n，,。.!！?？；;') or re.search(r'如果|假设|除非|若|未必|并非|不一定|\b(?:if|unless|suppose|not)\b', clause, re.I):
+        return None
+    return True if len(metrics) == 1 else None
+
+
+async def verify_extrema(model, mode, question, requests, *, reserve, timeout_seconds, max_tokens, input_budget):
+    checks = [extremum_basis(r['request_ref'], r['field'], r['order']) for r in requests]
+    if False in checks:
+        return False
+    if all(checks):
+        return True
+    if timeout_seconds <= 0 or contains_secret_material(question) or (reserve is not None and not reserve()):
+        return False
+    clauses = list(dict.fromkeys(r['request_ref'] for r in requests))
+    prompt = ('Independently read the entire user question and the cited clauses. For each requested winner of '
+              'a molecular descriptor, return its zero-based clause index, field ID, and min or max. '
+              'For a table/list of values, a difference, an illustration, or excluded or ambiguous ranking, '
+              'supply no winner. Never guess a molecule, measurement or tool call. Return a finish/chat '
+              'decision with empty evidence_ids and JSON text {"extrema":[{"clause":0,"field":"logp",'
+              '"order":"min"}]} or {"extrema":[]}. Molecular weight uses field molecular_weight.')
+    content = json.dumps({'question': question, 'clauses': clauses}, ensure_ascii=False)
+    try:
+        response = await asyncio.wait_for(ModelProviderAdapter(model, mode).request(
+            [{'role': 'user', 'content': content}], timeout_seconds,
+            system_message={'role': 'system', 'content': prompt}, temperature=0,
+            max_tokens=min(max_tokens, 350), input_budget=input_budget), timeout_seconds)
+    except (asyncio.TimeoutError, DecisionProtocolError):
+        return False
+    if not response.success:
+        return False
+    decision = response.decision
+    if isinstance(decision, FinishDecision) and decision.response_kind == 'chat' and not decision.evidence_ids:
+        try:
+            data = decode_protocol_json(decision.text, max_bytes=2048, max_depth=4)
+        except DecisionProtocolError:
+            return False
+    elif isinstance(decision, ToolDecision) and decision.tool_name == 'review_descriptor_display':
+        data = decision.arguments
+    else:
+        return False
+    if not isinstance(data, dict) or set(data) != {'extrema'} or not isinstance(data['extrema'], list):
+        return False
+    reviews = data['extrema']
+    if any(not isinstance(r, dict) or type(r.get('clause')) is not int for r in reviews):
+        return False
+    expected = [{'clause': clauses.index(r['request_ref']), 'field': r['field'], 'order': r['order']} for r in requests]
+    return len(reviews) == len(expected) and all(r in reviews for r in expected)

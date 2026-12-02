@@ -261,6 +261,10 @@ def test_only_requested_extremum_uses_the_verified_precision(actual_app, directi
     async def scenario():
         async def respond(payload):
             prompt = json.loads(payload['messages'][-1]['content'])
+            if 'clauses' in prompt:
+                assert prompt == {'question':query, 'clauses':[criterion]}
+                return dict(version='1',action='finish',response_kind='chat',evidence_ids=[],
+                            text=json.dumps({'extrema':[{'clause':0, 'field':'logp', 'order':direction}]}))
             args = {'subject_ids': list(prompt['subjects'])}
             if criterion:
                 args['display_extrema'] = [dict(field='logp', order=direction, request_ref=criterion)]
@@ -279,6 +283,28 @@ def test_only_requested_extremum_uses_the_verified_precision(actual_app, directi
                     assert '并列' not in text
                 else:
                     assert 'logP 最高' not in text and 'logP 最低' not in text
+    asyncio.run(scenario())
+
+
+def test_unconfirmed_colloquial_extremum_never_delivers_a_scientific_winner(actual_app):
+    question = '这里有两种结构，CCO 和 CCN。哪一个更喜欢水相？'
+    async def scenario():
+        async def respond(payload):
+            prompt = json.loads(payload['messages'][-1]['content'])
+            if 'clauses' in prompt:
+                assert prompt == {'question': question, 'clauses':['哪一个更喜欢水相']}
+                return dict(version='1',action='finish',response_kind='chat',evidence_ids=[],
+                            text=json.dumps({'extrema':[{'clause':0,'field':'logp','order':'min'}]}))
+            return dict(version='1',action='tool',tool_name='property_calculator',purpose='比较候选',
+                arguments={'subject_ids':list(prompt['subjects']), 'display_extrema':[
+                    {'field':'logp','order':'max','request_ref':'哪一个更喜欢水相'}]})
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message':question}))
+                assert result['status'] != 'completed' and 'logP 最高' not in result['final_answer']
+                assert not bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+                assert len(bundle.calls) == 2 and not bundle.protocol_errors
     asyncio.run(scenario())
 
 

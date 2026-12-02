@@ -277,6 +277,11 @@ def read_displayed(projection, read):
         return {'status': 'completed', 'content': '；'.join(
             f"性质表第 {i} 项的 SMILES：{order[i - 1]}" for i in positions) + '。'}
     field = read['field']
+    if op in ('lowest', 'highest'):
+        from .descriptor_display_intent import extremum_basis
+        if extremum_basis(query, field, 'min' if op == 'lowest' else 'max') is False:
+            return {'status':'partial','content':'请确认要比较的性质，以及需要最大值还是最小值。',
+                    'awaiting_read_clarification':True}
     if not positions and op == 'values':
         current = offered.get('selected')
         positions = ([order.index(current) + 1] if current in order else [1] if len(order) == 1 else [])

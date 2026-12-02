@@ -176,6 +176,18 @@ def test_legacy_display_matches_cannot_confirm_a_tie_without_raw_values():
     assert complete and 'CO、CCO并列' in text[0]
 
 
+@pytest.mark.parametrize('query,ref,field,order', [
+    ('给出 CCO 和 CCN 的数值，谁更重？不要指出谁更亲脂。', '谁更重', 'logp', 'max'),
+    ('CCO 和 CCN，谁更轻？', '谁更轻', 'molecular_weight', 'max'),
+    ('CCO 和 CCN，请列出分子量。', '请列出分子量', 'molecular_weight', 'max'),
+])
+def test_extrema_cannot_relabel_an_affirmative_clause_or_a_plain_list(query, ref, field, order):
+    _, result = run_proposal(proposal('property_calculator', {'subject_ids':['smiles:1','smiles:2'],
+        'display_extrema':[{'field':field,'order':order,'request_ref':ref}]}),
+        catalog={'property_calculator':{'description':'Descriptors'}}, query=query)
+    assert isinstance(result, ClarifyDecision) or not result.arguments.get('display_extrema')
+
+
 @pytest.mark.parametrize("decision", [
     proposal("molecular_docking", {"subject_ids": ["smiles:1"]}),
     proposal("property_calculator", {"subject_ids": ["smiles:1"]}),

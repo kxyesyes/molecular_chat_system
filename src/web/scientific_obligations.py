@@ -631,14 +631,17 @@ def requested_descriptor_metrics(query: str) -> tuple[Metric, ...]:
     return ()
 
 
+DESCRIPTOR_COMPARATIVE = re.compile(r'(?:更|较|最)(轻|重|高|低|大|小|亲脂|亲油|疏水)'
+                                    r'|\b(heavier|heaviest|lighter|lightest|higher|highest|lower|lowest)\b', re.I)
+
+
 def descriptor_rank_read(query: str) -> tuple[str, Metric] | None:
     """Bind a presentation clause to a descriptor independently requested in the preceding calculation."""
     parts = re.split(r'[，,；;。！？!?\n]', query.rstrip(' \t\r\n。.!！?？'))
     if len(parts) < 2 or not parts[-1].strip():
         return None
     clause = parts[-1].strip()
-    direction = re.search(r'(?:更|较|最)(轻|重|高|低|大|小|亲脂|疏水)'
-                          r'|\b(heavier|heaviest|lighter|lightest|higher|highest|lower|lowest)\b', clause, re.I)
+    direction = DESCRIPTOR_COMPARATIVE.search(clause)
     if not direction:
         return None
     order = direction[0].casefold()
@@ -655,7 +658,7 @@ def descriptor_rank_read(query: str) -> tuple[str, Metric] | None:
                 clause = alias.sub(' ', clause)
     if re.search(r'轻|重|heav|light', order):
         fields.add('mw')
-    elif re.search(r'亲脂|疏水', order):
+    elif re.search(r'亲脂|亲油|疏水', order):
         fields.add('logp')
     fields = fields or set(present)
     if len(fields) != 1 or not fields.issubset(present) or 'formula' in fields:

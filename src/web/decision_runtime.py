@@ -1570,7 +1570,8 @@ class WebDecisionRuntime:
         turn.selection_model_requests += 1
         proposal = await propose_default_tool(self.application.model, mode=self.wire_mode, query=query, subjects=subjects,
             catalog=catalog, descriptor_table=table, input_limit=handler._input_limit(), timeout_seconds=self.timeout_seconds,
-            max_tokens=handler._model_max_tokens(self.application.model), rank_then_check=conditional)
+            max_tokens=handler._model_max_tokens(self.application.model), rank_then_check=conditional,
+            reserve_review=lambda: self._reserve_display_review(turn))
         if turn.cancel_event.is_set():
             raise asyncio.CancelledError()
         if isinstance(proposal, ClarifyDecision):
@@ -1725,6 +1726,12 @@ class WebDecisionRuntime:
         if turn.cancel_event.is_set():
             raise asyncio.CancelledError()
         return response
+
+    def _reserve_display_review(self, turn):
+        if turn.selection_model_requests + 1 >= self.max_model_requests or turn.cancel_event.is_set():
+            return False
+        turn.selection_model_requests += 1
+        return True
 
     async def _descriptor_work(self, handler, turn, query, owner):
         from .compound_descriptor_goal import possible_descriptor_goal, propose_descriptor_goal
@@ -1977,10 +1984,9 @@ class WebDecisionRuntime:
                                 candidate = {'source':'activity', 'operation':'rank_consistent', 'scope':'existing',
                                              'positions':[], 'remaining':''}
                         absent = candidate and candidate['source'] == 'unbound_descriptor_inputs'
-                        if not absent and (candidate or not needs_verified):
-                            return candidate
                         seconds = read_deadline - time.monotonic()
-                        if not repaired_read and seconds > 0 and turn.selection_model_requests + 1 < self.max_model_requests:
+                        if ((absent or not candidate and needs_verified) and not repaired_read and seconds > 0
+                                and turn.selection_model_requests + 1 < self.max_model_requests):
                             repaired_read = True
                             turn.selection_model_requests += 1
                             repair = {**available, 'repair_scientific_read': True}
@@ -1990,7 +1996,23 @@ class WebDecisionRuntime:
                                 repair, timeout_seconds=seconds, max_tokens=400)
                         if candidate and candidate['source'] == 'unbound_descriptor_inputs':
                             return {'source': 'unresolved_read', 'remaining': ''}
-                        return candidate or {'source': 'unresolved_read', 'remaining': ''}
+                        if (candidate and candidate.get('source') == 'descriptors'
+                                and candidate.get('operation') in ('lowest', 'highest')):
+                            from functools import partial
+                            from .descriptor_display_intent import extremum_basis, verify_extrema
+                            basis = question.removesuffix(candidate['remaining']) if candidate['remaining'] else question
+                            order = 'min' if candidate['operation'] == 'lowest' else 'max'
+                            field = candidate['field']
+                            matches = extremum_basis(basis, field, order)
+                            if matches is None:
+                                seconds = read_deadline - time.monotonic()
+                                matches = seconds > 0 and await self._literature_model_request(handler, turn,
+                                    partial(verify_extrema, reserve=lambda: self._reserve_display_review(turn)),
+                                    basis, [{'field':field, 'order':order, 'request_ref':basis}],
+                                    timeout_seconds=seconds, max_tokens=350)
+                            if not matches:
+                                return {'source':'unresolved_read','remaining':''}
+                        return candidate or ({'source':'unresolved_read','remaining':''} if needs_verified or absent else None)
                     read = await resolve_read(read_question, catalog, needs_verified=protected_read)
                     new_work = bool(read and read['source'] == 'new_work')
                     if new_work:

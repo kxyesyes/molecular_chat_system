@@ -22,14 +22,36 @@ def saved(table, operation, positions=(), **options):
             'scope': 'existing', 'remaining': '', **options}
 
 
-@pytest.mark.parametrize('query', ['这一排谁最轻？', 'Of the entries on screen, who tips the scales least?'])
-def test_model_ranks_owned_descriptor_rows_without_scientific_execution(tmp_path, query):
-    model = ReadModel(saved('descriptors', 'lowest', field='molecular_weight'))
+def test_reading_a_recorded_weight_table_cannot_reverse_an_explicit_extremum():
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    question = '这一张表里谁更轻？'
+    view = WebTurnProjection(question, 'owner', [descriptor_table()])
+    result = read_result(view, saved('descriptors','highest',field='molecular_weight'),enable_tools=False)
+    assert result['status'] == 'partial' and '46.07' not in result['content']
+
+
+def test_disagreement_about_a_spoken_winner_cannot_publish_a_ranking(tmp_path):
+    import json
+    query = '天平托哪一侧比较省力？'
+    model = ReadModel(saved('descriptors','highest',field='molecular_weight'),
+                      {'extrema':[{'clause':0,'field':'molecular_weight','order':'min'}]})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'uncertain-extremum.sqlite'), model)
+    result, frames = run_web_turn(handler, query, [descriptor_table()], 'owner')
+    assert result['status'] == 'partial' and '46.07' not in result['content']
+    assert json.loads(model.calls[1][-1]['content']) == {'question':query,'clauses':[query]}
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+@pytest.mark.parametrize('query,review', [('这一排谁最轻？', []),
+    ('Of the entries on screen, who tips the scales least?', [{'extrema':[{'clause':0,'field':'molecular_weight','order':'min'}]}])])
+def test_model_ranks_owned_descriptor_rows_without_scientific_execution(tmp_path, query, review):
+    model = ReadModel(saved('descriptors', 'lowest', field='molecular_weight'), *review)
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'saved.sqlite'), model)
     history = [descriptor_table()]
     complete, frames = run_web_turn(handler, query, history, 'owner')
     assert complete['status'] == 'completed' and 'CCN' in complete['content'] and '45.08' in complete['content'], complete
-    assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+    assert len(model.calls) == 1 + len(review) and not any(frame.get('tool_result_sequence') for frame in frames)
     assert 'property_evidence' not in history[-1]  # a ranking does not select its winner
 
 
@@ -303,7 +325,8 @@ def test_composite_candidate_evidence_can_read_properties_without_acquiring_exec
          'sources':[{'tool_name':'property_calculator','evidence_id':'p1'}]},
         {'canonical_smiles':'CCO', 'properties':{'molecular_weight':46.07,'logp':-.001},
          'sources':[{'tool_name':'property_calculator','evidence_id':'p1'}]}]}}
-    model = ReadModel(saved('descriptors','lowest',field='molecular_weight'))
+    model = ReadModel(saved('descriptors','lowest',field='molecular_weight'),
+                      {'extrema':[{'clause':0, 'field':'molecular_weight', 'order':'min'}]})
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'multi.sqlite'), model)
     history = [prior]
     view,_ = run_web_turn(handler,'Which of these tips the scale less?',history,'owner')

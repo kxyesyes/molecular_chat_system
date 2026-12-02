@@ -2,6 +2,7 @@
 import asyncio
 import json
 import re
+import time
 
 from src.agent.contracts.concept_request import is_concept_explanation
 from src.agent.contracts.decision import ClarifyDecision, DecisionProtocolError, FinishDecision, ToolDecision
@@ -209,7 +210,7 @@ def bind_rule_dependency(rule, subjects, query, *, infer_explicit=False):
 
 
 async def propose_default_tool(model, *, mode, query, subjects, catalog, input_limit, timeout_seconds,
-                               descriptor_table=None, max_tokens=512, rank_then_check=False):
+                               descriptor_table=None, max_tokens=512, rank_then_check=False, reserve_review=None):
     """Return one chat/clarification or a proposal with server-resolved GoalTools arguments."""
     unavailable = ClarifyDecision(version="1", action="clarify",
         question="模型选择的分析步骤与本次输入或要求不符。请确认要检查的对象和所需结果。", missing_fields=["analysis"])
@@ -228,6 +229,7 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
         from .scientific_obligations import Metric
         available['property_calculator']['metrics'] = list(get_args(Metric))
     timeout = min(30, timeout_seconds)
+    deadline = time.monotonic() + timeout
     table_rows = descriptor_table["rows"] if descriptor_table else ()
     can_compare = len(table_rows) >= 2
     if not available and not can_compare:
@@ -334,6 +336,11 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
             return unavailable
         metric_for = {'molecular_weight': 'mw', 'logp': 'logp'}
         if metrics and any(metric_for[item['field']] not in metrics for item in extrema):
+            return unavailable
+        from .descriptor_display_intent import verify_extrema
+        if not await verify_extrema(model, mode, query, extrema, reserve=reserve_review,
+                timeout_seconds=deadline - time.monotonic(), max_tokens=max_tokens,
+                input_budget={'max_chars': input_limit, 'history_max_chars': 0, 'history': []}):
             return unavailable
     if decision.tool_name not in available or set(args) != {"subject_ids"}:
         return unavailable
