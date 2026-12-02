@@ -77,6 +77,9 @@ Never invent a molecular structure, protein accession, observation, numeric conc
 Submit one MedChat decision per round, version "1". At the start of each revision propose the whole current plan:
 {"version":"1","action":"tool","tool_name":"plan_goal","arguments":{"steps":[{"tool_name":"<catalog name>",
 "arguments":{}}]},"purpose":"a short explanation"}. Supply actual arguments following each tool schema.
+For ADMET include every endpoint the user wants to see in the step's optional endpoints array, in order.
+For indirect descriptions select an offered endpoint_id and quote the criterion in endpoint_refs.
+Use a literal requested ID even if it is unavailable. A different display of the same batch reuses its prediction.
 For a condition, first plan only the checks justified now; reconsider the condition when their facts arrive.
 When numeric_condition is true, your first plan_goal arguments must also declare "condition" with
 "metric" (molecular_weight/logp/tpsa/qed/hba/hbd), "operator" (>, >=, <, <=), numeric "threshold",
@@ -160,7 +163,20 @@ def _bind_plan(decision, tools, user_texts, max_steps, query):
         if (type(item) is not dict or set(item) != {'tool_name', 'arguments'}
                 or type(item['tool_name']) is not str or type(item['arguments']) is not dict):
             raise ValueError
-        steps.append(tools.bind(item['tool_name'], item['arguments'], user_texts=user_texts))
+        name, args = item['tool_name'], dict(item['arguments'])
+        if name == 'admet_predictor':
+            from .goal_admet import plan_endpoints
+            projected = args.pop('endpoints', [])
+            refs = args.pop('endpoint_refs', {})
+            endpoints, bound_refs = plan_endpoints(query, projected, refs,
+                                                   tools.catalog.get(name, {}).get('endpoint_ids', ()))
+            if not projected:
+                from .decision_chat import _requested_admet_endpoints
+                endpoints = tuple(dict.fromkeys((*endpoints, *_requested_admet_endpoints(query))))
+            step = tools.bind(name, args, user_texts=user_texts)
+            steps.append(replace(step, admet_endpoints=endpoints, admet_endpoint_refs=bound_refs))
+        else:
+            steps.append(tools.bind(name, args, user_texts=user_texts))
     if len({step.key for step in steps}) != len(steps):
         raise ValueError
     is_logp = difference_metric(query) == 'logp'
@@ -256,8 +272,13 @@ def _checked_report(steps, observations, *, notice='', status='completed', diffe
                                             for row in observation['facts']))
             elif observation['ok'] and step.tool_name == 'admet_predictor':
                 from .decision_chat import _admet_display_answer, _requested_admet_endpoints, focused_admet_table
-                requested = _requested_admet_endpoints(query)
                 facts = observation['facts']
+                requested = getattr(step, 'admet_endpoints', ())
+                if not requested:
+                    from .goal_admet import plan_endpoints
+                    schema = {key for row in facts for key in row['admet']['endpoints']}
+                    literal, _ = plan_endpoints(query, [], {}, schema)
+                    requested = literal or _requested_admet_endpoints(query)
                 if requested:
                     rows = [(row, row['admet'], row['admet']['endpoints']) for row in facts]
                     table, complete = focused_admet_table(rows, requested, details_available=False)
@@ -453,7 +474,13 @@ class _GoalRun:
             if not self.observations.get(step.key, {}).get('ok'):
                 continue
             replacements = [other for other in proposed if other.tool_name == step.tool_name]
-            if any(other.key == step.key for other in replacements):
+            same = next((other for other in replacements if other.key == step.key), None)
+            if same is not None:
+                if step.tool_name == 'admet_predictor' and step.admet_endpoints:
+                    retained = tuple(dict.fromkeys((*same.admet_endpoints, *step.admet_endpoints)))
+                    refs = {**dict(step.admet_endpoint_refs), **dict(same.admet_endpoint_refs)}
+                    proposed[proposed.index(same)] = replace(same, admet_endpoints=retained,
+                                                             admet_endpoint_refs=tuple(refs.items()))
                 continue
             # A difference is bound to the one property batch in this proposal.
             if replacements and difference and step.tool_name == 'property_calculator':
@@ -643,9 +670,17 @@ class _GoalRun:
                 and (self.state.rule_dependency is not None or self.rule_subjects is not None))
 
     def _plan_messages(self, payload):
+        plan = []
+        for step in self.steps:
+            args = step.arguments
+            if step.tool_name == 'admet_predictor' and step.admet_endpoints:
+                args = {**args, 'endpoints': list(step.admet_endpoints)}
+                if step.admet_endpoint_refs:
+                    args['endpoint_refs'] = dict(step.admet_endpoint_refs)
+            plan.append(dict(tool_name=step.tool_name, arguments=args))
         request = dict(goal=self.state.goal, revision=self.proposal_revision, previous_goals=self.state.user_texts[:-1],
             catalog=self.tools.catalog, plan_revision=self.plan_revision,
-            plan=[dict(tool_name=s.tool_name, arguments=s.arguments) for s in self.steps],
+            plan=plan,
             observations=self._planning_observations(), feedback=self.feedback,
             requested_checks=self.required_checks)
         if self.numeric_condition:

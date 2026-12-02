@@ -440,6 +440,82 @@ def test_goal_can_choose_an_admet_batch_after_an_observation_and_recheck_its_sou
         registry.close()
 
 
+@pytest.mark.parametrize('project', [False, True], ids=['legacy', 'pi-projection'])
+def test_goal_keeps_literal_admet_endpoint_on_unfamiliar_phrasing(project):
+    from src.web.goal_planning import _bind_plan, _checked_report
+    from src.web.goal_tools import BoundStep
+    name = 'Half_Life_Obach'
+    query = 'CCO 做 ADMET，我只要 Half_Life_Obach'
+    tools = Tools()
+    tools.catalog = {'admet_predictor': {'endpoint_ids': [name]}}
+    tools.bind = lambda tool, args, **_: BoundStep(tool, '1', json.dumps(args), json.dumps(args), json.dumps(args))
+    params = {'smiles': ['CCO']}
+    if project:
+        params['endpoints'] = [name]
+    steps, _ = _bind_plan(plan(('admet_predictor', params)), tools, [query], 4, query)
+    assert steps[0].arguments == {'smiles': ['CCO']}
+    for validity, expected in [('valid', 'completed'), ('absent', 'partial'), ('out_of_range', 'partial')]:
+        fields = {} if validity == 'absent' else {name: dict(value=3.5, unit='hr',
+            task_type='regression', source='admet_ai_model', validity=validity)}
+        fields['Other'] = dict(value=0.7, unit='-', task_type='classification', source='admet_ai_model')
+        rows = [dict(smiles='CCO', admet=dict(prediction_method='admet_ai', model_name='ADMET-AI',
+                    model_version='1.4', endpoints=fields))]
+        answer = _checked_report(steps, {steps[0].key: dict(facts=rows, ok=True, revision=1)}, query=query)
+        assert answer['status'] == expected and name in answer['text'] and 'Other' not in answer['text']
+        assert ('3.5' in answer['text']) == (validity == 'valid')
+
+
+def test_another_admet_field_reads_the_same_verified_prediction():
+    from src.admet.predictor import ADMETPredictor
+    from src.agent.tooling.factory import build_tool_registry
+    from src.web.goal_tools import GoalTools
+    from test_admet_ai_integration import FakeBackend
+    backend = FakeBackend()
+    backend.endpoint_info = {key: {} for key in ('Half_Life_Obach', 'HIA_Hou')}
+    registry = build_tool_registry([ADMETPredictor(backend=backend)])
+    tools = GoalTools(registry)
+
+    def decisions(key, ref):
+        async def decide(current, turn):
+            if turn == 1:
+                return plan(('admet_predictor', {'smiles': ['CCO'], 'endpoints': [key],
+                                                 'endpoint_refs': {key: ref}}))
+            if turn == 2:
+                assert current['plan'][0]['arguments']['endpoints'] == [key]
+                # Naming the same physical operation again while planning the remaining
+                # work does not withdraw the verified endpoint obligation.
+                return plan(('admet_predictor', {'smiles': ['CCO']}))
+            return finish(current['observations'][0]['id'])
+        return Model(decide)
+
+    try:
+        state = GoalState('CCO 做 ADMET，我只要 Half_Life_Obach')
+        first = asyncio.run(run(state, decisions('Half_Life_Obach', 'Half_Life_Obach'), tools))
+        assert first['status'] == 'partial' and '未返回可用预测' in first['text']
+        following = GoalState('CCO 的 ADMET 我改看从肠道吸收那一栏。', previous=state.completed_observations)
+        second = asyncio.run(run(following, decisions('HIA_Hou', '从肠道吸收'), tools))
+        assert second['status'] == 'completed' and 'HIA_Hou' in second['text'] and '0.91' in second['text']
+        assert 'Half_Life_Obach' not in second['text'] and not following.receipts
+        assert backend.calls == [(['CCO'], ['molecule-001'])]
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize('query,fields,quotes', [
+    ('CCO 做 ADMET，只要 Half_Life_Obach。', ['HIA_Hou'], {}),
+    ('CCO 做 ADMET，只看从肠道吸收的情况。', ['Imagined_Endpoint'], {'Imagined_Endpoint': '从肠道吸收'}),
+    ('CCO 做 ADMET，只看从肠道吸收的情况。', ['HIA_Hou'], {'HIA_Hou': '这句话不在目标里'}),
+    ('CCO 做 ADMET，不要 HIA_Hou 的结果。', ['HIA_Hou'], {'HIA_Hou': 'HIA_Hou'}),
+])
+def test_an_admet_projection_is_bound_before_scientific_dispatch(query, fields, quotes):
+    from src.web.goal_planning import _bind_plan
+    tools = Tools()
+    tools.catalog = {'admet_predictor': {'endpoint_ids': ['HIA_Hou', 'Half_Life_Obach']}}
+    with pytest.raises(ValueError):
+        _bind_plan(plan(('admet_predictor', {'smiles': ['CCO'], 'endpoints': fields, 'endpoint_refs': quotes})),
+                   tools, [query], 3, query)
+
+
 @pytest.mark.parametrize('second,expected', [('valid', 'completed'), ('absent', 'partial'),
     ('out_of_range', 'partial'), ('calculated', 'partial')])
 def test_goal_shows_the_requested_prediction_at_the_end_of_a_long_endpoint_table(second, expected):

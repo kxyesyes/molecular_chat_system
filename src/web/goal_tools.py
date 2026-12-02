@@ -22,7 +22,9 @@ _CATALOG = {
                                 "arguments": _MOLECULE_ARGS},
     "target_database_search": {"description": "Look up a UniProt accession, recorded structure counts and up to 20 experimental PDB structures with the best measured resolution.",
                                "arguments": {"uniprot_id": "one literal user-supplied UniProt accession"}},
-    "admet_predictor": {"arguments": _MOLECULE_ARGS},
+    "admet_predictor": {"arguments": {**_MOLECULE_ARGS,
+        "endpoints": "optional ordered endpoint IDs to report",
+        "endpoint_refs": "optional mapping from endpoint ID to the user's exact phrase for an indirect criterion"}},
 }
 GOAL_TOOL_NAMES = frozenset(_CATALOG)
 WEB_TARGET_FUNCTION = "Homepage chat can retrieve public UniProt function annotations for several accessions in one lookup."
@@ -37,6 +39,8 @@ class BoundStep:
     _arguments_json: str
     _input_json: str
     key: str
+    admet_endpoints: tuple[str, ...] = ()
+    admet_endpoint_refs: tuple[tuple[str, str], ...] = ()
 
     @property
     def arguments(self):
@@ -60,6 +64,9 @@ class GoalTools:
                 continue
             entry = dict(_CATALOG.get(name, {}))
             entry['description'] = ' '.join(filter(None, (adapter.spec.description, entry.get('description'))))
+            if name == 'admet_predictor':
+                backend = getattr(adapter.tool, 'backend', None)
+                entry['endpoint_ids'] = list(getattr(backend, 'endpoint_info', {}))
             available[name] = entry
         return available
 
