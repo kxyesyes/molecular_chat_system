@@ -120,19 +120,26 @@ def test_new_list_has_its_own_numbering(actual_app):
     asyncio.run(run())
 
 
-def test_new_descriptor_batch_recovers_from_a_model_reading_the_old_rows(actual_app):
+@pytest.mark.parametrize('fresh_question', [
+    '请改为比较 CO 和 CCC 的分子量。',
+    '这一轮给 CO 和 CCC 各称一下，按每摩尔的质量列出来。',
+])
+def test_new_descriptor_batch_recovers_from_a_model_reading_the_old_rows(actual_app, fresh_question):
     async def run():
         offers = []
         async def respond(payload):
             prompt = json.loads(payload['messages'][-1]['content'])
             if 'catalog' in prompt and 'question' in prompt:
                 offers.append(prompt)
-                if 'absent_from_table' in prompt:
+                reply = dict(source='descriptors', operation='difference', positions=[1, 2],
+                             field='molecular_weight', remaining='')
+                if prompt['question'].startswith('读表看看'):
                     reply = {'route': 'new_work'}
-                else:
-                    reply = dict(source='descriptors', operation='difference', positions=[1, 2],
-                                 field='molecular_weight', remaining='')
                 return chat_decision(json.dumps(reply, ensure_ascii=False))
+            if 'published_smiles' in prompt:
+                offers.append(prompt)
+                choice = 'evaluate_inputs' if prompt['question'] == fresh_question else 'table_only'
+                return chat_decision(json.dumps({'intent':choice}))
             return dict(version='1', action='tool', tool_name='property_calculator', purpose='比较指定结构',
                         arguments={'subject_ids': list(prompt['subjects'])})
         async with actual_app(ordinary_policy=None, respond=respond) as bundle:
@@ -140,13 +147,17 @@ def test_new_descriptor_batch_recovers_from_a_model_reading_the_old_rows(actual_
                 await socket.ready()
                 first = result_of(await socket.turn({'message':'CCO 和 CCN，谁更重？'}))
                 assert first['status'] == 'completed'
-                fresh = result_of(await socket.turn({'message':'请改为比较 CO 和 CCC 的分子量。'}))
+                fresh = result_of(await socket.turn({'message':fresh_question}))
                 assert fresh['status'] == 'completed', fresh['final_answer']
                 call, = fresh['tool_result_sequence']
                 assert [row['smiles'] for row in call['data']] == ['CO', 'CCC']
-                assert [offer.get('absent_from_table') for offer in offers] == [None, ['CO', 'CCC']]
+                assert len(offers) == 2 and offers[1] == {'question':fresh_question,
+                    'requested_smiles':['CO','CCC'], 'published_smiles':['CCO','CCN']}
                 miss = result_of(await socket.turn({'message':'只用已有记录比较 CCO 和 CCN 的分子量，不要计算。'}))
                 assert miss['status'] == 'partial' and not bundle.app.agent_state_store.get_tool_executions(miss['trace_id'])
+                membership = result_of(await socket.turn({'message':'读表看看其中有无 CCO 和 CCN？'}))
+                assert membership['status'] == 'partial' and not bundle.app.agent_state_store.get_tool_executions(membership['trace_id'])
+                assert 'CCO、CCN' in membership['final_answer'] and offers[-1]['published_smiles'] == ['CO', 'CCC']
     asyncio.run(run())
 
 

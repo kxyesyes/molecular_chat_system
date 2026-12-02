@@ -1992,11 +1992,13 @@ class WebDecisionRuntime:
                                 and turn.selection_model_requests + 1 < self.max_model_requests):
                             repaired_read = True
                             turn.selection_model_requests += 1
-                            repair = {**available, 'repair_scientific_read': True}
                             if absent:
-                                repair['unbound_descriptor_inputs'] = candidate['subjects']
+                                from .result_readback import review_descriptor_scope
+                                return await self._literature_model_request(handler, turn, review_descriptor_scope,
+                                    question, candidate['subjects'], available['descriptors']['rows'],
+                                    timeout_seconds=seconds, max_tokens=200) or {'source':'unresolved_read','remaining':''}
                             candidate = await self._literature_model_request(handler, turn, propose_read, question,
-                                repair, timeout_seconds=seconds, max_tokens=400)
+                                {**available, 'repair_scientific_read': True}, timeout_seconds=seconds, max_tokens=400)
                         if candidate and candidate['source'] == 'unbound_descriptor_inputs':
                             return {'source': 'unresolved_read', 'remaining': ''}
                         if (candidate and candidate.get('source') == 'descriptors'

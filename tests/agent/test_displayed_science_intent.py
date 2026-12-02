@@ -404,8 +404,11 @@ def test_old_descriptor_read_cannot_claim_absent_subjects_or_authorize_a_read_on
     first = propose(question, saved('descriptors', 'difference', [1,2], field='molecular_weight'), catalog)
     if expected == 'new_work':
         assert first and first['source'] == 'unbound_descriptor_inputs'
-        catalog['unbound_descriptor_inputs'] = first['subjects']
-        assert propose(question, {'route':'new_work'}, catalog)['source'] == expected
+        from src.web.result_readback import review_descriptor_scope
+        import asyncio
+        scope = asyncio.run(review_descriptor_scope(ReadModel({'intent':'evaluate_inputs'}), 'native',
+            question, first['subjects'], catalog['descriptors']['rows'], timeout_seconds=5, max_tokens=200, input_budget=None))
+        assert scope['source'] == expected
     else:
         assert first and first['source'] == expected
         assert propose(question, {'route':'new_work'}, catalog)['source'] == expected

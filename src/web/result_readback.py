@@ -162,7 +162,8 @@ _PROMPT = (
     'or refresh only when explicitly asked to fetch a paper abstract or structure metadata again.')
 
 
-async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_tokens, input_budget, local_view=False):
+async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_tokens, input_budget,
+                         local_view=False, review_tool=None):
     response = await ModelProviderAdapter(model, mode).request(
         [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
         timeout_seconds, system_message={'role': 'system', 'content': prompt},
@@ -170,6 +171,8 @@ async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_t
     decision = response.decision
     if not response.success:
         return None
+    if review_tool and isinstance(decision, ToolDecision) and decision.tool_name == review_tool:
+        return decision.arguments
     if local_view and isinstance(decision, ToolDecision) and decision.tool_name == 'read_displayed_result':
         source = decision.arguments.get('source')
         if set(decision.arguments) != {'route'} and (not isinstance(source, str) or source not in displayed_science.SOURCES):
@@ -227,12 +230,22 @@ async def repair_admet_refs(model, mode, question, read, catalog, gaps, **limits
     return {**read, 'endpoint_refs': checked} if checked else read
 
 
+def descriptor_subject_conflict(question, rows, *, existing_only):
+    from .default_tool_selection import selection_subjects
+    requested = [value for key, value in selection_subjects(question, for_read=True).items()
+                 if key.startswith('smiles:')]
+    if any(value not in rows for value in requested):
+        if existing_only or _EXISTING.search(question):
+            return {'source': 'unresolved_read', 'remaining': ''}
+        return {'source': 'unbound_descriptor_inputs', 'subjects': requested, 'remaining': ''}
+    return None
+
+
 async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget):
     if contains_secret_material(question):
         return None
     catalog = dict(catalog)
     repair = catalog.pop('repair_scientific_read', False)
-    unbound_inputs = catalog.pop('unbound_descriptor_inputs', ())
     bound_previous = catalog.pop('bound_previous_table', False)
     focus_previous = catalog.pop('focus_previous_table', False)
     science = displayed_science.SOURCES.intersection(catalog)
@@ -251,11 +264,6 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         prompt += (' The question specifies a table before its first clause separator. For a displayed result '
                    'identify its batch as current or previous and copy the complete table qualifier into batch_ref. '
                    'If that previous table does not exist, still select previous; never substitute the current table.')
-    if unbound_inputs:
-        prompt += (' The proposed row positions referred to different molecules. The structures in '
-                   'absent_from_table are explicit in the request and unavailable from those rows. '
-                   'Return {"route":"new_work"} only for an independent request to evaluate the new molecules. '
-                   'If the user only wants the published table, return {"route":"clarify"}. Do not propose other rows.')
     if 'previous_tables' in catalog:
         prompt += (' previous_tables contains the earlier, distinct table of each listed source. '
                    'Only for an explicit reference to a replaced or earlier table, add batch:"previous" '
@@ -268,19 +276,19 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if 'admet' in catalog:
         from src.agent.admet_readback import READ_INSTRUCTION
         prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
-    payload = {'question': question, 'catalog': catalog}
-    if unbound_inputs:
-        payload['absent_from_table'] = unbound_inputs
-    read = await _read_decision(model, mode, prompt, payload,
+    read = await _read_decision(model, mode, prompt, {'question': question, 'catalog': catalog},
         timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget, local_view=bool(science))
     if read is None:
         return None
     if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or 'papers' in catalog):
         if 'descriptors' in catalog and _EXISTING.search(question):
             return {'source': 'unresolved_read', 'remaining': ''}
+        if 'descriptors' in catalog and set(catalog) <= {'descriptors', 'previous_tables'}:
+            conflict = descriptor_subject_conflict(question, catalog['descriptors']['rows'],
+                                                  existing_only=bound_previous or qualifier)
+            if conflict:
+                return conflict
         return {'source': 'new_work', 'remaining': ''}
-    if unbound_inputs:
-        return {'source': 'unresolved_read', 'remaining': ''}
     if read == {'route': 'clarify'} and science:
         return {'source': 'unresolved_read', 'remaining': ''}
     previous = read.pop('batch', None) if isinstance(read, dict) else None
@@ -371,13 +379,10 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if read['source'] in displayed_science.SOURCES:
         from src.agent.planning.request_parsing import positive_intent_text
         if read['source'] == 'descriptors':
-            from .default_tool_selection import selection_subjects
-            absent = [value for key, value in selection_subjects(read_part, for_read=True).items()
-                      if key.startswith('smiles:') and value not in source['rows']]
-            if absent:
-                if previous or bound_previous or qualifier or remaining or _EXISTING.search(read_part):
-                    return {'source': 'unresolved_read', 'remaining': ''}
-                return {'source': 'unbound_descriptor_inputs', 'subjects': absent, 'remaining': ''}
+            conflict = descriptor_subject_conflict(read_part, source['rows'],
+                                                  existing_only=previous or bound_previous or qualifier or remaining)
+            if conflict:
+                return conflict
         if previous and not bound_previous:
             read['batch'] = previous
         return None if displayed_science.FRESH.search(positive_intent_text(read_part)) else read
@@ -417,6 +422,26 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     return read
 
 
+async def review_descriptor_scope(model, mode, question, requested, published, **limits):
+    """Choose the scope of the user's request after a proposed read fails identity checks."""
+    prompt = ('Classify the complete user request independently. requested_smiles are explicitly named by the user; '
+              'published_smiles are the rows in an existing property table. Choose evaluate_inputs when the user '
+              'asks for an analysis or comparison of the requested molecules, even if those molecules differ from '
+              'the published ones. Choose table_only for looking up membership or values in the existing records, '
+              'or when calculation is forbidden. Choose clarify for an example, conditional or unclear request. '
+              'Do not choose a tool, field, metric, or row number. Return a finish/chat decision with empty '
+              'evidence_ids and text containing only {"intent":"evaluate_inputs"}, {"intent":"table_only"}, '
+              'or {"intent":"clarify"}.')
+    result = await _read_decision(model, mode, prompt, {'question': question, 'requested_smiles': requested,
+        'published_smiles': published}, review_tool='review_descriptor_scope', **limits)
+    if result == {'intent': 'evaluate_inputs'} and not _EXISTING.search(question):
+        return {'source': 'new_work', 'remaining': ''}
+    if result == {'intent': 'table_only'}:
+        return {'source': 'missing_descriptor_inputs', 'remaining': '',
+                'subjects': [value for value in requested if value not in published]}
+    return {'source': 'unresolved_read', 'remaining': ''}
+
+
 def clarify_paper_reference(question, catalog):
     """Keep a known displayed list available when a proposed reference cannot be bound."""
     from src.agent.scientific_session.web_requirements import external_operation_requested
@@ -432,6 +457,9 @@ def clarify_paper_reference(question, catalog):
 
 def read_result(projection, read, *, enable_tools, resolve_selection=None):
     source = read['source']
+    if source == 'missing_descriptor_inputs':
+        projection._retain_acknowledged_results()
+        return {'status':'partial', 'content': '当前性质表中没有这些结构：' + '、'.join(read['subjects']) + '。'}
     if source in ('unresolved_read', 'missing_batch'):
         projection._retain_acknowledged_results()
         return {'status':'partial', 'content': ('没有可核对的上一批记录。' if source == 'missing_batch'
