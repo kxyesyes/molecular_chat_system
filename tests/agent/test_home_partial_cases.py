@@ -194,9 +194,10 @@ def test_provider_failure_after_properties_publishes_verified_row_and_stop_reaso
         handler.agent_system.tool_registry.close()
 
 
-@pytest.mark.parametrize('measured,reconnect', [(False, False), (True, False), (False, True)],
-                         ids=['prediction', 'conversion-and-prediction', 'reconnected-prediction'])
-def test_supplied_target_dispatches_pending_activity_even_if_model_asks_again(tmp_path, measured, reconnect):
+@pytest.mark.parametrize('measured,reconnect,result_format', [
+    (False, False, None), (True, False, None), (False, True, None), (True, False, 'summary_details_v1')],
+    ids=['prediction', 'conversion-and-prediction', 'reconnected-prediction', 'browser-mixed-summary'])
+def test_supplied_target_dispatches_pending_activity_even_if_model_asks_again(tmp_path, measured, reconnect, result_format):
     import asyncio
     from dataclasses import replace
     from pi_web_support import WebSocket, make_web_handler
@@ -232,12 +233,19 @@ def test_supplied_target_dispatches_pending_activity_even_if_model_asks_again(tm
             turn = _Turn(dict(message=message, enable_tools=True, enable_rag=False),
                          **({'trace_id': sender.waiting.context.trace_id, 'waiting': sender.waiting}
                             if sender.waiting else {}))
+            turn.result_format = result_format
             runtime.active_owners.add(turn)
             await runtime._execute(handler, sender, turn)
             if message == query:
                 assert sender.waiting and not activity.inputs
                 if measured:
-                    assert '7.6021' in sender.websocket.messages[-1]['content']
+                    agent_frame = next(frame for frame in sender.websocket.messages if frame['type'] == 'agent_result')
+                    # The homepage renders agent_result, then keeps that text after complete.
+                    visible = agent_frame.get('display_answer', agent_frame['final_answer'])
+                    complete = sender.websocket.messages[-1]
+                    assert agent_frame['status'] == complete['status'] == 'waiting_for_input'
+                    assert complete['content'] == visible
+                    assert all(value in visible for value in ('25 nM', '0.025 μM', '7.6021', 'PDE 或 BuChE'))
                 if reconnect:
                     pending = sender.waiting
                     sender = _Sender(WebSocket('resume-target'))

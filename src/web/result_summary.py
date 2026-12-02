@@ -163,17 +163,17 @@ def prepare_summary(handler, result, *, business_view=None):
     validate_json({'answer': result.final_answer, 'message': result.message},
                   max_bytes=4 * 1024 * 1024, reason='result_display_invalid')
     body_without_details = None
-    if terminal_failure:
-        body = handler._agent_failure_content({**details,
-            'final_answer': result.final_answer or result.message, 'success': False,
-            'metadata': result.metadata})
+    if terminal_failure or status == 'waiting_for_input':
+        body = result.final_answer or result.message
+        if terminal_failure:
+            body = handler._agent_failure_content({**details, 'final_answer': body,
+                'success': False, 'metadata': result.metadata})
         if (business_view is not None and business_view.get('mixed_history_failure') is True
                 and type(business_view.get('summary_answer')) is str):
             body = business_view['summary_answer'] + '\n\n' + body
-    elif status == 'waiting_for_input' or not has_observations:
+    elif not has_observations:
         body = result.final_answer or result.message
-        if (status != 'waiting_for_input' and business_view is not None
-                and type(business_view.get('summary_answer')) is str):
+        if business_view is not None and type(business_view.get('summary_answer')) is str:
             body = business_view['summary_answer']
     else:
         if business_view is not None and type(business_view.get('summary_answer')) is str:
