@@ -35,6 +35,57 @@ def test_numeric_predicate_reaches_conditional_planner_without_a_conjunction_tem
     assert not threshold_request('请解释 Lipinski 中分子量大于 500 Da 的含义。')
 
 
+@pytest.mark.parametrize(('predicate', 'operator'), [
+    ('45.5 Da > 分子量', '<'), ('45.5 g/mol ≤ MW', '>='),
+    ('45.5 Da >= molecular weight', '<='), ('45.5 Da < 分子量', '>'),
+])
+def test_literal_on_left_binds_the_same_filter_in_both_orientations(predicate, operator):
+    query = f'请比较 CCO、CCN 的分子量，把 {predicate} 当作入选条件。对入选者检查 Lipinski。'
+    assert threshold_request(query)
+    smiles = ['CCO', 'CCN']
+    proposal = condition(smiles=smiles, threshold=45.5, operator=operator)
+    bound = GoalCondition.bind(proposal, query, smiles)
+    rows = [dict(smiles=s, molecular_weight=m) for s, m in zip(smiles, [46.07, 45.08])]
+    assert bound.selected(rows) == (['CCN'] if operator.startswith('<') else ['CCO'])
+    with pytest.raises(ValueError):
+        GoalCondition.bind({**proposal, 'operator': '>' if operator.startswith('<') else '<'}, query, smiles)
+
+
+@pytest.mark.parametrize('predicate', [
+    '45.5 mg > 分子量', '40–45.5 Da > 分子量',
+    '40 + 45.5 Da > 分子量', '45.5 Da > 3', '45.5 Da > logP',
+    '45.5 Da > 分子量 + 3', '45.5 Da > 分子量差值',
+])
+def test_bound_must_have_one_literal_and_one_dimensionally_matching_descriptor(predicate):
+    with pytest.raises(ValueError):
+        GoalCondition.bind(condition(threshold=45.5, operator='<'),
+                           f'CCO 的分子量，{predicate}，再查 Lipinski。', ['CCO'])
+
+
+def test_pi_can_propose_a_verified_filter_without_a_named_rules_tool():
+    import asyncio
+    from src.web.goal_planning import GoalState
+    from tests.agent.test_goal_planning import Model, Tools, finish, plan, run
+
+    smiles = ['CCO', 'CCN']
+    state = GoalState('请比较 CCO、CCN 的分子量。入选标准写作 45.5 Da > 分子量，留下入选者。')
+    tools = Tools()
+    tools.execute_hook = lambda step: dict(ok=True, message='checked', facts=[
+        dict(smiles=s, molecular_weight=m) for s, m in zip(smiles, [46.07, 45.08])])
+
+    async def decide(payload, _):
+        if payload['observations']:
+            assert payload['verified_selection'] == ['CCN']
+            return finish(payload['observations'][0]['id'])
+        proposal = plan(('property_calculator', {'smiles': smiles}))
+        proposal.arguments['condition'] = condition(smiles=smiles, threshold=45.5, operator='<', action='select')
+        return proposal
+
+    result = asyncio.run(run(state, Model(decide), tools))
+    assert result['status'] == 'completed'
+    assert tools.calls == [('property_calculator', {'smiles': smiles})]
+
+
 @pytest.mark.parametrize('echo,expected', [(None, True), ('CCO', True), (['CCO'], True),
                                            ('CO', False), (['CO', 'CCO'], False)])
 def test_subjects_come_from_the_server_and_model_echo_must_match(echo, expected):

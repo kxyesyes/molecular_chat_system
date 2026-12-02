@@ -8,6 +8,20 @@ from src.agent.tools.base_tool import execute_tool_compat
 from tests.agent.test_family_activity_tool import boundary  # shared synthetic service
 
 
+@pytest.mark.parametrize('smiles', ['CCN', 'CC(C)O'])
+def test_preposition_can_introduce_structure_with_separately_named_target(smiles):
+    from src.agent.tools.activity_input import parse_activity_input
+    from src.agent.tools.base_tool import BaseMolecularTool
+
+    parser = BaseMolecularTool('test', '')
+    query = f'模型对 {smiles} 在 BuChE 上的活性预测'
+    assert parse_activity_input(query, parser)[1:] == ([smiles], 'BuChE')
+    for invalid in (query.replace('BuChE', 'BuChE 和 PDE'), query.replace('对', '靶点：'),
+                    query.replace(smiles, smiles + '$no')):
+        with pytest.raises(ValueError):
+            parse_activity_input(invalid, parser)
+
+
 @pytest.mark.parametrize('smiles', ['CCO', 'CCO.Cl'])
 def test_labeled_activity_field_followed_by_separated_target(smiles):
     from src.agent.tools.activity_input import parse_activity_input

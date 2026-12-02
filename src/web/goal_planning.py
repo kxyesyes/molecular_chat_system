@@ -81,10 +81,13 @@ For ADMET include every endpoint the user wants to see in the step's optional en
 For indirect descriptions select an offered endpoint_id and quote the criterion in endpoint_refs.
 Use a literal requested ID even if it is unavailable. A different display of the same batch reuses its prediction.
 For a condition, first plan only the checks justified now; reconsider the condition when their facts arrive.
-When numeric_condition is true, your first plan_goal arguments must also declare "condition" with
+For a numeric selection propose "condition" even if numeric_condition is absent. When it is true,
+your first plan_goal arguments must declare "condition" with
 "metric" (molecular_weight/logp/tpsa/qed/hba/hbd), "operator" (>, >=, <, <=), numeric "threshold",
 "unit" (Da/dimensionless/Å²/count as applicable) and
-"action" ("drug_likeness_assessment" for a requested check, "select" for a hypothetical selection).
+"action" ("drug_likeness_assessment" for a requested check, "select" for a selection without that check).
+Express operator as DESCRIPTOR compared to THRESHOLD. If the threshold is the left operand in the
+source, reverse the operator before proposing it.
 If preview_only is true, use "select" and plan only the property measurement needed for the preview.
 The server binds the subjects. Use an array of literal ordered SMILES in property_calculator.arguments.smiles.
 Once verified the property step stays in this plan. verified_selection, when present, is the server's comparison of
@@ -948,7 +951,7 @@ class _GoalRun:
                     return self._stop('计划中的比较条件或候选顺序与当前目标不一致，请确认要比较的性质和候选。')
                 decision = decision.model_copy(update={'arguments': args})
             try:
-                if self.numeric_condition:
+                if self.numeric_condition or 'condition' in decision.arguments:
                     from .default_tool_selection import selection_subjects
                     args = dict(decision.arguments)
                     if 'condition' in args:
@@ -966,6 +969,7 @@ class _GoalRun:
                         if self.state.condition and self.state.condition != bound:
                             raise ValueError
                         self.state.condition = bound
+                        self.numeric_condition = True
                     if not self.state.condition:
                         raise ValueError
                     decision = decision.model_copy(update={'arguments': args})

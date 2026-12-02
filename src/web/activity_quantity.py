@@ -195,18 +195,23 @@ class ActivityRequestReview:
             self.outstanding = uncovered_activity_request(decision, query)
         if self.outstanding:
             return COVERAGE_REVIEW if can_revise else self.outstanding.incomplete()
+        view = interpret_quantity(decision, query, verified_measurement=measurement)
         correction = quantity_decision_correction(decision, query) if can_revise else None
-        if correction:
+        unbound_operand = (can_revise and view.status == 'partial' and isinstance(decision, ToolDecision)
+                           and decision.tool_name == 'interpret_activity'
+                           and set(decision.arguments) == {'measurement'})
+        if correction or unbound_operand:
             from .activity_measurement import measurement_options
             self.measurement_options = measurement_options(query)
             if self.measurement_options:
+                correction = correction or 'The proposed operand did not match the supplied relation.'
                 return (correction + ' measurement_options identifies the bound source operand and possible outputs. '
                         'Choose whether the user actually asks to convert it. If so use action "tool", '
                         'tool_name "interpret_activity" with measurement.quantity and measurement.reading copied '
                         'from measurement_options and measurement.output set to the requested output. A numeric '
                         'limit or interval on that scale also requires this operation. Preserve separate requests. '
                         'Use finish only for a qualitative explanation, or existing_workflow for additional tasks.')
-        return correction or interpret_quantity(decision, query, verified_measurement=measurement)
+        return correction or view
 
 
 def uncovered_activity_request(decision, query):

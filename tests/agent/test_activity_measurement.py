@@ -1,6 +1,46 @@
 import pytest
 
 
+@pytest.mark.parametrize(('source', 'sign'), [
+    ('左栏是 12.5 nM，右栏是 IC50，中间写的是 <', '<'),
+    ('右栏：12.5 nM，左栏：IC50，比较符为 <', '>'),
+    ('right operand: IC50, operator: >=, left operand: 12.5 nM', '≥'),
+])
+def test_named_operands_bind_the_relation_independently_of_mention_order(source, sign):
+    from src.web.activity_measurement import measurement_options
+    query = source + '。请填写 pIC50。'
+    answer, status = convert(query, '12.5 nM')
+    assert status == 'completed' and f'pIC50 {sign} 7.9031' in answer
+    assert measurement_options(query)['outputs'] == ['pIC50']
+
+
+@pytest.mark.parametrize('source', [
+    '左栏是 12.5 nM，右栏是 IC50，中间可能是 > 或 <',
+    '左栏是 12.5 nM，另一项也是 13 nM，右栏是 IC50，比较符为 >',
+    '左栏是 12.5 nM，右栏是 Ki，比较符为 <',
+    '左栏不是 12.5 nM，右栏是 IC50，中间写的是 <',
+])
+def test_unresolved_layout_cannot_default_to_a_point_value(source):
+    assert convert(source + '，请写 pIC50。', '12.5 nM')[1] != 'completed'
+
+
+def test_model_can_correct_its_operand_direction_using_the_bound_source():
+    from src.agent.contracts.decision import ToolDecision
+    from src.web.activity_quantity import ActivityRequestReview
+    source = '右栏：IC50，左栏：12.5 nM，比较符为 <。换算 pIC50。'
+    proposal = ToolDecision(version='1', action='tool', tool_name='interpret_activity',
+                            arguments={'measurement': dict(quantity='IC50', reading='<12.5 nM', output='pIC50')},
+                            purpose='convert the supplied limit')
+    review = ActivityRequestReview()
+    correction = review.accept(proposal, source, can_revise=True)
+    assert isinstance(correction, str)
+    operand = review.revision_context()['measurement_options']['reading']
+    assert operand == 'IC50 > 12.5 nM'
+    args = {'measurement': {**proposal.arguments['measurement'], 'reading': operand}}
+    answer = review.accept(proposal.model_copy(update={'arguments': args}), source, can_revise=False)
+    assert answer.status == 'completed' and 'pIC50 < 7.9031' in answer.text
+
+
 def convert(query, reading, output='pIC50', quantity='IC50'):
     from src.web.activity_measurement import convert_measurement
 

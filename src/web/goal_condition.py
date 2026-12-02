@@ -24,6 +24,8 @@ _COMPARISON = re.compile('(?:' + '|'.join(f'(?P<op{i}>{expr})'
                          for i, expr in enumerate(_COMPARATORS.values())) + r')\s*(?:为\s*)?', re.I)
 _NUMBER = re.compile(r'(?<![\w.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?!\d|\.\d)', re.ASCII)
 _UNIT = re.compile(r'\s*([A-Za-zÅμµ]+(?:/[A-Za-z]+|[²2])?)')
+_LITERAL_BEFORE = re.compile(rf'(?P<number>{_NUMBER.pattern})(?:{_UNIT.pattern})?\s*$', re.ASCII)
+_REVERSE_OPERATOR = {'>': '<', '<': '>', '>=': '<=', '<=': '>='}
 _ALLOWED_UNITS = {'Da': {'da', 'g/mol'}, 'Å²': {'å²', 'a2'}, 'count': set(), 'dimensionless': set()}
 EXISTING_ONLY = re.compile(r'(?:只|仅)(?:根据|用|使用|看)(?:已有|现有|刚才|上轮)|'
                            r'不要重算|不要重新计算|\b(?:only (?:use|using) (?:existing|previous)|without recalculating)\b', re.I)
@@ -45,7 +47,8 @@ def threshold_request(query, previous=None):
     conditional = re.search(r'如果|若|达到|才|就查|只对|仅对|满足|符合|的(?:分子|候选)?\s*(?:做|查|检查|评估)|'
                             r'\b(?:if|only|when|provided)\b', query, re.I)
     if not conditional and _RULE.search(query) and any(
-            _NUMBER.match(query, match.end()) for match in _COMPARISON.finditer(query)):
+            _NUMBER.match(query, match.end()) or _LITERAL_BEFORE.search(query[:match.start()])
+            for match in _COMPARISON.finditer(query)):
         # A bound on a real candidate must be interpreted before a flat plan
         # could dispatch the rule. Pi proposes the dependency; bind() verifies it.
         from .default_tool_selection import selection_subjects
@@ -99,8 +102,20 @@ class GoalCondition:
             # When the user names several descriptors, the one immediately
             # qualifying the comparator identifies the actual filter.
             direct = {k for k, (pattern, _) in _METRICS.items() if re.search(f'(?:{pattern})$', prefix, re.I)}
-            mentioned = direct or mentioned
             number = _NUMBER.match(query, comparison.end())
+            if number is None:
+                # Bind the quantity on either side; a reversed presentation
+                # changes the operator on the descriptor, never the threshold.
+                literal = _LITERAL_BEFORE.search(prefix)
+                right = query[comparison.end():]
+                direct = {k for k, (pattern, _) in _METRICS.items()
+                          if re.match(rf'(?:{pattern})(?=$|[\s，,。；;！？!?])'
+                                      r'(?!\s*[+*/×÷–—~～-])', right, re.I)}
+                if not literal or len(direct) != 1 or re.search(r'[+*/–—~～至到-]\s*$', prefix[:literal.start()]):
+                    raise ValueError('请给出带有明确比较对象的单个阈值。')
+                number = _NUMBER.match(query, literal.start('number'))
+                operator = _REVERSE_OPERATOR[operator]
+            mentioned = direct or mentioned
         else:
             operator = previous.operator if previous else None
             numbers = list(_NUMBER.finditer(query))

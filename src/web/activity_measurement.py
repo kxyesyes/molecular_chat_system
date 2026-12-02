@@ -31,6 +31,9 @@ _REVERSE = {'>': '<', '<': '>', '≥': '≤', '≤': '≥', '=': '=', '≈': '�
 _NUMBER_FIRST = re.compile(
     rf'(?P<reading>{_READING.pattern})\s*(?P<op>(?i:{_OPERATOR}))\s*(?P<label>(?i:{_ENDPOINT.pattern}))')
 _NEXT_BOUND = re.compile(rf'\s*(?:{_OPERATOR})\s*{_NUMBER}', re.I)
+_SIDE = re.compile(r'([左右])(?:栏|列|项|侧|操作数)|\b(left|right)\s+(?:column|operand|side)\b', re.I)
+_RELATION_FIELD = re.compile(r'(?:比较符|运算符|中间|\boperator\b)\s*(?:写的|写作)?\s*(?:是|为|[:：=]|is)?'
+                             r'\s*([<>]=?|[≤≥])(?=\s*(?:[,，;；。.!！?？\n]|$))', re.I)
 _CHECK = '请核对要换算的实验读数，包括原始数值、单位和不等号。'
 _RANGE = '换算结果超出当前数值表示范围，请核对原始读数。'
 
@@ -41,6 +44,32 @@ def has_concentration_reading(query: str) -> bool:
 
 def _endpoint_first(text):
     """Normalize a numerical comparator by operand identity before binding its value."""
+    sides = list(_SIDE.finditer(text))
+    if sides and re.search(r'[<>≤≥]', text) and not _NUMBER_FIRST.search(text):
+        # Some assay sheets name the two operands separately. Only explicit
+        # column labels, a single relation field and complete scalar/endpoint
+        # tokens form a bound. Preserve all other fields for normal checking.
+        relations = list(_RELATION_FIELD.finditer(text))
+        if relations or len(sides) >= 2 and not re.search(rf'(?:{_ENDPOINT.pattern})\s*[<>≤≥]', text, re.I):
+            if len(sides) != 2 or len(relations) != 1 or len(re.findall(r'[<>≤≥]', text)) != 1:
+                return None
+            operands = {}
+            spans = []
+            for side in sides:
+                key = 'left' if (side[1] or side[2]).casefold() in ('左', 'left') else 'right'
+                token = re.match(rf'\s*(?:[:：=]|是|为|is\b)?\s*({_ENDPOINT.pattern}|{_READING.pattern})'
+                                 r'(?=\s*(?:[,，;；。.!！?？\n]|$))', text[side.end():], re.I)
+                if not token or key in operands:
+                    return None
+                operands[key] = token[1]
+                spans.append((side.start(), side.end() + token.end()))
+            relation, = relations
+            spans.append(relation.span())
+            for start, end in sorted(spans, reverse=True):
+                text = text[:start] + ' ' + text[end:]
+            if _READING.search(text) or sum(bool(_ENDPOINT.fullmatch(v)) for v in operands.values()) != 1:
+                return None
+            text = f"{operands['left']} {relation[1]} {operands['right']}，{text}"
     reverse = _NUMBER_FIRST.search(text)
     if not reverse:
         return text

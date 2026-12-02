@@ -282,6 +282,7 @@ def activity_target(text, validate_smiles):
                     and validate_smiles(match["smiles"])):
                 molecule_name_positions.add(match.start("name"))
     positions = re.finditer(_TARGET_LABEL, text, re.I)
+    named_targets = target_mentions(text)
     # Preserve the legacy 'predict activity for CCO' molecule position. Explicit
     # target labels above are still authoritative, including target: CCO.
     positioned = []
@@ -302,6 +303,12 @@ def activity_target(text, validate_smiles):
         if value_match is None:
             raise ValueError("Missing explicit target")
         value = value_match[1]
+        if (label == '对' and len(named_targets) == 1
+                and not canonical_target_identifier(value) and validate_smiles(value)):
+            # A preposition may introduce the molecule. The independent target
+            # identifier is still checked below, and the molecule parser must
+            # validate the original, complete structure before execution.
+            continue
         values = [value]
         tail = text[match.end() + value_match.end():]
         alias = re.match(r'\s*(?:（([^（）]+)）|\(([^()]+)\))', tail)
