@@ -10,6 +10,8 @@ def test_qualitative_chat_gets_only_the_current_validated_graph_without_scientif
     async def scenario():
         systems = []
         async def respond(payload):
+            if 'offered_count' in payload['messages'][-1]['content']:
+                return chat_decision('other')  # The user counted reasons, not executions.
             systems.extend(m['content'] for m in payload['messages'] if 'Immutable result requirements' in m['content'])
             return chat_decision('该结构规模小，键的连接顺序也容易从文字看出。')
         async with actual_app(ordinary_policy=None, respond=respond) as bundle:
