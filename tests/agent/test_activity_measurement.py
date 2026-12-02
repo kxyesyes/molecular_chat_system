@@ -133,6 +133,10 @@ def test_recovers_a_single_measured_scalar_or_bound(query, expected):
 
 @pytest.mark.parametrize('query', [
     'IC50 为 25 nM。为什么 pIC50 随浓度升高而降低？',
+    'IC50 为 25 nM。为什么 pIC50 越高越好？',
+    'IC50 大于 25 nM。请问为何 pIC50 越高越好？',
+    'IC50 大于 25 nM。pIC50 为什么是无量纲的？',
+    'IC50 > 25 nM. Why is pIC50 dimensionless?',
     'IC50 为 25 nM。别换算成 pIC50；只解释为什么是反向的。',
     'IC50 为 25 nM。不要写 pIC50 边界。',
     'IC50 为 25 nM。对应的 pIC50 边界怎么写？同时预测 CCO 对 BuChE 的活性。',

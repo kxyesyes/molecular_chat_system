@@ -42,6 +42,7 @@ _PROPOSED_PIC50 = re.compile(
 
 def recover_single_conversion(query: str, proposed_text: str) -> tuple[str, str] | None:
     """A repeated typed scalar is an operation proposal. Only the user's reading supplies its value."""
+    from src.agent.activity_evidence_inspection import ACTIVITY_EXPLANATION
     from src.agent.contracts.concept_request import is_concept_explanation
     from src.agent.contracts.property_ranking_request import _SEPARATOR
     from src.agent.planning.request_parsing import _CLAUSE_END, positive_intent_text
@@ -67,10 +68,10 @@ def recover_single_conversion(query: str, proposed_text: str) -> tuple[str, str]
         return None
     if (re.search(r'[;；。!?！？\n]', request.rstrip('?？'))
             or any(match.start() and match[0].strip(' ,，;；。.!！') for match in _SEPARATOR.finditer(request))
-            or is_concept_explanation(request) or _EXPLAIN.match(request)):
+            or ACTIVITY_EXPLANATION.search(request) or is_concept_explanation(request) or _EXPLAIN.match(request)):
         return None
     other = request[:scale.start()] + ' ' + request[scale.end():]
-    if ('浓度' in other or _ENDPOINT.search(other) or external_operation_requested(query)
+    if (_ENDPOINT.search(other) or external_operation_requested(query)
             or named_analysis_tools(other) or any(token.lastgroup in {'asset', 'nominal'}
                 for token in _RISK_SCAN.finditer(other.casefold()))):
         return None
