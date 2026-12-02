@@ -83,4 +83,3 @@ def test_repeat_uses_explicit_structure_or_the_owned_selected_card(tmp_path):
     assert numbered.requirements.steps[0].input_data == 'CCN'
     with pytest.raises(DecisionAdmissionError, match='scientific_reference_unavailable'):
         plan(selected, 'other-owner')
-

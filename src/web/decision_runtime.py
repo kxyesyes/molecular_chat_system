@@ -1784,10 +1784,14 @@ class WebDecisionRuntime:
                 if count and await settle_owned_call(lambda: has_repeat_subject(envelope), worker_owner=turn.worker_owner):
                     await self.application._refresh_llm_config_from_env()
                     turn.selection_model_requests += 1
-                    accepted = await self._literature_model_request(handler, turn, review_repeat,
-                        envelope.query, count, timeout_seconds=25, max_tokens=150)
-                    if accepted:
+                    intent = await self._literature_model_request(handler, turn, review_repeat,
+                        envelope.query, count, timeout_seconds=25, max_tokens=320)
+                    if intent == 'repeat':
                         turn.repeat_evaluation = RepeatEvaluation(count, turn.trace_id)
+                    elif intent != 'other':
+                        times = '两次' if count == 2 else '三次'
+                        raise DecisionAdmissionError('request_clarification_required',
+                            question=f'你希望独立运行{times}完整分子评价，还是对比某一项已有结果？请说明要比较的内容。')
             if turn.repeat_evaluation:
                 projection = WebTurnProjection(envelope.query, envelope.session_id, [],
                     reverse_boundary=handler._ranked_reverse_evidence())

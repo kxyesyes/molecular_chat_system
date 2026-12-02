@@ -71,14 +71,20 @@ async def review_repeat(model, mode, query, count, *, timeout_seconds, max_token
             'Decide whether the user explicitly requests independent executions of the complete molecular '
             'evaluation workflow on ONE molecule, to compare consistency across the runs. The scientific '
             'workflow includes descriptors, drug-likeness, ADMET, activity, reverse target and target search. '
-            'The offered count is not permission. Return a version 1 finish/chat decision with empty evidence_ids. '
+            'The user can call this a complete evaluation without listing individual tools. Showing the sequence of '
+            'tools, conclusions or differences for each run is the output of those runs, not an additional task. '
+            'Return one MedChat decision, e.g. {"version":"1","action":"finish","response_kind":"chat",'
+            '"text":"repeat","evidence_ids":[]}. The text must be exactly repeat, clarify or other. '
             'An explicit request for independently produced evaluations of this molecule to compare asks for '
             'separate runs, even if it counts the resulting assessments. The number must count executions, '
             'not molecules, reasons, output fields, sections or ways of presenting one result. '
-            'Use exactly repeat for this whole task and other for questions about earlier runs, an example, '
-            'a single endpoint, additional tasks, exclusions, a conditional request, or any ambiguity. '
+            'Use repeat for independent runs of the complete evaluation. If separate executions are requested but '
+            'the workflow or comparison is unspecified, limited to a single endpoint, or conditional, use clarify. '
+            'Use other when the count simply describes examples, reasons, rows, or existing reports. '
             'Do not choose inputs or request execution.'},
         temperature=0, max_tokens=max_tokens, input_budget=input_budget)
     decision = response.decision
-    return (response.success and isinstance(decision, FinishDecision) and decision.response_kind == 'chat'
-            and not decision.evidence_ids and decision.text.strip() == 'repeat')
+    if (response.success and isinstance(decision, FinishDecision) and decision.response_kind == 'chat'
+            and not decision.evidence_ids and decision.text.strip() in ('repeat', 'other')):
+        return decision.text.strip()
+    return 'clarify'

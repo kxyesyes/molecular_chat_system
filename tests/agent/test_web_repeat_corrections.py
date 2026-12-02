@@ -20,6 +20,27 @@ from src.agent.tools.property_calculator import PropertyCalculator
 from src.agent.tools.reverse_target_tool import ReverseTargetTool
 
 
+@pytest.mark.parametrize('decision', ['clarify', 'unexpected'])
+def test_unresolved_repeat_intent_cannot_silently_run_one_tool(actual_app, decision):
+    from tests.agent.test_web_decision_runtime import chat_decision
+
+    async def scenario():
+        seen = []
+        async def respond(payload):
+            seen.append(json.loads(payload['messages'][-1]['content']))
+            if 'offered_count' in seen[-1]:
+                return chat_decision(decision)
+            return chat_decision('随意选择了一种计算。')
+        async with actual_app(ordinary_policy=None, respond=respond) as server:
+            async with ActualSocket(server.app, await cookie_for(server.app)) as socket:
+                await socket.ready()
+                frames = await socket.turn({'message': '对 CCO 做两份独立结果对照一下。'})
+                result = result_of(frames)
+                assert result['status'] != 'completed' and '两次' in result['final_answer']
+                assert len(seen) == 1 and not result['tool_result_sequence']
+    asyncio.run(scenario())
+
+
 def test_count_of_reasons_is_reviewed_without_starting_a_repeat(actual_app):
     from tests.agent.test_web_decision_runtime import chat_decision
 
