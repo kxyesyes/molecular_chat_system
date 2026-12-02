@@ -2172,7 +2172,7 @@ class WebTurnProjection:
             facts['descriptor_carry'] = descriptors
         for key, fields in (
             ('activity_evidence', ('session_id', 'trace_id', 'query', 'smiles', 'observations')),
-            ('candidate_evidence', ('session_id', 'trace_id', 'query', 'candidates', 'read_focus')),
+            ('candidate_evidence', ('session_id', 'trace_id', 'query', 'candidates', 'generated_order', 'read_focus')),
         ):
             record = previous.get(key)
             if isinstance(record, dict) and record.get('session_id') == session_id:

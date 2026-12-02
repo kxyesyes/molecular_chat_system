@@ -1921,6 +1921,9 @@ class WebDecisionRuntime:
                                    if historical else projection)
                 catalog = (available_reads(read_projection, separate_action=bool(next_action))
                            if historical or next_action or card or table_question else initial_catalog)
+                if historical and SOURCES.intersection(catalog):
+                    prior_projection = read_projection
+                    catalog = {**catalog, 'bound_previous_table': True}
                 if card:
                     catalog = {key: record for key, record in catalog.items() if key == 'properties'}
                 elif previous_tables and not historical:
@@ -2008,17 +2011,31 @@ class WebDecisionRuntime:
                             next_view = WebTurnProjection(tail, envelope.session_id, [projection.entry],
                                                          reverse_boundary=projection.reverse_boundary)
                             next_catalog = available_reads(next_view)
+                            prior_view = None
+                            if prior_projection is not None and prior_projection.history:
+                                retained = {**prior_projection.history[-1], **prior_projection.entry}
+                                prior_view = WebTurnProjection(tail, envelope.session_id, [retained],
+                                                              reverse_boundary=projection.reverse_boundary)
+                                earlier = {k:v for k,v in available_reads(prior_view).items() if k in SOURCES}
+                                if earlier:
+                                    next_catalog = {**next_catalog, 'previous_tables': earlier,
+                                                    'focus_previous_table': historical}
                             if not next_catalog:
                                 break
                             turn.selection_model_requests += 1
                             next_read = await resolve_read(tail, next_catalog, needs_verified=True)
                             if next_read['source'] not in SOURCES | {'unresolved_read', 'missing_batch'}:
                                 break
+                            historical = next_read.pop('batch', None) == 'previous'
+                            if historical:
+                                next_view = prior_view
                             next_result = await settle_owned_call(lambda: read_result(next_view, next_read,
                                 enable_tools=False), worker_owner=turn.worker_owner)
                             followup = {'content': followup['content'] + '\n\n' + next_result['content'],
                                         'status': next_result['status']}
-                            if not historical:
+                            if historical:
+                                prior_projection = next_view
+                            else:
                                 projection.entry.update({k: v for k, v in next_view.entry.items()
                                                          if k not in ('user', 'agent_used')})
                             read = next_read

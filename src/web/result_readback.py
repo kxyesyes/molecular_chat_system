@@ -217,6 +217,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         return None
     catalog = dict(catalog)
     repair = catalog.pop('repair_scientific_read', False)
+    bound_previous = catalog.pop('bound_previous_table', False)
+    focus_previous = catalog.pop('focus_previous_table', False)
     science = displayed_science.SOURCES.intersection(catalog)
     only_science = science and catalog.keys() <= displayed_science.SOURCES | {'previous_tables'}
     prompt = displayed_science.read_prompt(catalog, repair=repair) if only_science else _PROMPT
@@ -232,6 +234,11 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         prompt += (' previous_tables contains the earlier, distinct table of each listed source. '
                    'Only for an explicit reference to a replaced or earlier table, add batch:"previous" '
                    'and batch_ref containing the exact reference words from the question. Otherwise omit both.')
+    if bound_previous:
+        prompt += ' The catalog already contains only the historical batch explicitly requested by the user.'
+    elif focus_previous:
+        prompt += (' The preceding clause selected the historical table. An implicit continuation stays there; '
+                   'when the user switches back to the latest table use batch:"current".')
     if 'admet' in catalog:
         from src.agent.admet_readback import READ_INSTRUCTION
         prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
@@ -244,14 +251,18 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if read == {'route': 'clarify'} and science:
         return {'source': 'unresolved_read', 'remaining': ''}
     previous = read.pop('batch', None) if isinstance(read, dict) else None
+    if focus_previous and previous is None and read.get('source') in displayed_science.SOURCES:
+        previous = 'previous'
     if previous == 'current' and 'batch_ref' not in read:
         previous = None
     if previous is not None:
         ref = read.pop('batch_ref', None)
-        if (previous != 'previous' or not isinstance(ref, str) or not 0 < len(ref.strip()) <= 120
-                or ref not in question or read.get('scope', 'existing') not in ('existing', 'current')):
+        unbound_ref = (not isinstance(ref, str) or not 0 < len(ref.strip()) <= 120 or ref not in question)
+        if (previous != 'previous' or unbound_ref and not ((bound_previous or focus_previous) and ref is None)
+                or read.get('scope', 'existing') not in ('existing', 'current')):
             return None
-        catalog = catalog.get('previous_tables', {})
+        if not bound_previous:
+            catalog = catalog.get('previous_tables', {})
         if read.get('source') not in displayed_science.SOURCES:
             return None
         if read['source'] not in catalog:
@@ -315,7 +326,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         return None
     if read['source'] in displayed_science.SOURCES:
         from src.agent.planning.request_parsing import positive_intent_text
-        if previous:
+        if previous and not bound_previous:
             read['batch'] = previous
         return None if displayed_science.FRESH.search(positive_intent_text(read_part)) else read
     if read['source'] == 'rank_list':

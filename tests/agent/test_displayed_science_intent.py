@@ -218,6 +218,35 @@ def test_historical_descriptor_read_keeps_the_current_table_and_focus(tmp_path):
     assert history[-1]['descriptor_carry']['batch_property_evidence']['evidence_id'] == 'p2'
 
 
+@pytest.mark.parametrize('tail,scope,expected', [
+    ('圈出其中最轻的候选。', {}, 'CCN'),
+    ('再报眼前新表最轻的候选。', {'batch':'current'}, '16.04'),
+])
+def test_each_clause_retains_or_switches_the_selected_historical_table(tmp_path, tail, scope, expected):
+    old, current = descriptor_table(), descriptor_table()
+    current['batch_property_evidence'].update(trace_id='next',evidence_id='p2',tool_version='1',
+        rows=[{'smiles':'CO','molecular_weight':32.04},{'smiles':'C','molecular_weight':16.04}])
+    first = saved('descriptors','identity',[1],batch='previous',batch_ref='上一批',remaining=tail)
+    model = ReadModel(first, saved('descriptors','lowest',field='molecular_weight', **scope))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'old-dual.sqlite'), model)
+    history = [old, current]
+    result, _ = run_web_turn(handler, '上一批第 1 项的 SMILES 是什么——' + tail, history, 'owner')
+    assert result['status'] == 'completed' and all(v in result['content'] for v in ('CCO',expected))
+    assert history[-1]['descriptor_carry']['batch_property_evidence']['evidence_id'] == 'p2'
+
+
+def test_repeated_local_reads_preserve_the_published_display_order(tmp_path):
+    prior = {'candidate_evidence':{'session_id':'owner','trace_id':'mix','generated_order':['CCO','CCN'], 'candidates':[
+        {'canonical_smiles':'CCN','properties':{'molecular_weight':45.08},'sources':[{'tool_name':'property_calculator','evidence_id':'p'}]},
+        {'canonical_smiles':'CCO','properties':{'molecular_weight':46.07},'sources':[{'tool_name':'property_calculator','evidence_id':'p'}]}]}}
+    model = ReadModel(saved('descriptors','lowest',field='molecular_weight'), saved('descriptors','identity',[1]))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'display-order.sqlite'), model)
+    history = [prior]
+    first,_ = run_web_turn(handler, '圈出更轻的那一项。', history, 'owner')
+    second,_ = run_web_turn(handler, '现在报第一项的身份。', history, 'owner')
+    assert '第 2 项 CCN' in first['content'] and 'CCO' in second['content']
+
+
 def test_explicit_pdb_limits_scope_even_when_table_contains_higher_resolution():
     from src.web.result_readback import read_result
     from src.web.web_business import WebTurnProjection
