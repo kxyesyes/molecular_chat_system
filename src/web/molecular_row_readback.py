@@ -17,7 +17,7 @@ _CANCEL = re.compile(r'\s*(?:取消|算了|不用了|cancel)[。.!！]?\s*', re.
 def row_read_requested(question, pending=None):
     if pending and _CANCEL.fullmatch(question):
         return True
-    if _ACTION.search(question):
+    if table_action_requested(question):
         return False
     if pending and any(re.fullmatch(r'\s*(?:我指的是|我是说|就看|用)?(?:' + pattern +
                                     r')(?:那份|那一份|里的|的)?[。.!！]?\s*', question, re.I)
@@ -27,6 +27,10 @@ def row_read_requested(question, pending=None):
         return False
     from src.agent.scientific_session.web_requirements import external_operation_requested
     return not external_operation_requested(question)
+
+
+def table_action_requested(question):
+    return _ACTION.search(question) is not None
 
 
 def pending_table_catalog(question, pending, owner):
