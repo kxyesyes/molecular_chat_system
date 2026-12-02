@@ -2628,6 +2628,12 @@ class WebTurnProjection:
             # answer. Reuse their validated observations through the same
             # molecular identity/provenance gate as the ordinary Pi path.
             properties = property_comparison.accepted_property_evidence(raw, query, self.session_id)
+            if properties is None and context.metadata.get('model_selected_tool') and self.repeated_batch:
+                # An ordinal selects a verified row without spelling its SMILES in the request.
+                # Check the actual observation against the server-bound plan before saving its focus.
+                bound = context.metadata['scientific_plan']['smiles']
+                if bound:
+                    properties = property_comparison.accepted_property_evidence(raw, bound, self.session_id)
             self.entry['agent_used'] = True
             if properties is not None:
                 metrics = context.metadata.get('metrics', ())

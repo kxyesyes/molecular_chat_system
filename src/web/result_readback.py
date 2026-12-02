@@ -22,10 +22,17 @@ _EXISTING = re.compile(r'(?:只|仅)(?:根据|用|使用|看|读|基于|依据)?
                        r'\b(?:only (?:use |using )?(?:existing|cached)|without (?:fetching|refreshing|searching)|'
                        r"(?:do not|don't|no) (?:fetch|refresh|search|look up|retriev))", re.I)
 _PREVIOUS_BATCH = re.compile(r'上一批|上批|上一个列表|previous (?:batch|list)', re.I)
+_TABLE_QUALIFIER = re.compile(r'\s*([^，,；;。！？!?\n]{1,120}(?:表格?|清单|列表|\btable|\blist))\s*[，,；;]\s*\S', re.I)
 
 
 def previous_batch_requested(question):
     return bool(_PREVIOUS_BATCH.search(question))
+
+
+def table_qualifier(question):
+    """A separately stated table reference needs an explicit source binding from Pi."""
+    match = _TABLE_QUALIFIER.match(question)
+    return match[1] if match else None
 
 
 def interrupted_admet_table(projection):
@@ -225,6 +232,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         return None
     catalog = dict(catalog)
     repair = catalog.pop('repair_scientific_read', False)
+    unbound_inputs = catalog.pop('unbound_descriptor_inputs', ())
     bound_previous = catalog.pop('bound_previous_table', False)
     focus_previous = catalog.pop('focus_previous_table', False)
     science = displayed_science.SOURCES.intersection(catalog)
@@ -238,6 +246,16 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                    'return {"route":"new_work"}. Never select an earlier paper to answer a different topic.')
     if science and not only_science:
         prompt += ' ' + displayed_science.read_prompt(catalog, repair=repair)
+    qualifier = table_qualifier(question) if science else None
+    if qualifier and not bound_previous:
+        prompt += (' The question specifies a table before its first clause separator. For a displayed result '
+                   'identify its batch as current or previous and copy the complete table qualifier into batch_ref. '
+                   'If that previous table does not exist, still select previous; never substitute the current table.')
+    if unbound_inputs:
+        prompt += (' The proposed row positions referred to different molecules. The structures in '
+                   'absent_from_table are explicit in the request and unavailable from those rows. '
+                   'Return {"route":"new_work"} only for an independent request to evaluate the new molecules. '
+                   'If the user only wants the published table, return {"route":"clarify"}. Do not propose other rows.')
     if 'previous_tables' in catalog:
         prompt += (' previous_tables contains the earlier, distinct table of each listed source. '
                    'Only for an explicit reference to a replaced or earlier table, add batch:"previous" '
@@ -250,18 +268,30 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if 'admet' in catalog:
         from src.agent.admet_readback import READ_INSTRUCTION
         prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
-    read = await _read_decision(model, mode, prompt, {'question': question, 'catalog': catalog},
+    payload = {'question': question, 'catalog': catalog}
+    if unbound_inputs:
+        payload['absent_from_table'] = unbound_inputs
+    read = await _read_decision(model, mode, prompt, payload,
         timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget, local_view=bool(science))
     if read is None:
         return None
     if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or 'papers' in catalog):
+        if 'descriptors' in catalog and _EXISTING.search(question):
+            return {'source': 'unresolved_read', 'remaining': ''}
         return {'source': 'new_work', 'remaining': ''}
+    if unbound_inputs:
+        return {'source': 'unresolved_read', 'remaining': ''}
     if read == {'route': 'clarify'} and science:
         return {'source': 'unresolved_read', 'remaining': ''}
     previous = read.pop('batch', None) if isinstance(read, dict) else None
+    if qualifier and not (previous or bound_previous or focus_previous) and read.get('source') in displayed_science.SOURCES:
+        return None
     if focus_previous and previous is None and read.get('source') in displayed_science.SOURCES:
         previous = 'previous'
-    if previous == 'current' and 'batch_ref' not in read:
+    if previous == 'current':
+        ref = read.pop('batch_ref', None)
+        if (qualifier and ref != qualifier) or (ref is not None and (not isinstance(ref, str) or ref not in question)):
+            return None
         previous = None
     if previous is not None:
         ref = read.pop('batch_ref', None)
@@ -322,7 +352,13 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     read_part = question
     if remaining:
         if not question.endswith(remaining):
-            return None
+            # Providers can omit sentence-ending punctuation/whitespace in a copied suffix.
+            # Use its original span; every word, negation and clause boundary must still match.
+            ending = ' \t\r\n。.!！?？'
+            body, suffix = question.rstrip(ending), remaining.rstrip(ending)
+            if not suffix or not body.endswith(suffix):
+                return None
+            remaining = read['remaining'] = question[len(body) - len(suffix):]
         # Never drop a modifier from the start of an executable clause.
         prefix = question[:-len(remaining)]
         if (not re.search(r'(?:[？?！!。；;，,\n]|—{1,2})\s*(?:然后|接着|再|并且?|and then|then)?\s*$', prefix, re.I)
@@ -334,6 +370,14 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         return None
     if read['source'] in displayed_science.SOURCES:
         from src.agent.planning.request_parsing import positive_intent_text
+        if read['source'] == 'descriptors':
+            from .default_tool_selection import selection_subjects
+            absent = [value for key, value in selection_subjects(read_part, for_read=True).items()
+                      if key.startswith('smiles:') and value not in source['rows']]
+            if absent:
+                if previous or bound_previous or qualifier or remaining or _EXISTING.search(read_part):
+                    return {'source': 'unresolved_read', 'remaining': ''}
+                return {'source': 'unbound_descriptor_inputs', 'subjects': absent, 'remaining': ''}
         if previous and not bound_previous:
             read['batch'] = previous
         return None if displayed_science.FRESH.search(positive_intent_text(read_part)) else read

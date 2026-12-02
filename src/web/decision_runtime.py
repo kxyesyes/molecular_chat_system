@@ -1630,7 +1630,8 @@ class WebDecisionRuntime:
         if smiles != [value for key, value in subjects.items() if key.startswith('smiles:')]:
             raise DecisionAdmissionError('request_clarification_required')
         from .displayed_science import overlaps_property_rows
-        if bound.tool_name == 'property_calculator' and overlaps_property_rows(projection, smiles):
+        if (bound.tool_name == 'property_calculator' and smiles == stated_smiles
+                and overlaps_property_rows(projection, stated_smiles)):
             from .goal_delivery import execute_chat_goal
             await execute_chat_goal(self, handler, sender, turn, destination)
             return None
@@ -1920,7 +1921,7 @@ class WebDecisionRuntime:
                 followup = None
             read = None
             if followup is None:
-                from .result_readback import (available_reads, clarify_paper_reference, independent_read_clause,
+                from .result_readback import (available_reads, clarify_paper_reference, independent_read_clause, table_qualifier,
                     previous_batch_requested, prior_catalog_projection, propose_read, read_result,
                     repair_admet_refs, unbound_admet_fields)
                 card = envelope.selection is not None or envelope.reference is not None
@@ -1948,8 +1949,22 @@ class WebDecisionRuntime:
                     read_deadline = time.monotonic() + 30
                     if whole_request and not historical:
                         read_question = envelope.query
-                    protected_read = competing or bool(current_receipt and (has_row_reference(read_question)
-                                         or previous_tables or '—' in read_question))
+                    scoped_table = table_qualifier(read_question)
+                    protected_read = bool(competing or scoped_table and SOURCES.intersection(catalog)
+                        or current_receipt and (has_row_reference(read_question) or previous_tables or '—' in read_question))
+                    if (protected_read and set(catalog) == {'descriptors'} and not (historical or next_action)
+                            and '—' not in read_question and not scoped_table):
+                        from .property_comparison import descriptor_context, difference_metric
+                        from src.agent.planning.request_parsing import positive_intent_text
+                        batch = descriptor_context(projection.history, envelope.session_id).get('batch_property_evidence')
+                        new_subjects = set(selection_subjects(read_question).values()) - set(catalog['descriptors']['rows'])
+                        simple_request = not re.search(r'[？?！!；;。\n]\s*\S', read_question)
+                        if batch and (new_subjects or simple_request and (
+                                set(named_analysis_tools(positive_intent_text(read_question))) - {'property_calculator'}
+                                or difference_metric(read_question, unspecified='unspecified'))):
+                            # The ordinary selector can bind mixed inputs and compare exact recorded values.
+                            # Only a single current descriptor table can fall through to that admission.
+                            protected_read = False
                     repaired_read = False
                     async def resolve_read(question, available, *, needs_verified):
                         nonlocal repaired_read
@@ -1961,14 +1976,20 @@ class WebDecisionRuntime:
                                 # The original explicit, whole-batch ranking command has a single owned source.
                                 candidate = {'source':'activity', 'operation':'rank_consistent', 'scope':'existing',
                                              'positions':[], 'remaining':''}
-                        if candidate or not needs_verified:
+                        absent = candidate and candidate['source'] == 'unbound_descriptor_inputs'
+                        if not absent and (candidate or not needs_verified):
                             return candidate
                         seconds = read_deadline - time.monotonic()
                         if not repaired_read and seconds > 0 and turn.selection_model_requests + 1 < self.max_model_requests:
                             repaired_read = True
                             turn.selection_model_requests += 1
+                            repair = {**available, 'repair_scientific_read': True}
+                            if absent:
+                                repair['unbound_descriptor_inputs'] = candidate['subjects']
                             candidate = await self._literature_model_request(handler, turn, propose_read, question,
-                                {**available, 'repair_scientific_read': True}, timeout_seconds=seconds, max_tokens=400)
+                                repair, timeout_seconds=seconds, max_tokens=400)
+                        if candidate and candidate['source'] == 'unbound_descriptor_inputs':
+                            return {'source': 'unresolved_read', 'remaining': ''}
                         return candidate or {'source': 'unresolved_read', 'remaining': ''}
                     read = await resolve_read(read_question, catalog, needs_verified=protected_read)
                     new_work = bool(read and read['source'] == 'new_work')

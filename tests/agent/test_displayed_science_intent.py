@@ -323,6 +323,46 @@ def test_two_semantic_reads_deliver_both_clauses_from_the_same_owned_table(tmp_p
     assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
+@pytest.mark.parametrize('tail,expected', [('圈出最轻的候选', '圈出最轻的候选。  '),
+                                         ('计算它的性质', None), ('最轻的候选', None)])
+def test_read_suffix_binds_to_the_original_punctuation_without_dropping_words(tail, expected):
+    from tests.agent.test_readback_binding import propose
+    question = '性质表第 1 项的 SMILES 是什么——圈出最轻的候选。  '
+    if tail.startswith('计算'):
+        question = '性质表第 1 项的 SMILES 是什么——不要计算它的性质。'
+    result = propose(question, saved('descriptors','identity',[1],remaining=tail),
+                     {'descriptors': {'rows':['CCO','CCN'], 'fields':['molecular_weight']}})
+    assert (result and result['remaining']) == expected
+
+
+def test_unbound_table_qualifier_cannot_be_replaced_by_a_current_comparison(tmp_path):
+    table = descriptor_table()
+    table['batch_property_evidence']['tool_version'] = '1'
+    now = saved('descriptors', 'lowest', field='molecular_weight')
+    old = dict(now, batch='previous', batch_ref='被眼前这张替下去的那张表')
+    question = '被眼前这张替下去的那张表，哪个最轻？'
+    model = ReadModel(now, old)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'missing-old.sqlite'), model)
+    result, frames = run_web_turn(handler, question, [table], 'owner')
+    assert result['status'] == 'partial' and '上一批' in result['content']
+    assert 'CCN' not in result['content'] and not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+@pytest.mark.parametrize('question,expected', [('请改为比较 CO 和 CCC 的分子量。', 'new_work'),
+    ('只用已有记录比较 CO 和 CCC 的分子量，不要计算。', 'unresolved_read')])
+def test_old_descriptor_read_cannot_claim_absent_subjects_or_authorize_a_read_only_miss(question, expected):
+    from tests.agent.test_readback_binding import propose
+    catalog = {'descriptors': {'rows':['CCO','CCN'], 'fields':['molecular_weight']}}
+    first = propose(question, saved('descriptors', 'difference', [1,2], field='molecular_weight'), catalog)
+    if expected == 'new_work':
+        assert first and first['source'] == 'unbound_descriptor_inputs'
+        catalog['unbound_descriptor_inputs'] = first['subjects']
+        assert propose(question, {'route':'new_work'}, catalog)['source'] == expected
+    else:
+        assert first and first['source'] == expected
+        assert propose(question, {'route':'new_work'}, catalog)['source'] == expected
+
+
 def test_missing_suffix_or_malformed_second_read_gets_one_repair(tmp_path):
     first = {'source':'descriptors','field':'identity','position':1,'scope':'current'}
     both = {**first,'remaining':'圈出最轻的候选。'}

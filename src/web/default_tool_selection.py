@@ -60,9 +60,9 @@ def eligible_default_question(query):
                 and not is_concept_explanation(query))
 
 
-def selection_subjects(query, *, referenced_smiles=()):
+def selection_subjects(query, *, referenced_smiles=(), for_read=False):
     """Explicit, whole user inputs take priority over already verified socket references."""
-    if not eligible_default_question(query):
+    if not for_read and not eligible_default_question(query):
         return {}
     query = positive_intent_text(query)
     accessions = []

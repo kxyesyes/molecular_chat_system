@@ -90,6 +90,36 @@ def test_new_list_has_its_own_numbering(actual_app):
     asyncio.run(run())
 
 
+def test_new_descriptor_batch_recovers_from_a_model_reading_the_old_rows(actual_app):
+    async def run():
+        offers = []
+        async def respond(payload):
+            prompt = json.loads(payload['messages'][-1]['content'])
+            if 'catalog' in prompt and 'question' in prompt:
+                offers.append(prompt)
+                if 'absent_from_table' in prompt:
+                    reply = {'route': 'new_work'}
+                else:
+                    reply = dict(source='descriptors', operation='difference', positions=[1, 2],
+                                 field='molecular_weight', remaining='')
+                return chat_decision(json.dumps(reply, ensure_ascii=False))
+            return dict(version='1', action='tool', tool_name='property_calculator', purpose='比较指定结构',
+                        arguments={'subject_ids': list(prompt['subjects'])})
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                first = result_of(await socket.turn({'message':'CCO 和 CCN，谁更重？'}))
+                assert first['status'] == 'completed'
+                fresh = result_of(await socket.turn({'message':'请改为比较 CO 和 CCC 的分子量。'}))
+                assert fresh['status'] == 'completed', fresh['final_answer']
+                call, = fresh['tool_result_sequence']
+                assert [row['smiles'] for row in call['data']] == ['CO', 'CCC']
+                assert [offer.get('absent_from_table') for offer in offers] == [None, ['CO', 'CCC']]
+                miss = result_of(await socket.turn({'message':'只用已有记录比较 CCO 和 CCN 的分子量，不要计算。'}))
+                assert miss['status'] == 'partial' and not bundle.app.agent_state_store.get_tool_executions(miss['trace_id'])
+    asyncio.run(run())
+
+
 def test_default_chat_selects_only_the_missing_real_check_and_keeps_the_batch(actual_app):
     async def run():
         proposals = []
@@ -122,18 +152,21 @@ def test_default_chat_selects_only_the_missing_real_check_and_keeps_the_batch(ac
                 assert not calls and not proposals
                 result, calls = await ask(query)
                 assert result["status"] == "completed" and calls == ["property_calculator"], result["final_answer"]
+                assert proposals == ["property_calculator"]
                 assert all(smiles in result["final_answer"] for smiles in ("CCO", "CCN", "CO"))
                 result, calls = await ask("只对上面第二个看看，它违反了几条 Lipinski 规则？")
                 assert calls == ["drug_likeness_assessment"], result["final_answer"]
                 rows = result["tool_result_sequence"][0]["data"]
                 assert [r["smiles"] for r in rows] == ["CCN"]
+                assert proposals == ["property_calculator", "drug_likeness_assessment"]
                 result, calls = await ask("它比最重的轻多少？")
                 assert not calls and "0.99 Da" in result["final_answer"], result["final_answer"]
-                assert proposals == ["property_calculator"]
+                assert proposals == ["property_calculator", "drug_likeness_assessment"]
             async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as other:
                 await other.ready()
                 result = result_of(await other.turn({"message": "它比最重的轻多少？"}))
                 assert "0.99" not in result["final_answer"] and not store.get_tool_executions(result["trace_id"])
+                assert proposals == ["property_calculator", "drug_likeness_assessment"]
 
     asyncio.run(run())
 
