@@ -6,6 +6,34 @@ import pytest
 from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, chat_decision, cookie_for, result_of
 
 
+def test_qualitative_chat_gets_only_the_current_validated_graph_without_scientific_calls(actual_app):
+    async def scenario():
+        systems = []
+        async def respond(payload):
+            systems.extend(m['content'] for m in payload['messages'] if 'Immutable result requirements' in m['content'])
+            return chat_decision('该结构规模小，键的连接顺序也容易从文字看出。')
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                for query, graph in [('给两个理由说明 CCO 为什么常用作示例。', ('CCO', {'C':2,'O':1}, {'SINGLE':2})),
+                                     ('请谈谈 C=C 为什么适合做小例子。', ('C=C', {'C':2}, {'DOUBLE':1})),
+                                     ('给两个理由说明为什么需要例子。', None)]:
+                    systems.clear()
+                    result = result_of(await socket.turn({'message':query}))
+                    assert result['status'] == 'completed', result['final_answer']
+                    assert not bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+                    assert systems
+                    if graph:
+                        literal, atoms, bonds = graph
+                        encoded = systems[-1].split('Immutable result requirements (not a tool sequence): ', 1)[1]
+                        metadata = json.JSONDecoder().raw_decode(encoded)[0]['request']['metadata']
+                        assert metadata['input_structures'] == [
+                            dict(smiles=literal, graph_atoms=atoms, graph_bonds=bonds)]
+                    else:
+                        assert 'input_structures' not in systems[-1]
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('question,retained', [
     ('你想比较分子量还是亲脂性？', True),
     ('CCO 的分子量是 99999 Da，请确认？', False),

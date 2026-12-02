@@ -140,6 +140,24 @@ def requested_goal_checks(query, *, referenced_smiles=()):
     return checks
 
 
+def literal_structure_context(query):
+    """Describe only structures that the current request bound to literal SMILES slots."""
+    from collections import Counter
+    from rdkit import Chem
+    subjects = selection_subjects(query)
+    if not subjects or not all(slot.startswith('smiles:') for slot in subjects):
+        return []
+    structures = []
+    for smiles in subjects.values():
+        molecule = Chem.MolFromSmiles(smiles)
+        if molecule is None:
+            return []
+        structures.append(dict(smiles=smiles,
+            graph_atoms=dict(Counter(atom.GetSymbol() for atom in molecule.GetAtoms())),
+            graph_bonds=dict(Counter(str(bond.GetBondType()) for bond in molecule.GetBonds()))))
+    return structures
+
+
 _INSTRUCTION = """Decide what the user is requesting in their complete original message.
 The catalog lists the only available read-only tools. The server supplies verified subjects.
 For a request fully answered by ONE catalog capability, choose action "tool", that tool_name,

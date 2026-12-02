@@ -353,6 +353,13 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
         'Never invent scientific inputs, numbers or citations. '
         + input_instructions + 'Failed or unavailable tools are not successful science. '
         + agent_role_instruction
+        + ('The input_structures in this request describe verified literal SMILES from the current user message. '
+           'Use each spelling as the molecular structure represented by its graph, never as an abbreviation for a '
+           'different compound. Graph atom and bond counts describe the parsed graph; hydrogens may be implicit. '
+           'Ground explanations in those structural features. Use the SMILES if a common name is uncertain. '
+           'These are input identities only; they do not imply measured properties or authorize calculations. '
+           if request_kind == 'chat' and policy is not None and policy.is_web
+           and requirement_payload.get('request', {}).get('metadata', {}).get('input_structures') else '')
         + scientific_concept_guidance + target_context_guidance + candidate_context_guidance + activity_context_guidance
         + ('For a free-form follow-up, first identify the user\'s goal and whether a supplied record answers it. '
            'Use only the relevant recorded facts. Ignore unrelated records when the topic changes. '

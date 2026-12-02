@@ -1581,6 +1581,9 @@ class WebDecisionRuntime:
         if not isinstance(proposal, ToolDecision):
             if only_prediction or conditional:
                 raise DecisionAdmissionError('request_clarification_required')
+            if (stated_smiles and not (envelope.reference or envelope.selection)
+                    and prepared is not None and prepared.request_kind == 'chat'):
+                return prepare_web_request(turn.payload, describe_literal_structures=True, **options)
             return prepared
         if card and proposal.tool_name not in PREDICTION_SKILLS:
             if not self.references.get(envelope.reference, session_id=envelope.session_id):

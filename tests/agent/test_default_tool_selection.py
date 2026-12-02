@@ -23,6 +23,18 @@ def test_subjects_bind_only_whole_literal_or_verified_inputs():
         "smiles:1": "CCO", "smiles:2": "CCN", "smiles:3": "C"}
 
 
+def test_input_graph_context_cannot_import_an_external_or_ambiguous_identity():
+    from src.web.decision_request import DecisionAdmissionError
+    from src.web.web_request import prepare_web_request
+    assert selection.literal_structure_context('Vitamin C 为什么常作举例？') == []
+    assert selection.literal_structure_context('解释一下 UniProt: P01308。') == []
+    with pytest.raises(DecisionAdmissionError, match='subject_identifier_ambiguous'):
+        selection.literal_structure_context('C1CCC1 是哪个蛋白？')
+    with pytest.raises(DecisionAdmissionError, match='untrusted_request_field'):
+        prepare_web_request({'message':'为什么使用 CCO？', 'input_structures':[{'smiles':'CCN'}]},
+                            session_id='owner', trace_id='trace')
+
+
 @pytest.mark.parametrize("query, expected", [
     ("CCO、C1CCC1，谁的块头更大？", {"smiles:1": "CCO", "smiles:2": "C1CCC1"}),
     ("SMILES: C1COC1，这个分子能不能过血脑屏障？", {"smiles:1": "C1COC1"}),
