@@ -1,7 +1,10 @@
 """The ADMET-AI observations that a read-only homepage goal can use."""
 
-from src.admet.predictor import ADMETPredictor
 from src.agent.evidence import EvidenceLedger
+
+
+class EndpointProjectionError(ValueError):
+    """The requested ADMET display fields could not be bound to the user's request."""
 
 
 def plan_endpoints(query, proposed, refs, schema):
@@ -10,24 +13,27 @@ def plan_endpoints(query, proposed, refs, schema):
     from src.agent.planning.request_parsing import positive_intent_text
 
     if (not isinstance(proposed, list) or not isinstance(refs, dict) or
-            any(not isinstance(key, str) or not _ENDPOINT.fullmatch(key) for key in proposed) or
-            any(key not in proposed or not isinstance(term, str) or not 0 < len(term.strip()) <= 180
+            any(not isinstance(key, str) or not 0 < len(key) <= 100 for key in proposed) or
+            any(not isinstance(key, str) or not isinstance(term, str) or not 0 < len(term.strip()) <= 180
                 for key, term in refs.items())):
-        raise ValueError('请核对要读出的 ADMET 端点及其在当前问题中的依据。')
+        raise EndpointProjectionError('请核对要读出的 ADMET 端点及其在当前问题中的依据。')
     canonical = {key.casefold(): key for key in (*ENDPOINT_ALIASES.values(), *schema)}
     canonical.update(ENDPOINT_ALIASES)
-    names = [canonical.get(key.casefold(), key) for key in proposed]
-    refs = {canonical.get(key.casefold(), key): term for key, term in refs.items()}
+    names = [canonical.get(key.strip().casefold(), key.strip()) for key in proposed]
+    refs = {canonical.get(key.strip().casefold(), key.strip()): term for key, term in refs.items()}
+    if not all(_ENDPOINT.fullmatch(key) for key in names) or not refs.keys() <= set(names):
+        raise EndpointProjectionError('请从 ADMET 目录选择端点 ID，按同一端点提供本轮提问的原文。')
     catalog = tuple(dict.fromkeys((*canonical.values(), *names)))
     positive = positive_intent_text(query)
     explicit, _, _ = bind_admet_endpoints(catalog, [], query, positive, {}, '', None)
     # Unknown literal endpoint IDs can be reported as unavailable. For a paraphrase
     # require both an actual catalog entry and a source span from this request.
     if any(key not in explicit and (key not in schema or key not in refs) for key in names):
-        raise ValueError('请按当前问题及可用端点目录选择 ADMET 指标。')
+        correction = '本轮明确点名的端点为 ' + '、'.join(explicit) + '。' if explicit else ''
+        raise EndpointProjectionError('请按当前问题及可用端点目录选择 ADMET 指标。' + correction)
     selected, unresolved, _ = bind_admet_endpoints(catalog, names, query, positive, refs, '', None)
     if unresolved or not set(names) <= set(selected):
-        raise ValueError('ADMET 端点与本轮问题不一致。')
+        raise EndpointProjectionError('ADMET 端点与本轮问题不一致，请核对指标、排除项和原文依据。')
     return tuple(selected), tuple((key, refs[key]) for key in selected if key in refs)
 
 
@@ -43,6 +49,8 @@ def current_source(rows, backend):
 
 def checked_prediction(result, smiles, backend):
     """The typed adapter has validated each endpoint. Bind these rows to this call."""
+    from src.admet.predictor import ADMETPredictor
+
     provenance = result.provenance
     if (not provenance or provenance.model_name != 'ADMET-AI'
             or provenance.input_digest != EvidenceLedger.output_digest(smiles)

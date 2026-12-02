@@ -85,6 +85,33 @@ def _discover_worker_python() -> str | None:
     return None
 
 
+def prediction_endpoint_ids(backend) -> list[str]:
+    """Read the configured model's endpoint catalog without starting it."""
+    if backend is not None and not isinstance(backend, ADMETAISubprocessBackend):
+        return list(getattr(backend, "endpoint_info", {}))
+    from csv import DictReader
+    from importlib.metadata import Distribution
+
+    if backend is not None:
+        worker = Path(backend.python_executable)
+    else:
+        configured = os.environ.get("ADMET_AI_PYTHON", "").strip()
+        worker = Path(configured) if configured else _worker_python_candidates()[0]
+    if not worker.is_file():
+        return []
+    prefix = worker.parent.parent if worker.parent.name.lower() in {"bin", "scripts"} else worker.parent
+    # The isolated backend requires Python 3.10. Read only its package metadata.
+    sites = [prefix / "Lib/site-packages", prefix / "lib/python3.10/site-packages"]
+    package = next(Distribution.discover(name="admet-ai", path=sites), None)
+    if package is None or package.version != ADMET_AI_VERSION:
+        return []
+    try:
+        with package.locate_file("admet_ai/resources/data/admet.csv").open(encoding="utf-8-sig", newline="") as data:
+            return [row["id"] for row in DictReader(data) if row.get("id")]
+    except (OSError, UnicodeError):
+        return []
+
+
 def _canonical_smiles(value: str) -> str | None:
     if Chem is None:
         raise RuntimeError("RDKit validation is unavailable")

@@ -405,6 +405,53 @@ def test_goal_revision_to_a_concept_uses_only_the_new_question():
         registry.close()
 
 
+@pytest.mark.parametrize('field', ['solubility', '水溶解度', 'Aqueous Solubility', 'Solubility_AqSolDB'])
+def test_aliases_in_an_admet_projection_do_not_block_other_scientific_steps(field):
+    from src.admet.predictor import ADMETPredictor
+    from src.agent.tooling.factory import build_tool_registry
+    from src.agent.tools.property_calculator import PropertyCalculator
+    from src.web.goal_tools import GoalTools
+    from test_admet_ai_integration import FakeBackend
+
+    values = ['CCO', 'CCN']
+    registry = build_tool_registry([PropertyCalculator(), ADMETPredictor(backend=FakeBackend())])
+    async def decide(current, turn):
+        if len(current['observations']) < 2:
+            return plan(('property_calculator', {'smiles': values}),
+                        ('admet_predictor', {'smiles': values, 'endpoints': [field]}))
+        return finish(*(row['id'] for row in current['observations']))
+
+    try:
+        state = GoalState('比较 CCO、CCN 的分子量，并预测水溶解度。')
+        result = asyncio.run(run(state, Model(decide), GoalTools(registry)))
+        assert [r['tool_name'] for r in state.receipts] == ['property_calculator', 'admet_predictor']
+        assert result['status'] == 'partial' and '未返回可用预测' in result['text']
+        assert all(s in result['text'] for s in ['46.07', '45.08', '水溶解度'])
+    finally:
+        registry.close()
+
+
+def test_bad_endpoint_gets_one_specific_repair_then_stops_without_scientific_dispatch():
+    from src.admet.predictor import ADMETPredictor
+    from src.agent.tooling.factory import build_tool_registry
+    from src.web.goal_tools import GoalTools
+    from test_admet_ai_integration import FakeBackend
+
+    registry = build_tool_registry([ADMETPredictor(backend=FakeBackend())])
+    async def decide(current, turn):
+        return plan(('admet_predictor', {'smiles': ['CCO'], 'endpoints': ['UnrequestedPredictor']}))
+
+    try:
+        model = Model(decide)
+        state = GoalState('请预测 CCO 的水溶解度。')
+        answer = asyncio.run(run(state, model, GoalTools(registry), calls=6))
+        assert len(model.inputs) == 2 and '端点' in model.inputs[1]['feedback']
+        assert 'Solubility_AqSolDB' in model.inputs[1]['feedback']
+        assert not state.receipts and answer['status'] != 'completed'
+    finally:
+        registry.close()
+
+
 def test_goal_can_choose_an_admet_batch_after_an_observation_and_recheck_its_source():
     from src.admet.predictor import ADMETPredictor
     from src.agent.tooling.factory import build_tool_registry

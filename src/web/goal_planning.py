@@ -990,8 +990,14 @@ class _GoalRun:
                         for s in steps):
                     raise ValueError
             except ValueError as exc:
+                from .goal_admet import EndpointProjectionError
                 self.feedback = 'Plan rejected: use plan_goal, catalog arguments and explicit user inputs.'
-                if self.numeric_condition:
+                if isinstance(exc, EndpointProjectionError):
+                    if self.rejected_plan_revision == revision:
+                        return self._stop(str(exc))
+                    self.rejected_plan_revision = revision
+                    self.feedback = str(exc)
+                elif self.numeric_condition:
                     notice = '请核对筛选条件和工具步骤中的候选及顺序。'
                     if self.rejected_plan_revision == revision:
                         return self._stop(notice)

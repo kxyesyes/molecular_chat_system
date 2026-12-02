@@ -8,6 +8,30 @@ from src.agent.tools.drug_likeness_assessment import DrugLikenessAssessment
 from src.agent.tools.property_calculator import PropertyCalculator
 
 
+def test_unloaded_admet_catalog_uses_the_configured_worker_package_metadata(tmp_path, monkeypatch):
+    from src.admet.predictor import ADMETPredictor
+    from src.web.goal_tools import GoalTools
+
+    executable = tmp_path / 'Scripts' / 'python.exe'
+    executable.parent.mkdir()
+    executable.touch()
+    packages = tmp_path / 'Lib' / 'site-packages'
+    dist_info = packages / 'admet_ai-1.4.0.dist-info'
+    dist_info.mkdir(parents=True)
+    (dist_info / 'METADATA').write_text('Name: admet-ai\nVersion: 1.4.0\n', encoding='utf-8')
+    data = packages / 'admet_ai' / 'resources' / 'data' / 'admet.csv'
+    data.parent.mkdir(parents=True)
+    data.write_text('id,name\nSolubility_AqSolDB,Aqueous Solubility\nHIA_Hou,Intestinal Absorption\n', encoding='utf-8')
+    monkeypatch.setenv('ADMET_AI_PYTHON', str(executable))
+    predictor = ADMETPredictor()
+    registry = build_tool_registry([predictor])
+    try:
+        assert GoalTools(registry).catalog['admet_predictor']['endpoint_ids'] == ['Solubility_AqSolDB', 'HIA_Hou']
+        assert predictor.backend is None
+    finally:
+        registry.close()
+
+
 @pytest.fixture
 def tools():
     from src.web.goal_tools import GoalTools

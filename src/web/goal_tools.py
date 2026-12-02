@@ -65,8 +65,8 @@ class GoalTools:
             entry = dict(_CATALOG.get(name, {}))
             entry['description'] = ' '.join(filter(None, (adapter.spec.description, entry.get('description'))))
             if name == 'admet_predictor':
-                backend = getattr(adapter.tool, 'backend', None)
-                entry['endpoint_ids'] = list(getattr(backend, 'endpoint_info', {}))
+                from src.admet.backend import prediction_endpoint_ids
+                entry['endpoint_ids'] = prediction_endpoint_ids(getattr(adapter.tool, 'backend', None))
             available[name] = entry
         return available
 

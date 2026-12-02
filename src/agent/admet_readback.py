@@ -14,6 +14,7 @@ ASSESSMENTS = ('assess_outcome', *PRIORITY_READS)
 READ_FIELDS = ('value', 'compare', 'explain', *PAIR_DIFFERENCES, *ASSESSMENTS)
 ENDPOINT_ALIASES = {'herg': 'hERG', 'dili': 'DILI', 'bbb': 'BBB_Martins', '水溶解度': 'Solubility_AqSolDB',
                     '溶解度': 'Solubility_AqSolDB', '水溶性': 'Solubility_AqSolDB',
+                    'solubility': 'Solubility_AqSolDB', 'aqueous solubility': 'Solubility_AqSolDB',
                     '肝毒性': 'DILI', '肝损伤': 'DILI', '半衰期': 'Half_Life_Obach'}
 READ_INSTRUCTION = (
     'For a simple ADMET read, return finish/chat with text containing only '
