@@ -111,8 +111,31 @@ def test_priority_uses_endpoint_order_and_exposes_the_basis_for_a_provisional_ra
 def test_admet_priority_without_directions_identifies_the_missing_criterion(evidence):
     from src.web.web_business import WebTurnProjection
     turn = WebTurnProjection('这些已有性质能否定先后？', 'owner', [{'candidate_evidence': evidence}])
-    answer = turn.admet_read_result(dict(field='assess_priority', endpoints=['DILI'], positions=[1, 2]))
+    answer = turn.admet_read_result(dict(field='assess_priority_basis', endpoints=['DILI'], positions=[1, 2]))
+    assert answer['status'] == 'completed'
     assert all(s in answer['content'] for s in ('DILI', '方向', '实测')) and ' → ' not in answer['content']
+
+
+def test_requested_order_is_partial_until_the_direction_is_bound(evidence):
+    from src.web.web_business import WebTurnProjection
+    turn = WebTurnProjection('请按 DILI 从低到高，给出验证的先后顺序。', 'owner', [{'candidate_evidence': evidence}])
+    read = dict(field='assess_priority', endpoints=['DILI'], positions=[1, 2])
+    for extra in ({}, {'directions': ['unspecified']}):
+        answer = turn.admet_read_result({**read, **extra})
+        assert answer['status'] == 'partial' and '0.40007' in answer['content'] and ' → ' not in answer['content']
+    answer = turn.admet_read_result({**read, 'directions': ['lower']})
+    assert answer['status'] == 'completed' and '候选 2 CCN → 候选 1 CCO' in answer['content']
+
+
+def test_bbb_short_name_uses_the_returned_model_column_and_keeps_the_preference(evidence):
+    from src.web.web_business import WebTurnProjection
+    for row, value in zip(evidence['candidates'], (.61, .32)):
+        row['admet']['endpoints']['BBB_Martins'] = dict(value=value, unit='-', task_type='classification')
+    turn = WebTurnProjection('先按入脑倾向由高到低，再按 DILI 由低到高排序。', 'owner', [{'candidate_evidence': evidence}])
+    answer = turn.admet_read_result(dict(field='assess_priority', positions=[1, 2], endpoints=['BBB', 'DILI'],
+        directions=['higher', 'lower'], endpoint_refs={'BBB': '入脑倾向'}))
+    assert answer['status'] == 'completed' and 'BBB_Martins' in answer['content']
+    assert '0.61' in answer['content'] and '候选 1 CCO → 候选 2 CCN' in answer['content']
 
 
 def test_home_delivers_a_judgment_from_owned_rows_without_new_predictions(evidence, tmp_path):

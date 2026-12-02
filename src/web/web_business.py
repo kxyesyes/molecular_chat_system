@@ -660,11 +660,8 @@ class WebTurnProjection:
         unresolved = []
         catalog = admet_read_catalog(evidence, self.session_id)
         if catalog:
-            selected, unresolved = bind_admet_endpoints(catalog['endpoints'], endpoints, query, positive,
-                                                        endpoint_refs or {}, judgment)
-            if selected != endpoints:
-                directions = None  # The preference order belonged to the original criterion list.
-            endpoints = selected
+            endpoints, unresolved, directions = bind_admet_endpoints(
+                catalog['endpoints'], endpoints, query, positive, endpoint_refs or {}, judgment, directions)
         if not positions and operation != 'compare':
             positions = focus.get('positions', [])
         full_precision = re.search(r'完整(?:精度|原值|数值)|(?:不要|无需|不)(?:四舍五入|舍入)|'

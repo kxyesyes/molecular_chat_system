@@ -9,9 +9,10 @@ from itertools import groupby
 
 _ENDPOINT = re.compile(r'[A-Za-z0-9_-]{1,100}')
 PAIR_DIFFERENCES = ('subtract', 'absolute_difference')
-ASSESSMENTS = ('assess_outcome', 'assess_priority')
+PRIORITY_READS = ('assess_priority', 'assess_priority_basis')
+ASSESSMENTS = ('assess_outcome', *PRIORITY_READS)
 READ_FIELDS = ('value', 'compare', 'explain', *PAIR_DIFFERENCES, *ASSESSMENTS)
-ENDPOINT_ALIASES = {'herg': 'hERG', 'dili': 'DILI', '水溶解度': 'Solubility_AqSolDB',
+ENDPOINT_ALIASES = {'herg': 'hERG', 'dili': 'DILI', 'bbb': 'BBB_Martins', '水溶解度': 'Solubility_AqSolDB',
                     '溶解度': 'Solubility_AqSolDB', '水溶性': 'Solubility_AqSolDB',
                     '肝毒性': 'DILI', '肝损伤': 'DILI', '半衰期': 'Half_Life_Obach'}
 READ_INSTRUCTION = (
@@ -25,8 +26,9 @@ READ_INSTRUCTION = (
     'compare for extrema or ordering, absolute_difference for how far apart two scores are. '
     'A question asking what decision the evidence supports is an ADMET read, even if every value is known. '
     'For whether these predictions establish an actual outcome, choose assess_outcome and add judgment, '
-    'a short verbatim phrase from the question naming that outcome. For whether to prioritize candidates '
-    'using the predicted criteria, choose assess_priority. Use all intended endpoint IDs in priority order '
+    'a short verbatim phrase from the question naming that outcome. For a requested candidate order '
+    'choose assess_priority. Choose assess_priority_basis only if the user just wants to know whether '
+    'the predictions suffice to prioritize candidates. Use all intended endpoint IDs in priority order '
     'and add directions in the same order ("higher" or "lower" only for an expressed preference, '
     '"unspecified" otherwise). If the user limits the basis of the judgment to one endpoint, use only it. '
     'Never add a desirable endpoint as if the user had requested it. Do not propose scores or conclusions. '
@@ -53,7 +55,7 @@ def valid_admet_read(read):
             and read['source'] == 'admet' and read['field'] in READ_FIELDS
             and (('judgment' in read) == (read['field'] == 'assess_outcome'))
             and ('judgment' not in read or isinstance(read['judgment'], str) and 0 < len(read['judgment']) <= 180)
-            and ('directions' not in read or read['field'] == 'assess_priority'
+            and ('directions' not in read or read['field'] in PRIORITY_READS
                  and isinstance(read['directions'], list) and isinstance(read['endpoints'], list)
                  and len(read['directions']) == len(read['endpoints'])
                  and all(d in ('higher', 'lower', 'unspecified') for d in read['directions']))
@@ -108,10 +110,11 @@ def admet_read_catalog(evidence, session_id):
             'previous_operation': {k: saved[k] for k in ('field', 'minuend', 'subtrahend') if k in saved}}
 
 
-def bind_admet_endpoints(catalog, proposed, query, positive, refs, judgment):
+def bind_admet_endpoints(catalog, proposed, query, positive, refs, judgment, directions):
     """Bind criteria to the requested evidence, separately from the outcome it might support."""
-    names = {key.casefold(): key for key in catalog}
-    names.update(ENDPOINT_ALIASES)
+    names = {**ENDPOINT_ALIASES, **{key.casefold(): key for key in catalog}}
+    proposed = [names.get(key.casefold(), key) for key in proposed]
+    refs = {names.get(key.casefold(), key): term for key, term in refs.items()}
     pattern = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
     matcher = re.compile(r'(?<![A-Za-z0-9_])(?:' + pattern + r')(?![A-Za-z0-9_])', re.I)
     basis = positive.replace(judgment, '') if judgment else positive
@@ -133,7 +136,8 @@ def bind_admet_endpoints(catalog, proposed, query, positive, refs, judgment):
                 unresolved.append(key)
         else:
             bound.append(key)
-    return list(dict.fromkeys([*bound, *explicit])), unresolved
+    selected = list(dict.fromkeys([*bound, *explicit]))
+    return selected, unresolved, directions if selected == proposed else None
 
 
 def _endpoint_value(name, detail):
@@ -188,7 +192,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     if not positions and len(rows) > 1 and operation not in ('compare', *ASSESSMENTS):
         return {'content': '想查看本批的哪个候选？请提供编号或结构。', 'status': 'needs_clarification'}
     positions = list(dict.fromkeys(positions or range(1, len(rows) + 1)))
-    if operation in ('compare', 'assess_priority') and len(positions) < 2:
+    if operation in ('compare', *PRIORITY_READS) and len(positions) < 2:
         return {'content': '比较需要至少两个候选。', 'status': 'needs_clarification'}
 
     lines, missing = [], False
@@ -230,7 +234,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                     else:
                         explanations[key] = f'{name}的回归值是模型对该端点的数值估计，实验测量需要单独核实。'
     if operation not in ('explain', 'assess_outcome') and len(positions) > 1 and (
-            operation in (*PAIR_DIFFERENCES, 'assess_priority') or not values_only):
+            operation in (*PAIR_DIFFERENCES, *PRIORITY_READS) or not values_only):
         for key, values in scores.items():
             if len(values) != len(positions):
                 continue
@@ -268,11 +272,12 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     if operation == 'assess_outcome':
         lines.append(f'不能仅凭这些 ADMET 预测判定“{judgment}”。'
                      '当前表缺少针对所问结局的实测数据和候选间的直接比较。')
-    elif operation == 'assess_priority':
+    elif operation in PRIORITY_READS:
         if missing:
             lines.append('当前证据不足以排定验证先后，需补齐各候选可直接比较的优先指标。')
         elif (not directions or len(directions) != len(endpoints)
               or any(d not in ('higher', 'lower') for d in directions)):
+            missing = operation == 'assess_priority'
             lines.append('这些预测可以支持初筛比较。要定出唯一顺序，还需明确各指标希望更高还是更低的方向；'
                          '要确认实际优劣，则缺少同条件下的实测数据。')
         else:
