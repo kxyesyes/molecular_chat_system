@@ -60,7 +60,7 @@ class GoalCondition:
     pending_action: str | None = None
 
     @classmethod
-    def bind(cls, proposal, query, subjects, previous=None, *, infer_dimension=False):
+    def bind(cls, proposal, query, subjects, previous=None, *, infer_dimension=False, property_only=False):
         fields = {'metric', 'operator', 'threshold', 'unit', 'action'}
         if not isinstance(proposal, dict) or proposal.keys() - {'smiles'} != fields:
             raise ValueError('请明确用于筛选候选的性质、阈值和后续操作。')
@@ -117,6 +117,9 @@ class GoalCondition:
         prohibited = named_rule and not _RULE.search(positive_intent_text(query))
         preview = prohibited or preview_requested(query)
         action = proposal['action']
+        if preview and property_only and action == 'drug_likeness_assessment':
+            # The proposed step measures the filter; the user's preview bounds any later rule check.
+            action = 'select'
         if (action not in ('select', 'drug_likeness_assessment') or preview and action != 'select'
                 or action == 'select' and not preview and named_rule
                 or action == 'drug_likeness_assessment' and not (named_rule or previous and previous.action == action)):

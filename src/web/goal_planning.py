@@ -17,7 +17,7 @@ from src.agent.scientific_session.decision_execution import settle_owned_call
 from src.agent.scientific_session.decision_policy import schema_correction
 from .result_summary import TOOL_LABELS
 from .property_comparison import difference_metric, raw_descriptor_values
-from .goal_condition import EXISTING_ONLY, GoalCondition, threshold_request
+from .goal_condition import EXISTING_ONLY, GoalCondition, preview_requested, threshold_request
 
 
 class GoalState:
@@ -80,6 +80,7 @@ When numeric_condition is true, your first plan_goal arguments must also declare
 "metric" (molecular_weight/logp/tpsa/qed/hba/hbd), "operator" (>, >=, <, <=), numeric "threshold",
 "unit" (Da/dimensionless/Å²/count as applicable) and
 "action" ("drug_likeness_assessment" for a requested check, "select" for a hypothetical selection).
+If preview_only is true, use "select" and plan only the property measurement needed for the preview.
 The server binds the subjects. Use an array of literal ordered SMILES in property_calculator.arguments.smiles.
 Keep this property step in the plan. verified_selection, when present, is the server's comparison of
 the bound rows; use exactly those SMILES in order for an authorized rule check. An empty list or a request
@@ -251,6 +252,10 @@ def _checked_report(steps, observations, *, notice='', status='completed', diffe
                   and all('lipinski_violations' in row and 'smiles' in row for row in observation['facts'])):
                 paragraphs.append('\n'.join(f"{row['smiles']}：Lipinski 违反 {row['lipinski_violations']} 项。"
                                             for row in observation['facts']))
+            elif not observation['ok']:
+                name = 'Lipinski 规则检查' if lipinski and step.tool_name == 'drug_likeness_assessment' else TOOL_LABELS[step.tool_name]
+                subjects = step.arguments.get('smiles', [step.arguments.get('uniprot_id')])
+                paragraphs.append(f"{'、'.join(subjects)} 的 {name}未完成。{observation['message']}")
             else:
                 paragraphs.append(observation['message'])
         else:
@@ -586,6 +591,8 @@ class _GoalRun:
             requested_checks=self.required_checks)
         if self.numeric_condition:
             request['numeric_condition'] = True
+            if preview_requested(self.state.goal):
+                request['preview_only'] = True
             if self.state.previous_condition:
                 request['previous_condition'] = vars(self.state.previous_condition)
             if self.state.condition:
@@ -726,9 +733,14 @@ class _GoalRun:
                         prior = self.state.previous_condition
                         subjects = selection_subjects(positive_intent_text(self.state.goal),
                             referenced_smiles=self.state.referenced_smiles or (prior.smiles if prior else ()))
+                        match args.get('steps'):
+                            case [{'tool_name': 'property_calculator', 'arguments': _}]:
+                                property_only = True
+                            case _:
+                                property_only = False
                         bound = GoalCondition.bind(args.pop('condition'), self.state.goal,
                             [v for k, v in subjects.items() if k.startswith('smiles:')], prior,
-                            infer_dimension=bool(self.state.prior_read and revision == 1))
+                            infer_dimension=bool(self.state.prior_read and revision == 1), property_only=property_only)
                         if self.state.condition and self.state.condition != bound:
                             raise ValueError
                         self.state.condition = bound

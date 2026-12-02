@@ -132,7 +132,7 @@ def test_failed_rule_keeps_both_verified_descriptor_results(tmp_path, monkeypatc
     result, _ = run_web_turn(handler, '请计算 CCO 的相对分子质量。若超过 45 Da 就检查 Lipinski。'
                              '上一轮的油水分配读数依据什么？', history, 'owner')
     assert result['status'] == 'partial'
-    assert all(word in result['content'] for word in ('RDKit', 'CCCO', '46.07', 'CCO', '失败'))
+    assert all(word in result['content'] for word in ('RDKit', 'CCCO', '46.07', 'CCO 的 Lipinski 规则检查未完成', '失败'))
     assert attempted == ['CCO']
 
 
@@ -169,4 +169,26 @@ def test_explicit_goal_can_read_a_verified_single_descriptor_and_check_only_new_
                                   '若超过 500 Da，再查 Lipinski。', history, 'owner', type='goal_start')
     assert result['status'] == 'completed'
     assert all(word in result['content'] for word in ('RDKit', 'CCCO', '46.07', '跳过'))
+    assert [f['tool'] for f in frames if f.get('phase') == 'observed'] == ['property_calculator']
+
+
+def test_preview_only_runs_the_proposed_property_step_if_model_labels_the_hypothetical_rule_as_execution(tmp_path):
+    async def decide(request, n):
+        if 'clauses' in request:
+            return read_proposal(request, True)
+        if request['observations']:
+            return finish(*(row['id'] for row in request['observations']))
+        # Captured on the explicit homepage goal: the proposed physical step was correct.
+        action = plan(PROPERTY)
+        action.arguments['condition'] = dict(metric='molecular_weight', operator='>', threshold=40, unit='Da',
+                                             action='drug_likeness_assessment')
+        return action
+    handler = make_web_handler([PropertyCalculator(), DrugLikenessAssessment()],
+                               SQLiteAgentStateStore(tmp_path / 'preview.sqlite'), Model(decide))
+    history = [{'property_evidence': dict(canonical_smiles='CCCO', trace_id='old', evidence_id='ev',
+                                          session_id='owner', logp=0.389, molecular_weight=60.1)}]
+    result, frames = run_web_turn(handler, '之前的 logP 取自什么方法？另外，CCO 分子量高于 40 Da 时才检查 Lipinski。'
+                                  '只告诉我会不会查，规则先别执行。', history, 'owner')
+    assert result['status'] == 'completed'
+    assert all(word in result['content'] for word in ('RDKit', '46.07', 'CCO', '未执行'))
     assert [f['tool'] for f in frames if f.get('phase') == 'observed'] == ['property_calculator']
