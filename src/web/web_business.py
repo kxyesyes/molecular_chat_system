@@ -602,7 +602,7 @@ class WebTurnProjection:
     def read_admet(self, operation, endpoints, positions, *, minuend=None, subtrahend=None,
                    include_explanation=False, quoted_values=None, query=None):
         from src.agent.admet_readback import (
-            ENDPOINT_ALIASES, PAIR_DIFFERENCES, admet_read_catalog, read_admet_evidence,
+            ENDPOINT_ALIASES, PAIR_DIFFERENCES, admet_read_catalog, default_pair_order, read_admet_evidence,
         )
         from src.agent.contracts.displayed_row import descriptor_positions, separate_row_subtraction
         from src.agent.planning.request_parsing import positive_intent_text
@@ -639,11 +639,13 @@ class WebTurnProjection:
             explicit_rows = named_rows
         if literal:
             minuend, subtrahend = literal
-            positions = list(dict.fromkeys(explicit_rows or positions or literal))
+            positions = list(dict.fromkeys(explicit_rows or positions))
             if len(positions) == 1 and positions[0] in literal:
                 positions.extend(row for row in literal if row not in positions)
-        elif operation in PAIR_DIFFERENCES:
+        if operation in PAIR_DIFFERENCES:
             # Keep display order independent of arithmetic roles.
+            if not positions:
+                positions = default_pair_order(operation, len(rows), minuend, subtrahend, explicit_rows)
             if any(position not in positions for position in explicit_rows):
                 return self._clarify_admet_read('请核对要相减的两个候选及其顺序。')
         elif explicit_rows and (named or operation != 'compare' or len(explicit_rows) > 1):

@@ -17,6 +17,8 @@ READ_INSTRUCTION = (
     '{"source":"admet","field":"...","positions":[],"endpoints":[],'
     '"scope":"existing","remaining":""}. Return the matching field, exact endpoint IDs and '
     '1-based positions in the requested table display order; the server supplies the values. '
+    'For a pair difference, positions may be [] when no display order is specified and the pair is uniquely '
+    'identified by the arithmetic roles or by the only two rows. '
     'Choose the field from the current question: value for numbers, explain for meanings, '
     'compare for extrema or ordering, absolute_difference for how far apart two scores are. '
     'Ordering alone never asks for subtraction. If the user wants the gap as well as the winner, '
@@ -103,6 +105,19 @@ def _endpoint_value(name, detail):
     return value
 
 
+def default_pair_order(operation, row_count, minuend, subtrahend, referenced_rows=()):
+    """With no requested display order, show a uniquely bound pair in original table order."""
+    if operation == 'subtract' and type(minuend) is int and type(subtrahend) is int:
+        return sorted((minuend, subtrahend))
+    if operation == 'absolute_difference':
+        selected = sorted(set(referenced_rows))
+        if len(selected) == 2:
+            return selected
+        if row_count == 2:
+            return [1, 2]
+    return []
+
+
 def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions, minuend=None, subtrahend=None,
                         include_explanation=False, quoted_values=None, full_precision=False, values_only=False):
     """Render trusted endpoint values. Arguments describe what to read; they carry no measurements."""
@@ -112,6 +127,8 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     if (operation not in READ_FIELDS or not isinstance(endpoints, list) or not endpoints
             or any(not isinstance(key, str) or not _ENDPOINT.fullmatch(key) for key in endpoints)):
         return {'content': '请指定要查看的 ADMET 端点。', 'status': 'needs_clarification'}
+    if positions == []:
+        positions = default_pair_order(operation, len(rows), minuend, subtrahend)
     if not isinstance(positions, list) or any(type(i) is not int or not 1 <= i <= len(rows) for i in positions):
         return {'content': f'本批有 {len(rows)} 个候选，请核对编号。', 'status': 'needs_clarification'}
     if operation in PAIR_DIFFERENCES and (len(positions) != 2 or positions[0] == positions[1]):

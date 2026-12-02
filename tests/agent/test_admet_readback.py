@@ -53,6 +53,37 @@ def test_signed_difference_operands_are_independent_of_display_order(evidence):
     assert focus['positions'] == [2, 1] and (focus['minuend'], focus['subtrahend']) == (1, 2)
 
 
+@pytest.mark.parametrize('field,roles,query,numeric', [
+    ('subtract', {'minuend': 1, 'subtrahend': 2}, 'CCN 为起点、CCO 为终点，DILI 的终点减起点是多少？', '第 1 项 − 第 2 项） = 0.00001'),
+    ('subtract', {'minuend': 2, 'subtrahend': 1}, '反过来，告诉我 DILI 的有符号变化。', '第 2 项 − 第 1 项） = -0.00001'),
+    ('absolute_difference', {}, '这两者的 DILI 相差多少？', '绝对差 = 0.00001')])
+def test_unique_pair_read_with_no_display_order_uses_original_table_order(evidence, field, roles, query, numeric):
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    turn = WebTurnProjection(query, 'owner', [{'candidate_evidence': evidence}])
+    read = dict(source='admet', field=field, endpoints=['DILI'], positions=[], scope='existing', remaining='', **roles)
+    answer = read_result(turn, read, enable_tools=False)
+    assert answer['status'] == 'completed', answer
+    assert numeric in answer['content']
+    assert answer['content'].index('CCO') < answer['content'].index('CCN')
+    assert turn.entry['candidate_evidence']['read_focus']['positions'] == [1, 2]
+
+
+def test_unordered_pair_cannot_discard_an_explicit_conflicting_subject(evidence):
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    third = deepcopy(evidence['candidates'][0])
+    third['canonical_smiles'] = 'CO'
+    evidence['candidates'].append(third)
+    read = dict(source='admet', field='subtract', endpoints=['DILI'], positions=[], scope='existing', remaining='',
+                minuend=1, subtrahend=2)
+    turn = WebTurnProjection('以 CO 为起点、CCN 为终点，DILI 有符号差是多少？', 'owner', [{'candidate_evidence': evidence}])
+    assert read_result(turn, read, enable_tools=False)['status'] == 'partial'
+    unspecified = WebTurnProjection('它们的 DILI 差多少？', 'owner', [{'candidate_evidence': evidence}])
+    read = {key: value for key, value in read.items() if key not in ('minuend', 'subtrahend')}
+    assert read_result(unspecified, {**read, 'field': 'absolute_difference'}, enable_tools=False)['status'] == 'partial'
+
+
 def test_signed_difference_does_not_infer_direction_from_display_order(evidence):
     from src.web.result_readback import read_result
     from src.web.web_business import WebTurnProjection
