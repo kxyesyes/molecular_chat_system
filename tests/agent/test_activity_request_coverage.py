@@ -157,3 +157,39 @@ def test_a_late_measurement_failure_cannot_release_a_dependent_prediction(tmp_pa
         interpret(measurement=dict(quantity='IC50', reading='0 nM', output='pIC50'))])
     assert len(proposals) == 2 and status == 'partial'
     assert '必须大于零' in text and not calls
+
+
+@pytest.mark.parametrize('container,reviewed,field,allowed', [
+    ('另开一张单：请预测 CCN 对 BuChE 的活性，两份报告各算各的',
+     '请预测 CCN 对 BuChE 的活性，两份报告各算各的', 'prediction', True),
+    ('研究问题二：请预测 CCN 对 BuChE 的活性，把它单独交付',
+     '请预测 CCN 对 BuChE 的活性', 'independent_prediction', True),
+    ('如果换算成功，另开一张单：请预测 CCN 对 BuChE 的活性',
+     '另开一张单：请预测 CCN 对 BuChE 的活性', 'independent_prediction', False),
+    ('请预测 CCN 对 BuChE 的活性，仅在换算成功后执行',
+     '请预测 CCN 对 BuChE 的活性', 'independent_prediction', False),
+    ('换算成功后：请预测 CCN 对 BuChE 的活性',
+     '请预测 CCN 对 BuChE 的活性', 'independent_prediction', False),
+    ('请预测 CCN 对 BuChE 的活性，换算失败就不要预测',
+     '请预测 CCN 对 BuChE 的活性', 'independent_prediction', False),
+    ('请预测 CCN 对 BuChE 的活性。换算失败就不要预测',
+     '请预测 CCN 对 BuChE 的活性', 'independent_prediction', False),
+    ('请预测 CCN 对 BuChE 的活性，另预测 CCO 对 PDE 的活性',
+     '另预测 CCO 对 PDE 的活性', 'independent_prediction', False),
+    ('换算成功才请预测 CCN 对 BuChE 的活性',
+     '请预测 CCN 对 BuChE 的活性', 'prediction', False),
+])
+def test_the_failed_result_review_binds_the_revised_citation_to_the_entire_instruction(container, reviewed, field, allowed):
+    from src.web.activity_quantity import ActivityRequestReview
+    clause = '请预测 CCN 对 BuChE 的活性'
+    query = '样品 IC50 为 0 nM，请换算成 pIC50。' + container + '。'
+    reading = dict(quantity='IC50', reading='0 nM', output='pIC50')
+    review = ActivityRequestReview()
+    assert isinstance(review.accept(interpret(measurement=reading, prediction=clause), query, can_revise=True), str)
+    proposal = {field: reviewed}
+    if field == 'prediction':
+        proposal['measurement'] = reading
+    result = review.accept(interpret(**proposal), query, can_revise=False)
+    assert result.status == 'partial' and '必须大于零' in result.text
+    assert result.prediction == (clause if allowed else None)
+    assert result.prediction_smiles == (('CCN',) if allowed else ())

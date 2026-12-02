@@ -47,8 +47,8 @@ COVERAGE_REVIEW = ('Compare the remaining source with the original request and t
                    'source strings in order. If a prediction quote contains a measurement, narrow it '
                    'to the original prediction clause. If the measurement failed, consider its actual '
                    'failure: only an expressly separate prediction may proceed. For that case return '
-                   'only independent_prediction with the complete, verbatim independent instruction '
-                   'including its coordinating words. Otherwise clarify or quote the unmet condition.')
+                   'independent_prediction with a verbatim citation from that separate instruction. '
+                   'Include the words showing why it is independent. Otherwise clarify or quote the unmet condition.')
 
 
 def quantity_scope(query):
@@ -133,10 +133,23 @@ class UncoveredActivityRequest:
             return self.incomplete()
         args = decision.arguments
         if self.missing == 'independent_prediction':
-            if set(args) != {'independent_prediction'}:
+            if set(args) == {'independent_prediction'}:
+                source = args['independent_prediction']
+            elif set(args) in ({'prediction'}, {'prediction', 'measurement'}):
+                # Some providers return the original envelope with an expanded
+                # citation after reviewing the failure. Keep the first operation.
+                accepted = self.accepted.arguments
+                source, clause = args['prediction'], accepted['prediction']
+                if (args.get('measurement', accepted['measurement']) != accepted['measurement']
+                        or not isinstance(source, str) or not isinstance(clause, str)):
+                    return self.incomplete()
+                trim = ' \t\r\n,.!?;，。！？；'
+                source, clause = source.strip(trim), clause.strip(trim)
+                if not clause or clause == source or clause not in source:
+                    return self.incomplete()
+            else:
                 return self.incomplete()
-            return interpret_quantity(self.accepted, query, verified_measurement=self.view,
-                                     independent_source=args['independent_prediction'])
+            return interpret_quantity(self.accepted, query, verified_measurement=self.view, independent_source=source)
         if args == {'background': list(self.sources)}:
             from .decision_request import _RISK_SCAN
             from .activity_measurement import _PIC50_SCALE, has_concentration_reading
@@ -313,28 +326,43 @@ def _unmet_measurement(text):
     return ActivityIntent('\n\n'.join(filter(None, (text, '换算未完成，尚未确认可独立执行预测。'))), 'partial')
 
 
-def _has_independent_scope(query, source, prediction):
-    """Require the source of a separate instruction, including its original opening.
-
-    A span starting inside a condition may look indistinguishable from a command.
-    Commas therefore do not establish a new independent sentence here.
-    """
+def _has_independent_scope(query, source, prediction, parser, smiles, target):
+    """Check the reviewed citation in its original enclosing instruction."""
+    from src.agent.tools.activity_input import requested_activity_endpoint, requested_activity_species
     from .decision_request import _RISK_SCAN
-    if not isinstance(source, str) or not isinstance(prediction, str):
+    from .result_readback import _CONDITION
+    if not isinstance(source, str) or not smiles:
         return False
-    source = source.strip().rstrip('。.!！?？；;')
+    source = source.strip(' \t\r\n。.!！?？；;')
+    prediction = prediction.strip(' \t\r\n。.!！?？；;')
     sentences = re.split(r'[。!?！？;；\n]|\.(?=\s|$)', query)
-    clause = prediction.strip(' 。.!！?？；;')
-    if not source or not clause or not source.endswith(clause) or source not in [part.strip() for part in sentences]:
+    sections = [part for part in sentences if source and source in part and prediction in part]
+    if len(sections) != 1:
         return False
-    action = next((token for token in _RISK_SCAN.finditer(source.casefold()) if token.lastgroup == 'action'), None)
-    if not action or re.search(r'[,，]', source):
+    section, = sections
+    actions = {token.group() for token in _RISK_SCAN.finditer(prediction.casefold()) if token.lastgroup == 'action'}
+    if (positive_intent_text(section) != section or _CONDITION.search(section)
+            or re.search(r'前提|仅(?:当|在)|(?<!刚)才(?:能|可|请|预测)|'
+                         r'(?:后|时)\s*(?=[,，:：]|请|再|才)|'
+                         r'\b(?:when|after|once|provided that)\b', section, re.I)
+            or not actions):
         return False
-    # Only coordinating or politeness markers can precede the affirmative action.
-    # The model establishes independence; the quotation cannot drop an antecedent.
-    return re.fullmatch(r'(?:另[外请]?|单独|独立|请|也|同时|\s|'
-                        r'\b(?:separately|independently|also|additionally|please)\b)*',
-                        source[:action.start()], re.I) is not None
+    # A separate sentence can qualify or prohibit precisely the action the
+    # review quoted. Its affirmative-looking substring cannot override that.
+    for part in sentences:
+        positive = positive_intent_text(part).casefold()
+        if any(action in part.casefold() and action not in positive for action in actions):
+            return False
+    try:
+        for span in dict.fromkeys((source, section)):
+            _, scoped_smiles, scoped_target = parse_activity_input(span, parser)
+            if ((scoped_smiles, scoped_target) != (smiles, target)
+                    or requested_activity_species(span) != requested_activity_species(prediction)
+                    or requested_activity_endpoint(span) != requested_activity_endpoint(prediction)):
+                return False
+    except ValueError:
+        return False
+    return True
 
 
 def interpret_quantity(decision, query, *, verified_measurement=None, independent_source=None):
@@ -387,10 +415,9 @@ def interpret_quantity(decision, query, *, verified_measurement=None, independen
         notice = '预测的前置条件尚未核验，未执行预测。'
         return ActivityIntent('\n\n'.join(filter(None, (text, notice))), 'partial')
     clause = args['prediction']
-    if 'measurement' in args and status != 'completed':
-        if not _has_independent_scope(query, independent_source, clause):
-            return _unmet_measurement(text)
-        status = 'partial'
+    failed_measurement = 'measurement' in args and status != 'completed'
+    if failed_measurement and not independent_source:
+        return _unmet_measurement(text)
     positive_query = positive_intent_text(query)
     if isinstance(clause, str) and clause in query and clause not in positive_query:
         # A quoted operation can end with a prohibition on invented values.
@@ -420,6 +447,10 @@ def interpret_quantity(decision, query, *, verified_measurement=None, independen
                 _, smiles, _ = parse_activity_input(clause, parser)
             except ValueError:
                 smiles = []
+            if failed_measurement:
+                if not _has_independent_scope(query, independent_source, clause, parser, smiles, target):
+                    return _unmet_measurement(text)
+                status = 'partial'
             missing = (['完整的分子 SMILES'] if not smiles else []) + (['预测靶点（PDE 或 BuChE）'] if not target else [])
             omitted = list(dict.fromkeys(name for _, name in _unbound_prediction_inputs(
                 positive_query, clause, smiles, measured='measurement' in args)))
