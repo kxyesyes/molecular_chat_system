@@ -1846,13 +1846,15 @@ class WebDecisionRuntime:
             # only be consulted by a readback explicitly scoped to a named batch.
             activity_history = (sender.scientific_memory[:-1]
                                 if envelope.reference is None and envelope.selection is None else None)
-            from .molecular_row_readback import pending_table_catalog, read_molecular_row, row_read_requested
+            from .molecular_row_readback import (TABLES, has_row_reference, owned_tables,
+                pending_table_catalog, read_molecular_row, row_read_requested)
             table_question = projection.history[-1].get('row_read_pending') if projection.history else None
             followup = None
             if envelope.selection is None:
-                def read_table(selected_table=None):
+                def read_table(selected_table=None, selected_position=None, read_question=None):
                     return read_molecular_row(projection, getattr(sender, '_ligand_preflight', None),
-                        self.references, envelope.reference, selected_table=selected_table)
+                        self.references, envelope.reference, selected_table=selected_table,
+                        selected_position=selected_position, read_question=read_question)
                 if row_read_requested(envelope.query, table_question):
                     followup = await settle_owned_call(read_table, worker_owner=turn.worker_owner)
                 elif table_question:
@@ -1865,14 +1867,30 @@ class WebDecisionRuntime:
                         if (choice and choice['position'] == table_question['position'] and not choice['remaining']
                                 and choice['scope'] == 'current'):
                             followup = await settle_owned_call(lambda: read_table(choice['source']), worker_owner=turn.worker_owner)
-            from .result_readback import available_reads, independent_read_clause
+            from .result_readback import available_reads, independent_read_clause, prior_catalog_projection
             initial_catalog = available_reads(projection) if followup is None and not (
                 envelope.selection or envelope.reference or table_question) else {}
+            identities = {}
+            if (followup is None and not envelope.selection and not table_question and has_row_reference(envelope.query) and
+                    (envelope.reference or getattr(sender, '_ligand_preflight', None))):
+                owned, _ = await settle_owned_call(lambda: owned_tables(projection,
+                    getattr(sender, '_ligand_preflight', None), self.references, envelope.reference),
+                    worker_owner=turn.worker_owner)
+                identities = {f'list_{key}': {'field': 'identity', 'positions': len(rows), 'table_name': TABLES[key]}
+                              for key, rows in owned.items()}
+            prior_projection = None
+            previous_tables = {}
+            if SOURCES.intersection(initial_catalog) and activity_history and len(activity_history) > 1:
+                prior_projection = prior_catalog_projection(projection, activity_history)
+                previous_tables = {key: value for key, value in available_reads(prior_projection).items()
+                                   if key in SOURCES}
             # A phrase-only shortcut cannot decide which of two published tables the user meant,
             # nor declare a composite complete after its read. Resolve those turns with Pi first.
             competing = len(SOURCES.intersection(initial_catalog)) > 1
             separate_clause = bool(initial_catalog and independent_read_clause(envelope.query)[1])
-            model_first = competing or separate_clause or bool(initial_catalog and receipt_backed(projection, initial_catalog))
+            current_receipt = bool(initial_catalog and receipt_backed(projection, initial_catalog))
+            whole_request = bool(competing or identities or current_receipt)
+            model_first = whole_request or separate_clause
             if (followup is None and not model_first and envelope.reference is None and envelope.selection is None
                     and selected_activity_values_requested(envelope.query)):
                 followup = await settle_owned_call(projection.selected_activity_values, worker_owner=turn.worker_owner)
@@ -1890,11 +1908,16 @@ class WebDecisionRuntime:
                 card = envelope.selection is not None or envelope.reference is not None
                 read_question, next_action = independent_read_clause(envelope.query)
                 historical = not card and previous_batch_requested(read_question)
-                read_projection = prior_catalog_projection(projection, activity_history) if historical else projection
+                read_projection = ((prior_projection or prior_catalog_projection(projection, activity_history))
+                                   if historical else projection)
                 catalog = (available_reads(read_projection, separate_action=bool(next_action))
                            if historical or next_action or card or table_question else initial_catalog)
                 if card:
                     catalog = {key: record for key, record in catalog.items() if key == 'properties'}
+                elif previous_tables and not historical:
+                    catalog = {**catalog, 'previous_tables': previous_tables}
+                if identities and not historical:
+                    catalog = {**catalog, **identities}
                 if catalog:
                     turn.reading_current_admet = (
                         set(catalog) == {'admet'} and turn.payload.get('type', 'chat') == 'chat'
@@ -1902,11 +1925,16 @@ class WebDecisionRuntime:
                                  or turn.goal or table_question))
                     await self.application._refresh_llm_config_from_env()
                     read_deadline = time.monotonic() + 30
+                    if whole_request and not historical:
+                        read_question = envelope.query
                     read = await self._literature_model_request(handler, turn, propose_read, read_question,
                         catalog, timeout_seconds=30, max_tokens=400)
                     new_work = bool(read and read['source'] == 'new_work')
                     if new_work:
                         read = None
+                    if read and read.pop('batch', None) == 'previous':
+                        read_projection = prior_projection
+                        historical = True
                     if not read or read['source'] != 'admet' or read['remaining']:
                         turn.reading_current_admet = False
                     if read:
@@ -1922,14 +1950,45 @@ class WebDecisionRuntime:
                                     basis, read, endpoints, gaps, timeout_seconds=seconds, max_tokens=300)
                                 if repaired:
                                     read = repaired
-                        if next_action:
+                        if next_action and not whole_request:
                             read['remaining'] = next_action
                         if historical:
                             projection._retain_acknowledged_results()
-                        followup = await settle_owned_call(lambda: read_result(read_projection, read,
-                            resolve_selection=resolve_selection if card else None,
-                            enable_tools=envelope.enable_tools and not historical and not turn.tool_free_consultation),
-                            worker_owner=turn.worker_owner)
+                        if read['source'] in identities:
+                            followup = await settle_owned_call(lambda: read_table(read['source'].removeprefix('list_'),
+                                read['position'], read_question.removesuffix(read['remaining']) if read['remaining'] else read_question),
+                                worker_owner=turn.worker_owner)
+                        else:
+                            followup = await settle_owned_call(lambda: read_result(read_projection, read,
+                                resolve_selection=resolve_selection if card else None,
+                                enable_tools=envelope.enable_tools and not historical and not turn.tool_free_consultation),
+                                worker_owner=turn.worker_owner)
+                        # A remaining clause can be another read from the same displayed data.
+                        # Resolve it on the first read's updated focus before considering execution.
+                        if read['source'] in SOURCES or read['source'] in identities:
+                            turn.selection_model_requests += 1
+                        while ((read['source'] in SOURCES or read['source'] in identities) and read['remaining'] and not next_action
+                               and followup['status'] == 'completed'
+                               and turn.selection_model_requests < self.max_model_requests):
+                            tail = read['remaining']
+                            next_view = WebTurnProjection(tail, envelope.session_id, [projection.entry],
+                                                         reverse_boundary=projection.reverse_boundary)
+                            next_catalog = available_reads(next_view)
+                            if not next_catalog:
+                                break
+                            turn.selection_model_requests += 1
+                            next_read = await self._literature_model_request(handler, turn, propose_read, tail,
+                                next_catalog, timeout_seconds=30, max_tokens=400)
+                            if not next_read or next_read['source'] not in SOURCES:
+                                break
+                            next_result = await settle_owned_call(lambda: read_result(next_view, next_read,
+                                enable_tools=False), worker_owner=turn.worker_owner)
+                            followup = {'content': followup['content'] + '\n\n' + next_result['content'],
+                                        'status': next_result['status']}
+                            if not historical:
+                                projection.entry.update({k: v for k, v in next_view.entry.items()
+                                                         if k not in ('user', 'agent_used')})
+                            read = next_read
                     elif not next_action and not new_work:
                         followup = clarify_paper_reference(read_question, catalog)
                         if followup:
@@ -2225,12 +2284,13 @@ class WebDecisionRuntime:
                             followup['status'] = 'completed'
                     else:
                         followup['content'] += ' 模型摘要不可用，以上仅为来源摘录。'
-                if read and read['remaining'] and not turn.tool_free_consultation and not followup.get('awaiting_admet_clarification'):
+                clarify_read = followup.get('awaiting_admet_clarification') or followup.get('awaiting_read_clarification')
+                if read and read['remaining'] and not turn.tool_free_consultation and not clarify_read:
                     projection.mixed_history_view = followup
                     projection.mixed_execution_query = read['remaining']
                 else:
                     if read and read['remaining']:
-                        if followup.get('awaiting_admet_clarification'):
+                        if clarify_read:
                             followup['content'] += '\n\n请先明确要读的结果，追加的操作尚未执行。'
                         else:
                             followup['content'] += '\n\n本轮要求只读，追加的操作尚未执行。'

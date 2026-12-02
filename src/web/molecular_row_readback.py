@@ -2,7 +2,7 @@
 import re
 from html import escape
 
-from src.agent.contracts.displayed_row import ORDINAL, ordinal_number
+from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, has_prediction_row, ordinal_number
 from .property_comparison import descriptor_context
 
 
@@ -25,12 +25,21 @@ def row_read_requested(question, pending=None):
         return True
     if not (_ORDINAL.search(question) and re.search(r'SMILES|结构式|哪个分子|哪种分子', question, re.I)):
         return False
+    # A complete identity answer cannot deliver a second clause. Preserve the original
+    # request for semantic resolution even if its next operation has no known verb.
+    body = question.strip().rstrip('。.!！?？')
+    if re.search(r'[。!?！？；;\n]|—{1,2}', body):
+        return False
     from src.agent.scientific_session.web_requirements import external_operation_requested
     return not external_operation_requested(question)
 
 
 def table_action_requested(question):
     return _ACTION.search(question) is not None
+
+
+def has_row_reference(question):
+    return bool(_ORDINAL.search(question) or has_prediction_row(question))
 
 
 def pending_table_catalog(question, pending, owner):
@@ -45,26 +54,14 @@ def pending_table_catalog(question, pending, owner):
             for key in pending['identities']}
 
 
-def read_molecular_row(projection, preflight, references, pointer, *, selected_table=None):
-    question, owner = projection.query, projection.session_id
-    previous = projection.history[-1] if projection.history else {}
-    pending = previous.get('row_read_pending')
-    if not isinstance(pending, dict) or pending.get('session_id') != owner:
-        pending = None
-    if not (pending and selected_table in pending['identities']) and not row_read_requested(question, pending):
-        return None
-    if pending and _CANCEL.fullmatch(question):
-        projection._retain_acknowledged_results()
-        return {'status': 'completed', 'content': '已取消这次序号选择。'}
-    ordinal = _ORDINAL.search(question)
-    position = ordinal_number(ordinal[1]) if ordinal else pending['position']
+def owned_tables(projection, preflight, references, pointer):
+    owner = projection.session_id
     rows, batches = {}, {}
     batch = descriptor_context(projection.history, owner).get('batch_property_evidence')
     if batch:
         from .property_rows import table_identity
         rows['properties'] = [(row['smiles'], True) for row in batch['rows']]
         batches['properties'] = table_identity(batch)
-    pointer = pointer or (pending and pending['pointer'])
     if pointer and references:
         view = references.get(pointer, session_id=owner)
         if view:
@@ -74,8 +71,39 @@ def read_molecular_row(projection, preflight, references, pointer, *, selected_t
         rows['preflight'] = [(item.get('canonical_smiles') or raw, item['ok'])
                              for _, raw, item in preflight.rows]
         batches['preflight'] = (preflight.pdb, tuple(preflight.inputs))
-    sources = [selected_table] if selected_table else [
-        key for key, pattern in _SOURCE.items() if re.search(pattern, question, re.I)]
+    return rows, batches
+
+
+def read_molecular_row(projection, preflight, references, pointer, *, selected_table=None,
+                       selected_position=None, read_question=None):
+    question, owner = read_question or projection.query, projection.session_id
+    previous = projection.history[-1] if projection.history else {}
+    pending = previous.get('row_read_pending')
+    if not isinstance(pending, dict) or pending.get('session_id') != owner:
+        pending = None
+    if (selected_position is None and not (pending and selected_table in pending['identities'])
+            and not row_read_requested(question, pending)):
+        return None
+    if pending and _CANCEL.fullmatch(question):
+        projection._retain_acknowledged_results()
+        return {'status': 'completed', 'content': '已取消这次序号选择。'}
+    pointer = pointer or (pending and pending['pointer'])
+    rows, batches = owned_tables(projection, preflight, references, pointer)
+    named = [key for key, pattern in _SOURCE.items() if re.search(pattern, question, re.I)]
+    ordinal = _ORDINAL.search(question)
+    if selected_position is not None:
+        count = len(rows.get(selected_table, ()))
+        try:
+            asked = descriptor_positions(question, count) or ([ordinal_number(ordinal[1])] if ordinal else [])
+        except ValueError:
+            asked = []
+        if (asked != [selected_position] or named and named != [selected_table]
+                or not named and len(rows) > 1 and not pending):
+            return {'status': 'partial', 'content': '请核对原表名称和显示序号。', 'awaiting_read_clarification': True}
+        position = selected_position
+    else:
+        position = ordinal_number(ordinal[1]) if ordinal else pending['position']
+    sources = [selected_table] if selected_table else named
     if not pending and len(rows) < 2 and not (sources and sources[0] in rows):
         return None
     projection._retain_acknowledged_results()

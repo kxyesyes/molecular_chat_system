@@ -186,3 +186,114 @@ def test_wrong_head_position_rejected_even_with_verbatim_row_reference():
     after = WebTurnProjection('把榜首的预测值换算成 nM。', SESSION, [{'activity_evidence': accepted_snapshot()}])
     result = read_result(after, saved('activity','conversion',[2],unit='nM',row_ref='榜首'), enable_tools=False)
     assert 'activity_position' not in after.entry and 'CCN' not in result['content']
+
+
+def test_pi_can_name_the_predecessor_without_literal_previous_batch_keyword(tmp_path):
+    old, now = descriptor_table(), descriptor_table()
+    now['batch_property_evidence'].update(trace_id='current', evidence_id='e2')
+    now['batch_property_evidence']['rows'] = [{'smiles':'CCC','molecular_weight':44.10}]
+    model = ReadModel(saved('descriptors','lowest',field='molecular_weight',batch='previous',batch_ref='被眼前这张替下去的'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'earlier.sqlite'), model)
+    history = [old, now]
+    result, _ = run_web_turn(handler, '被眼前这张替下去的那张表，哪个最轻？', history, 'owner')
+    assert '45.08' in result['content'] and 'CCN' in result['content'] and 'CCC' not in result['content']
+    assert history[-1]['descriptor_carry']['batch_property_evidence']['evidence_id'] == 'e2'
+
+
+def test_row_identity_does_not_consume_an_additional_nonstandard_imperative():
+    from src.web.molecular_row_readback import row_read_requested
+    assert not row_read_requested('性质表第 2 项的 SMILES 是什么？顺便把最轻的候选圈出来。')
+
+
+def test_model_can_point_to_a_verbatim_separate_clause_after_an_em_dash():
+    import asyncio
+    from src.web.result_readback import propose_read
+    rest = '圈出最轻的候选。'
+    query = '性质表第 2 项的 logP 是多少——' + rest
+    proposal = saved('descriptors','values',[2],field='logp')
+    proposal['remaining'] = rest
+    model = ReadModel(proposal)
+    read = asyncio.run(propose_read(model, 'native', query, {'descriptors':{'rows':['CCO','CCN'],'fields':['logp']}},
+        timeout_seconds=3, max_tokens=300,input_budget={'max_chars':5000,'history_max_chars':0,'history':[]}))
+    assert read and read['remaining'] == rest
+
+
+def test_composite_candidate_evidence_can_read_properties_without_acquiring_execution_authority(tmp_path):
+    prior = {'candidate_evidence':{'session_id':'owner','trace_id':'mix','candidates':[
+        {'canonical_smiles':'CCN', 'properties':{'molecular_weight':45.08,'logp':-.035},
+         'sources':[{'tool_name':'property_calculator','evidence_id':'p1'}]},
+        {'canonical_smiles':'CCO', 'properties':{'molecular_weight':46.07,'logp':-.001},
+         'sources':[{'tool_name':'property_calculator','evidence_id':'p1'}]}]}}
+    model = ReadModel(saved('descriptors','lowest',field='molecular_weight'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'multi.sqlite'), model)
+    history = [prior]
+    view,_ = run_web_turn(handler,'Which of these tips the scale less?',history,'owner')
+    assert 'CCN' in view['content'] and '第 1 项' in view['content']
+    assert 'batch_property_evidence' not in history[-1] and 'property_evidence' not in history[-1]
+
+
+def test_two_semantic_reads_deliver_both_clauses_from_the_same_owned_table(tmp_path):
+    first = saved('descriptors','identity',[1])
+    first['remaining'] = '圈出最轻的候选。'
+    model = ReadModel(first, saved('descriptors','lowest',field='molecular_weight'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'dual.sqlite'), model)
+    history = [descriptor_table()]
+    result, frames = run_web_turn(handler, '性质表第 1 项的 SMILES 是什么——圈出最轻的候选。', history, 'owner')
+    assert all(key in result['content'] for key in ('CCO','CCN','45.08')), result['content']
+    assert result['status'] == 'completed' and len(model.calls) == 2
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+def test_card_scope_and_original_row_reference_are_both_checked_in_compound_read(tmp_path):
+    from src.web.scientific_references import ScientificReferenceService, view_reference
+    from src.web.molecular_row_readback import read_molecular_row
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_scientific_reference_store import acknowledge, publish, seed
+    store = SQLiteAgentStateStore(tmp_path / 'cards.sqlite')
+    published = publish(store, seed(store))
+    assert acknowledge(store, published)
+    pointer = view_reference(published)
+    pointer.pop('ordered_keys')
+    refs = ScientificReferenceService(store)
+    view = WebTurnProjection('卡片第 2 项的结构式——圈出最轻的候选。','session',[descriptor_table()])
+    good = read_molecular_row(view,None,refs,pointer,selected_table='cards',selected_position=2,
+                              read_question='卡片第 2 项的结构式')
+    assert good['status'] == 'completed' and 'CCN' in good['content']
+    bad = read_molecular_row(view,None,refs,pointer,selected_table='cards',selected_position=1,
+                             read_question='卡片第 2 项的结构式')
+    assert bad['status'] == 'partial' and 'CCO' not in bad['content']
+
+
+def test_current_receipt_proposal_sees_both_imperatives_before_split(tmp_path):
+    query = '性质表第 1 项的 SMILES 是什么？接着计算 CO 的分子量。'
+    tail = '计算 CO 的分子量。'
+    prior = descriptor_table()
+    prior['batch_property_evidence']['tool_version'] = '1'
+    recorded = []
+    class Model(ReadModel):
+        async def decide(self, messages, **kwargs):
+            import json
+            if 'Resolve a reference' in messages[0]['content']:
+                recorded.append(json.loads(messages[-1]['content'])['question'])
+                return await super().decide(messages, **kwargs)
+            from tests.agent.pi_web_support import PlannedWebModel
+            return await PlannedWebModel().decide(messages, **kwargs)
+    from src.agent.tools.property_calculator import PropertyCalculator
+    proposal = saved('descriptors','identity',[1])
+    proposal['remaining'] = tail
+    model = Model(proposal)
+    handler = make_web_handler([PropertyCalculator()], SQLiteAgentStateStore(tmp_path / 'full-query.sqlite'), model)
+    result,_ = run_web_turn(handler, query, [prior], 'owner')
+    assert recorded == [query]
+    assert all(v in result['content'] for v in ('CCO', 'CO', '32.04'))
+
+
+def test_existing_activity_cannot_be_relabeled_for_different_explicit_target():
+    from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    record = WebTurnProjection('告诉我第二项对 PDE5A 的原始活性。', SESSION,
+                               [{'activity_evidence':accepted_snapshot()}])
+    result = read_result(record, saved('activity','inspect',[2]), enable_tools=False)
+    assert 'pIC50' not in result['content'] and result['status'] == 'partial'
+    assert 'activity_position' not in record.entry

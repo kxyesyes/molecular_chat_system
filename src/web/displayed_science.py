@@ -17,7 +17,8 @@ INSTRUCTION = (
     'new targets/molecules or an interpretation beyond the offered operations. Do not invent a selection. '
     'Return {"source":"descriptors|activity|target","operation":"...","positions":[],'
     '"scope":"existing","remaining":""} plus the required keys below. Positions are the original '
-    '1-based displayed row numbers. For descriptor values, lowest, highest or difference include field '
+    '1-based displayed row numbers. For a SMILES or row identity alone use descriptors.identity with '
+    'positions and no field. For descriptor values, lowest, highest or difference include field '
     'from the catalog. Omit positions by using [] for an entire batch ranking or its sole/selected value. '
     'For activity inspection (classification, regressed pIC50, agreement) use operation inspect; for '
     'pIC50 conversion use conversion with unit nM or μM. Read the previous operation/unit for a row-only reply. '
@@ -39,6 +40,17 @@ def descriptor_rows(projection):
         return context, batch['rows']
     if single:
         return context, [{**single, 'smiles': single['canonical_smiles']}]
+    # A mixed scientific workflow can publish descriptor cells inside its candidate table.
+    # The view may read them, but only physical property_rows can authorize a future execution.
+    evidence, candidates = projection._prior_candidate_rows()
+    if evidence.get('trace_id') and candidates and all(row.get('properties') and any(
+            source.get('tool_name') == 'property_calculator' and source.get('evidence_id')
+            for source in row.get('sources', ())) for row in candidates):
+        by_smiles = {row['canonical_smiles']: row for row in candidates}
+        order = evidence.get('generated_order') or list(by_smiles)
+        if len(order) == len(candidates) and set(order) == set(by_smiles):
+            return context, [{'smiles': s, **by_smiles[s]['properties'],
+                             'raw_properties': by_smiles[s].get('raw_properties', {})} for s in order]
     return context, []
 
 
@@ -93,7 +105,7 @@ def receipt_backed(projection, offered):
     previous = projection.history[-1]
     if 'descriptors' in offered:
         context, _ = descriptor_rows(projection)
-        record = context.get('batch_property_evidence') or context['property_evidence']
+        record = context.get('batch_property_evidence') or context.get('property_evidence', {})
         if record.get('tool_version') or record.get('row_sources'):
             return True
     if 'activity' in offered:
@@ -119,6 +131,8 @@ def valid(read, offered):
         return False
     source, op = read['source'], read.get('operation')
     if source == 'descriptors':
+        if op == 'identity':
+            return bool(positions) and set(read) == keys
         return (set(read) == keys | {'field'} and op in ('values', 'lowest', 'highest', 'difference')
                 and read['field'] in offered['fields'] and (op != 'difference' or len(positions) == 2))
     if source == 'activity':
@@ -144,8 +158,11 @@ def read_displayed(projection, read):
     subjects = selection_subjects(query)
     if source == 'target':
         from src.agent.target_structure_followup import _target_summary
-        if any(subject not in offered['target_ids'] for subject in subjects.values()):
-            return {'status': 'partial', 'content': '指定对象与本次靶点检索记录不一致。'}
+        from src.target_identifiers import canonical_target_identifier, target_mentions
+        names = {canonical_target_identifier(name) or name.upper() for name in offered['target_ids']}
+        if (any(subject.upper() not in names for subject in subjects.values())
+                or set(target_mentions(query)) - names):
+            return {'status': 'partial', 'content': '指定对象与本次靶点检索记录不一致。', 'awaiting_read_clarification': True}
         target = projection._target_facts(previous, projection.session_id)
         structures = target.get('target_structure_evidence')
         pdb_ids = {s.upper() for s in re.findall(r'(?<![a-zA-Z0-9])[0-9][a-zA-Z0-9]{3}(?![a-zA-Z0-9])', query)}
@@ -199,6 +216,9 @@ def read_displayed(projection, read):
     if source == 'activity':
         from src.agent.activity_evidence_inspection import inspection_answer
         from src.agent.evidence_followup import _canonical, _converted_activity
+        from src.target_identifiers import canonical_target_identifier, target_mentions
+        if set(target_mentions(query)) - {canonical_target_identifier(name) for name in offered['targets']}:
+            return {'status': 'partial', 'content': '指定靶点与本批活性预测记录不一致。', 'awaiting_read_clarification': True}
         position = next(iter(positions), offered.get('selected_position') or (1 if len(order) == 1 else 0))
         if op == 'conversion':
             projection.entry['activity_conversion'] = {'unit': read['unit'], 'explain': False}
@@ -215,6 +235,9 @@ def read_displayed(projection, read):
             result = _converted_activity(row, read['unit'], False)
         return {'status': result['status'], 'content': result['final_answer']}
     context, rows = descriptor_rows(projection)
+    if op == 'identity':
+        return {'status': 'completed', 'content': '；'.join(
+            f"性质表第 {i} 项的 SMILES：{order[i - 1]}" for i in positions) + '。'}
     field = read['field']
     if not positions and op == 'values':
         current = offered.get('selected')

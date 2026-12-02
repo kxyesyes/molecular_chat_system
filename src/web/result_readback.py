@@ -217,8 +217,15 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if contains_secret_material(question):
         return None
     prompt = _PROMPT
+    if any(key.startswith('list_') for key in catalog):
+        prompt += (' A list_ source has original displayed row identities in its named table. '
+                   'Select field identity and the requested one-based position only for this table.')
     if displayed_science.SOURCES.intersection(catalog):
         prompt += ' ' + displayed_science.INSTRUCTION
+    if 'previous_tables' in catalog:
+        prompt += (' previous_tables contains the earlier, distinct table of each listed source. '
+                   'Only for an explicit reference to a replaced or earlier table, add batch:"previous" '
+                   'and batch_ref containing the exact reference words from the question. Otherwise omit both.')
     if 'admet' in catalog:
         from src.agent.admet_readback import READ_INSTRUCTION
         prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
@@ -228,6 +235,17 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         return None
     if read == {'route': 'new_work'} and displayed_science.SOURCES.intersection(catalog):
         return {'source': 'new_work', 'remaining': ''}
+    previous = read.pop('batch', None) if isinstance(read, dict) else None
+    if previous is not None:
+        ref = read.pop('batch_ref', None)
+        if (previous != 'previous' or not isinstance(ref, str) or not 0 < len(ref.strip()) <= 120
+                or ref not in question or read.get('scope') not in ('existing', 'current')):
+            return None
+        catalog = catalog.get('previous_tables', {})
+        if read.get('source') not in displayed_science.SOURCES:
+            return None
+    if isinstance(read, dict) and read.get('source') == 'previous_tables':
+        return None
     source = catalog.get(read['source']) if isinstance(read.get('source'), str) else None
     if source and read['source'] == 'admet':
         # This projection has no capability to fetch or execute. An absent
@@ -260,7 +278,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
             return None
         # Never drop a modifier from the start of an executable clause.
         prefix = question[:-len(remaining)]
-        if (not re.search(r'[？?！!。；;，,]\s*(?:然后|接着|再|并且?|and then|then)?\s*$', prefix, re.I)
+        if (not re.search(r'(?:[？?！!。；;，,\n]|—{1,2})\s*(?:然后|接着|再|并且?|and then|then)?\s*$', prefix, re.I)
                 or _CONDITION.search(prefix)):
             return None
         read_part = prefix
@@ -269,6 +287,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         return None
     if read['source'] in displayed_science.SOURCES:
         from src.agent.planning.request_parsing import positive_intent_text
+        if previous:
+            read['batch'] = previous
         return None if displayed_science.FRESH.search(positive_intent_text(read_part)) else read
     if read['source'] == 'rank_list':
         return read
