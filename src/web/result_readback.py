@@ -26,6 +26,34 @@ def previous_batch_requested(question):
     return bool(_PREVIOUS_BATCH.search(question))
 
 
+def interrupted_admet_table(projection):
+    """Limit cancellation recovery to the published rows being read, without focus or pending actions."""
+    from src.agent.admet_readback import ENDPOINT_ALIASES, admet_read_catalog
+    from src.agent.contracts.consultation_request import tool_free_consultation_requested
+    from src.agent.planning.request_parsing import positive_intent_text
+    from .default_tool_selection import eligible_default_question, selection_subjects
+    from .molecular_row_readback import table_action_requested
+    question = projection.query
+    record = projection.history[-1].get('candidate_evidence') if projection.history else None
+    table = admet_read_catalog(record, projection.session_id)
+    if not table or table_action_requested(positive_intent_text(question)) or not (
+            eligible_default_question(question) or tool_free_consultation_requested(question)):
+        return None
+    try:
+        positions = descriptor_positions(question, len(table['rows']))
+        subjects = selection_subjects(question)
+    except ValueError:
+        return None
+    smiles = {row['smiles'] for row in table['rows']}
+    if 0 in positions or any(not key.startswith('smiles:') or subject not in smiles for key, subject in subjects.items()):
+        return None
+    endpoints = {key.casefold() for key in table['endpoints']}
+    names = endpoints | {name.casefold() for name, key in ENDPOINT_ALIASES.items() if key.casefold() in endpoints}
+    if not any(name in question.casefold() for name in names):
+        return None
+    return {key: record[key] for key in ('session_id', 'trace_id', 'query', 'candidates') if key in record}
+
+
 def independent_read_clause(question):
     """Separate two explicit imperatives before presenting the read subject to Pi."""
     match = _NEXT_ACTION.search(question)

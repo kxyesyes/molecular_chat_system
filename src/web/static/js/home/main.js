@@ -663,7 +663,10 @@
       const {status, text, metadata} = turn.result;
       const isNonSuccess = window.MedChatStatus.isNonSuccess(status);
       const projectionFailed = message.status === "failed" && message.error?.code === "result_projection_failed";
-      if (!projectionFailed && ["completed", "partial"].includes(status)) rememberResearch(message.metadata?.research_context);
+      if (!projectionFailed && (["completed", "partial"].includes(status) ||
+          (status === "cancelled" && message.metadata?.research_context))) {
+        rememberResearch(message.metadata?.research_context);
+      }
       const progress = turn.taskPanel?.querySelector(".agent-task-progress");
       if (progress) progress.textContent = projectionFailed ? "结果展示失败" : decisionStatuses[status];
       decisionStatus(turn, decisionStatuses[status] + turn.result.retrievalNotice);

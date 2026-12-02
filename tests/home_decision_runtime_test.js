@@ -222,6 +222,19 @@ async function run() {
     assert(h.chat.textContent.includes("已恢复上一轮可核验的研究结果"));
     assert(!socket.sent.some(f => f.type === "chat" || f.type === "resume"));
   });
+  await test("refresh restores only the pointer returned with the cancelled read", () => {
+    for (const authorized of [true, false]) {
+      const h = loadHome(); h.ready("pi"); start(h);
+      h.socket.emit(result("cancelled"));
+      h.socket.emit({...complete("cancelled"), metadata: authorized ? {research_context: nonce} : {}});
+      h.reconnect();
+      const socket = h.sockets.at(-1);
+      socket.open();
+      socket.emit({type:"connection_ready", normal_chat_mode:"pi", capabilities:{research_readback:true}});
+      assert.deepEqual(socket.sent.filter(f => f.type !== "ping"),
+        authorized ? [{type:"restore_research_context", pointer:nonce}] : []);
+    }
+  });
   await test("a default chat can revise a server-selected scientific plan", () => {
     const h = loadHome(); h.ready("pi", false, false, true);
     h.input.value = "比较两个结构，只检查较轻的那个"; h.send();

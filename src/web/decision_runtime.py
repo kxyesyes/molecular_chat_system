@@ -297,6 +297,7 @@ class _Turn:
     tool_free_consultation: bool = False
     default_selection_requested: bool = False
     scientific_update: list | None = None
+    reading_current_admet: bool = False
     reference_claim: dict | None = None
     result_format: str | None = None
     goal: object = None
@@ -1806,9 +1807,15 @@ class WebDecisionRuntime:
                 if card:
                     catalog = {key: record for key, record in catalog.items() if key == 'properties'}
                 if catalog:
+                    turn.reading_current_admet = (
+                        set(catalog) == {'admet'} and turn.payload.get('type', 'chat') == 'chat'
+                        and not (card or next_action or historical or turn.waiting or sender.waiting
+                                 or turn.goal or table_question))
                     await self.application._refresh_llm_config_from_env()
                     read = await self._literature_model_request(handler, turn, propose_read, read_question,
                         catalog, timeout_seconds=30, max_tokens=400)
+                    if not read or read['source'] != 'admet' or read['remaining']:
+                        turn.reading_current_admet = False
                     if read:
                         if next_action:
                             read['remaining'] = next_action
@@ -2588,6 +2595,12 @@ class WebDecisionRuntime:
                 capture_delivered = False
                 frame = json.loads(turn.pending_complete)
                 terminal_status = frame.get('status')
+                retained_table = None
+                if terminal_status == 'cancelled' and turn.reading_current_admet:
+                    from .result_readback import interrupted_admet_table
+                    retained_table = interrupted_admet_table(turn.scientific_projection)
+                    if retained_table:
+                        turn.scientific_update = [{'agent_used': False, 'candidate_evidence': retained_table}]
                 controller = _enabled_docking_controller(handler, self)
                 handoff = terminal_status == 'completed' and turn.docking_result is not None and controller is not None
                 if turn.history_update is not None:
@@ -2596,7 +2609,7 @@ class WebDecisionRuntime:
                 if handoff:
                     frame.setdefault('metadata', {})['structure_handoff_pending'] = True
                 if (self.full_web and turn.result_format == 'summary_details_v1' and turn.scientific_update
-                        and terminal_status in {'completed', 'partial'}):
+                        and (terminal_status in {'completed', 'partial'} or retained_table)):
                     from .web_business import WebTurnProjection
                     from src.agent.scientific_session.decision_execution import settle_owned_call
                     owner = sender.scope['agent_session_id']
