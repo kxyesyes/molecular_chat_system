@@ -159,6 +159,40 @@ def test_a_late_measurement_failure_cannot_release_a_dependent_prediction(tmp_pa
     assert '必须大于零' in text and not calls
 
 
+@pytest.mark.parametrize('entry', ['chat', 'goal'])
+def test_failed_measurement_accepts_the_full_independent_citation_twice(entry, tmp_path):
+    query = '实验单上 IC50 为 0 nM，试着换成 pIC50。另有单独一项：请预测 CCN 对 BuChE 的活性，这项与实验单无关。'
+    clause = '请预测 CCN 对 BuChE 的活性，这项与实验单无关'
+    proposal = interpret(measurement=dict(quantity='IC50', reading='0 nM', output='pIC50'), prediction=clause)
+    status, text, proposals, calls = execute(entry, tmp_path, query, [proposal, proposal])
+    assert status == 'partial' and '必须大于零' in text and len(proposals) == 2
+    assert '4.8' in text
+    assert calls == ([{'query': clause, 'smiles': ['CCN'], 'target': 'BuChE'}] if entry == 'chat' else [clause])
+
+
+@pytest.mark.parametrize('modifier,field,allowed', [
+    ('，这项不取决于换算所得的结果', 'prediction', True),
+    ('，这两项各自办理', 'prediction', True),
+    ('', 'prediction', False),
+    ('，这项取决于换算所得的结果', 'independent_prediction', False),
+    ('，这项要以实验单的结果为准', 'independent_prediction', False),
+    ('。这项预测取决于换算所得的结果', 'independent_prediction', False),
+    ('，这项无法独立执行', 'prediction', False),
+    ('，这是独立交付的报告。得到换算结果后，才执行预测', 'independent_prediction', False),
+])
+def test_failed_conversion_uses_the_relationship_in_the_original_request(modifier, field, allowed):
+    from src.web.activity_quantity import ActivityRequestReview
+    clause = '请预测 CCN 对 BuChE 的活性'
+    query = '样品 IC50 为 0 nM，请换算成 pIC50。' + clause + modifier + '。'
+    source = clause + modifier.split('。')[0]
+    reading = dict(quantity='IC50', reading='0 nM', output='pIC50')
+    review = ActivityRequestReview()
+    assert isinstance(review.accept(interpret(measurement=reading, prediction=source), query, can_revise=True), str)
+    result = review.accept(interpret(**{field: source}), query, can_revise=False)
+    assert result.status == 'partial' and '必须大于零' in result.text
+    assert result.prediction == (source if allowed else None)
+
+
 @pytest.mark.parametrize('container,reviewed,field,allowed', [
     ('另开一张单：请预测 CCN 对 BuChE 的活性，两份报告各算各的',
      '请预测 CCN 对 BuChE 的活性，两份报告各算各的', 'prediction', True),

@@ -136,8 +136,8 @@ class UncoveredActivityRequest:
             if set(args) == {'independent_prediction'}:
                 source = args['independent_prediction']
             elif set(args) in ({'prediction'}, {'prediction', 'measurement'}):
-                # Some providers return the original envelope with an expanded
-                # citation after reviewing the failure. Keep the first operation.
+                # A provider may repeat the full original envelope after review.
+                # Its citation must itself establish independence in that case.
                 accepted = self.accepted.arguments
                 source, clause = args['prediction'], accepted['prediction']
                 if (args.get('measurement', accepted['measurement']) != accepted['measurement']
@@ -145,7 +145,9 @@ class UncoveredActivityRequest:
                     return self.incomplete()
                 trim = ' \t\r\n,.!?;，。！？；'
                 source, clause = source.strip(trim), clause.strip(trim)
-                if not clause or clause == source or clause not in source:
+                if not clause or clause not in source:
+                    return self.incomplete()
+                if clause == source and not _INDEPENDENT_RELATION.search(source):
                     return self.incomplete()
             else:
                 return self.incomplete()
@@ -331,6 +333,18 @@ def _unmet_measurement(text):
     return ActivityIntent('\n\n'.join(filter(None, (text, '换算未完成，尚未确认可独立执行预测。'))), 'partial')
 
 
+_NEGATED_DEPENDENCE = re.compile(r"(?:互不|不)(?:依赖|取决于)|\b(?:does not|doesn't) depend on\b", re.I)
+_INDEPENDENT_RELATION = re.compile(
+    _NEGATED_DEPENDENCE.pattern + r'|独立|单独|各自|各算各的|无关|'
+    r'\b(?:independent(?:ly)?|separately|unrelated|regardless of|irrespective of)\b', re.I)
+_DEPENDENT_RELATION = re.compile(
+    r'依赖|取决于|以[^，。；,;]+为(?:准|依据|前提)|(?:无法|不能|并非|不是)独立|'
+    r'\b(?:depend(?:s|ent)? on|subject to|contingent on|based on)\b', re.I)
+_PREREQUISITE = re.compile(
+    r'前提|仅(?:当|在)|(?<!刚)才(?:能|可|请|预测)|(?:后|时)\s*(?=[,，:：]|请|再|才)|'
+    r'\b(?:when|after|once|provided that)\b', re.I)
+
+
 def _has_independent_scope(query, source, prediction, parser, smiles, target):
     """Check the reviewed citation in its original enclosing instruction."""
     from src.agent.tools.activity_input import requested_activity_endpoint, requested_activity_species
@@ -346,18 +360,24 @@ def _has_independent_scope(query, source, prediction, parser, smiles, target):
         return False
     section, = sections
     actions = {token.group() for token in _RISK_SCAN.finditer(prediction.casefold()) if token.lastgroup == 'action'}
-    if (positive_intent_text(section) != section or _CONDITION.search(section)
-            or re.search(r'前提|仅(?:当|在)|(?<!刚)才(?:能|可|请|预测)|'
-                         r'(?:后|时)\s*(?=[,，:：]|请|再|才)|'
-                         r'\b(?:when|after|once|provided that)\b', section, re.I)
-            or not actions):
+    if positive_intent_text(section) != section or not actions:
         return False
     # A separate sentence can qualify or prohibit precisely the action the
     # review quoted. Its affirmative-looking substring cannot override that.
-    for part in sentences:
+    for index, part in enumerate(sentences):
         positive = positive_intent_text(part).casefold()
         if any(action in part.casefold() and action not in positive for action in actions):
             return False
+        # The user can qualify the prediction in its own clause or the next
+        # sentence. A positive review cannot override that dependency.
+        names_prediction = any(action in part.casefold() for action in actions)
+        if (part == section or names_prediction) and (_CONDITION.search(part) or _PREREQUISITE.search(part)):
+            return False
+        if part == section or names_prediction or index > 0 and sentences[index - 1] == section:
+            # Remove only negated dependencies. Negated independence is still
+            # a dependency and must survive the check.
+            if _DEPENDENT_RELATION.search(_NEGATED_DEPENDENCE.sub('', part)):
+                return False
     try:
         for span in dict.fromkeys((source, section)):
             _, scoped_smiles, scoped_target = parse_activity_input(span, parser)
