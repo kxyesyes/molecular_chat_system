@@ -60,6 +60,10 @@ def test_report_delivers_stored_source_and_independent_executed_goal(
         tmp_path, monkeypatch, work, read_first, threshold, check_rules, preview, old_owner):
     calls = []
     async def decide(request, n):
+        if 'offered_count' in request:
+            assert request == {'request': query, 'offered_count': 2}
+            return FinishDecision(version='1', action='finish', response_kind='chat',
+                                  text='other', evidence_ids=[])
         if 'clauses' in request:
             return read_proposal(request, read_first)
         observations = request.get('observations', [])
