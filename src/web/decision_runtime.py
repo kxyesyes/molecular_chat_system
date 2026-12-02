@@ -1475,6 +1475,7 @@ class WebDecisionRuntime:
         context = self._compiled_context(sender, turn, envelope, plan)
         if model_selected:
             context.metadata['model_selected_tool'] = plan.required_tools[0]
+            context.metadata['model_selected_metrics'] = list(plan.metrics)
         turn.dispatching = True
         result = await self._execute_compiled_scientific_plan(handler, destination,
             context=context, plan=plan, worker_owner=turn.worker_owner, cancel_event=turn.cancel_event,
@@ -1619,7 +1620,9 @@ class WebDecisionRuntime:
                 prediction_row_count=row_count, reviewed_card=card, **options)
         if proposal.tool_name == 'target_database_search':
             return prepare_web_request(turn.payload, target_accessions=proposal.arguments['uniprot_ids'], **options)
-        bound = GoalTools(self.registry).bind(proposal.tool_name, proposal.arguments, user_texts=tuple(subjects.values()))
+        inputs = dict(proposal.arguments)
+        metrics = inputs.pop('metrics', ())
+        bound = GoalTools(self.registry).bind(proposal.tool_name, inputs, user_texts=tuple(subjects.values()))
         smiles = bound.arguments['smiles']
         if smiles != [value for key, value in subjects.items() if key.startswith('smiles:')]:
             raise DecisionAdmissionError('request_clarification_required')
@@ -1629,7 +1632,7 @@ class WebDecisionRuntime:
             await execute_chat_goal(self, handler, sender, turn, destination)
             return None
         try:
-            plan = ScientificObligationCompiler().compile_bound_descriptors(query, bound.tool_name, smiles)
+            plan = ScientificObligationCompiler().compile_bound_descriptors(query, bound.tool_name, smiles, metrics=metrics)
         except ScientificObligationError:
             raise DecisionAdmissionError('request_clarification_required') from None
         if row and smiles == [row['smiles']]:

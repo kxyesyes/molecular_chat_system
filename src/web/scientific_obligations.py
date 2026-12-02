@@ -1388,12 +1388,12 @@ class ScientificObligationCompiler:
 
         return self._ready_plan(original_query, smiles, canonical_smiles, metrics, required_tools, batch)
 
-    def compile_bound_descriptors(self, query, tool, rows):
+    def compile_bound_descriptors(self, query, tool, rows, *, metrics=()):
         """Build the reviewed step from already bound structures and retain the user's question."""
         if tool not in ('property_calculator', 'drug_likeness_assessment') or not 1 <= len(rows) <= 16:
             raise ScientificObligationError('Unsupported descriptor tool or batch size.')
         canonical = '\n'.join(ScientificPlan._canonicalize_direct_smiles(row) for row in rows)
-        metrics = requested_descriptor_metrics(query) or _STANDARD_METRICS
+        metrics = tuple(metrics) or requested_descriptor_metrics(query) or _STANDARD_METRICS
         return self._ready_plan(query, '\n'.join(rows), canonical, metrics, (tool,), len(rows) > 1)
 
     def _ready_plan(self, original_query, smiles, canonical_smiles, metrics, required_tools, batch):

@@ -23,7 +23,7 @@ def test_colloquial_measurement_can_use_only_the_confirmed_selected_card(actual_
             if revoke_during_review:
                 store.update_run_status('trace', 'failed')
             return dict(version='1', action='tool', tool_name='property_calculator',
-                        arguments={'subject_ids': ['smiles:1']}, purpose='measure the selected structure')
+                        arguments={'subject_ids': ['smiles:1'], 'metrics': ['mw']}, purpose='measure the selected structure')
         return dict(version='1', action='finish', response_kind='chat', text='请说明要测量的结构。', evidence_ids=[])
 
     async def scenario():
@@ -44,6 +44,7 @@ def test_colloquial_measurement_can_use_only_the_confirmed_selected_card(actual_
                     assert result['status'] == 'rejected' and not result['tool_result_sequence']
                     return
                 assert '45.08' in result['final_answer']
+                assert 'logP' not in result['final_answer'] and 'TPSA' not in result['final_answer']
                 assert [r['tool_name'] for r in result['tool_result_sequence']] == ['property_calculator']
                 run = store.get_run(result['trace_id'])
                 assert run['query'] == question['message']

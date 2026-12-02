@@ -2215,7 +2215,7 @@ class WebTurnProjection:
                 else:
                     from .decision_chat import scientific_display_answer
                     from .scientific_obligations import requested_descriptor_metrics
-                    metrics = requested_descriptor_metrics(self.query)
+                    metrics = context.metadata.get('model_selected_metrics') or requested_descriptor_metrics(self.query)
                     answer = scientific_display_answer([observation], concise=True, metrics=metrics or None)
                     if answer and re.search(r'g\s*/\s*mol|每摩尔|摩尔质量', self.query, re.I):
                         answer = answer.replace('分子量 (Da)', '摩尔质量 (g/mol)')

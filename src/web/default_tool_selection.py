@@ -215,6 +215,10 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
                      "uniprot:" if name == "target_database_search" else "smiles:") for key in subjects)}
     if "target_database_search" in available:
         available["target_database_search"]["description"] += " " + WEB_TARGET_FUNCTION
+    if "property_calculator" in available:
+        from typing import get_args
+        from .scientific_obligations import Metric
+        available['property_calculator']['metrics'] = list(get_args(Metric))
     timeout = min(30, timeout_seconds)
     table_rows = descriptor_table["rows"] if descriptor_table else ()
     can_compare = len(table_rows) >= 2
@@ -227,6 +231,11 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
     request = {"query": query, "catalog": available, "subjects": subjects,
                "goal_tools": [name for name in available if name in GOAL_TOOL_NAMES]}
     instruction = _INSTRUCTION
+    if 'property_calculator' in available:
+        instruction += (' For property_calculator include metrics alongside subject_ids: the ordered list of '
+                        'catalog field IDs that answers the request, even when the user describes the property '
+                        'informally. For an expressly general profile choose all applicable fields. '
+                        'Never substitute a different field for an unavailable measurement.')
     if rank_then_check:
         request['required_decision'] = 'rank_then_check'
         instruction = (
@@ -298,7 +307,19 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
                        or type(table_rows[i-1].get(field)) not in (int, float) for i in rows)):
             return unavailable
         return decision
-    if decision.tool_name not in available or set(decision.arguments) != {"subject_ids"}:
+    metrics = None
+    allowed_keys = {"subject_ids"}
+    if decision.tool_name == 'property_calculator' and decision.tool_name in available and 'metrics' in decision.arguments:
+        from .scientific_obligations import requested_descriptor_metrics
+        metrics = decision.arguments['metrics']
+        permitted = available[decision.tool_name]['metrics']
+        if (not isinstance(metrics, list) or not 1 <= len(metrics) <= len(permitted)
+                or any(type(m) is not str or m not in permitted for m in metrics)
+                or len(set(metrics)) != len(metrics)
+                or set(requested_descriptor_metrics(query)) - set(metrics)):
+            return unavailable
+        allowed_keys.add('metrics')
+    if decision.tool_name not in available or set(decision.arguments) != allowed_keys:
         return unavailable
     ids = decision.arguments["subject_ids"]
     target = decision.tool_name == "target_database_search"
@@ -320,4 +341,7 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
                    or not key.startswith("smiles:") for key in ids)
             or len(set(ids)) != len(ids)):
         return unavailable
-    return decision.model_copy(update={"arguments": {"smiles": [subjects[key] for key in ids]}})
+    inputs = {"smiles": [subjects[key] for key in ids]}
+    if metrics:
+        inputs['metrics'] = metrics
+    return decision.model_copy(update={"arguments": inputs})
