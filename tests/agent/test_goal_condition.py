@@ -28,6 +28,13 @@ def test_upper_bound_and_qualified_predicate_do_not_fall_through_to_unconditiona
     assert GoalCondition.bind(condition(operator='<='), query, ['CCO']).operator == '<='
 
 
+def test_numeric_predicate_reaches_conditional_planner_without_a_conjunction_template():
+    query = '算一下 CCO 的分子量，只在它超过 40 Da 时检查 Lipinski。'
+    assert threshold_request(query)
+    assert GoalCondition.bind(condition(), query, ['CCO']).threshold == 40
+    assert not threshold_request('请解释 Lipinski 中分子量大于 500 Da 的含义。')
+
+
 @pytest.mark.parametrize('echo,expected', [(None, True), ('CCO', True), (['CCO'], True),
                                            ('CO', False), (['CO', 'CCO'], False)])
 def test_subjects_come_from_the_server_and_model_echo_must_match(echo, expected):

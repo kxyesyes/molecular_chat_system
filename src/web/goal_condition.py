@@ -44,6 +44,13 @@ def threshold_request(query, previous=None):
         return bool(previous and previous.pending_action and _EXECUTE.fullmatch(query.strip(' \t\n。.!！')))
     conditional = re.search(r'如果|若|达到|才|就查|只对|仅对|满足|符合|的(?:分子|候选)?\s*(?:做|查|检查|评估)|'
                             r'\b(?:if|only|when|provided)\b', query, re.I)
+    if not conditional and _RULE.search(query) and any(
+            _NUMBER.match(query, match.end()) for match in _COMPARISON.finditer(query)):
+        # A bound on a real candidate must be interpreted before a flat plan
+        # could dispatch the rule. Pi proposes the dependency; bind() verifies it.
+        from .default_tool_selection import selection_subjects
+        if previous or selection_subjects(query):
+            return True
     return bool((_RULE.search(query) and conditional) or
                 (previous and (conditional or _PREVIEW.search(query) or
                                re.search(r'阈值|门槛|改成|改为|threshold', query, re.I))))
