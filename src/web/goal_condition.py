@@ -34,6 +34,10 @@ _EXECUTE = re.compile(r'(?:那|好[，,]?)?\s*(?:就|现在|按(?:这个|刚才�
                       r'(?:查|检查|执行|开始)(?:一下|吧)?|(?:now\s+)?(?:run|do|execute)\s+(?:it|the check)', re.I)
 
 
+def preview_requested(query):
+    return bool(_PREVIEW.search(query))
+
+
 def threshold_request(query, previous=None):
     """Route numeric conditional work to Pi before the flat scientific plan dispatches."""
     if not _NUMBER.search(query):
@@ -56,7 +60,7 @@ class GoalCondition:
     pending_action: str | None = None
 
     @classmethod
-    def bind(cls, proposal, query, subjects, previous=None):
+    def bind(cls, proposal, query, subjects, previous=None, *, infer_dimension=False):
         fields = {'metric', 'operator', 'threshold', 'unit', 'action'}
         if not isinstance(proposal, dict) or proposal.keys() - {'smiles'} != fields:
             raise ValueError('请明确用于筛选候选的性质、阈值和后续操作。')
@@ -94,19 +98,24 @@ class GoalCondition:
             operator = previous.operator if previous else None
             numbers = list(_NUMBER.finditer(query))
             number = numbers[0] if len(numbers) == 1 else None
+        unit = _UNIT.match(query, number.end()) if number else None
+        if infer_dimension and not mentioned and unit:
+            # An explicit mass or area unit identifies exactly one supported dimension.
+            # Counts and dimensionless scores still require a named descriptor.
+            mentioned = {key for key, (_, expected) in _METRICS.items()
+                         if unit[1].lower() in _ALLOWED_UNITS[expected]}
         if (type(metric) is not str or metric not in _METRICS or proposal['unit'] != _METRICS[metric][1]
                 or (mentioned or {previous.metric if previous else None}) != {metric}
                 or op != operator or op not in _COMPARATORS
                 or not number or not finite_number(limit) or float(number[0]) != limit):
             raise ValueError('所提条件与本轮的性质、比较符、数值或候选清单不一致。')
-        unit = _UNIT.match(query, number.end())
         if unit and unit[1].lower() not in _ALLOWED_UNITS[proposal['unit']] | {'then', 'only', 'check', 'for', 'and'}:
             raise ValueError('请确认阈值所用单位。')
         if re.match(r'\s*(?:[+\-*/–—~～]|到\s*\d|至\s*\d)', query[unit.end() if unit else number.end():]):
             raise ValueError('请给出单个明确的阈值。')
         named_rule = bool(_RULE.search(query))
         prohibited = named_rule and not _RULE.search(positive_intent_text(query))
-        preview = bool(prohibited or _PREVIEW.search(query))
+        preview = prohibited or preview_requested(query)
         action = proposal['action']
         if (action not in ('select', 'drug_likeness_assessment') or preview and action != 'select'
                 or action == 'select' and not preview and named_rule

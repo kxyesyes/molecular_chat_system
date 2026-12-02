@@ -22,8 +22,10 @@ from .goal_condition import EXISTING_ONLY, GoalCondition, threshold_request
 
 class GoalState:
     """One active turn. Revisions are applied on its WebSocket's event loop."""
-    def __init__(self, goal, previous=None, pending_candidate=None, *, referenced_smiles=(), previous_condition=None):
+    def __init__(self, goal, previous=None, pending_candidate=None, *, referenced_smiles=(), previous_condition=None,
+                 prior_read=None):
         self._texts = [goal]
+        self.prior_read = prior_read
         self.referenced_smiles = referenced_smiles
         self._dispatch_lock = Lock()
         self.sealed = False
@@ -514,6 +516,8 @@ class _GoalRun:
                 unit = '' if condition.unit in ('dimensionless', 'count') else ' ' + condition.unit
                 criterion = f'{DESCRIPTOR_LABELS[condition.metric]} {condition.operator} {condition.threshold:g}{unit}'
                 outcome = '符合条件的候选：' + '、'.join(selected) if selected else '没有符合条件的候选，已跳过后续检查'
+                if condition.action == 'select':
+                    outcome += '。本次仅预览，未执行后续检查'
                 notice = '\n'.join(filter(None, (f'{criterion}：{outcome}。', notice)))
         if bounds and bounds[1]:
             completed = False
@@ -723,7 +727,8 @@ class _GoalRun:
                         subjects = selection_subjects(positive_intent_text(self.state.goal),
                             referenced_smiles=self.state.referenced_smiles or (prior.smiles if prior else ()))
                         bound = GoalCondition.bind(args.pop('condition'), self.state.goal,
-                            [v for k, v in subjects.items() if k.startswith('smiles:')], prior)
+                            [v for k, v in subjects.items() if k.startswith('smiles:')], prior,
+                            infer_dimension=bool(self.state.prior_read and revision == 1))
                         if self.state.condition and self.state.condition != bound:
                             raise ValueError
                         self.state.condition = bound
