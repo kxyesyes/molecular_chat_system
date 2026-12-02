@@ -291,6 +291,85 @@ def test_waiting_batch_change_binds_the_reviewed_original_request_and_order(case
         registry.close()
 
 
+@pytest.mark.parametrize('kind,show', [('unrounded', 'max'), ('unrounded', 'min'), ('legacy', 'max'),
+                                       ('tie', 'min')])
+def test_waiting_candidate_extreme_uses_the_precision_of_the_verified_observation(kind, show):
+    from rdkit import Chem
+    from rdkit.Chem import Crippen
+    values = ['Cc1cc(O)cc(F)c1', 'CCc1cc(N)cc(OC)c1']
+    if kind == 'tie':
+        values = ['N[C@](F)(Cl)Br', 'N[C@@](F)(Cl)Br']
+    raw = [Crippen.MolLogP(Chem.MolFromSmiles(s)) for s in values]
+    assert (raw[0] == raw[1]) == (kind == 'tie')
+    facts = [dict(smiles=s, logp=round(v, 3), units={}) for s, v in zip(values, raw)]
+    assert facts[0]['logp'] == facts[1]['logp']
+    if kind != 'legacy':
+        for row, value in zip(facts, raw):
+            row['raw_properties'] = {'logp': value}
+    tools = Tools()
+    args = {'smiles': values}
+    key = tools.bind(PROPERTY[0], args, user_texts=values).key
+    previous = {key: dict(tool_name=PROPERTY[0], arguments=args, ok=True, facts=facts, message='verified')}
+    state = GoalState('比较表中两行的 logP。', previous, (key, '待选'))
+    async def decide(payload, turn):
+        return plan(('candidate_view', {'field': 'logp', 'show': show}))
+    answer = asyncio.run(run(state, Model(decide), tools, calls=1))
+    assert answer['status'] == 'waiting_for_input' and not tools.calls
+    text = answer['text'].split('\n\n')[0]
+    if kind == 'unrounded':
+        winner = (max if show == 'max' else min)(range(2), key=raw.__getitem__)
+        assert values[winner] in text and values[1-winner] not in text
+    else:
+        assert all(s in text for s in values)
+        assert ('无法区分' if kind == 'legacy' else '并列') in text
+
+
+def test_waiting_replacement_keeps_the_choice_when_no_model_budget_remains_for_review():
+    tools = Tools()
+    args = {'smiles': ['CCO', 'CCN']}
+    key = tools.bind(PROPERTY[0], args, user_texts=args['smiles']).key
+    record = dict(tool_name=PROPERTY[0], arguments=args, ok=True,
+                  facts=[dict(smiles=s) for s in args['smiles']], message='verified')
+    pending = (key, '选择后再执行')
+    state = GoalState('把当前名单更新为 CCN、CO。', {key: record}, pending)
+    async def propose(payload, turn):
+        change = plan((PROPERTY[0], {'smiles': ['CCN', 'CO']}))
+        change.arguments['replace_candidate_batch'] = True
+        return change
+    answer = asyncio.run(run(state, Model(propose), tools, calls=1))
+    assert answer['status'] == 'waiting_for_input' and state.next_candidate_question == pending
+    assert state.model_requests == 1 and not tools.calls and not state.receipts
+
+
+def test_duplicated_smiles_does_not_validate_changed_evidence_in_a_different_position():
+    from copy import deepcopy
+    from src.agent.tools.property_calculator import PropertyCalculator
+    from src.agent.tooling.factory import build_tool_registry
+    from src.web.goal_tools import GoalTools
+
+    registry = build_tool_registry([PropertyCalculator()])
+    try:
+        tools = GoalTools(registry)
+        step = (PROPERTY[0], {'smiles': ['CCO', 'CCO']})
+        previous = {}
+        for trace in ('initial', 'retry'):
+            state = GoalState('列出 CCO、CCO 的 logP', previous)
+            state.session_id, state.trace_id = 'owner', trace
+            async def decide(payload, turn):
+                if turn == 1:
+                    return plan(step)
+                record = payload['observations'][-1]
+                return finish(*(record.get('evidence_ids') or [record['id']]))
+            assert asyncio.run(run(state, Model(decide), tools))['status'] == 'completed'
+            record, = state.completed_observations.values()
+            assert all(row['logp'] < 0 for row in record['facts'])
+            previous = deepcopy(state.completed_observations)
+            prior, = previous.values()
+            prior['facts'][1]['logp'] = 9999
+    finally:
+        registry.close()
+
+
 @pytest.mark.parametrize('case', ['ordinary', 'other_owner', 'old_backend', 'old_adapter', 'changed_fact',
                                   'refresh', 'failure'])
 def test_ordinary_descriptor_row_replans_only_from_current_physical_evidence(monkeypatch, case):

@@ -12,14 +12,15 @@ def row_sources(facts, *, owner, trace, evidence_id, provenance):
 
 
 def current_rows(record, owner, version):
+    """Keep every valid position until the caller chooses a per-SMILES lookup."""
     from rdkit import rdBase
     facts, sources = record['facts'], record.get('row_sources', ())
     if not owner or not sources or len(facts) != len(sources):
-        return {}
-    return {fact['smiles']: (fact, source) for fact, source in zip(facts, sources)
+        return []
+    return [(fact['smiles'], (fact, source)) for fact, source in zip(facts, sources)
             if source['session_id'] == owner and source['tool_version'] == version
             and source['backend_version'] == rdBase.rdkitVersion
-            and source['fact_digest'] == EvidenceLedger.output_digest(fact)}
+            and source['fact_digest'] == EvidenceLedger.output_digest(fact)]
 
 
 def table_identity(table):

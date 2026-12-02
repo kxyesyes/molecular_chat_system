@@ -458,17 +458,26 @@ class _GoalRun:
         single = type(show) is int and 1 <= show <= len(rows)
         if not isinstance(field, str) or field not in labels or (not single and show not in ('min', 'max', 'all')):
             raise ValueError
+        shown = [row[field] for row in rows]
+        values = shown
+        raw = None
         extreme = None
         if show in ('min', 'max'):
-            extreme = (min if show == 'min' else max)(row[field] for row in rows)
+            raw = raw_descriptor_values(rows, field)
+            values = raw or shown
+            extreme = (min if show == 'min' else max)(values)
         lines = []
         for i, row in enumerate(rows, 1):
-            if (not single or i == show) and (extreme is None or row[field] == extreme):
+            if (not single or i == show) and (extreme is None or values[i-1] == extreme):
                 unit = row['units'].get(field, '')
                 value = f'{row[field]} {unit}'.rstrip()
+                if raw and shown.count(row[field]) > values.count(extreme):
+                    value = f'{extreme:.12g} {unit}'.rstrip()
                 lines.append(f"第 {i} 个 {row['smiles']}（{labels[field]} {value}）")
         heading = {'min': '最低', 'max': '最高'}.get(show, '')
         summary = (f'{labels[field]}{heading}的是' if heading else '') + '、'.join(lines) + '。'
+        if heading and len(lines) > 1:
+            summary = '、'.join(lines) + (f' 的{labels[field]}并列{heading}。' if raw else ' 的显示值相同，现有精度无法区分高低。')
         return self._ask_candidate(key, goal, self.candidate_records, summary)
 
     def _check_cancel(self):
@@ -500,7 +509,7 @@ class _GoalRun:
         if record.get('row_sources'):
             from .property_rows import current_rows
             rows = current_rows(record, self.state.session_id, record['tool_version'])
-            return all(fact['smiles'] in rows for fact in record['facts'])
+            return len(rows) == len(record['facts'])
         return (record['tool_name'] != 'admet_predictor' or not record['ok']
                 or self.tools.admet_source_is_current(record['facts']))
 
