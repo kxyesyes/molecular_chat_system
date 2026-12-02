@@ -118,6 +118,85 @@ async def run(state, model, tools, progress=None, **budget):
         max_model_requests=budget.get("calls", 8), max_tool_attempts=budget.get("tools", 5))
 
 
+@pytest.mark.parametrize('kind', ['concept', 'measurement', 'mixed', 'prediction'])
+def test_goal_activity_intent_precedes_domain_dispatch(kind):
+    from src.agent.tooling.factory import build_tool_registry
+    from src.web.goal_tools import GoalTools
+    from tests.agent.test_browser_evidence_followup import SyntheticActivity, prediction
+
+    measurement = '实验记录的 IC50 是 25 nM，换成 pIC50'
+    prediction_clause = '预测 CCO 对 BuChE 的活性'
+    concept = '不要做预测，只解释 pIC50 与浓度变化方向相反的原因'
+    query = {'concept': concept, 'measurement': measurement, 'prediction': prediction_clause,
+             'mixed': measurement + '；同时' + prediction_clause}[kind]
+    explanation = '摩尔浓度取负的常用对数，浓度越小，pIC50 越大。'
+    async def decide(request, _):
+        if kind == 'concept':
+            return FinishDecision(version='1', action='finish', response_kind='chat',
+                                  evidence_ids=[], text=explanation)
+        arguments = {}
+        if kind in ('measurement', 'mixed'):
+            arguments['measurement'] = dict(quantity='IC50', reading='25 nM', output='pIC50')
+        if kind in ('prediction', 'mixed'):
+            arguments['prediction'] = prediction_clause
+        return ToolDecision(version='1', action='tool', tool_name='interpret_activity',
+                            purpose='辨别实验记录与新预测', arguments=arguments)
+
+    activity = SyntheticActivity([prediction('CCO', 4.3)])
+    registry = build_tool_registry([activity])
+    try:
+        state = GoalState(query)
+        answer = asyncio.run(run(state, Model(decide), GoalTools(registry)))
+        assert answer['status'] == 'completed', answer
+        assert len(activity.calls) == (1 if kind in ('prediction', 'mixed') else 0)
+        assert [r['tool_name'] for r in state.receipts] == [activity.name] * len(activity.calls)
+        if kind in ('prediction', 'mixed'):
+            assert '4.3' in answer['text'] and 'BuChE' in answer['text'] and '预测' in answer['text']
+        if kind in ('measurement', 'mixed'):
+            assert '7.6021' in answer['text'] and '25' in answer['text']
+        if kind == 'concept':
+            assert answer['text'] == explanation
+    finally:
+        registry.close()
+
+
+def test_goal_is_available_with_only_activity_prediction_registered():
+    from src.web.goal_delivery import goal_available
+    assert goal_available({'activity_predictor'})
+
+
+def test_goal_revision_to_a_concept_uses_only_the_new_question():
+    from src.agent.tooling.factory import build_tool_registry
+    from src.web.goal_tools import GoalTools
+    from tests.agent.test_browser_evidence_followup import SyntheticActivity, prediction
+
+    first = '预测 CCO 对 BuChE 的活性'
+    concept = '改成只解释 pIC50 中的负号'
+    explanation = '负号使浓度升高时 pIC50 下降。'
+    state = GoalState(first)
+    async def decide(request, n):
+        assert request['query'] == (first if n == 1 else concept)
+        assert set(request) == {'query', 'prediction_available'}
+        if n == 1:
+            return ToolDecision(version='1', action='tool', tool_name='interpret_activity',
+                                arguments={'prediction': first}, purpose='请求新预测')
+        return FinishDecision(version='1', action='finish', response_kind='chat',
+                              text=explanation, evidence_ids=[])
+    async def progress(revision, phase, *args):
+        if revision == 1 and phase == 'observed':
+            state.revise(concept)
+
+    activity = SyntheticActivity([prediction('CCO', 4.3)])
+    registry = build_tool_registry([activity])
+    try:
+        answer = asyncio.run(run(state, Model(decide), GoalTools(registry), progress))
+        assert answer == {'status': 'completed', 'text': explanation}
+        assert len(activity.calls) == len(state.receipts) == 1
+        assert state.receipts[0]['revision'] == 1
+    finally:
+        registry.close()
+
+
 @pytest.mark.parametrize("repair", [False, True])
 def test_goal_finish_covers_original_operations_even_when_model_omits_rules(repair):
     state = GoalState("计算 CCO 的性质，并检查 Lipinski。")

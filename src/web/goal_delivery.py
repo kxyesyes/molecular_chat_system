@@ -11,7 +11,7 @@ from .prompt_budget import InputBudgetExceeded, validate_question
 
 def goal_available(registered):
     from .goal_tools import GOAL_TOOL_NAMES
-    return bool(registered & GOAL_TOOL_NAMES)
+    return bool(registered & (GOAL_TOOL_NAMES | {'activity_predictor'}))
 
 
 def valid_goal_text(value, limit):

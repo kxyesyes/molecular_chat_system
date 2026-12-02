@@ -290,6 +290,7 @@ class _GoalRun:
         self.failed_steps = {}
         self.feedback = ''
         self.proposal_revision = 0
+        self.resolve_quantity = False
         self.decision = None
         self.expected_call = None
         self.stop_notice = ''
@@ -498,22 +499,16 @@ class _GoalRun:
         self.state.sealed = True
         return {'content': json.dumps({'status': status}), 'terminate': True}
 
-    async def request_model(self, payload):
-        self._check_cancel()
-        if self.proposal_revision != self.state.revision:
-            from .default_tool_selection import requested_goal_checks
-            text = self.selection['goal'] if self.selection and self.state.revision == 1 else self.state.goal
-            refs = [self.selection['smiles']] if self.selection and self.state.revision == 1 else self.state.referenced_smiles
-            self.required_checks = requested_goal_checks(text, referenced_smiles=refs)
-            from src.agent.scientific_session.web_requirements import named_analysis_tools
-            self.forbidden_checks = set(named_analysis_tools(text)) - self.required_checks.keys()
-            self.feedback = ''
-        if not self.state.model_requests or self.proposal_revision != self.state.revision:
-            await self.progress(self.state.revision, 'planning', '正在根据目标和已有结果选择下一步。')
-        self._check_cancel()
-        self.proposal_revision = self.state.revision
-        self.stop_notice = ''
-        self.decision = None
+    def _plan_requirements(self):
+        from .default_tool_selection import requested_goal_checks
+        from src.agent.scientific_session.web_requirements import named_analysis_tools
+        selection = self.selection if self.state.revision == 1 else None
+        text = selection['goal'] if selection else self.state.goal
+        refs = [selection['smiles']] if selection else self.state.referenced_smiles
+        self.required_checks = requested_goal_checks(text, referenced_smiles=refs)
+        self.forbidden_checks = set(named_analysis_tools(text)) - self.required_checks.keys()
+
+    def _plan_messages(self, payload):
         request = dict(goal=self.state.goal, revision=self.proposal_revision, previous_goals=self.state.user_texts[:-1],
             catalog=self.tools.catalog, plan_revision=self.plan_revision,
             plan=[dict(tool_name=s.tool_name, arguments=s.arguments) for s in self.steps],
@@ -535,8 +530,31 @@ class _GoalRun:
         if self.candidate_records and self.proposal_revision == 1:
             key, _ = self.state.pending_candidate
             request['candidate_batch'] = self.candidate_records[key]['facts']
-        messages = [*payload['messages'], {'role': 'user', 'content':
+        return [*payload['messages'], {'role': 'user', 'content':
             json.dumps(request, ensure_ascii=False, separators=(',', ':'))}]
+
+    async def request_model(self, payload):
+        self._check_cancel()
+        if self.proposal_revision != self.state.revision:
+            from .activity_quantity import quantity_scope
+            await self.progress(self.state.revision, 'planning', '正在根据目标和已有结果选择下一步。')
+            self._check_cancel()
+            self.resolve_quantity = quantity_scope(self.state.goal)
+            self.required_checks, self.forbidden_checks = {}, set()
+            if not self.resolve_quantity:
+                self._plan_requirements()
+            self.feedback = ''
+        self.proposal_revision = self.state.revision
+        self.stop_notice = ''
+        self.decision = None
+        if self.resolve_quantity:
+            from .activity_quantity import QUANTITY_INSTRUCTION
+            instruction = QUANTITY_INSTRUCTION
+            messages = [{'role': 'user', 'content': json.dumps({
+                'query': self.state.goal, 'prediction_available': self.tools.activity_available
+            }, ensure_ascii=False)}]
+        else:
+            instruction, messages = _INSTRUCTION, self._plan_messages(payload)
         timeout = min(self.deadline - time.monotonic(), 60)
         if timeout <= 0:
             self.stop_notice = '任务已达到时间上限，目标尚未完成。'
@@ -546,7 +564,7 @@ class _GoalRun:
             self.state.model_requests += 1
             try:
                 response = await asyncio.wait_for(self.provider.request(messages, timeout,
-                    system_message={'role': 'system', 'content': _INSTRUCTION}, temperature=0, max_tokens=900,
+                    system_message={'role': 'system', 'content': instruction}, temperature=0, max_tokens=900,
                     input_budget={'max_chars': self.input_limit, 'history_max_chars': 0, 'history': []}), timeout)
             except asyncio.TimeoutError:
                 self.stop_notice = '模型未在时间上限内返回下一步。'
@@ -562,8 +580,9 @@ class _GoalRun:
                     self.stop_notice = DECISION_FAILURE_MESSAGES[model_failure_reason(response.error)]
         self._check_cancel()
         proposal = self.decision
+        operations = ('interpret_activity', 'existing_workflow') if self.resolve_quantity else ('plan_goal',)
         if (self.proposal_revision != self.state.revision or proposal is None or self.stop_notice
-                or isinstance(proposal, ToolDecision) and proposal.tool_name != 'plan_goal'):
+                or isinstance(proposal, ToolDecision) and proposal.tool_name not in operations):
             # This non-scientific callback acknowledges stale/invalid proposals
             # without sending an unregistered or stale tool call to the Pi host.
             proposal = ToolDecision(version='1', action='tool', tool_name='refresh_goal',
@@ -583,6 +602,33 @@ class _GoalRun:
             self.feedback = ''
         elif self.stop_notice:
             return self._stop(self.stop_notice)
+        elif self.resolve_quantity and decision is not None:
+            from .activity_quantity import interpret_quantity
+            view = interpret_quantity(decision, self.state.goal)
+            if view.other:
+                self.resolve_quantity = False
+                self._plan_requirements()
+            else:
+                status, text = view.status, view.text
+                if view.prediction and self.tools.activity_available:
+                    step = self.tools.activity_step(view.prediction)
+                    await self._advance(revision, [step])
+                    if self.state.revision != revision:
+                        return {'content': 'Goal revised.'}
+                    record = self.observations.get(step.key)
+                    if record is not None:
+                        if not record['ok']:
+                            status = 'partial' if text or record['facts'] else 'not_calculated'
+                        text = '\n\n'.join(filter(None, (text, record['message'])))
+                    elif self.answer is not None:
+                        text = '\n\n'.join(filter(None, (text, self.answer['text'])))
+                        status = 'partial' if view.text else self.answer['status']
+                elif view.prediction:
+                    status = 'partial' if text else 'not_calculated'
+                    text = '\n\n'.join(filter(None, (text, '活性预测模型当前不可用。')))
+                self.answer = {'status': status, 'text': text}
+                self.state.sealed = True
+                return {'content': json.dumps({'status': status}), 'terminate': True}
         elif isinstance(decision, ClarifyDecision):
             fields = set(decision.missing_fields)
             if 'candidate' in fields:
@@ -780,7 +826,7 @@ async def run_goal(state, *, model, mode, tools, progress, cancelled, input_limi
         return run.answer
     await PiRuntimeBridge().run({'model': {'id': 'medchat-controlled', 'contextWindow': 128000, 'maxTokens': 900},
         'systemPrompt': _INSTRUCTION, 'prompt': state.goal, 'maxModelCalls': max_model_requests,
-        'tools': tool_definitions(['plan_goal', 'refresh_goal'])},
+        'tools': tool_definitions(['plan_goal', 'refresh_goal', 'interpret_activity', 'existing_workflow'])},
         request_model=run.request_model, execute_tool=run.execute_tool)
     if run.answer is None or not state.sealed:
         raise ValueError('goal_terminal_missing')

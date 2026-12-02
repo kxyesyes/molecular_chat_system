@@ -1,0 +1,126 @@
+"""Interpret the requested endpoint operation before authorizing an activity tool."""
+from dataclasses import dataclass
+import re
+
+from src.agent.contracts.decision import ClarifyDecision, FinishDecision, ToolDecision
+from src.agent.planning.request_parsing import positive_intent_text
+from src.agent.tools.activity_input import activity_target, parse_activity_input
+from src.agent.tools.base_tool import BaseMolecularTool
+from src.system.scientific_public_data import public_scientific_data
+
+
+QUANTITY_INSTRUCTION = """Determine what the latest user asks to deliver. An endpoint term (IC50, pIC50)
+does not request a new prediction. No domain tool is offered in this decision. Return one version "1" MedChat
+decision. Use the language of the user. Use every independent request, including separate measurements and
+predictions. Never invent a reading, unit, inequality, SMILES, target or model result.
+For a conceptual question use action "finish", response_kind "chat", evidence_ids [], and answer the
+question directly in text. A prohibition on prediction is binding. Explain the negative logarithm of
+the molar IC50 when relevant. Use a qualitative explanation without numerical examples. Never give
+a guessed numerical answer for a conversion or prediction.
+For a supplied concentration or pIC50 to be converted, use action "tool", tool_name "interpret_activity",
+purpose, arguments.measurement = {"quantity":"IC50" or "pIC50","reading":"verbatim measurement including
+the relation and unit as written","output":"pIC50" or the requested concentration unit (default M for IC50)"}.
+Copy even zero or incomplete readings; the server checks the original and does the arithmetic.
+For an explicitly requested NEW prediction, use the same interpret_activity decision, with arguments.prediction
+equal to the entire prediction request copied verbatim from the user, including all qualifiers and subjects.
+For both operations put measurement and prediction in the SAME arguments. The server will ask only for
+missing inputs or run the supported predictor. Never infer a prediction from a measured value, a mention of
+activity, prior model output, or a question about a definition. No history establishes new execution authority.
+For other tasks or additional operations beyond these, use tool_name "existing_workflow" with empty arguments
+to preserve every requirement. If the intended measurement or request is genuinely ambiguous, action "clarify"
+with missing_fields and a specific question is available."""
+
+
+_ENDPOINT = re.compile(r'(?<![a-zA-Z0-9_])p?IC(?:50|₅₀)(?![a-zA-Z0-9_])|半数抑制浓度', re.I)
+
+
+def quantity_scope(query):
+    """Identify the scientific topic; the proposal determines the operation."""
+    return bool(_ENDPOINT.search(query) or '活性' in query or re.search(r'\b(?:activity|potency)\b', query, re.I))
+
+
+def review_activity_request(query):
+    from src.agent.contracts.activity_training_request import requests_activity_training
+    from src.agent.scientific_session.web_requirements import external_operation_requested, named_analysis_tools
+    if (not _ENDPOINT.search(query) or requests_activity_training(query) or external_operation_requested(query)
+            or set(named_analysis_tools(query)) - {'activity_predictor'}):
+        return False
+    # Multi-assay interpretation and model applicability have their own readback
+    # and clarification contracts. Keep their additional scientific obligations.
+    return not re.search(r'\b(?:Vina|Kd|Ki)\b|kcal\s*/\s*mol|适用范围|适用域|applicability\s+domain', query, re.I)
+
+
+async def request_activity_intent(model, mode, query, *, timeout_seconds, max_tokens, input_budget):
+    from src.agent.pi_runtime.provider import ModelProviderAdapter
+    response = await ModelProviderAdapter(model, mode).request(
+        [{'role': 'user', 'content': query}], timeout_seconds,
+        system_message={'role': 'system', 'content': QUANTITY_INSTRUCTION},
+        temperature=0, max_tokens=max_tokens, input_budget=input_budget)
+    if not response.success:
+        from src.agent.decision_transport import model_failure_reason
+        from .decision_request import DecisionAdmissionError
+        raise DecisionAdmissionError(model_failure_reason(response.error))
+    return interpret_quantity(response.decision, query)
+
+
+@dataclass(frozen=True)
+class ActivityIntent:
+    text: str = ''
+    status: str = 'completed'
+    prediction: str | None = None
+    other: bool = False
+
+
+def interpret_quantity(decision, query):
+    unclear = ActivityIntent('请明确要解释的概念、要换算的实验读数，或要预测的分子和靶点。', 'partial')
+    if isinstance(decision, (FinishDecision, ClarifyDecision)):
+        from src.agent.scientific_session.ordinary_chat_policy import scan_claim_risks
+        from .activity_measurement import has_concentration_reading
+        if isinstance(decision, FinishDecision) and decision.response_kind != 'chat':
+            return unclear
+        clarifying = isinstance(decision, ClarifyDecision)
+        text, changed = public_scientific_data(decision.question if clarifying else decision.text)
+        has_unbound_value = not clarifying and re.search(r'(?<![A-Za-z0-9_])\d', _ENDPOINT.sub('', text))
+        if changed or has_unbound_value or scan_claim_risks(text):
+            if not clarifying and _ENDPOINT.search(query) and not has_concentration_reading(query):
+                return ActivityIntent('pIC50 是以 mol/L 表示的 IC50 的负常用对数。'
+                                      '达到半数抑制所需的浓度越低，pIC50 越大。')
+            return unclear
+        return ActivityIntent(text, 'partial' if clarifying else 'completed')
+    if not isinstance(decision, ToolDecision):
+        return unclear
+    args = decision.arguments
+    if decision.tool_name == 'existing_workflow' and not args:
+        return ActivityIntent(other=True)
+    if decision.tool_name != 'interpret_activity' or not args or set(args) - {'measurement', 'prediction'}:
+        return unclear
+    text, status = '', 'completed'
+    if 'measurement' in args:
+        from .activity_measurement import convert_measurement
+        measurement = args['measurement']
+        if (not isinstance(measurement, dict) or set(measurement) != {'quantity', 'reading', 'output'}
+                or any(not isinstance(value, str) for value in measurement.values())):
+            return unclear
+        text, status = convert_measurement(query, **measurement)
+    if 'prediction' not in args:
+        return ActivityIntent(text, status)
+    clause = args['prediction']
+    if (not isinstance(clause, str) or not clause.strip() or clause not in query
+            or clause not in positive_intent_text(query) or positive_intent_text(clause) != clause):
+        message = '无法从原问题确认要执行的预测，请明确所需的分子和靶点。'
+    else:
+        parser = BaseMolecularTool('activity_inputs', '')
+        try:
+            target = activity_target(clause, parser.validate_smiles)
+        except ValueError:
+            message = '当前支持 PDE 或 BuChE，请核对所需的预测靶点。'
+        else:
+            try:
+                _, smiles, _ = parse_activity_input(clause, parser)
+            except ValueError:
+                smiles = []
+            missing = (['完整的分子 SMILES'] if not smiles else []) + (['预测靶点（PDE 或 BuChE）'] if not target else [])
+            if not missing:
+                return ActivityIntent(text, status, prediction=clause)
+            message = '请补充' + '和'.join(missing) + '。'
+    return ActivityIntent('\n\n'.join(filter(None, (text, message))), 'partial')

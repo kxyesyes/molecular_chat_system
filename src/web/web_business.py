@@ -1404,28 +1404,6 @@ class WebTurnProjection:
             r'(?P<value>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*[，,]\s*(?:请)?'
             r'(?:计算|换算)(?:对应的)?\s*(?i:IC50)\s*[（(]\s*(?P<unit>M|mM|uM|µM|μM|nM|pM)\s*[）)]'
             r'\s*(?:并给出换算公式)?[。.!！?？]?\s*', self.query.strip())
-        if supplied_pic50:
-            number = float(supplied_pic50.group('value'))
-            if not math.isfinite(number):
-                return {'content': 'pIC50 必须是有限数值，请检查后重新提供。', 'status': 'rejected'}
-            unit = supplied_pic50.group('unit')
-            scale = {'M': 0, 'mM': 3, 'uM': 6, 'µM': 6, 'μM': 6, 'nM': 9, 'pM': 12}[unit]
-            exponent = scale - number
-            formula = f"10^({scale} − {supplied_pic50.group('value')}) {unit}"
-            if not -323 <= exponent <= 308:
-                return {'content': f'您提供的 pIC50 对应 IC50 的换算式为 {formula}；结果超出当前数值表示范围。',
-                        'status': 'partial'}
-            concentration = 10 ** exponent
-            relation = supplied_pic50.group('relation')
-            inverse = {'大于': '<', '>': '<', '小于': '>', '<': '>',
-                       '大于等于': '≤', '>=': '≤', '≥': '≤',
-                       '小于等于': '≥', '<=': '≥', '≤': '≥'}
-            if relation in inverse:
-                return {'content': (f"您提供的 pIC50 {relation} {supplied_pic50.group('value')}；"
-                        f"IC50 {inverse[relation]} {formula}，换算限值约为 {concentration:.4g} {unit}，"
-                        '不能作为精确测量值。'), 'status': 'completed'}
-            return {'content': (f"您提供的 pIC50 为 {supplied_pic50.group('value')}；"
-                    f'按 IC50 = {formula}，换算约为 {concentration:.4g} {unit}。'), 'status': 'completed'}
         supplied_ic50 = re.fullmatch(
             r'已知(?:某)?(?:实验测得)?\s*(?i:IC50)\s*'
             r'(?P<relation>大于等于|小于等于|大于|小于|>=|<=|≥|≤|>|<|为|是|=|：|:)\s*'
@@ -1435,25 +1413,13 @@ class WebTurnProjection:
             r'|对应的\s*(?i:pIC50)\s*(?:应该)?是多少[？?。]'
             r'\s*(?:请说明不等号方向[。.!！?？]?)?)\s*',
             self.query.strip())
-        if supplied_ic50:
-            number = float(supplied_ic50.group('value'))
-            if not math.isfinite(number) or number <= 0:
-                return {'content': 'IC50 必须是大于零的有限数值，请检查后重新提供。', 'status': 'rejected'}
-            exponent = {'M': 0, 'mM': -3, 'uM': -6, 'µM': -6, 'μM': -6, 'nM': -9, 'pM': -12}[
-                supplied_ic50.group('unit')]
-            pic50 = -math.log10(number) - exponent
-            relation = supplied_ic50.group('relation')
-            inverse = {'大于': '<', '>': '<', '小于': '>', '<': '>',
-                       '大于等于': '≤', '>=': '≤', '≥': '≤',
-                       '小于等于': '≥', '<=': '≥', '≤': '≥'}
-            if relation in inverse:
-                return {'content': (f"您提供的 IC50 {relation} {supplied_ic50.group('value')} {supplied_ic50.group('unit')}。"
-                        f"按 pIC50 = −log₁₀(IC50 / mol·L⁻¹)，pIC50 {inverse[relation]} "
-                        f"−log₁₀({supplied_ic50.group('value')} × 10^{exponent})；"
-                        f"换算限值约为 {pic50:.4f}，不能作为精确测量值。"), 'status': 'completed'}
-            return {'content': (f"您提供的 IC50 为 {supplied_ic50.group('value')} {supplied_ic50.group('unit')}。"
-                    f"按 pIC50 = −log₁₀(IC50 / mol·L⁻¹) 换算，pIC50 = {pic50:.4f}。"),
-                    'status': 'completed'}
+        if supplied_pic50 or supplied_ic50:
+            from .activity_measurement import convert_measurement
+            match = supplied_pic50 or supplied_ic50
+            reading = match.string[match.start('value'):match.end('value' if supplied_pic50 else 'unit')]
+            content, status = convert_measurement(self.query, reading=reading,
+                quantity='pIC50' if supplied_pic50 else 'IC50', output=match['unit'] if supplied_pic50 else 'pIC50')
+            return {'content': content, 'status': status}
         logd_question = re.fullmatch(
             r'(?:刚才|上一轮)(?:的)?\s*log\s*p\s*(?:能否|能不能|能)直接当作'
             r'(?:这个|该)分子在\s*pH\s*\d{1,2}(?:\.\d{1,2})?\s*下的\s*log\s*d\s*吗[？?]'

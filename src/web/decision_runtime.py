@@ -1645,7 +1645,7 @@ class WebDecisionRuntime:
             turn.model_generation = generation
             yield
 
-    async def _literature_model_request(self, handler, turn, request, *inputs, timeout_seconds=45, max_tokens=1200):
+    async def _read_only_model_request(self, handler, turn, request, *inputs, timeout_seconds=45, max_tokens=1200):
         try:
             async with self._model_request(turn):
                 self._credit(turn)
@@ -1676,6 +1676,7 @@ class WebDecisionRuntime:
             raise DecisionAdmissionError('consultation_requires_clarification')
         conditional_selection = False
         used_displayed_row = False
+        quantity_prediction = None
         if self.full_web and turn.waiting is None:
             from .web_business import WebTurnProjection
             from src.agent.scientific_session.decision_execution import settle_owned_call
@@ -1720,6 +1721,26 @@ class WebDecisionRuntime:
                         activity_history=activity_history,
                         resolve_selection=resolve_selection if envelope.selection is not None else None),
                     worker_owner=turn.worker_owner)
+            from .activity_quantity import request_activity_intent, review_activity_request
+            if (followup is None and envelope.reference is None and envelope.selection is None
+                    and not turn.tool_free_consultation and not projection.mixed_execution_query
+                    and not projection.concept_history and not is_concept_explanation(envelope.query)
+                    and review_activity_request(envelope.query)):
+                await self.application._refresh_llm_config_from_env()
+                turn.default_selection_requested = True
+                intent = await self._read_only_model_request(handler, turn, request_activity_intent, envelope.query)
+                if intent is None:
+                    raise DecisionAdmissionError('task_deadline_exceeded')
+                if not intent.other:
+                    if intent.prediction and envelope.enable_tools:
+                        quantity_prediction = intent.prediction
+                        if intent.text:
+                            projection.mixed_history_view = {'content': intent.text, 'status': intent.status}
+                    elif intent.prediction:
+                        followup = {'content': '\n\n'.join(filter(None, (intent.text, '需要启用工具才能预测该分子的活性。'))),
+                                    'status': 'partial'}
+                    else:
+                        followup = {'content': intent.text, 'status': intent.status}
             if turn.cancel_event.is_set():
                 raise asyncio.CancelledError()
             if followup is not None:
@@ -1732,7 +1753,7 @@ class WebDecisionRuntime:
                     question = followup['research_question']
                     await self.application._refresh_llm_config_from_env()
                     self._credit(turn)
-                    search_query = await self._literature_model_request(
+                    search_query = await self._read_only_model_request(
                         handler, turn, request_search_query, question, max_tokens=600)
                     if search_query:
                         attempts = []
@@ -1770,7 +1791,7 @@ class WebDecisionRuntime:
                             attempts.append({'search_query': candidate_query, 'hit_count': literature['hit_count'],
                                              'sources': deepcopy(sources), 'candidates': candidates})
                             if sources:
-                                interpretation = await self._literature_model_request(
+                                interpretation = await self._read_only_model_request(
                                     handler, turn, request_research_synthesis, question, sources)
                                 if interpretation and interpretation not in interpretations:
                                     interpretations.append(interpretation)
@@ -1891,7 +1912,7 @@ class WebDecisionRuntime:
                             else:
                                 await self.application._refresh_llm_config_from_env()
                                 self._credit(turn)
-                                interpretation = await self._literature_model_request(
+                                interpretation = await self._read_only_model_request(
                                     handler, turn, request_fulltext_analysis, question, pmcid, passages,
                                     timeout_seconds=55)
                                 followup['content'] = interpretation or (f'已检索 [PMC 开放全文]({url}) 的部分正文；'
@@ -1947,7 +1968,7 @@ class WebDecisionRuntime:
                     from src.literature.research import request_research_synthesis
                     await self.application._refresh_llm_config_from_env()
                     self._credit(turn)
-                    interpretation = await self._literature_model_request(
+                    interpretation = await self._read_only_model_request(
                         handler, turn, request_research_synthesis, followup['source_research_question'],
                         [followup['research_summary_source']])
                     if interpretation:
@@ -1956,7 +1977,7 @@ class WebDecisionRuntime:
                     from src.literature.summary_evidence import request_abstract_interpretation
                     await self.application._refresh_llm_config_from_env()
                     self._credit(turn)
-                    interpretation = await self._literature_model_request(
+                    interpretation = await self._read_only_model_request(
                         handler, turn, request_abstract_interpretation, followup['summary_source'])
                     if interpretation:
                         followup['content'] = followup['summary_heading'] + '\n\n' + interpretation
@@ -2014,7 +2035,7 @@ class WebDecisionRuntime:
                         safely_displayed=True)
                 return
             compile_query = envelope.query if turn.tool_free_consultation else projection.execution_query()
-            if not turn.tool_free_consultation and (_should_compile_scientific_plan(envelope)
+            if not quantity_prediction and not turn.tool_free_consultation and (_should_compile_scientific_plan(envelope)
                     or ((projection.contextual_property or projection.property_bound_question or projection.concept_calculation is not None or projection.property_explanation is not None
                          or projection.property_comparison_requested or projection.mixed_execution_query is not None)
                         and envelope.enable_tools
@@ -2045,6 +2066,8 @@ class WebDecisionRuntime:
                                      or projection.mixed_execution_query is not None)
                 and not projection.mixed_activity_discussion
                 and turn.scientific_plan is None else projection.execution_query())}
+            if quantity_prediction:
+                execution_payload = {**turn.payload, 'message': quantity_prediction}
             # A flat workflow cannot bind a later check to the winner of an earlier comparison.
             from .default_tool_selection import requests_ranked_rule_check, selection_subjects
             if (not turn.tool_free_consultation and envelope.enable_tools and envelope.reference is None

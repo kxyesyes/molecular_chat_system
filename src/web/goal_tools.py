@@ -58,6 +58,19 @@ class GoalTools:
                 available[name] = description
         return available
 
+    @property
+    def activity_available(self):
+        adapter = self.registry.as_mapping().get('activity_predictor')
+        return adapter is not None and adapter.health()['available'] is not False
+
+    def activity_step(self, prediction):
+        """Bind the prediction clause verified by the activity-intent reader."""
+        adapter = self.registry.resolve('activity_predictor', require_available=False)
+        arguments = {'query': prediction}
+        version = adapter.spec.version
+        key = EvidenceLedger.output_digest([adapter.spec.name, version, arguments])
+        return BoundStep(adapter.spec.name, version, json.dumps(arguments), json.dumps(arguments), key)
+
     def bind(self, tool_name, arguments, *, user_texts):
         if tool_name not in _CATALOG or type(arguments) is not dict:
             raise ValueError("目标分析不支持这项操作。")
@@ -118,8 +131,13 @@ class GoalTools:
         if superseded:
             return None
         result = AgentResultValidator().validate_tool_result(result)
-        if (result.tool_name != step.tool_name or not result.success or result.status != ObservationStatus.SUCCEEDED
-                or result.quality.get("validated") is not True or not isinstance(result.data, list) or not result.data):
+        if step.tool_name == 'activity_predictor':
+            from src.agent.validators.partial_observations import has_usable_observation
+            usable = has_usable_observation(result)
+        else:
+            usable = (result.success and result.status == ObservationStatus.SUCCEEDED
+                      and result.quality.get("validated") is True)
+        if result.tool_name != step.tool_name or not usable or not isinstance(result.data, list) or not result.data:
             if result.error:
                 receipt["message"] = {
                     'tool_unavailable': '分析工具当前不可用。请恢复工具后重试本项。',
@@ -139,7 +157,19 @@ class GoalTools:
         if provenance.demo_mode or provenance.fallback_used:
             return receipt
         complete = True
-        if step.tool_name == "target_database_search":
+        if step.tool_name == 'activity_predictor':
+            from src.agent.tools.activity_predictor_tool import ActivityPredictorTool
+            from .decision_chat import _activity_display_answer, activity_display_rows
+            if not ActivityPredictorTool().validate_checkpoint_result(step.arguments, result):
+                return receipt
+            rows = activity_display_rows(result.data)
+            facts = [{key: row[key] for key in ('smiles', 'requested_target', 'predicted_pIC50',
+                      'activity_probability') if key in row} for row in rows]
+            message = _activity_display_answer(rows, concise=True)
+            if not message:
+                return receipt
+            complete = result.status == ObservationStatus.SUCCEEDED
+        elif step.tool_name == "target_database_search":
             accession = step.arguments["uniprot_id"]
             if (len(result.data) != 1 or result.data[0].get("uniprot_id") != accession
                     or any(result.data[0].get(k) for k in ("stale", "target_stale", "structures_stale"))
@@ -156,9 +186,12 @@ class GoalTools:
             complete = all(r["status"] == "succeeded" for r in coverage)
             if not complete:
                 message = (message + '\n' + batch_failure_message(coverage)).strip()
-        return dict(receipt, ok=complete, facts=facts, message=message, provenance={
+        recorded = {
             "tool_name": step.tool_name, "tool_version": step.version, "input_digest": step.key,
-            "output_digest": output_digest})
+            "output_digest": output_digest}
+        if step.tool_name == 'activity_predictor' and provenance.model_version:
+            recorded['model_version'] = provenance.model_version
+        return dict(receipt, ok=complete, facts=facts, message=message, provenance=recorded)
 
 
 class _GoalSuperseded(Exception):

@@ -1,0 +1,123 @@
+"""Convert an assay reading quoted from the current user message."""
+import math
+import re
+
+
+_POWERS = {'M': 0, 'mM': -3, 'μM': -6, 'nM': -9, 'pM': -12}
+_UNITS = {unit: unit for unit in _POWERS}
+_UNITS.update({'µM': 'μM', 'uM': 'μM', 'mol/L': 'M', 'mmol/L': 'mM',
+               'μmol/L': 'μM', 'µmol/L': 'μM', 'umol/L': 'μM', 'nmol/L': 'nM', 'pmol/L': 'pM',
+               '摩尔/升': 'M', '毫摩尔/升': 'mM', '微摩尔/升': 'μM', '纳摩尔/升': 'nM', '皮摩尔/升': 'pM'})
+_UNIT = '|'.join(map(re.escape, sorted(_UNITS, key=len, reverse=True)))
+_OUTPUT_UNIT = re.compile(rf'(?<![A-Za-z0-9_/µμ])(?:{_UNIT})(?![A-Za-z0-9_/·µμ])')
+_NUMBER = rf'[+-]?(?:\d+(?:\.\d+|\.(?=\s*(?:{_UNIT}|[,，])))?|\.\d+)(?:[eE][+-]?\d+)?'
+_READING = re.compile(rf'(?<![A-Za-z0-9_+.\-])(?P<number>{_NUMBER})'
+                      rf'(?:\s*(?P<unit>{_UNIT}))?(?![A-Za-z0-9_/·μµ]|\.[0-9])')
+_RELATIONS = {
+    '>=': '≥', '≥': '≥', '大于等于': '≥', '不小于': '≥', '不低于': '≥', '至少': '≥', 'at least': '≥',
+    '<=': '≤', '≤': '≤', '小于等于': '≤', '不大于': '≤', '不高于': '≤', '不超过': '≤', 'at most': '≤',
+    '>': '>', '大于': '>', '高于': '>', '超过': '>', 'greater than': '>', 'above': '>',
+    '<': '<', '小于': '<', '低于': '<', 'less than': '<', 'below': '<',
+    '=': '=', '＝': '=', '等于': '=', '为': '=', '是': '=', ':': '=', '：': '=', '≈': '≈', '约为': '≈', '约': '≈',
+}
+_BEFORE_NUMBER = re.compile('(' + '|'.join(map(re.escape, sorted(_RELATIONS, key=len, reverse=True))) + r')\s*$', re.I)
+_ENDPOINT = re.compile(r'(?<![A-Za-z0-9_])(?:pIC50|IC50|EC50|Ki|Kd)(?![A-Za-z0-9_])', re.I)
+_REVERSE = {'>': '<', '<': '>', '≥': '≤', '≤': '≥', '=': '=', '≈': '≈'}
+_CHECK = '请核对要换算的实验读数，包括原始数值、单位和不等号。'
+_RANGE = '换算结果超出当前数值表示范围，请核对原始读数。'
+
+
+def has_concentration_reading(query: str) -> bool:
+    return any(match['unit'] for match in _READING.finditer(query))
+
+
+def convert_measurement(query: str, *, quantity: str, reading: str, output: str) -> tuple[str, str]:
+    """Bind the entire number and unit before using the model's requested conversion."""
+    if not all(isinstance(field, str) for field in (query, quantity, reading, output)):
+        return _CHECK, 'partial'
+    reading = reading.strip()
+    candidates = list(_READING.finditer(query))
+    quoted = []
+    for match in candidates:
+        before = query[:match.start()]
+        relation = _BEFORE_NUMBER.search(before)
+        full = query[relation.start():match.end()] if relation else match[0]
+        if reading not in (match[0], full):
+            continue
+        if re.search(r'[0-9]\s*[,，–—~～至到-]\s*$', before) or re.match(
+                r'\s*(?:[,，]\d|[–—~～至到-]\s*[0-9])', query[match.end():]):
+            continue
+        # A second concentration could belong to a different assay or molecule.
+        # Keep a single unambiguous measured operand for this operation.
+        if sum(bool(item['unit']) for item in candidates) > 1:
+            return '有多个浓度读数，请明确要换算的是哪一项 IC50。', 'partial'
+        op = _RELATIONS[relation[1].lower()] if relation else '='
+        quoted.append((match, op))
+    if len(quoted) != 1:
+        return _CHECK, 'partial'
+
+    match, op = quoted[0]
+    source = _UNITS.get(match['unit'])
+    clause = re.split(r'[，,；;。!?！？\n]', query[:match.start()])[-1]
+    labels = _ENDPOINT.findall(clause)
+    if label_after := _ENDPOINT.match(query[match.end():].lstrip()):
+        labels.append(label_after[0])
+    endpoint = labels[-1].lower() if labels else ''
+    if endpoint in ('ec50', 'ki', 'kd'):
+        return f'该读数标为 {labels[-1]}。换算 pIC50 需要 IC50 测量值和浓度单位。', 'partial'
+    if quantity == 'pIC50':
+        if endpoint == 'ic50' and not source:
+            return '该读数标为 IC50，请提供它的摩尔浓度单位。', 'partial'
+        if source is not None:
+            return 'pIC50 没有浓度单位，请核对原始指标。', 'partial'
+    elif quantity == 'IC50' or quantity in _UNITS:
+        if source is None:
+            return '请提供原始 IC50 的摩尔浓度单位，例如 nM 或 μM。', 'partial'
+        if quantity in _UNITS and _UNITS[quantity] != source:
+            return _CHECK, 'partial'
+    else:
+        return _CHECK, 'partial'
+
+    value = float(match['number'])
+    if not math.isfinite(value) or (value == 0 and re.search('[1-9]', match['number'].lower().split('e')[0])):
+        return _RANGE, 'partial'
+    if source is not None and value <= 0:
+        return 'IC50 必须大于零才能换算，请核对实验读数。', 'rejected'
+    # Remove the bound input: its unit alone cannot authorize an output unit.
+    rest = query[:match.start()] + ' ' + query[match.end():]
+    requested_units = {_UNITS[unit] for unit in _OUTPUT_UNIT.findall(rest)}
+    unit_question = '请核对要换算到的目标单位或 pIC50。'
+    bounded = op in ('<', '>', '≤', '≥')
+    if output == 'pIC50' and source is not None:
+        if requested_units and not re.search(r'(?<![A-Za-z0-9_])pIC(?:50|₅₀)(?![A-Za-z0-9_])', rest, re.I):
+            return unit_question, 'partial'
+        power = _POWERS[source]
+        pic50 = -math.log10(value) - power
+        micromolar = value * 10 ** (power + 6)
+        equivalent = (f'（IC50 {op} {micromolar:.8g} μM）' if source != 'μM'
+                      and math.isfinite(micromolar) and micromolar > 0 else '')
+        formula = f'−log₁₀({match["number"]} × 10^{power})'
+        conclusion = (f'pIC50 {_REVERSE[op]} {pic50:.4f}（近似界值）。原始读数只给出限值，精确测量值未知。'
+                      if bounded else f'结果约为 {pic50:.4f}。')
+        return (f'您提供的 IC50 {op} {match["number"]} {source}{equivalent}。'
+                f'按 pIC50 = −log₁₀(IC50 / mol·L⁻¹)，pIC50 {_REVERSE[op]} {formula}，'
+                f'{conclusion}'), 'completed'
+
+    target = 'M' if output == 'IC50' else _UNITS.get(output)
+    if not target:
+        return '请说明要换算为 pIC50 还是哪一种摩尔浓度单位。', 'partial'
+    if target not in requested_units and not (source is None and target == 'M' and not requested_units):
+        return unit_question, 'partial'
+    display_unit = 'M' if output == 'IC50' else output
+    if source is None:
+        exponent = -value - _POWERS[target]
+        if not -323 <= exponent <= 308:
+            return _RANGE, 'partial'
+        result = 10 ** exponent
+        note = '（换算限值，精确测量值未知）' if bounded else ''
+        return (f'您提供的 pIC50 {op} {match["number"]}。按 IC50（M）= 10^(−pIC50)，'
+                f'IC50 {_REVERSE[op]} {result:.8g} {display_unit}{note}。'), 'completed'
+    result = value * 10 ** (_POWERS[source] - _POWERS[target])
+    if not math.isfinite(result) or result <= 0:
+        return _RANGE, 'partial'
+    return f'您提供的 IC50 {op} {match["number"]} {source}，换算后 IC50 {op} {result:.8g} {display_unit}。', 'completed'
