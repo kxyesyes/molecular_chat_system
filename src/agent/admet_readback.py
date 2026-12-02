@@ -53,8 +53,8 @@ def valid_admet_read(read):
     return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'judgment', 'directions', 'endpoint_refs'}
             == {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'}
             and read['source'] == 'admet' and read['field'] in READ_FIELDS
-            and (('judgment' in read) == (read['field'] == 'assess_outcome'))
-            and ('judgment' not in read or isinstance(read['judgment'], str) and 0 < len(read['judgment']) <= 180)
+            and ('judgment' not in read or read['field'] == 'assess_outcome'
+                 and isinstance(read['judgment'], str) and 0 < len(read['judgment']) <= 180)
             and ('directions' not in read or read['field'] in PRIORITY_READS
                  and isinstance(read['directions'], list) and isinstance(read['endpoints'], list)
                  and len(read['directions']) == len(read['endpoints'])

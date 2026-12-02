@@ -23,6 +23,21 @@ def test_large_accepted_table_offers_a_field_catalog_for_an_outcome_question(evi
     assert 'admet' not in available_reads(WebTurnProjection(question, 'other', view.history))
 
 
+def test_compact_outcome_proposal_reads_only_fields_grounded_in_the_question(evidence):
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_readback_binding import propose
+
+    query = '这些水溶性数值能证明哪一个口服后效果会更好吗？'
+    view = WebTurnProjection(query, 'owner', [{'candidate_evidence': evidence}])
+    compact = dict(source='admet', field='assess_outcome', positions=[1, 2], endpoints=['Solubility_AqSolDB'])
+    read = propose(query, compact, {'admet': {'rows': [], 'endpoints': ['Solubility_AqSolDB']}})
+    assert read and read['scope'] == 'existing'
+    answer = read_result(view, read, enable_tools=False)
+    assert answer['status'] == 'completed' and all(s in answer['content'] for s in ('口服','不能','-1.234'))
+    assert read_result(view, {**read, 'endpoints':['DILI']}, enable_tools=False)['status'] == 'partial'
+
+
 @pytest.fixture
 def evidence():
     rows = []

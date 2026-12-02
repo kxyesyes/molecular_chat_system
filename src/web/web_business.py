@@ -605,7 +605,7 @@ class WebTurnProjection:
                    include_explanation=False, quoted_values=None, query=None, judgment=None, directions=None,
                    endpoint_refs=None):
         from src.agent.admet_readback import (
-            PAIR_DIFFERENCES, admet_read_catalog, bind_admet_endpoints, default_pair_order, read_admet_evidence,
+            ENDPOINT_ALIASES, PAIR_DIFFERENCES, admet_read_catalog, bind_admet_endpoints, default_pair_order, read_admet_evidence,
         )
         from src.agent.contracts.displayed_row import descriptor_positions, separate_row_subtraction
         from src.agent.planning.request_parsing import positive_intent_text
@@ -614,7 +614,7 @@ class WebTurnProjection:
         evidence, rows = self._prior_candidate_rows()
         query = self.query if query is None else query
         positive = positive_intent_text(query)
-        if operation == 'assess_outcome' and (not judgment or judgment not in query):
+        if operation == 'assess_outcome' and judgment is not None and (not judgment or judgment not in query):
             return self._clarify_admet_read('请确认希望根据当前预测判断的实际结局。')
         if re.search(r'(?:重新|再做|重跑|重做|再)\s*(?:一次)?\s*(?:预测|评估)|'
                      r'\b(?:rerun|repredict|predict again)\b', positive, re.I):
@@ -660,8 +660,15 @@ class WebTurnProjection:
         unresolved = []
         catalog = admet_read_catalog(evidence, self.session_id)
         if catalog:
+            if operation == 'assess_outcome' and judgment is None:
+                explicit, _, _ = bind_admet_endpoints(catalog['endpoints'], [], query, positive, {}, '', None)
+                chosen = {ENDPOINT_ALIASES.get(name.casefold(), name).casefold() for name in endpoints}
+                if not explicit or chosen != {name.casefold() for name in explicit}:
+                    return self._clarify_admet_read('请确认用于判断实际效果的预测指标。')
             endpoints, unresolved, directions = bind_admet_endpoints(
                 catalog['endpoints'], endpoints, query, positive, endpoint_refs or {}, judgment, directions)
+            if operation == 'assess_outcome' and judgment is None:
+                judgment = query.rstrip('？?。') if len(query) <= 180 else '所问的实际效果'
         if not positions and operation != 'compare':
             positions = focus.get('positions', [])
         full_precision = re.search(r'完整(?:精度|原值|数值)|(?:不要|无需|不)(?:四舍五入|舍入)|'

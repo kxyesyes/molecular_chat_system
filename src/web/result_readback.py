@@ -177,6 +177,11 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if not isinstance(read, dict):
         return None
     source = catalog.get(read['source']) if isinstance(read.get('source'), str) else None
+    if source and read['source'] == 'admet':
+        # This projection has no capability to fetch or execute. An absent
+        # scope denotes the displayed table; explicit refresh still fails below.
+        read.setdefault('scope', 'existing')
+        read.setdefault('remaining', '')
     if not source or not isinstance(read.get('remaining'), str):
         return None
     if read['source'] == 'admet':
