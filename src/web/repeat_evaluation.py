@@ -15,14 +15,33 @@ _COUNT = re.compile(r"(?<![\d.])([-+−]?\d+(?:\.\d+)?|[零一二两三四五六
 _VALUES = {'两': 2, '二': 2, '三': 3, 'two': 2, 'three': 3, 'twice': 2, 'thrice': 3, '2': 2, '3': 3}
 _ALTERNATE = re.compile(r"(?:\d+|[零一二两三四五六七八九十百]+|\b(?:one|two|three|four|five|six|seven|eight|nine|ten))"
                         r"\s*(?:[-–—~至到或]|or\b|to\b)\s*$", re.I)
+_QUANTITY = re.compile(
+    r"(?<![第A-Za-z0-9_.零一二两三四五六七八九十百千万点])([-+−]?\d+(?:\.\d+)?|[零一二两三四五六七八九十百千万点]+)\s*(?=[份个组套版篇批项张种])"
+    r"|(?<![\w.])([-+−]?\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|twenty|thirty|hundred)\s+(?=[a-z])", re.I)
 
 
 def repeat_count(query):
     """A count is only an offered quantity. It cannot request a repeat by itself."""
+    mentions = list(_COUNT.finditer(query)) or _QUANTITY.finditer(query)
     counts = {None if _ALTERNATE.search(query, max(0, match.start() - 48), match.start())
               else _VALUES.get(match[match.lastindex].lower())
-              for match in _COUNT.finditer(query)}
+              for match in mentions}
     return counts.pop() if len(counts) == 1 else None
+
+
+def has_repeat_subject(envelope):
+    from src.agent.utils.validators import InputValidator
+    from src.web.scientific_references import explicit_ordinal
+    inputs = InputValidator().analyze_molecular_input(envelope.query)
+    if inputs.blocks_execution or inputs.valid_smiles:
+        return not inputs.blocks_execution and len(inputs.valid_smiles) == 1
+    if envelope.reference is None or envelope.selection is not None:
+        return envelope.reference is not None
+    try:
+        return explicit_ordinal(envelope.query) is not None
+    except ValueError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -53,6 +72,9 @@ async def review_repeat(model, mode, query, count, *, timeout_seconds, max_token
             'evaluation workflow on ONE molecule, to compare consistency across the runs. The scientific '
             'workflow includes descriptors, drug-likeness, ADMET, activity, reverse target and target search. '
             'The offered count is not permission. Return a version 1 finish/chat decision with empty evidence_ids. '
+            'An explicit request for independently produced evaluations of this molecule to compare asks for '
+            'separate runs, even if it counts the resulting assessments. The number must count executions, '
+            'not molecules, reasons, output fields, sections or ways of presenting one result. '
             'Use exactly repeat for this whole task and other for questions about earlier runs, an example, '
             'a single endpoint, additional tasks, exclusions, a conditional request, or any ambiguity. '
             'Do not choose inputs or request execution.'},

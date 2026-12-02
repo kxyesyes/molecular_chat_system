@@ -20,6 +20,30 @@ from src.agent.tools.property_calculator import PropertyCalculator
 from src.agent.tools.reverse_target_tool import ReverseTargetTool
 
 
+def test_count_of_reasons_is_reviewed_without_starting_a_repeat(actual_app):
+    from tests.agent.test_web_decision_runtime import chat_decision
+
+    query = '给两个理由说明 CCO 为什么常用作示例。'
+    reviews = []
+    async def scenario():
+        async def respond(payload):
+            content = payload['messages'][-1]['content']
+            if 'offered_count' in content:
+                reviews.append(json.loads(content))
+                return chat_decision('other')
+            return chat_decision('它的结构简短，且包含常见的羟基。')
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message': query}))
+                assert reviews == [{'request': query, 'offered_count': 2}]
+                assert result['status'] == 'completed' and not result['tool_result_sequence']
+                assert 'repeat_evaluation' not in result['metadata']
+                sender, = bundle.app.decision_runtime.sockets
+                assert sender.next_evaluation is None
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('faults', [
     # All three rounds return a result, with zero or one mismatch per round.
     (0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1),

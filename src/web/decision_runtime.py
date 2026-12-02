@@ -1774,9 +1774,9 @@ class WebDecisionRuntime:
                 raise DecisionAdmissionError('input_budget_exceeded') from None
 
             if envelope.enable_tools and turn.repeat_evaluation is None:
-                from .repeat_evaluation import RepeatEvaluation, repeat_count, review_repeat
+                from .repeat_evaluation import RepeatEvaluation, has_repeat_subject, repeat_count, review_repeat
                 count = repeat_count(envelope.query)
-                if count:
+                if count and await settle_owned_call(lambda: has_repeat_subject(envelope), worker_owner=turn.worker_owner):
                     await self.application._refresh_llm_config_from_env()
                     turn.selection_model_requests += 1
                     accepted = await self._literature_model_request(handler, turn, review_repeat,
