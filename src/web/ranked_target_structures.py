@@ -141,7 +141,7 @@ def resolve_ranked_structures(boundary, context, *, session_id, http=None):
 def rank_followup_kind(message):
     if _fresh_molecule_reverse_request(message):
         return None
-    ranked_row = re.search(r'排名第|排行第|第[一二三四五六七八九十0-9]+(?:名|个).*?靶点|'
+    ranked_row = re.search(r'排名第|排行第|第[一二三四五六七八九十0-9]+(?:名|个)[^，,；;。.!！?？\n]*?靶点|'
                            r'\brank(?:ed)?\s*(?:one|first|1)\b|\btop\s*1\b', message, re.I)
     if (re.search(r'反向寻靶|反向靶点预测|reverse.target', message, re.I)
             and not ranked_row):

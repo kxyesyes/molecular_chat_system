@@ -1018,7 +1018,7 @@ class WebDecisionRuntime:
         return prepared, context
 
     async def _classify_tool_free_consultation(self, sender, turn, model, generation, input_limit,
-                                              rejection='consultation_requires_clarification'):
+                                              rejection='consultation_requires_clarification', independent=False):
         if self.max_model_requests < 2:
             raise _SemanticFailure('model_budget_exhausted')
         if not callable(getattr(model, 'propose_ordinary_intent', None)):
@@ -1061,6 +1061,8 @@ class WebDecisionRuntime:
                 raise DecisionAdmissionError('decision_input_budget_exceeded')
             raise _SemanticFailure('consultation_intent_unavailable')
         intent = response.intent
+        if independent and (intent.kind != 'general_knowledge' or intent.history_relation != 'none'):
+            return False
         if (intent.unresolved or intent.kind not in {
                 'general_knowledge', 'conversation', 'capability', 'follow_up'}
                 or (intent.history_relation == 'prior_ordinary_turn' and not ordinary_history)):
@@ -2469,6 +2471,7 @@ class WebDecisionRuntime:
                 model = self.application.model
                 generation = turn.model_generation
                 projection = turn.scientific_projection
+                standalone_concept = False
                 if turn.tool_free_consultation:
                     await self._classify_tool_free_consultation(sender, turn, model, generation, handler._input_limit())
                 elif (self.full_web and turn.waiting is None and turn.scientific_plan is not None
@@ -2483,6 +2486,25 @@ class WebDecisionRuntime:
                             sender, turn, model, generation, handler._input_limit(), rejection=None):
                         turn.tool_free_consultation = True
                         turn.scientific_plan = None
+                elif (self.full_web and turn.waiting is None and envelope.reference is None and envelope.selection is None
+                        and not quantity_prediction and not projection.concept_history and not projection.mixed_execution_query
+                        and execution_payload['message'] == envelope.query and not is_concept_explanation(envelope.query)
+                        and (turn.scientific_plan is None or turn.scientific_plan.status in ('rejected', 'clarification'))
+                        and callable(getattr(model, 'propose_ordinary_intent', None))):
+                    from src.agent.contracts.consultation_request import unbound_molecular_question
+                    records = projection.readback_contexts
+                    if (not mentions_assay_concentration(envelope.query)
+                            and not asks_about_given_information(envelope.query,
+                                prior_activity_context=records.get('prior_activity_context'),
+                                prior_candidate_context=records.get('prior_candidate_context'))
+                            and unbound_molecular_question(envelope.query)):
+                        turn.selection_model_requests += 1
+                        standalone_concept = await self._classify_tool_free_consultation(sender, turn, model,
+                            generation, handler._input_limit(), rejection=None, independent=True)
+                        if standalone_concept:
+                            turn.tool_free_consultation = True
+                            turn.scientific_plan = None
+                            projection._retain_acknowledged_results()
                 if (self.full_web and turn.waiting is None and projection is not None
                         and not turn.tool_free_consultation
                         and projection.mixed_activity_discussion and projection.mixed_history_view is None):
@@ -2554,6 +2576,9 @@ class WebDecisionRuntime:
                                 'history_max_chars': character_limit(handler.config, section='history')}
                                if self.full_web else {}))
                         from src.agent.scientific_session.web_requirements import UnroutedDocking, UnroutedPrediction
+                        if standalone_concept:
+                            options.update(history=[], implicit_records=None, prior_candidate_context=None,
+                                           prior_activity_context=None, prior_target_context=None)
                         if quantity_prediction and quantity_prediction.prediction:
                             options.update(prediction_tool='activity_predictor',
                                            prediction_smiles=quantity_prediction.prediction_smiles)
@@ -2595,7 +2620,7 @@ class WebDecisionRuntime:
                                 return
                         context = prepared.context
                         context.memory = history_pairs(sender.memory)
-                        if (self.full_web and turn.scientific_projection is not None
+                        if (standalone_concept or self.full_web and turn.scientific_projection is not None
                                 and turn.scientific_projection.concept_history is not None):
                             # The model answers a standalone concept; validated
                             # session evidence is rendered separately, never as chat history.

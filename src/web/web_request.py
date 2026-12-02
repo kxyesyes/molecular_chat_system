@@ -58,11 +58,12 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
         query = envelope.query
         if tool_free_consultation:
             from src.agent.contracts.consultation_request import (
-                asks_about_given_information, mentions_assay_concentration, tool_free_consultation_requested)
+                asks_about_given_information, mentions_assay_concentration, tool_free_consultation_requested,
+                unbound_molecular_question)
             from src.agent.contracts.docking_intent import explicit_docking_action
             if (tool_free_consultation is not True
                     or not (tool_free_consultation_requested(query) or mentions_assay_concentration(query)
-                            or explicit_docking_action(query)
+                            or explicit_docking_action(query) or unbound_molecular_question(query)
                             or asks_about_given_information(query, prior_activity_context=prior_activity_context,
                                                             prior_candidate_context=prior_candidate_context))
                     or envelope.reference is not None or envelope.selection is not None):

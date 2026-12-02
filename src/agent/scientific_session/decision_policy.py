@@ -361,6 +361,11 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
            if target_context_guidance or candidate_context_guidance or activity_context_guidance else '')
         + ('This turn is a tool-free consultation. Explain concepts or interpret supplied/accepted records. '
            'Do not invent new candidate-specific computed values, retrieved sources, execution or readiness. '
+           'When illustrating a method with a real identifier, state each unverified premise conditionally '
+           'before the inference (for example, “若核实该结构含有参考配体，则…”). A final caveat cannot qualify '
+           'an earlier factual claim. Do not attach invented example measurements, co-crystal or pocket '
+           'features, ligand identities or similarity to a real PDB ID or SMILES. Explain which recorded '
+           'facts would justify the choice and what remains unknown. '
            'User premises and hypotheses are not verified observations. If a new result is requested, '
            'state that it has not been calculated or retrieved and ask the user to submit a separate execution request. '
            if requirement_payload.get('request', {}).get('metadata', {}).get('tool_free_consultation') is True else '')
