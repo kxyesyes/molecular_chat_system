@@ -51,6 +51,7 @@ async def execute_goal(runtime, handler, sender, turn, destination, *, model_hel
     from .goal_tools import GoalTools
 
     state = turn.goal
+    prior_read = state.prior_read
     trace = turn.trace_id
     owner = sender.scope['agent_session_id']
     from_chat = turn.payload.get('type', 'chat') == 'chat'
@@ -78,7 +79,8 @@ async def execute_goal(runtime, handler, sender, turn, destination, *, model_hel
         async with (nullcontext() if model_held else runtime._model_request(turn)):
             answer = await run_goal(state, model=runtime.application.model, mode=runtime.wire_mode,
                 tools=GoalTools(runtime.registry), progress=progress, cancelled=turn.cancel_event.is_set,
-                input_limit=handler._input_limit(), max_model_requests=runtime.max_model_requests - int(model_held),
+                input_limit=handler._input_limit(),
+                max_model_requests=runtime.max_model_requests - int(model_held or bool(prior_read)),
                 max_tool_attempts=12, worker_owner=turn.worker_owner, deadline=deadline)
             # Seal the revision before releasing the lease or queueing delivery.
             if turn.cancel_event.is_set():
@@ -86,15 +88,32 @@ async def execute_goal(runtime, handler, sender, turn, destination, *, model_hel
             turn.result_started = True
             revision = state.revision
             status = answer['status']
-        turn.scientific_update = [{'user': state.goal, 'agent_used': True}]
-        if from_chat and status in {'completed', 'partial'}:
-            # Publish only the unique property table from the delivered report. Later
-            # ordinary turns can resolve row numbers without interpreting chat prose.
-            batches = [record for record in state.completed_observations.values()
-                       if record['tool_name'] == 'property_calculator' and len(record['facts']) > 1
-                       and record['revision'] > 0]
-            if len(batches) == 1:
-                batch = batches[0]
+            if prior_read and revision == 1:
+                source, verified, read_first = prior_read
+                text = answer['text']
+                if status == 'not_calculated':
+                    text = '尚未完成新的计算。' + text
+                answer['text'] = '\n\n'.join((source, text) if read_first else (text, source))
+                if (status == 'completed' and not verified) or (status == 'not_calculated' and verified):
+                    status = 'partial'
+        message = turn.payload['message'] if prior_read and revision == 1 else state.goal
+        turn.scientific_update = [{'user': message, 'agent_used': True}]
+        if state.condition and status in {'completed', 'partial'} and state.completed_observations:
+            turn.scientific_update[0]['conditional_goal'] = dict(session_id=owner, trace_id=trace,
+                condition=state.condition, observations=state.completed_observations)
+        if status in {'completed', 'partial'}:
+            properties = [record for record in state.completed_observations.values()
+                          if record['tool_name'] == 'property_calculator' and record['revision'] > 0]
+            if len(properties) == 1 and len(properties[0]['facts']) == 1 and properties[0]['revision'] == revision:
+                from rdkit import Chem
+                row, = properties[0]['facts']
+                turn.scientific_update[0]['property_evidence'] = dict(
+                    session_id=owner, trace_id=trace, evidence_id=properties[0]['id'], smiles=row['smiles'],
+                    canonical_smiles=Chem.CanonSmiles(row['smiles']), molecular_weight=row['molecular_weight'],
+                    logp=row['logp'])
+            batches = [record for record in properties if len(record['facts']) > 1]
+            if from_chat and len(batches) == 1:
+                batch, = batches
                 turn.scientific_update[0]['batch_property_evidence'] = dict(
                     session_id=owner, trace_id=trace, evidence_id=batch['id'], rows=batch['facts'])
         if from_chat and state.next_candidate_question:

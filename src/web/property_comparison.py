@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 
 from src.agent.planning.request_parsing import positive_intent_text, restricted_properties
+from src.agent.property_constraints import LIPINSKI_LIMITS, finite_number, lipinski_checks
 from src.agent.utils.validators import InputValidator
 from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, displayed_row_position
 
@@ -422,8 +423,9 @@ def accepted_batch_property_evidence(result, query, session_id):
         if any(type(value) not in (int, float) or not math.isfinite(value) for value in values.values()):
             return None
         rows[canonical] = values
-        if raw is not None:
-            rows[canonical]['raw_properties'] = {key: raw[key] for key in ('molecular_weight', 'logp')}
+        if isinstance(raw, dict):
+            rows[canonical]['raw_properties'] = {key: raw[key] for key in ('molecular_weight', 'logp')
+                                                if finite_number(raw.get(key))}
     labels = {m['smiles']: m['label'] for m in _NAMED_COMPARISON_MEMBER.finditer(query)}
     for identity in identities:
         if identity.smiles in labels:
@@ -498,15 +500,15 @@ def batch_lipinski_followup(query, history, session_id):
     lines = ['| SMILES | MW (Da) | logP | HBA | HBD | 阈值检查 |', '|---|---:|---:|---:|---:|---|']
     uncertain = False
     for row in evidence['rows']:
-        checks = [('molecular_weight', 500, 0.005), ('logp', 5, 0.0005), ('hba', 10, 0), ('hbd', 5, 0)]
-        values = {**row, **row.get('raw_properties', {})}
-        ambiguous = not row.get('raw_properties') and any(
-            tolerance and abs(row[key] - limit) <= tolerance for key, limit, tolerance in checks)
-        violations = sum(values[key] > limit for key, limit, _ in checks)
+        checks = lipinski_checks(row, rounded=True, raw_properties=row.get('raw_properties'))
+        ambiguous = any(c['satisfied'] is None for c in checks)
+        violations = sum(c['satisfied'] is False for c in checks)
         verdict = '舍入导致边界未确定' if ambiguous else (f'超过 {violations} 项阈值' if violations else '四项均未超过阈值')
         uncertain |= ambiguous
         lines.append(f"| `{row['smiles']}` | {row['molecular_weight']:.2f} | {row['logp']:.3f} | {row['hba']} | {row['hbd']} | {verdict} |")
-    lines.append('阈值为 MW ≤ 500、logP ≤ 5、HBA ≤ 10、HBD ≤ 5；规则筛选不能证明口服生物利用度或疗效。')
+    labels = {'molecular_weight': 'MW', 'logp': 'logP', 'hba': 'HBA', 'hbd': 'HBD'}
+    limits = '、'.join(f'{labels[key]} ≤ {value}' for key, value in LIPINSKI_LIMITS.items())
+    lines.append(f'阈值为 {limits}；规则筛选不能证明口服生物利用度或疗效。')
     return {'content': '\n'.join(lines), 'status': 'partial' if uncertain else 'completed',
             'reused_evidence': evidence}
 

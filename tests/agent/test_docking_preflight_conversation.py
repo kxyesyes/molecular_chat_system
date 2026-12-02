@@ -11,6 +11,14 @@ from tests.agent.test_docking_view_delivery import socket_for
 from tests.agent.test_web_docking_coordinator import Rig
 
 
+def test_hydrogen_bond_acceptor_descriptor_does_not_start_ligand_preflight():
+    from src.web.docking_preflight import read_turn
+
+    question = "比较 CCO 和 C，若氢键受体数至少为 1，只检查达标者的 Lipinski 规则。"
+    assert read_turn(question, "owner", None, 100) is None
+    assert read_turn("对受体 6SAM 先预检 CCO 和 C。", "owner", None, 100).inputs == ("CCO", "C")
+
+
 @pytest.mark.parametrize("items,ordinal", [
     ("bad_smiles、CCO、CCN", 1), ("CCO、bad_smiles、CCN", 2), ("CCO、CCN、bad_smiles", 3),
     ("未知，CCO，CCN", 1), ("CCO，CCN，未知", 3), ("bad_smiles、bad_smiles_2", 1),

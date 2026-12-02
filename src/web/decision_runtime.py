@@ -1668,11 +1668,33 @@ class WebDecisionRuntime:
             raise asyncio.CancelledError()
         return response
 
+    async def _descriptor_work(self, handler, turn, query, owner):
+        from .compound_descriptor_goal import possible_descriptor_goal, propose_descriptor_goal
+        from .property_comparison import descriptor_context
+        clauses = possible_descriptor_goal(query, turn.scientific_update)
+        if not clauses:
+            return query, None
+        prior = descriptor_context(turn.scientific_update, owner).get('property_evidence', {})
+        await self.application._refresh_llm_config_from_env()
+        parts = await self._literature_model_request(handler, turn, propose_descriptor_goal, clauses, prior,
+                                                     timeout_seconds=30, max_tokens=400)
+        if parts is None:
+            return query, None
+        return parts.work_clause, (*parts.origin(prior), parts.read_first)
+
     async def _execute_segment(self, handler, sender, turn, *, allocation_sender=None):
         """The lease and all physical settlement stay inside the supervised child."""
         self._credit(turn)
         if turn.goal is not None:
             from .goal_delivery import execute_goal
+            if (self.full_web and turn.payload.get('type') == 'goal_start' and turn.goal.revision == 1
+                    and turn.goal.pending_candidate is None):
+                work, prior_read = await self._descriptor_work(handler, turn, turn.goal.goal,
+                                                              sender.scope['agent_session_id'])
+                # An edit received while Pi was interpreting the first message takes priority.
+                if prior_read and turn.goal.revision == 1:
+                    from .goal_planning import GoalState
+                    turn.goal = GoalState(work, prior_read=prior_read)
             await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
             return
         execution_payload = turn.payload
@@ -1693,6 +1715,44 @@ class WebDecisionRuntime:
                 scientific_character_limit(handler.config, bool(getattr(handler.model, 'provider_name', None)))
             except InputBudgetExceeded:
                 raise DecisionAdmissionError('input_budget_exceeded') from None
+
+            def resolve_selection(query, **options):
+                if self.references is None:
+                    raise DecisionAdmissionError('scientific_reference_unavailable')
+                try:
+                    return self.references.resolve(query, envelope.reference, envelope.selection,
+                        session_id=envelope.session_id, enable_tools=envelope.enable_tools, **options)
+                except ValueError:
+                    raise DecisionAdmissionError('scientific_reference_unavailable') from None
+
+            from .goal_condition import threshold_request
+            previous = (turn.scientific_update or [{}])[-1].get('conditional_goal', {})
+            if previous.get('session_id') != envelope.session_id:
+                previous = {}
+            work = envelope.query
+            prior_read = None
+            if envelope.enable_tools and envelope.reference is None and envelope.selection is None:
+                work, prior_read = await self._descriptor_work(handler, turn, work, envelope.session_id)
+                if prior_read:
+                    previous = {}
+            if envelope.enable_tools and (prior_read or threshold_request(work, previous.get('condition'))):
+                from .goal_planning import GoalState
+                from .goal_delivery import execute_goal
+                refs = ()
+                if envelope.reference is not None or envelope.selection is not None:
+                    selected = await settle_owned_call(lambda: resolve_selection(envelope.query, conditional_goal=True),
+                                                       worker_owner=turn.worker_owner)
+                    if selected is not None:
+                        refs = (selected.canonical_smiles,)
+                    else:
+                        # Explicit input takes precedence over a displayed card. It must
+                        # stand on its own even if this socket has an older valid batch.
+                        previous = {}
+                turn.goal = GoalState(work, previous.get('observations'),
+                                      previous_condition=previous.get('condition'), referenced_smiles=refs,
+                                      prior_read=prior_read)
+                await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
+                return
             from src.agent.contracts.concept_request import is_concept_explanation
             turn.tool_free_consultation = (tool_free_consultation_requested(envelope.query)
                                           and not is_concept_explanation(envelope.query))
@@ -1701,15 +1761,6 @@ class WebDecisionRuntime:
             projection = WebTurnProjection(envelope.query, envelope.session_id,
                 turn.scientific_update or [], reverse_boundary=handler._ranked_reverse_evidence())
             turn.scientific_projection = projection
-
-            def resolve_selection(query):
-                if self.references is None:
-                    raise DecisionAdmissionError('scientific_reference_unavailable')
-                try:
-                    return self.references.resolve(query, envelope.reference, envelope.selection,
-                        session_id=envelope.session_id, enable_tools=envelope.enable_tools)
-                except ValueError:
-                    raise DecisionAdmissionError('scientific_reference_unavailable') from None
 
             # The last slot is this turn's pending delivery marker. Older turns may
             # only be consulted by a readback explicitly scoped to a named batch.

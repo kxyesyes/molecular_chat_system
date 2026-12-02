@@ -20,7 +20,80 @@ def test_overlapping_batch_requires_an_affirmative_command(query, rows, expected
     assert _requested_batch_change(query, rows) is expected
 
 
+@pytest.mark.parametrize('operator,limit,raw,shown,expected', [
+    ('>', 500, 46.069, 46.07, []),
+    ('>', 40, 46.069, 46.07, ['CCO']),
+    ('>', 46, 46, 46, []),
+    ('>=', 46, 46, 46, ['CCO']),
+    ('>', 46, 46.004, 46, ['CCO']),
+    ('>', 46, None, 46, None),
+])
+def test_threshold_condition_controls_dispatch_and_finish(operator, limit, raw, shown, expected):
+    state = GoalState(f'计算 CCO 的分子量，如果分子量 {operator} {limit} Da 才检查 Lipinski。')
+    tools = Tools()
+    row = dict(smiles='CCO', molecular_weight=shown)
+    if raw is not None:
+        row['raw_properties'] = {'molecular_weight': raw}
+    tools.execute_hook = lambda step: dict(ok=True, message='verified', facts=(
+        [row] if step.tool_name == PROPERTY[0] else [dict(smiles='CCO', lipinski_violations=0)]))
+    async def decide(payload, n):
+        if n == 1:
+            proposed = plan(PROPERTY)
+            proposed.arguments['condition'] = dict(metric='molecular_weight', operator=operator, threshold=limit,
+                unit='Da', action='drug_likeness_assessment', smiles=['CCO'])
+            return proposed
+        if not payload['observations']:
+            return plan(PROPERTY)
+        if expected and len(payload['observations']) == 1:
+            return plan(PROPERTY, RULES)
+        return finish(*(r['id'] for r in payload['observations']))
+    result = asyncio.run(run(state, Model(decide), tools))
+    assert tools.calls == ([PROPERTY, RULES] if expected else [PROPERTY])
+    assert result['status'] == ('partial' if expected is None else 'completed'), result
+    if expected == []:
+        assert '跳过' in result['text']
+
+
+@pytest.mark.parametrize('query,action', [
+    ('只根据已有数据，若 CCO 的分子量大于 40 Da，才检查 Lipinski。','drug_likeness_assessment'),
+    ('如果 CCO 的分子量大于 40 kDa 才查 Lipinski。','drug_likeness_assessment'),
+    ('如果 CCO 的分子量大于 40 Da，会选中谁？只想看名单，不要检查 Lipinski。','drug_likeness_assessment'),
+])
+def test_conditional_request_cannot_authorize_new_work_without_evidence_or_matching_units(query, action):
+    state = GoalState(query)
+    tools = Tools()
+    tools.execute_hook = lambda step: dict(ok=True, message='verified', facts=[
+        dict(smiles='CCO', molecular_weight=46.07, raw_properties={'molecular_weight': 46.069})])
+    async def decide(payload, n):
+        proposed = plan(PROPERTY, RULES)
+        proposed.arguments['condition'] = dict(metric='molecular_weight', operator='>', threshold=40,
+            unit='Da', action=action, smiles=['CCO'])
+        return proposed
+    answer = asyncio.run(run(state, Model(decide), tools, calls=3))
+    assert tools.calls == [] and answer['status'] != 'completed'
+
+
 PROPERTY = ("property_calculator", {"smiles": ["CCO"]})
+
+
+def test_invalid_conditional_proposal_gets_one_actionable_repair_without_dispatch():
+    state = GoalState('如果 CCO 分子量超过 500 Da 才查 Lipinski')
+    tools = Tools()
+
+    async def decide(payload, n):
+        attempt = plan(PROPERTY)
+        attempt.arguments['condition'] = dict(metric='molecular_weight', operator='>', threshold=505,
+                                              unit='Da', action='drug_likeness_assessment', smiles=['CCO'])
+        return attempt
+
+    model = Model(decide)
+    result = asyncio.run(run(state, model, tools))
+    assert len(model.inputs) == 2
+    assert '条件' in model.inputs[1]['feedback']
+    assert result['status'] == 'not_calculated'
+    assert '条件' in result['text']
+    assert tools.calls == []
+
 RULES = ("drug_likeness_assessment", {"smiles": ["CCO"]})
 TARGET = ("target_database_search", {"uniprot_id": "P06276"})
 

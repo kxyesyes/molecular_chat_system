@@ -237,6 +237,18 @@ _CLAUSE_PART = re.compile(_PATH_TOKEN + r"|(?P<boundary>" + _CLAUSE_END + r")", 
 _NEGATION = r"(?:不要|无需|不需要|不用(?=做|检查|计算|运行|评估|预测|检索|查询)|不做|不运行|不预测|禁止|跳过|避免|勿|(?<![分特区识鉴辨类级差个])别|\bwithout\b|\bdo\s+not\b|\bdon't\b|\bskip\b|\bexclude\b)"
 
 
+def request_clauses(query: str) -> list[str]:
+    """Preserve every character, including controls and delimiters, for a model-proposed clause partition."""
+    clauses, start = [], 0
+    for match in _CLAUSE_PART.finditer(query):
+        if match.group('boundary') is not None:
+            clauses.append(query[start:match.end()])
+            start = match.end()
+    if start < len(query):
+        clauses.append(query[start:])
+    return clauses
+
+
 def without_past_result_actions(query: str) -> str:
     """Remove action words used as references to past results."""
     # In “刚才的水溶解度预测是多少”, prediction is a result noun.

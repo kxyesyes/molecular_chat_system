@@ -28,7 +28,7 @@ _RECEPTOR_CLAUSE = re.compile(
     r"\s*[,，]?\s*(?:(?:和|与|针对)\s*(?:受体|靶点)|(?:与|针对)\s*[^、,，；;。!?！？\n]+?对接"
     r"|\b(?:against|with)\s+)", re.I)
 _SMILES = re.compile(r"(?:\[[^\[\]]+\]|Br|Cl|[BCNOPSFIHbcnops0-9@+\-()=#\\/%.*:$])+")
-_DOMAIN = re.compile(r"配体|受体|对接|预检|dock|ligand|preflight|receptor|PDB", re.I)
+_DOMAIN = re.compile(r"配体|(?<!氢键)受体|对接|预检|dock|ligand|preflight|receptor|PDB", re.I)
 _STAGES = {
     "embedding": "未能生成初始三维构象",
     "force_field_parameters": "缺少所需的 MMFF94 力场参数",
