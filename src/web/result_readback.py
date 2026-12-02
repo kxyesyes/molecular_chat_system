@@ -49,7 +49,7 @@ def interrupted_admet_table(projection):
         return None
     endpoints = {key.casefold() for key in table['endpoints']}
     names = endpoints | {name.casefold() for name, key in ENDPOINT_ALIASES.items() if key.casefold() in endpoints}
-    if not (positions or subjects) or not any(name in question.casefold() for name in names):
+    if not any(name in question.casefold() for name in names):
         return None
     return {key: record[key] for key in ('session_id', 'trace_id', 'query', 'candidates') if key in record}
 

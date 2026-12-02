@@ -12,6 +12,8 @@ from tests.agent.test_web_decision_runtime_lifecycle import receive_complete
 
 @pytest.mark.parametrize('question', [
     '重新预测另一批 CCC 和 CCCO 的 DILI。',
+    '保持这张表的分子，重新预测 DILI。',
+    '将 DILI 比较换到 CCC 和 CCCO 那一批。',
     '第一个和第二个的 DILI 能用于训练新模型吗？',
     '把第二项 DILI 保存到项目。',
     '取消这次选择。',
@@ -40,7 +42,8 @@ def test_interruption_keeps_the_source_rows_and_never_authorizes_another_owner(e
     assert history == before
 
 
-def test_stopping_a_delayed_read_keeps_the_same_verified_table_for_followup_and_refresh(actual_app, evidence):
+@pytest.mark.parametrize('question', ['第二项和第一项的 DILI 分数相差多少？', '按这张表的 DILI 谁最高？'])
+def test_stopping_a_delayed_read_keeps_the_same_verified_table_for_followup_and_refresh(actual_app, evidence, question):
     async def run():
         entered, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
         calls = []
@@ -62,7 +65,6 @@ def test_stopping_a_delayed_read_keeps_the_same_verified_table_for_followup_and_
             cookie = await cookie_for(bundle.app)
             owner = bundle.app.app.state.agent_session_store.resolve_and_touch(cookie)
             evidence['session_id'] = owner
-            evidence['read_focus'] = {'positions': [1], 'endpoints': ['DILI']}
             store = bundle.app.agent_state_store
             pointer = store.save_research_readback(owner, {'candidate_evidence': evidence})
             request = {'enable_tools': True, 'enable_rag': False, 'result_format': 'summary_details_v1'}
@@ -74,7 +76,7 @@ def test_stopping_a_delayed_read_keeps_the_same_verified_table_for_followup_and_
 
             async with ActualSocket(bundle.app, cookie) as socket:
                 assert await restore(socket, pointer)
-                await socket.send({**request, 'message': '第二项和第一项的 DILI 分数相差多少？'})
+                await socket.send({**request, 'message': question})
                 accepted = await socket.receive()
                 assert accepted['type'] == 'request_accepted'
                 await asyncio.wait_for(entered.wait(), 5)
