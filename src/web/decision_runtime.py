@@ -235,7 +235,7 @@ class _Waiting:
     intent_record_json: str | None = None
     intent_requests: int | None = None
     decision_requests: int | None = None
-    default_selection_requested: bool = False
+    selection_model_requests: int = 0
 
 
 def _subjects(context, tools):
@@ -295,7 +295,7 @@ class _Turn:
     expected_model_generation: str | None = None
     model_generation: str | None = None
     tool_free_consultation: bool = False
-    default_selection_requested: bool = False
+    selection_model_requests: int = 0
     scientific_update: list | None = None
     reading_current_admet: bool = False
     reference_claim: dict | None = None
@@ -809,7 +809,8 @@ class WebDecisionRuntime:
             if self.full_web:
                 request.update(
                     mol_count_supplied='requested_count' in context.metadata,
-                    default_selection_requested=turn.default_selection_requested,
+                    default_selection_requested=bool(turn.selection_model_requests),
+                    selection_model_requests=turn.selection_model_requests,
                     allow_molecular_clarification=context.metadata.get('allow_molecular_clarification') is True,
                     output_limit=context.metadata['decision_output_limit'],
                     input_max_chars=context.metadata['decision_input_max_chars'],
@@ -904,9 +905,13 @@ class WebDecisionRuntime:
                    if self.full_web else {}))
             context = prepared.context
             context.memory = history_pairs(web_request.get('memory', []))
+            selection_requests = web_request.get('selection_model_requests',
+                int(web_request.get('default_selection_requested') is True))
+            if type(selection_requests) is not int or not 0 <= selection_requests < self.max_model_requests:
+                return None
             return _Waiting(context, prepared, continuation_id,
                 self._clock() + remaining, tuple(queries),
-                default_selection_requested=web_request.get('default_selection_requested') is True)
+                selection_model_requests=selection_requests)
         except (DecisionAdmissionError, DecisionBoundaryError, KeyError, TypeError,
                 ValueError, OverflowError):
             return None
@@ -1524,7 +1529,7 @@ class WebDecisionRuntime:
             if conditional or only_prediction:
                 raise DecisionAdmissionError('request_clarification_required')
             return prepared
-        turn.default_selection_requested = True
+        turn.selection_model_requests += 1
         proposal = await propose_default_tool(self.application.model, mode=self.wire_mode, query=query, subjects=subjects,
             catalog=catalog, descriptor_table=table, input_limit=handler._input_limit(), timeout_seconds=self.timeout_seconds,
             max_tokens=handler._model_max_tokens(self.application.model), rank_then_check=conditional)
@@ -1838,20 +1843,22 @@ class WebDecisionRuntime:
                     and not projection.concept_history and not is_concept_explanation(envelope.query)
                     and review_activity_request(envelope.query)):
                 await self.application._refresh_llm_config_from_env()
-                turn.default_selection_requested = True
-                intent = await self._literature_model_request(handler, turn, request_activity_intent, envelope.query)
+                intent = await self._literature_model_request(handler, turn, request_activity_intent,
+                                                              envelope.query, self.max_model_requests)
                 if intent is None:
                     raise DecisionAdmissionError('task_deadline_exceeded')
+                turn.selection_model_requests += intent.model_requests
                 if not intent.other:
-                    if (intent.prediction or intent.pending_prediction) and envelope.enable_tools:
+                    if not (intent.prediction or intent.pending_prediction):
+                        followup = {'content': intent.text, 'status': intent.status}
+                    elif not envelope.enable_tools or turn.selection_model_requests >= self.max_model_requests:
+                        notice = ('需要启用工具才能预测该分子的活性。' if not envelope.enable_tools
+                                  else '已达到规划次数上限，活性预测尚未执行。')
+                        followup = {'content': '\n\n'.join(filter(None, (intent.text, notice))), 'status': 'partial'}
+                    else:
                         quantity_prediction = intent
                         if intent.text:
                             projection.mixed_history_view = {'content': intent.text, 'status': intent.status}
-                    elif intent.prediction or intent.pending_prediction:
-                        followup = {'content': '\n\n'.join(filter(None, (intent.text, '需要启用工具才能预测该分子的活性。'))),
-                                    'status': 'partial'}
-                    else:
-                        followup = {'content': intent.text, 'status': intent.status}
             if turn.cancel_event.is_set():
                 raise asyncio.CancelledError()
             if followup is not None:
@@ -2369,17 +2376,19 @@ class WebDecisionRuntime:
                     self._validate_resume(turn.waiting, turn.payload['message'], generation)
                     prepared = turn.waiting.prepared
                     context = deepcopy(turn.waiting.context)
-                    turn.default_selection_requested = turn.waiting.default_selection_requested
+                    turn.selection_model_requests = turn.waiting.selection_model_requests
                     queries = (*turn.waiting.input_queries, turn.payload['message'])
                 consultation_loop = self.full_web and context.metadata.get('tool_free_consultation') is True
+                available_requests = self.max_model_requests - max(int(consultation_loop), turn.selection_model_requests)
+                if available_requests < 1:
+                    raise DecisionAdmissionError('model_budget_exhausted')
                 loop = PiAgentRuntime(model, self.registry, self.store,
                     mode=self.wire_mode, config_generation=generation,
                     **({'admitted_activity_query': quantity_prediction.prediction}
                        if quantity_prediction and quantity_prediction.prediction else {}),
                     binding_profile=getattr(prepared, 'binding_profile', None),
-                    **({'timeout_seconds': self.timeout_seconds,
-                         'max_model_requests': self.max_model_requests - int(consultation_loop or turn.default_selection_requested)}
-                       if self.semantic or consultation_loop or turn.default_selection_requested else {}))
+                    **({'timeout_seconds': self.timeout_seconds, 'max_model_requests': available_requests}
+                       if self.semantic or consultation_loop or turn.selection_model_requests else {}))
                 if self.full_web and context.resolved_molecule is not None:
                     from .reference_retry import request_identity, frozen_admission, restore_admission
                     if turn.waiting is None:
@@ -2438,7 +2447,7 @@ class WebDecisionRuntime:
                         and type(result.metadata.get('continuation_id')) is str):
                     waiting = _Waiting(frozen_context, prepared,
                         result.metadata['continuation_id'], bridge_returned_at + _WEB_WAITING_TTL_SECONDS, queries,
-                        default_selection_requested=turn.default_selection_requested)
+                        selection_model_requests=turn.selection_model_requests)
                     if self.semantic:
                         try:
                             checkpoint = turn.admission_exchange.verify(trace_id=turn.trace_id,

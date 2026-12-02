@@ -1,0 +1,125 @@
+"""Exercise both Pi entry points when a valid-looking first proposal omits work."""
+import asyncio
+
+import pytest
+
+from src.agent.persistence import SQLiteAgentStateStore
+from src.agent.tooling.factory import build_tool_registry
+from src.web.goal_planning import GoalState
+from src.web.goal_tools import GoalTools
+from tests.agent.pi_web_support import cleanup_web_handlers, make_web_handler, run_web_turn
+from tests.agent.test_activity_quantity_chat import QuantityModel, interpret
+from tests.agent.test_browser_evidence_followup import SyntheticActivity, prediction
+from tests.agent.test_goal_planning import run
+
+
+READING = {'measurement': {'quantity': 'IC50', 'reading': '25 nM', 'output': 'pIC50'}}
+CLAUSE = '请预测 CCN 对 BuChE 的 pIC50'
+PREDICTION = {'prediction': CLAUSE}
+QUERY = f'实验 IC50 = 25 nM，请换算成 pIC50；另外{CLAUSE}。'
+
+
+def execute(entry, tmp_path, query, decisions):
+    model = QuantityModel(decisions)
+    activity = SyntheticActivity([prediction('CCN', 4.8)])
+    if entry == 'chat':
+        store = SQLiteAgentStateStore(tmp_path / 'coverage.sqlite')
+        handler = make_web_handler([activity], store, model=model)
+        answer, _ = run_web_turn(handler, query, result_format='summary_details_v1')
+        text = answer['content']
+    else:
+        registry = build_tool_registry([activity])
+        try:
+            answer = asyncio.run(run(GoalState(query), model, GoalTools(registry)))
+        finally:
+            registry.close()
+        text = answer['text']
+    return answer['status'], text, model.intent_calls, activity.calls
+
+
+@pytest.mark.parametrize('entry', ['chat', 'goal'])
+@pytest.mark.parametrize('first,second', [(READING, PREDICTION), (PREDICTION, READING)],
+                         ids=['missed-prediction', 'missed-conversion'])
+def test_remaining_operation_can_complete_the_plan(entry, tmp_path, first, second):
+    status, text, decisions, calls = execute(entry, tmp_path, QUERY, [interpret(**first), interpret(**second)])
+    assert status == 'completed' and len(calls) == 1
+    assert all(value in text for value in ('7.6021', '4.8', 'CCN', 'BuChE'))
+    assert len(decisions) == 2
+    assert QUERY in str(decisions[1])
+    assert ('7.6021' if first == READING else CLAUSE) in str(decisions[1])
+
+
+@pytest.mark.parametrize('entry', ['chat', 'goal'])
+def test_repeating_an_incomplete_proposal_preserves_only_the_verified_scalar(entry, tmp_path):
+    status, text, decisions, calls = execute(entry, tmp_path, QUERY, [interpret(**READING), interpret(**READING)])
+    assert status == 'partial' and len(decisions) == 2 and not calls
+    assert '7.6021' in text and '预测' in text and '4.8' not in text
+
+
+@pytest.mark.parametrize('entry', ['chat', 'goal'])
+def test_prediction_prohibition_and_experimental_subject_do_not_grant_tool_authority(entry, tmp_path):
+    query = 'CCN 对 BuChE 的实验 IC50 为 25 nM，请换算成 pIC50。不要再预测活性。'
+    status, text, decisions, calls = execute(entry, tmp_path, query, [interpret(**READING)])
+    assert status == 'completed' and '7.6021' in text and not calls and len(decisions) == 1
+
+
+def test_the_request_itself_cannot_be_returned_as_background(tmp_path):
+    status, text, _, calls = execute('chat', tmp_path, QUERY, [interpret(**READING), interpret(background=QUERY)])
+    assert status == 'partial' and '7.6021' in text and not calls
+
+
+def test_a_repair_can_account_for_a_separate_background_label(tmp_path):
+    source = '样品标签是 CCN 对 BuChE'
+    query = f'{source}。实验 IC50 为 25 nM，请换成 pIC50。'
+    status, text, messages, calls = execute('chat', tmp_path, query,
+        [interpret(**READING), interpret(background=[source])])
+    assert status == 'completed' and '7.6021' in text and not calls
+    assert source in messages[1][-1]['content'] and source not in messages[1][0]['content']
+
+
+def test_numeric_evidence_inside_an_overbroad_prediction_quote_still_needs_coverage(tmp_path):
+    status, _, messages, calls = execute('chat', tmp_path, QUERY,
+        [interpret(prediction=QUERY), interpret(prediction=QUERY)])
+    assert status == 'partial' and len(messages) == 2 and not calls
+
+
+def test_exhausted_review_budget_retains_the_verified_measurement_without_dispatch(tmp_path):
+    model = QuantityModel([interpret(**READING), interpret(**PREDICTION)])
+    activity = SyntheticActivity([prediction('CCN', 4.8)])
+    handler = make_web_handler([activity], SQLiteAgentStateStore(tmp_path / 'budget.sqlite'), model=model)
+    handler.decision_runtime.max_model_requests = 1
+    answer, _ = run_web_turn(handler, QUERY, result_format='summary_details_v1')
+    assert answer['status'] == 'partial' and '7.6021' in answer['content']
+    assert len(model.intent_calls) == 1 and not activity.calls
+
+
+@pytest.mark.parametrize('entry', ['chat', 'goal'])
+def test_prediction_cannot_ignore_an_original_threshold_on_the_conversion(entry, tmp_path):
+    query = f'实验 IC50 为 25 nM，先换算；若 pIC50 > 8，{CLAUSE}。'
+    status, text, _, calls = execute(entry, tmp_path, query, [interpret(**READING, **PREDICTION)])
+    assert status == 'partial' and '7.6021' in text and '条件' in text
+    assert not calls
+
+
+def test_a_generic_finish_cannot_discard_both_scientific_outputs(tmp_path):
+    from src.agent.contracts.decision import FinishDecision
+    finish = FinishDecision(version='1', action='finish', response_kind='chat', evidence_ids=[], text='已经处理。')
+    status, _, proposals, calls = execute('chat', tmp_path, QUERY, [finish, finish])
+    assert status == 'partial' and len(proposals) == 2 and not calls
+
+
+def test_a_successful_repair_exhausting_the_chat_budget_keeps_its_scientific_result(tmp_path):
+    model = QuantityModel([interpret(**READING), interpret(**PREDICTION)])
+    activity = SyntheticActivity([prediction('CCN', 4.8)])
+    handler = make_web_handler([activity], SQLiteAgentStateStore(tmp_path / 'last.sqlite'), model=model)
+    handler.decision_runtime.max_model_requests = 2
+    answer, _ = run_web_turn(handler, QUERY)
+    assert answer['status'] in {'partial', 'completed'} and '7.6021' in answer['content']
+    assert len(model.intent_calls) == 2 and len(activity.calls) <= 1
+
+
+def test_repeated_prediction_does_not_execute_while_a_prerequisite_is_unresolved(tmp_path):
+    query = f'实验 IC50 为 25 nM，先换算；若 pIC50 > 8，{CLAUSE}。'
+    status, _, proposals, calls = execute('chat', tmp_path, query,
+        [interpret(**PREDICTION), interpret(**PREDICTION)])
+    assert status == 'partial' and len(proposals) == 2 and not calls

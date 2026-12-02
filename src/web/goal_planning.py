@@ -312,6 +312,8 @@ class _GoalRun:
         self.feedback = ''
         self.proposal_revision = 0
         self.resolve_quantity = False
+        self.activity_review = None
+        self.activity_view = None
         self.decision = None
         self.expected_call = None
         self.stop_notice = ''
@@ -645,12 +647,13 @@ class _GoalRun:
     async def request_model(self, payload):
         self._check_cancel()
         if self.proposal_revision != self.state.revision:
-            from .activity_quantity import quantity_scope
+            from .activity_quantity import ActivityRequestReview, quantity_scope
             await self.progress(self.state.revision, 'planning', '正在根据目标和已有结果选择下一步。')
             self._check_cancel()
             if self.state.revision != 1:
                 self.activity_target_reply = None
             self.resolve_quantity = self.activity_target_reply is not None or quantity_scope(self.state.goal)
+            self.activity_review = ActivityRequestReview() if self.resolve_quantity else None
             self.required_checks, self.forbidden_checks = {}, set()
             if not self.resolve_quantity:
                 self._plan_requirements()
@@ -658,12 +661,14 @@ class _GoalRun:
         self.proposal_revision = self.state.revision
         self.stop_notice = ''
         self.decision = None
+        self.activity_view = None
         if self.resolve_quantity:
             from .activity_quantity import QUANTITY_INSTRUCTION
             instruction = '\n'.join(filter(None, (QUANTITY_INSTRUCTION, self.feedback)))
-            messages = [{'role': 'user', 'content': json.dumps({
-                'query': self.state.goal, 'prediction_available': self.tools.activity_available
-            }, ensure_ascii=False)}]
+            request = {'query': self.state.goal, 'prediction_available': self.tools.activity_available}
+            if self.activity_review.outstanding is not None:
+                request['coverage'] = self.activity_review.outstanding.observation()
+            messages = [{'role': 'user', 'content': json.dumps(request, ensure_ascii=False)}]
         else:
             instruction, messages = _INSTRUCTION, self._plan_messages(payload)
         timeout = min(self.deadline - time.monotonic(), 60)
@@ -685,11 +690,16 @@ class _GoalRun:
                 self.stop_notice = '模型未在时间上限内返回下一步。'
             else:
                 correction = None
-                if not self.repair_used and self.proposal_revision == self.state.revision:
+                if self.proposal_revision == self.state.revision:
                     if response.success and self.resolve_quantity:
-                        from .activity_quantity import quantity_decision_correction
-                        correction = quantity_decision_correction(response.decision, self.state.goal)
-                    elif not response.success:
+                        from .activity_quantity import ActivityIntent
+                        reviewed = self.activity_review.accept(response.decision, self.state.goal, can_revise=(
+                            not self.repair_used and self.state.model_requests < self.model_budget))
+                        if isinstance(reviewed, ActivityIntent):
+                            self.activity_view = reviewed
+                        else:
+                            correction = reviewed
+                    elif not response.success and not self.repair_used:
                         correction = schema_correction(response)
                 if correction:
                     self.repair_used = True
@@ -723,12 +733,16 @@ class _GoalRun:
         if revision != self.state.revision:
             self.feedback = ''
         elif self.stop_notice:
+            if self.activity_review and self.activity_review.outstanding and self.activity_review.outstanding.view.text:
+                self.answer = {'status': 'partial', 'text': self.activity_review.outstanding.incomplete().text}
+                self.state.sealed = True
+                return {'content': json.dumps({'status': 'partial'}), 'terminate': True}
             return self._stop(self.stop_notice)
         elif self.resolve_quantity and decision is not None:
-            from .activity_quantity import TARGET_QUESTION, interpret_quantity
+            from .activity_quantity import TARGET_QUESTION
             pending = self.state.pending_candidate
             view = (replace(pending, prediction=pending.pending_prediction, pending_prediction=None)
-                    if self.activity_target_reply is not None else interpret_quantity(decision, self.state.goal))
+                    if self.activity_target_reply is not None else self.activity_view)
             if view.other:
                 self.resolve_quantity = False
                 self._plan_requirements()

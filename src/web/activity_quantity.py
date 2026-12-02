@@ -1,5 +1,6 @@
 """Interpret the requested endpoint operation before authorizing an activity tool."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import json
 import re
 
 from src.agent.contracts.decision import ClarifyDecision, FinishDecision, ToolDecision
@@ -24,6 +25,8 @@ Omit the measurement or prediction field when that operation was not requested. 
 is the supplied endpoint (IC50 or pIC50). Copy the original reading including the relation and unit, even
 if zero or incomplete. Output is the requested unit or pIC50; use M for an unspecified IC50 output unit.
 For prediction, copy the entire original prediction clause including all qualifiers and subjects.
+If a prediction depends on the measurement outcome, also quote its full prerequisite as
+"prediction_condition". A condition needs verification before a dependent tool can run.
 When the molecule is supplied but the target is missing, still quote that prediction in interpret_activity.
 Keep separate instructions about presenting results outside the quoted operation.
 The server checks the original measurement and does the arithmetic. For predictions the server asks only for
@@ -38,6 +41,11 @@ _ENDPOINT = re.compile(r'(?<![a-zA-Z0-9_])p?IC(?:50|₅₀)(?![a-zA-Z0-9_])|半�
 _INVERSE_LOG = ('pIC50 是以 mol/L 表示的 IC50 的负常用对数。'
                 '达到半数抑制所需的浓度越低，pIC50 越大。')
 TARGET_QUESTION = '请补充活性预测靶点（PDE 或 BuChE），以继续本次任务。'
+COVERAGE_REVIEW = ('Compare the remaining source with the original request and the recorded result or '
+                   'bound prediction. Return interpret_activity with the remaining operation. If no '
+                   'operation was requested for those spans, return only "background" with their exact '
+                   'source strings in order. If a prediction quote contains a measurement, narrow it '
+                   'to the original prediction clause. Clarify if their relationship is ambiguous.')
 
 
 def quantity_scope(query):
@@ -56,7 +64,7 @@ def review_activity_request(query):
     return not re.search(r'\b(?:Vina|Kd|Ki)\b|kcal\s*/\s*mol|适用范围|适用域|applicability\s+domain', query, re.I)
 
 
-async def request_activity_intent(model, mode, query, *, timeout_seconds, max_tokens, input_budget):
+async def request_activity_intent(model, mode, query, max_requests=2, *, timeout_seconds, max_tokens, input_budget):
     from src.agent.pi_runtime.provider import ModelProviderAdapter
     from src.agent.scientific_session.decision_policy import schema_correction
     from src.agent.decision_transport import model_failure_reason
@@ -64,18 +72,25 @@ async def request_activity_intent(model, mode, query, *, timeout_seconds, max_to
 
     provider = ModelProviderAdapter(model, mode)
     instruction = QUANTITY_INSTRUCTION
-    for attempt in range(2):
+    review = ActivityRequestReview()
+    attempts = min(2, max_requests)
+    for attempt in range(1, attempts + 1):
+        content = query if review.outstanding is None else json.dumps(
+            {'query': query, 'coverage': review.outstanding.observation()}, ensure_ascii=False)
         response = await provider.request(
-            [{'role': 'user', 'content': query}], timeout_seconds,
+            [{'role': 'user', 'content': content}], timeout_seconds,
             system_message={'role': 'system', 'content': instruction},
             temperature=0, max_tokens=max_tokens, input_budget=input_budget)
         if response.success:
-            correction = quantity_decision_correction(response.decision, query)
-            if attempt or not correction:
-                return interpret_quantity(response.decision, query)
+            reviewed = review.accept(response.decision, query, can_revise=attempt < attempts)
+            if isinstance(reviewed, ActivityIntent):
+                return replace(reviewed, model_requests=attempt)
+            correction = reviewed
         else:
+            if review.outstanding is not None:
+                return replace(review.outstanding.incomplete(), model_requests=attempt)
             correction = schema_correction(response)
-            if attempt or not correction:
+            if attempt == attempts or not correction:
                 raise DecisionAdmissionError(model_failure_reason(response.error))
         instruction += '\n' + correction
 
@@ -88,17 +103,136 @@ class ActivityIntent:
     other: bool = False
     prediction_smiles: tuple[str, ...] = ()
     pending_prediction: str | None = None
+    model_requests: int = 0
+
+
+@dataclass(frozen=True)
+class UncoveredActivityRequest:
+    """One original obligation remains unaccounted for before prediction dispatch."""
+    missing: str
+    sources: tuple[str, ...]
+    accepted: ToolDecision
+    view: ActivityIntent
+
+    def observation(self):
+        return dict(missing=self.missing, sources=self.sources, checked_result=self.view.text,
+                    bound_prediction=self.view.prediction or self.view.pending_prediction)
+
+    def incomplete(self):
+        notice = ('尚未确认是否需要对其余分子或靶点执行预测。' if self.missing == 'prediction'
+                  else '原问题中的实验读数尚未完成换算。')
+        return ActivityIntent('\n\n'.join(filter(None, (self.view.text, notice))), 'partial')
+
+    def resolve(self, decision, query):
+        if not isinstance(decision, ToolDecision) or decision.tool_name != 'interpret_activity':
+            return self.incomplete()
+        args = decision.arguments
+        if args == {'background': list(self.sources)}:
+            from .decision_request import _RISK_SCAN
+            from .activity_measurement import _PIC50_SCALE, has_concentration_reading
+            if all(s in query and not _unbound_comparison(s, '')
+                   and not (has_concentration_reading(s) and _PIC50_SCALE.search(s))
+                   and not any(t.lastgroup == 'action' for t in _RISK_SCAN.finditer(s.casefold()))
+                   for s in self.sources):
+                return self.view
+            return self.incomplete()
+        if self.missing not in args or set(args) - {'prediction', 'measurement', 'prediction_condition'}:
+            return self.incomplete()
+        combined = {**self.accepted.arguments, self.missing: args[self.missing]}
+        if 'prediction_condition' in args:
+            combined['prediction_condition'] = args['prediction_condition']
+        if (self.missing == 'measurement' and not (self.view.prediction or self.view.pending_prediction)
+                and 'prediction_condition' not in combined):
+            combined['prediction'] = args.get('prediction')
+        return interpret_quantity(self.accepted.model_copy(update={'arguments': combined}), query,
+                                verified_measurement=self.view if self.missing == 'prediction' else None)
+
+
+@dataclass
+class ActivityRequestReview:
+    outstanding: UncoveredActivityRequest | None = None
+
+    def accept(self, decision, query, *, can_revise) -> ActivityIntent | str:
+        if self.outstanding:
+            return self.outstanding.resolve(decision, query)
+        self.outstanding = uncovered_activity_request(decision, query)
+        if self.outstanding:
+            return COVERAGE_REVIEW if can_revise else self.outstanding.incomplete()
+        correction = quantity_decision_correction(decision, query) if can_revise else None
+        return correction or interpret_quantity(decision, query)
+
+
+def uncovered_activity_request(decision, query):
+    """Concrete source operands can require a review; they never authorize a tool."""
+    if not isinstance(decision, ToolDecision) or decision.tool_name != 'interpret_activity':
+        return None
+    args = decision.arguments
+    positive = positive_intent_text(query)
+    if set(args) == {'measurement'}:
+        inputs = list(_unbound_prediction_inputs(positive, '', (), measured=True))
+        if not inputs:
+            return None
+        missing, sources = 'prediction', tuple(dict.fromkeys(part for part, _ in inputs))
+    elif set(args) - {'prediction_condition'} == {'prediction'}:
+        clause = args['prediction']
+        if not isinstance(clause, str) or not clause or clause not in positive:
+            return None
+        if _has_assay_operand(clause):
+            # The proposal assigned even the supplied reading to the prediction. No
+            # isolated prediction has been bound yet.
+            return UncoveredActivityRequest('measurement', (clause,), decision, ActivityIntent())
+        sources = tuple(part.strip(' ,，;；。.!！?？') for part in positive.partition(clause)[::2]
+                        if _has_assay_operand(part))
+        if not sources:
+            return None
+        missing = 'measurement'
+    else:
+        return None
+    view = interpret_quantity(decision, query)
+    if not (view.text or view.prediction or view.pending_prediction):
+        return None
+    return UncoveredActivityRequest(missing, sources, decision, view)
+
+
+def _has_assay_operand(text):
+    from .activity_measurement import _READING, _PIC50_SCALE, has_concentration_reading
+    return has_concentration_reading(text) or (_PIC50_SCALE.search(text) and _READING.search(text))
+
+
+def _unbound_comparison(query, reading):
+    """A second numeric constraint cannot be dropped by quoting only the prediction."""
+    from decimal import Decimal, InvalidOperation
+    from .activity_measurement import _BEFORE_NUMBER, _QUOTED_READING, _READING, _RELATIONS, _UNITS
+    text = query.replace('−', '-')
+    operands = list(_READING.finditer(text))
+    if len(operands) < 2:
+        return False
+    quoted = _QUOTED_READING.fullmatch(reading.strip().replace('−', '-'))
+    for item in operands:
+        before = _BEFORE_NUMBER.search(text[:item.start()])
+        after = re.match(r'\s*(?:[<>]=?|[≤≥])\s*p?IC(?:50|₅₀)', text[item.end():], re.I)
+        if not after and not (before and _RELATIONS[before[1].lower()] in {'>', '<', '≥', '≤'}):
+            continue
+        if not quoted or _UNITS.get(item['unit']) != _UNITS.get(quoted['unit']):
+            return True
+        try:
+            if Decimal(item['number']) != Decimal(quoted['number']):
+                return True
+        except InvalidOperation:
+            return True
+        quoted = None
+    return False
 
 
 def quantity_decision_correction(decision, query):
     from src.agent.scientific_session.ordinary_chat_policy import scan_claim_risks
-    from .activity_measurement import has_concentration_reading
-    if not isinstance(decision, FinishDecision) or not has_concentration_reading(query):
+    if not isinstance(decision, FinishDecision) or not _has_assay_operand(query):
         return None
     # A finish can explain a concept. Its numbers cannot stand in for a bound
     # measurement or an independently requested prediction.
     if (decision.response_kind == 'scientific' or _contains_unbound_number(decision.text)
-            or scan_claim_risks(decision.text)):
+            or scan_claim_risks(decision.text)
+            or any(_unbound_prediction_inputs(positive_intent_text(query), '', (), measured=True))):
         return ('The previous finish cannot verify a quantitative answer. Re-read the original request. '
                 'If a result or a bound on the negative-log scale is requested, return interpret_activity '
                 'and copy the user\'s source reading. Include every separate prediction clause in the same '
@@ -111,7 +245,7 @@ def _contains_unbound_number(text):
     return re.search(r'(?<![A-Za-z0-9_])\d', _ENDPOINT.sub('', text)) is not None
 
 
-def _omitted_prediction_inputs(positive_query, clause, smiles, *, measured):
+def _unbound_prediction_inputs(positive_query, clause, smiles, *, measured):
     from src.agent.contracts.target_request import _identifier_like, _ROLE_TAIL_CONNECTOR
     from src.agent.planning.request_parsing import _CLAUSE_END
     from src.agent.tools.activity_input import _TARGET_LABEL, _TARGET_VALUE, requested_activity_targets
@@ -119,28 +253,29 @@ def _omitted_prediction_inputs(positive_query, clause, smiles, *, measured):
     from src.target_identifiers import canonical_target_identifier
     from .activity_measurement import has_concentration_reading
 
-    before, _, after = positive_query.partition(clause)
+    before, _, after = positive_query.partition(clause) if clause else ('', '', positive_query)
     covered = {*smiles, *requested_activity_targets(clause)}
     boundary = f'{_CLAUSE_END}|{_ROLE_TAIL_CONNECTOR.pattern}'
     validator = InputValidator()
-    omitted = []
     for outside in (before, after):
         for part in re.split(boundary, outside, flags=re.I):
             if not part.strip() or measured and has_concentration_reading(part):
                 continue
-            omitted.extend(requested_activity_targets(part))
+            names = list(requested_activity_targets(part))
             # A labelled identifier remains a requested target even when it has
             # no entry in the shared target catalog.
             for match in re.finditer(_TARGET_LABEL + _TARGET_VALUE, part, re.I):
                 target = match[2]
                 if (_identifier_like(target) and not canonical_target_identifier(target)
                         and not _ENDPOINT.fullmatch(target)):
-                    omitted.append(target)
-            omitted.extend(validator.analyze_molecular_input(part).valid_smiles)
-    return [value for value in dict.fromkeys(omitted) if value not in covered]
+                    names.append(target)
+            names.extend(validator.analyze_molecular_input(part).valid_smiles)
+            for name in names:
+                if name not in covered:
+                    yield part.strip(), name
 
 
-def interpret_quantity(decision, query):
+def interpret_quantity(decision, query, *, verified_measurement=None):
     unclear = ActivityIntent('请明确要解释的概念、要换算的实验读数，或要预测的分子和靶点。', 'partial')
     if isinstance(decision, (FinishDecision, ClarifyDecision)):
         from src.agent.scientific_session.ordinary_chat_policy import scan_claim_risks
@@ -152,6 +287,8 @@ def interpret_quantity(decision, query):
             recovered = recover_single_conversion(query, decision.text)
             if recovered:
                 return ActivityIntent(*recovered)
+            if any(_unbound_prediction_inputs(positive_intent_text(query), '', (), measured=True)):
+                return unclear
         if isinstance(decision, FinishDecision) and decision.response_kind != 'chat':
             return unclear
         clarifying = isinstance(decision, ClarifyDecision)
@@ -167,7 +304,9 @@ def interpret_quantity(decision, query):
     args = decision.arguments
     if decision.tool_name == 'existing_workflow' and not args:
         return ActivityIntent(other=True)
-    if decision.tool_name != 'interpret_activity' or not args or set(args) - {'measurement', 'prediction'}:
+    if (decision.tool_name != 'interpret_activity' or not args
+            or set(args) - {'measurement', 'prediction', 'prediction_condition'}
+            or 'prediction_condition' in args and 'prediction' not in args):
         return unclear
     text, status = '', 'completed'
     if 'measurement' in args:
@@ -176,9 +315,15 @@ def interpret_quantity(decision, query):
         if (not isinstance(measurement, dict) or set(measurement) != {'quantity', 'reading', 'output'}
                 or any(not isinstance(value, str) for value in measurement.values())):
             return unclear
-        text, status = convert_measurement(query, **measurement)
+        if verified_measurement is None:
+            text, status = convert_measurement(query, **measurement)
+        else:
+            text, status = verified_measurement.text, verified_measurement.status
     if 'prediction' not in args:
         return ActivityIntent(text, status)
+    if 'prediction_condition' in args or 'measurement' in args and _unbound_comparison(query, measurement['reading']):
+        notice = '预测的前置条件尚未核验，未执行预测。'
+        return ActivityIntent('\n\n'.join(filter(None, (text, notice))), 'partial')
     clause = args['prediction']
     positive_query = positive_intent_text(query)
     if isinstance(clause, str) and clause in query and clause not in positive_query:
@@ -210,8 +355,8 @@ def interpret_quantity(decision, query):
             except ValueError:
                 smiles = []
             missing = (['完整的分子 SMILES'] if not smiles else []) + (['预测靶点（PDE 或 BuChE）'] if not target else [])
-            omitted = _omitted_prediction_inputs(positive_query, clause, smiles,
-                                                 measured='measurement' in args and status == 'completed')
+            omitted = list(dict.fromkeys(name for _, name in _unbound_prediction_inputs(
+                positive_query, clause, smiles, measured='measurement' in args and status == 'completed')))
             if omitted:
                 message = '请确认其余分子或靶点（' + '、'.join(omitted) + '）与本次预测的对应关系。'
             elif smiles and not target:
