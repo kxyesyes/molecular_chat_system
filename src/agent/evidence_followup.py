@@ -64,6 +64,10 @@ def comparison_tools(query):
     return tuple(tools + ["activity_predictor"]) if tools else ()
 
 
+def recorded_ranking_requested(query):
+    return bool(_FOLLOWUP.fullmatch(query))
+
+
 def ranking_requested(query):
     """Share positive evidence-ordering intent between planning and display."""
     from src.agent.planning.request_parsing import positive_intent_text
@@ -565,7 +569,7 @@ def followup_answer(query, history, session_id):
                 '可查看上一轮的原始活性概率、pIC50、分类、一致性和排除原因；'
                 '新增指标或其他靶点没有可对应证据，请拆分请求。',
                 'status': 'not_calculated', 'success': False}
-    if inspection is None and not _FOLLOWUP.fullmatch(query):
+    if inspection is None and not recorded_ranking_requested(query):
         return None
     if owned:
         # Recheck detached data; never trust a history flag or assistant prose.

@@ -11,26 +11,42 @@ FIELDS = {'molecular_weight': ('分子量', ' Da'), 'logp': ('logP', ''), 'tpsa'
           'rotatable_bonds': ('可旋转键数', '')}
 SOURCES = {'descriptors', 'activity', 'target', 'target_batch'}
 FRESH = re.compile(r'重算|重新(?:计算|预测|评估|检查|检索)|再算一次|\b(?:recalculate|recompute|rerun|re-run)\b', re.I)
-INSTRUCTION = (
-    'For displayed descriptors, activity or target records choose a read ONLY when it answers the full '
-    'question (or the full prefix before remaining). Never use a read for fresh work, explicit reruns, '
-    'new targets/molecules or an interpretation beyond the offered operations. Do not invent a selection. '
-    'Return {"source":"descriptors|activity|target","operation":"...","positions":[],'
-    '"scope":"existing","remaining":""} plus the required keys below. Positions are the original '
-    '1-based displayed row numbers. For a SMILES or row identity alone use descriptors.identity with '
-    'positions and no field. For descriptor values, lowest, highest or difference include field '
-    'from the catalog. Omit positions by using [] for an entire batch ranking or its sole/selected value. '
-    'For activity inspection (classification, regressed pIC50, agreement) use operation inspect; for '
-    'pIC50 conversion use conversion with unit nM or μM. Read the previous operation/unit for a row-only reply. '
-    'For one target lookup use operation lookup and fields, a list of all requested fields among function '
-    'and resolution (highest recorded experimental resolution). Leave positions empty. '
-    'For target_batch include the requested positions and fields function and/or experimental. '
-    'In an activity or descriptor table an absent selection is not permission to choose a row. '
-    'For implicit positional wording quote the exact row reference in row_ref, or leave positions empty. '
-    'For an independent new computation, refresh, different target, external search or a change of goal, '
-    'return {"route":"new_work"}. This only defers to the ordinary admission path; it cannot authorize a tool. '
-    'Return {} for an unsupported local read. Never select a losing or winning candidate on a user\'s behalf.'
-)
+
+
+def read_prompt(catalog, *, repair=False):
+    """Show a concrete schema only for sources actually offered by the server."""
+    import json
+    examples = []
+    def shape(source, operation, positions=(), **keys):
+        examples.append(dict(source=source, operation=operation, positions=list(positions), **keys))
+    if 'descriptors' in catalog:
+        shape('descriptors', 'identity', [1])
+        field = next(iter(catalog['descriptors']['fields']), 'molecular_weight')
+        for operation in ('lowest', 'highest', 'values', 'difference'):
+            shape('descriptors', operation, [1, 2] if operation == 'difference' else [], field=field)
+    if 'activity' in catalog:
+        shape('activity', 'conversion', [2], unit='μM')
+        shape('activity', 'inspect', [1])
+        shape('activity', 'rank_consistent')
+    if 'target' in catalog:
+        shape('target', 'lookup', fields=['function', 'resolution'])
+    if 'target_batch' in catalog:
+        shape('target_batch', 'lookup', [1], fields=['function', 'experimental'])
+    return ('Resolve a reference to a previously displayed result. Return a finish decision, response_kind chat, '
+            'empty evidence_ids, with text containing just JSON. Never answer in prose. The server computes all values. '
+            + ('The preceding read proposal was incomplete. Supply the operation and its required fields. ' if repair else '')
+            + 'Use one of these JSON shapes, replacing examples with the correct values from the question/catalog: '
+            + json.dumps(examples, ensure_ascii=False, separators=(',', ':'))
+            + '. Set remaining to the full verbatim suffix for ANY second instruction, including a second table read, '
+            'after the first clause. Otherwise use an empty string. For two requests separated by a dash read only '
+            'the first and copy everything after the dash into remaining. Use [] for a whole-table ranking. '
+            'A superlative asks for the lowest/highest value, never a difference. If an earlier/replaced table '
+            'is requested, always include batch:"previous" and batch_ref with its exact reference, even if the '
+            'catalog has no previous table. Otherwise omit batch. Positions use original one-based numbering. '
+            'For an implicit ordinal quote row_ref. Activity conversion uses unit μM or nM. '
+            'rank_consistent uses the entire activity batch, ranks accepted predictions and explains excluded rows. '
+            'For a new task, changed entity, rerun, or general explanation return {"route":"new_work"}. '
+            'For an ambiguous reference return {"route":"clarify"}.')
 
 
 def descriptor_rows(projection):
@@ -137,6 +153,7 @@ def valid(read, offered):
                 and read['field'] in offered['fields'] and (op != 'difference' or len(positions) == 2))
     if source == 'activity':
         return (len(positions) <= 1 and (op == 'inspect' and set(read) == keys
+                or op == 'rank_consistent' and not positions and set(read) == keys
                 or op == 'conversion' and set(read) == keys | {'unit'} and read['unit'] in ('nM', 'μM')))
     fields = read.get('fields')
     return (source in ('target', 'target_batch') and op == 'lookup' and (bool(positions) == (source == 'target_batch'))
@@ -219,12 +236,16 @@ def read_displayed(projection, read):
         from src.target_identifiers import canonical_target_identifier, target_mentions
         if set(target_mentions(query)) - {canonical_target_identifier(name) for name in offered['targets']}:
             return {'status': 'partial', 'content': '指定靶点与本批活性预测记录不一致。', 'awaiting_read_clarification': True}
+        record = previous['activity_evidence']
+        if op == 'rank_consistent':
+            from src.agent.evidence_followup import _render
+            view = _render(order, record['observations'], record['trace_id'], ('activity_predictor',), reused=True)
+            return {'status': view['status'], 'content': view['final_answer'], 'summary_content': view['summary_answer']}
         position = next(iter(positions), offered.get('selected_position') or (1 if len(order) == 1 else 0))
         if op == 'conversion':
             projection.entry['activity_conversion'] = {'unit': read['unit'], 'explain': False}
         if not 1 <= position <= len(order):
             return {'status': 'partial', 'content': '请指定本批活性预测的分子序号或 SMILES。'}
-        record = previous['activity_evidence']
         selected = order[position - 1]
         projection.entry.update(activity_position=position, activity_display_order=order)
         if op == 'inspect':

@@ -215,15 +215,19 @@ async def repair_admet_refs(model, mode, question, read, catalog, gaps, **limits
 async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget):
     if contains_secret_material(question):
         return None
-    prompt = _PROMPT
+    catalog = dict(catalog)
+    repair = catalog.pop('repair_scientific_read', False)
+    science = displayed_science.SOURCES.intersection(catalog)
+    only_science = science and catalog.keys() <= displayed_science.SOURCES | {'previous_tables'}
+    prompt = displayed_science.read_prompt(catalog, repair=repair) if only_science else _PROMPT
     if any(key.startswith('list_') for key in catalog):
         prompt += (' A list_ source has original displayed row identities in its named table. '
                    'Select field identity and the requested one-based position only for this table.')
     if 'papers' in catalog:
         prompt += (' For an independent new search instead of a read of an article already listed, '
                    'return {"route":"new_work"}. Never select an earlier paper to answer a different topic.')
-    if displayed_science.SOURCES.intersection(catalog):
-        prompt += ' ' + displayed_science.INSTRUCTION
+    if science and not only_science:
+        prompt += ' ' + displayed_science.read_prompt(catalog, repair=repair)
     if 'previous_tables' in catalog:
         prompt += (' previous_tables contains the earlier, distinct table of each listed source. '
                    'Only for an explicit reference to a replaced or earlier table, add batch:"previous" '
@@ -237,18 +241,40 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         return None
     if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or 'papers' in catalog):
         return {'source': 'new_work', 'remaining': ''}
+    if read == {'route': 'clarify'} and science:
+        return {'source': 'unresolved_read', 'remaining': ''}
     previous = read.pop('batch', None) if isinstance(read, dict) else None
+    if previous == 'current' and 'batch_ref' not in read:
+        previous = None
     if previous is not None:
         ref = read.pop('batch_ref', None)
         if (previous != 'previous' or not isinstance(ref, str) or not 0 < len(ref.strip()) <= 120
-                or ref not in question or read.get('scope') not in ('existing', 'current')):
+                or ref not in question or read.get('scope', 'existing') not in ('existing', 'current')):
             return None
         catalog = catalog.get('previous_tables', {})
         if read.get('source') not in displayed_science.SOURCES:
             return None
+        if read['source'] not in catalog:
+            return {'source': 'missing_batch', 'remaining': ''}
     if isinstance(read, dict) and read.get('source') == 'previous_tables':
         return None
     source = catalog.get(read['source']) if isinstance(read.get('source'), str) else None
+    if source and read['source'] in displayed_science.SOURCES:
+        # These sources support only local reads. Both names denote the same published values.
+        if read.get('scope') in (None, 'current'):
+            read['scope'] = 'existing'
+        read.setdefault('remaining', '')
+        if 'position' in read and 'positions' not in read:
+            read['positions'] = [read.pop('position')]
+        if read['source'] == 'descriptors' and read.get('field') == 'identity' and read.get('operation') in (None, 'identity'):
+            read.pop('field')
+            read['operation'] = 'identity'
+        if read.get('operation') in ('lowest', 'highest') and 'positions' not in read:
+            read['positions'] = []
+        if read.get('operation') == 'conversion' and read.get('unit') in ('µM','uM','微摩尔'):
+            read['unit'] = 'μM'
+        if not read['remaining'] and re.search(r'\S\s*—{1,2}\s*\S', question):
+            return None
     if source and read['source'] == 'admet':
         # This projection has no capability to fetch or execute. An absent
         # scope denotes the displayed table; explicit refresh still fails below.
@@ -343,6 +369,10 @@ def clarify_paper_reference(question, catalog):
 
 def read_result(projection, read, *, enable_tools, resolve_selection=None):
     source = read['source']
+    if source in ('unresolved_read', 'missing_batch'):
+        projection._retain_acknowledged_results()
+        return {'status':'partial', 'content': ('没有可核对的上一批记录。' if source == 'missing_batch'
+                else '请确认要读哪一份结果、哪一项或哪个字段。'), 'awaiting_read_clarification': True}
     if source in displayed_science.SOURCES:
         return displayed_science.read_displayed(projection, read)
     if source == 'rank_list':

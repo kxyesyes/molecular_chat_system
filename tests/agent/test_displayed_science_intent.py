@@ -112,6 +112,56 @@ def test_similarly_worded_choice_resolves_the_active_table_with_pi_before_legacy
     assert 'pIC50' in result['content'] and 'CCN' in result['content'] and len(model.calls) == 1
 
 
+def test_incomplete_mixed_table_protocol_is_repaired_and_uses_receipts_for_both_turns(tmp_path):
+    from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
+    prior = descriptor_table()
+    prior['batch_property_evidence']['session_id'] = SESSION
+    prior.update(activity_evidence=accepted_snapshot(), activity_display_order=['CCO', 'CCN'])
+    model = ReadModel({'source':'activity', 'positions':[2], 'scope':'current'},
+        {**saved('activity','conversion',[2],unit='μM'), 'scope':'current'},
+        {**saved('descriptors','lowest',field='molecular_weight'), 'scope':'current'})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'mixed-repair.sqlite'), model)
+    history = [prior]
+    converted, _ = run_web_turn(handler, '请用微摩尔给我报第二项的效力。', history, SESSION)
+    assert converted['status'] == 'partial' and all(v in converted['content'] for v in ('CCN','0.1995','μM','不一致'))
+    ranked, _ = run_web_turn(handler, '天平会向哪一边倾？报本批更轻那个的原编号。', history, SESSION)
+    assert ranked['status'] == 'completed' and all(v in ranked['content'] for v in ('第 2 项','CCN','45.08'))
+    assert len(model.calls) == 3
+
+
+def test_model_cannot_fill_absent_historical_table_from_current_values(tmp_path):
+    prior = descriptor_table()
+    prior['batch_property_evidence']['tool_version'] = '1'
+    question = '被眼前这张替下去的那张表，哪个最轻？'
+    model = ReadModel(saved('descriptors','lowest',field='molecular_weight',batch='previous',batch_ref='被眼前这张替下去的'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'no-prior.sqlite'), model)
+    result, _ = run_web_turn(handler, question, [prior], 'owner')
+    assert result['status'] == 'partial' and '上一批' in result['content']
+    assert 'CCN' not in result['content'] and 'CCO' not in result['content']
+    assert len(model.calls) == 1
+
+
+def test_model_can_rank_the_consistent_activity_subset_without_rerunning_a_prediction(tmp_path):
+    from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
+    model = ReadModel(saved('activity','rank_consistent'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'rank-consistent.sqlite'), model)
+    history = [{'activity_evidence':accepted_snapshot(), 'activity_display_order':['CCO','CCN']}]
+    result, frames = run_web_turn(handler, '两套判断都点头的先排个座次，其余留下原因。', history, SESSION)
+    assert '活性证据排序（复用上一轮）' in result['content'] and '不一致' in result['content']
+    assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+def test_two_unusable_mixed_read_proposals_do_not_fall_through_to_model_prose(tmp_path):
+    from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
+    prior = descriptor_table()
+    prior['batch_property_evidence']['session_id'] = SESSION
+    prior.update(activity_evidence=accepted_snapshot(), activity_display_order=['CCO', 'CCN'])
+    model = ReadModel({'source':'activity', 'positions':[2]}, {'unexpected':'protocol'})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'unresolved.sqlite'), model)
+    result, _ = run_web_turn(handler, '请用微摩尔给我报第二项的效力。', [prior], SESSION)
+    assert result['status'] == 'partial' and '确认' in result['content'] and len(model.calls) == 2
+
+
 def test_real_receipt_always_asks_pi_before_the_old_single_table_shortcut(tmp_path):
     model = ReadModel(saved('descriptors', 'values', [2], field='logp'))
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'signed.sqlite'), model)
@@ -242,6 +292,21 @@ def test_two_semantic_reads_deliver_both_clauses_from_the_same_owned_table(tmp_p
     assert all(key in result['content'] for key in ('CCO','CCN','45.08')), result['content']
     assert result['status'] == 'completed' and len(model.calls) == 2
     assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+def test_missing_suffix_or_malformed_second_read_gets_one_repair(tmp_path):
+    first = {'source':'descriptors','field':'identity','position':1,'scope':'current'}
+    both = {**first,'remaining':'圈出最轻的候选。'}
+    rank = {'source':'descriptors','operation':'lowest','field':'molecular_weight','scope':'current'}
+    question = '性质表第 1 项的 SMILES 是什么——圈出最轻的候选。'
+    for name, proposals in [('suffix', [first, both, rank]), ('rank', [both, {}, rank])]:
+        prior = descriptor_table()
+        prior['batch_property_evidence']['tool_version'] = '1'
+        model = ReadModel(*proposals)
+        handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / (name + '.sqlite')), model)
+        result, _ = run_web_turn(handler, question, [prior], 'owner')
+        assert len(model.calls) == 3 and result['status'] == 'completed'
+        assert all(s in result['content'] for s in ('CCO','CCN','45.08'))
 
 
 def test_card_scope_and_original_row_reference_are_both_checked_in_compound_read(tmp_path):

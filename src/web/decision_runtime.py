@@ -1933,8 +1933,29 @@ class WebDecisionRuntime:
                     read_deadline = time.monotonic() + 30
                     if whole_request and not historical:
                         read_question = envelope.query
-                    read = await self._literature_model_request(handler, turn, propose_read, read_question,
-                        catalog, timeout_seconds=30, max_tokens=400)
+                    protected_read = competing or bool(current_receipt and (has_row_reference(read_question)
+                                         or previous_tables or '—' in read_question))
+                    repaired_read = False
+                    async def resolve_read(question, available, *, needs_verified):
+                        nonlocal repaired_read
+                        candidate = await self._literature_model_request(handler, turn, propose_read, question,
+                            available, timeout_seconds=30, max_tokens=400)
+                        if not candidate and 'activity' in available:
+                            from src.agent.evidence_followup import recorded_ranking_requested
+                            if recorded_ranking_requested(question):
+                                # The original explicit, whole-batch ranking command has a single owned source.
+                                candidate = {'source':'activity', 'operation':'rank_consistent', 'scope':'existing',
+                                             'positions':[], 'remaining':''}
+                        if candidate or not needs_verified:
+                            return candidate
+                        seconds = read_deadline - time.monotonic()
+                        if not repaired_read and seconds > 0 and turn.selection_model_requests + 1 < self.max_model_requests:
+                            repaired_read = True
+                            turn.selection_model_requests += 1
+                            candidate = await self._literature_model_request(handler, turn, propose_read, question,
+                                {**available, 'repair_scientific_read': True}, timeout_seconds=seconds, max_tokens=400)
+                        return candidate or {'source': 'unresolved_read', 'remaining': ''}
+                    read = await resolve_read(read_question, catalog, needs_verified=protected_read)
                     new_work = bool(read and read['source'] == 'new_work')
                     if new_work:
                         read = None
@@ -1987,9 +2008,8 @@ class WebDecisionRuntime:
                             if not next_catalog:
                                 break
                             turn.selection_model_requests += 1
-                            next_read = await self._literature_model_request(handler, turn, propose_read, tail,
-                                next_catalog, timeout_seconds=30, max_tokens=400)
-                            if not next_read or next_read['source'] not in SOURCES:
+                            next_read = await resolve_read(tail, next_catalog, needs_verified=True)
+                            if next_read['source'] not in SOURCES | {'unresolved_read', 'missing_batch'}:
                                 break
                             next_result = await settle_owned_call(lambda: read_result(next_view, next_read,
                                 enable_tools=False), worker_owner=turn.worker_owner)
