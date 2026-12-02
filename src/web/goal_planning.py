@@ -645,7 +645,7 @@ class _GoalRun:
         return {'content': json.dumps({'status': status}), 'terminate': True}
 
     def _plan_requirements(self):
-        from .default_tool_selection import requested_goal_checks, selection_subjects
+        from .default_tool_selection import requested_goal_checks, requests_ranked_rule_check, selection_subjects
         from src.agent.scientific_session.web_requirements import named_analysis_tools
         selection = self.selection if self.state.revision == 1 else None
         text = selection['goal'] if selection else self.state.goal
@@ -654,6 +654,11 @@ class _GoalRun:
             self.state.previous_condition = self.state.condition
         self.state.condition = None
         self.numeric_condition = threshold_request(text, self.state.previous_condition)
+        if not self.numeric_condition and not self.rule_dependency and requests_ranked_rule_check(text):
+            subjects = selection_subjects(positive_intent_text(text), referenced_smiles=refs)
+            if sum(slot.startswith('smiles:') for slot in subjects) >= 2:
+                self.rule_subjects = subjects
+                self.rule_goal = ''  # Bind the model's ranking before it may select the rule subject.
         if self.numeric_condition and self.state.previous_condition:
             explicit = selection_subjects(positive_intent_text(text), referenced_smiles=refs)
             rows = tuple(v for k, v in explicit.items() if k.startswith('smiles:'))

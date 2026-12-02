@@ -790,6 +790,41 @@ def test_replan_can_propose_only_the_rule_for_the_observed_lighter_subject(chose
     assert (answer["status"] == "completed") == valid
 
 
+@pytest.mark.parametrize("scope", ["ranked", "wrong_order", "all"])
+def test_goal_verifies_the_rule_subjects_from_the_request_and_observed_batch(scope):
+    query = ("比较 CCO 和 CCN 的分子量，然后对两个分子都检查 Lipinski。" if scope == "all" else
+             "请先比较 CCO 和 CCN 的分子量，只对实算较轻的那个检查 Lipinski，告诉我检查的是谁。")
+    state, tools = GoalState(query), Tools()
+    batch = (PROPERTY[0], {"smiles": ["CCO", "CCN"]})
+    only_ccn = (RULES[0], {"smiles": ["CCN"]})
+    weights = {"CCO": 46.069, "CCN": 45.085}
+    def verified(step):
+        return {"ok": True, "message": "verified", "facts": [
+            {"smiles": s, "molecular_weight": weights[s]} if step.tool_name == PROPERTY[0] else
+            {"smiles": s, "lipinski_violations": 0} for s in step.arguments["smiles"]]}
+    tools.execute_hook = verified
+
+    async def decide(payload, n):
+        if n == 1:
+            proposal = plan(batch)
+            if scope != "all" and "review_rule_subjects" in payload:
+                proposal.arguments["dependency"] = {
+                    "field": "molecular_weight", "order": "max" if scope == "wrong_order" else "min",
+                    "subject_ids": list(payload["review_rule_subjects"])}
+            return proposal
+        if n == 2:
+            return plan(only_ccn)
+        return finish("r1", "r2")
+
+    answer = asyncio.run(run(state, Model(decide), tools, calls=4))
+    if scope == "ranked":
+        assert (answer["status"], tools.calls) == ("completed", [batch, only_ccn])
+    elif scope == "wrong_order":
+        assert answer["status"] != "completed" and not tools.calls
+    else:
+        assert answer["status"] == "partial" and tools.calls == [batch, only_ccn]
+
+
 def test_goal_uses_the_replacement_batch_when_the_plan_requests_a_comparison():
     state, tools = GoalState("计算 CCO、CCN 的分子量，相差多少 Da？"), Tools()
     batch = (PROPERTY[0], {"smiles": ["CCO", "CCN"]})

@@ -32,8 +32,7 @@ _IDENTIFIER = re.compile(r"(?<![A-Za-z0-9_./-])(?:UniProt(?:\s+ID)?\s*[:：=]?\s
 _RESERVED = re.compile(
     r"训练|保存|写入|删除|上传|下载|确认单|只(?:解释|解读)|不(?:要)?计算"
     r"|\b(?:train(?:ing)?|save|persist|delete|upload|download)\b", re.I)
-_ONLY_BY_WEIGHT = re.compile(r"(?:只|仅)(?:对|看|给|查)?(?:较|更|最)(轻|重)"
-                             r"|\bonly\s+(?:for\s+)?the\s+(light(?:er|est)|heav(?:ier|iest))\b", re.I)
+_WEIGHT_RANK = re.compile(r"(?:较|更|最)(轻|重)|\b(light(?:er|est)|heav(?:ier|iest))\b", re.I)
 _ONLY_BY_LOGP = re.compile(r"(?:只|仅)(?:对|看|给|查)?\s*log\s*p\s*(?:较|更|最)(高|低)"
                            r"|\bonly\b[^,;.!?\n]*?\b(high(?:er|est)|low(?:er|est))\s+log\s*p\b", re.I)
 _RULE_NAME = r'(?:规则|类药|Lipinski|Veber|drug[- ]?likeness|rules?)'
@@ -177,7 +176,8 @@ or difference. This comparison reads existing evidence and does not authorize a 
 
 def bind_rule_dependency(rule, subjects, query):
     """Verify a proposed ranking against this goal's complete, ordered subject slots."""
-    restrictions = list(_ONLY_BY_WEIGHT.finditer(query))
+    restrictions = [rank for subject in _RANKED_RULE_SUBJECT.finditer(query)
+                    for rank in _WEIGHT_RANK.finditer(subject[0])]
     logp_restriction = _ONLY_BY_LOGP.search(query)
     if rule is None and not restrictions and not logp_restriction:
         return None
