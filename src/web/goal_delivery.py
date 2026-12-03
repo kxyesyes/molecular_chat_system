@@ -209,6 +209,11 @@ async def execute_goal(runtime, handler, sender, turn, destination, *, model_hel
                 from .property_rows import table_record
                 batch, = batches
                 turn.scientific_update[0]['batch_property_evidence'] = table_record(batch, owner, trace)
+            if from_chat:
+                from .goal_admet import delivered_candidate_evidence
+                evidence = delivered_candidate_evidence(state.completed_observations, message, owner)
+                if evidence:
+                    turn.scientific_update[0]['candidate_evidence'] = evidence
         if isinstance(state.next_candidate_question, tuple):
             turn.scientific_update[0]['chat_goal_waiting'] = True
         for frame in (dict(type='agent_result', final_answer=answer['text'], display_answer=answer['text'], metadata={}),

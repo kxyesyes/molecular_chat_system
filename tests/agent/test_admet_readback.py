@@ -10,6 +10,79 @@ from tests.agent.test_candidate_evidence_followup import observation
 from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, chat_decision, cookie_for
 
 
+def test_chat_goal_publishes_its_verified_admet_batch_for_the_next_turn(tmp_path):
+    from src.admet.predictor import ADMETPredictor
+    from src.agent.contracts.decision import FinishDecision, ToolDecision
+    from src.agent.persistence import SQLiteAgentStateStore
+    from src.agent.tools import PropertyCalculator
+    from src.web.result_readback import available_reads
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_admet_ai_integration import FakeBackend
+    from tests.agent.test_goal_planning import Model, finish, plan
+
+    class Backend(FakeBackend):
+        def predict_batch(self, smiles, molecule_ids):
+            rows = super().predict_batch(smiles, molecule_ids)
+            rows[1]['admet']['endpoints']['HIA_Hou']['value'] = 0.81234
+            return rows
+
+    batch = ['CCN', 'CCO']
+    async def decide(request, _):
+        if 'subjects' in request:
+            return ToolDecision(version='1', action='tool', tool_name='plan_goal',
+                                arguments={}, purpose='compare and predict both molecules')
+        if 'observations' in request:
+            seen = request['observations']
+            if not seen:
+                return plan(('property_calculator', {'smiles': batch}))
+            if len(seen) == 1:
+                return plan(('admet_predictor', {'smiles': batch}))
+            return finish(*(record['id'] for record in seen))
+        read = dict(source='admet', field='value', positions=[2], endpoints=['HIA_Hou'],
+                    scope='existing', remaining='')
+        return FinishDecision(version='1', action='finish', response_kind='chat',
+                              text=json.dumps(read), evidence_ids=[])
+
+    backend = Backend()
+    handler = make_web_handler([PropertyCalculator(), ADMETPredictor(backend=backend)],
+                               SQLiteAgentStateStore(tmp_path / 'goal.sqlite'), Model(decide))
+    history = []
+    try:
+        first, frames = run_web_turn(handler, 'CCN、CCO，这两个谁在天平上更重？再看看它们进入人体后的去向。',
+                                     history, 'owner')
+        assert first['status'] == 'completed' and 'HIA_Hou' in first['content'], first
+        assert [f['tool'] for f in frames if f.get('phase') == 'running'] == [
+            'property_calculator', 'admet_predictor']
+        question = '刚才第二个分子的 HIA_Hou 预测值是多少？'
+        assert {'descriptors', 'admet'} <= available_reads(WebTurnProjection(question, 'owner', history)).keys()
+        assert 'admet' not in available_reads(WebTurnProjection(question, 'other', history))
+        evidence = history[-1]['candidate_evidence']
+        assert evidence['trace_id'] == first['trace_id']
+        assert [r['canonical_smiles'] for r in evidence['candidates']] == batch
+        assert evidence['candidates'][1]['sources'] == [dict(tool_name='admet_predictor', evidence_id='r2')]
+        answer, frames = run_web_turn(handler, question, history, 'owner')
+        assert answer['status'] == 'completed' and 'CCO' in answer['content'], answer
+        assert '0.81234' in answer['content'] and '0.91' not in answer['content']
+        assert not any(f.get('tool_result_sequence') or f.get('phase') == 'running' for f in frames)
+        assert [smiles for smiles, _ in backend.calls] == [batch]
+    finally:
+        handler.agent_system.tool_registry.close()
+
+
+def test_goal_readback_keeps_the_producing_receipt_when_reusing_a_prediction():
+    from src.web.goal_admet import delivered_candidate_evidence
+    from tests.agent.test_admet_ai_integration import FakeBackend
+
+    rows = FakeBackend().predict_batch(['CCN'], ['molecule-001'])
+    record = dict(tool_name='admet_predictor', facts=rows, id='p1', revision=0,
+                  source_trace_id='original-run', source_evidence_id='r2')
+    evidence = delivered_candidate_evidence({'prior-step': record}, '读取已有预测', 'owner')
+    assert evidence['trace_id'] == 'original-run'
+    assert evidence['candidates'][0]['sources'] == [dict(tool_name='admet_predictor', evidence_id='r2')]
+    assert delivered_candidate_evidence({'one': record, 'two': dict(record, id='r3')}, '', 'owner') is None
+
+
 def test_large_accepted_table_offers_a_field_catalog_for_an_outcome_question(evidence):
     from src.web.result_readback import available_reads
     from src.web.web_business import WebTurnProjection

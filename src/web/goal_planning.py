@@ -1343,10 +1343,12 @@ class _GoalRun:
                       facts=result['facts'], message=result['message'])
         if record['ok']:
             record['id'] = audit['id'] = 'r' + str(len(self.state.receipts))
-            if (step.tool_name == 'property_calculator' and self.state.trace_id and self.state.session_id
+            if (step.tool_name in {'property_calculator', 'admet_predictor'}
+                    and self.state.trace_id and self.state.session_id
                     and audit['provenance'].get('output_digest')):
-                from .property_rows import current_rows, row_sources
                 record['source_trace_id'], record['source_evidence_id'] = self.state.trace_id, record['id']
+            if step.tool_name == 'property_calculator' and 'source_trace_id' in record:
+                from .property_rows import current_rows, row_sources
                 record['row_sources'] = row_sources(record['facts'], owner=self.state.session_id,
                     trace=self.state.trace_id, evidence_id=record['id'], provenance=audit['provenance'])
                 known.update(current_rows(record, self.state.session_id, physical.version))

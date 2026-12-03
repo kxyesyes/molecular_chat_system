@@ -79,3 +79,22 @@ def checked_prediction(result, smiles, backend):
             for name, entry in admet['endpoints'].items()}
         facts.append({'smiles': row['smiles'], 'admet': public})
     return facts
+
+
+def delivered_candidate_evidence(observations, query, session_id):
+    """Bind ordinal reads to the one delivered ADMET table and its original receipt."""
+    from rdkit import Chem
+    from src.agent.candidate_evidence_followup import admet_readback_fields, checked_candidate_snapshot
+
+    tables = [r for r in observations.values() if r['tool_name'] == 'admet_predictor']
+    if len(tables) != 1:
+        return None
+    table, = tables
+    if not (table.get('source_trace_id') and table.get('source_evidence_id')):
+        return None
+    candidates = [
+        dict(canonical_smiles=Chem.CanonSmiles(row['smiles']), admet=admet_readback_fields(row['admet']),
+             sources=[dict(tool_name='admet_predictor', evidence_id=table['source_evidence_id'])])
+        for row in table['facts']]
+    return checked_candidate_snapshot(dict(session_id=session_id, trace_id=table['source_trace_id'],
+                                           query=query, candidates=candidates))

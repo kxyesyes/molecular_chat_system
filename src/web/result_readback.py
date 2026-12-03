@@ -113,7 +113,9 @@ def available_reads(projection, *, separate_action=False):
             multiple_rows = len(descriptor_positions(question, len(admet['rows']))) > 1
         except ValueError:
             multiple_rows = False
-        needs_table = separate_action or previous_batch_requested(question) or multiple_rows or bool(admet['focus'])
+        # When descriptors also have numbered rows, offer both tables in the same read decision.
+        needs_table = ('descriptors' in catalog or separate_action or previous_batch_requested(question)
+                       or multiple_rows or bool(admet['focus']))
         previous_context = projection.readback_contexts.get('prior_candidate_context')
         # Select fields before considering an entire multi-endpoint model result for consultation.
         has_detail_table = previous_context and any(
