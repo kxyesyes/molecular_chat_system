@@ -654,14 +654,16 @@ def test_existing_activity_cannot_be_relabeled_for_different_explicit_target():
     assert 'pIC50' not in result['content'] and result['status'] == 'partial'
     assert 'activity_position' not in record.entry
 
-def test_single_descriptor_reads_full_saved_row():
+@pytest.mark.parametrize('proposal', [saved('descriptors', 'values', [1], field='tpsa'),
+                                      saved('descriptors', 'identity', [1])])
+def test_single_descriptor_reads_full_saved_row(proposal):
     from src.web.displayed_science import read_displayed
     from src.web.web_business import WebTurnProjection
 
     record = dict(session_id='owner', trace_id='single', evidence_id='one', canonical_smiles='CCO',
                   descriptor_row={'smiles': 'CCO', 'tpsa': 20.23, 'raw_properties': {'tpsa': 20.23}})
     projection = WebTurnProjection('刚才的 TPSA 是多少？', 'owner', [{'property_evidence': record}])
-    answer = read_displayed(projection, saved('descriptors', 'values', [1], field='tpsa'))
+    answer = read_displayed(projection, proposal)
     assert answer['status'] == 'completed' and '20.23' in answer['content']
 
 

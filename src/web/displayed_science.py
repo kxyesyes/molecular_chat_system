@@ -312,9 +312,17 @@ def read_displayed(projection, read):
         return {'status': result['status'], 'content': result['final_answer']}
     context, rows = descriptor_rows(projection)
     if op == 'identity':
-        return {'status': 'completed', 'content': '；'.join(
-            f"性质表第 {i} 项的 SMILES：{order[i - 1]}" for i in positions) + '。'}
-    field = read['field']
+        from .scientific_obligations import DESCRIPTOR_COMPARATIVE, requested_descriptor_metrics
+        metrics = ['molecular_weight' if m == 'mw' else m for m in requested_descriptor_metrics(query)]
+        if not metrics:
+            return {'status': 'completed', 'content': '；'.join(
+                f"性质表第 {i} 项的 SMILES：{order[i - 1]}" for i in positions) + '。'}
+        if (len(order) != 1 or len(metrics) != 1 or metrics[0] not in offered['fields']
+                or DESCRIPTOR_COMPARATIVE.search(query)):
+            return {'status': 'partial', 'content': '请核对要读取的性质字段和原表编号。'}
+        op, field = 'values', metrics[0]
+    else:
+        field = read['field']
     if op in ('lowest', 'highest'):
         from .descriptor_display_intent import extremum_basis
         if extremum_basis(query, field, 'min' if op == 'lowest' else 'max') is False:
