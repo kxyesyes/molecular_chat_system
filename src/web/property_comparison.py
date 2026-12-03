@@ -122,24 +122,67 @@ def difference_metric(query, *, unspecified=None):
     return unspecified
 
 
+def subtraction_rows(query, count, positions, roles=None):
+    """Bind a signed change independently of table order. None denotes an absolute gap."""
+    from src.agent.contracts.displayed_row import separate_row_subtraction
+
+    text = positive_intent_text(query)
+    if re.search(r'绝对(?:值|差)|\babsolute\b', text, re.I):
+        return None
+    _, literal = separate_row_subtraction(text, count)
+    operator = re.search(r'减去?|−|(?<=\s)-(?=\s)|\b(?:minus|subtract)\b', text, re.I)
+    if operator and literal is None:
+        left, right = text[:operator.start()], text[operator.end():]
+        if operator[0].lower() == 'subtract':
+            parts = re.split(r'\bfrom\b', right, maxsplit=1, flags=re.I)
+            if len(parts) == 2:
+                right, left = parts
+        a, b = descriptor_positions(left, count), descriptor_positions(right, count)
+        if len(a) == len(b) == 1:
+            literal = (a[0], b[0])
+    if literal and roles and literal != roles:
+        raise ValueError('conflicting_subtraction_roles')
+    pair = literal or roles
+    if pair is None and not operator and not re.search(r'有符号|\bsigned\b', text, re.I):
+        return None
+    if not pair or len(set(pair)) != 2 or set(pair) != set(positions):
+        raise ValueError('unbound_subtraction_roles')
+    return pair
+
+
 def descriptor_difference(batch, choice, query):
     """Render only the two bound rows and the requested unit from verified measurements."""
     from decimal import Decimal
 
     field = choice['field']
-    first, second = (batch['rows'][index - 1] for index in choice['rows'])
+    try:
+        signed = subtraction_rows(query, len(batch['rows']), choice['rows'])
+    except ValueError:
+        return '请确认要从哪一项的数值中减去哪一项。', False
+    first, second = (batch['rows'][index - 1] for index in signed or choice['rows'])
     if field == 'logp':
         raw = raw_descriptor_values([first, second], field)
         pair = f"{first['smiles']} 与 {second['smiles']}"
         if not raw:
             return f'{pair} 的记录只有显示值，缺少计算差值所需的原始 logP。', False
+        if signed:
+            return signed_descriptor_difference(signed, raw, 'logP', ''), True
         return f'{pair} 的 logP 差值为 {abs(raw[0] - raw[1]):.6g}（按原始值）。', True
     left, right = (Decimal(str(row[field])) for row in (first, second))
     molar = choice['unit'] == 'g/mol' or re.search(r'g\s*/\s*mol|每摩尔|摩尔质量', query, re.I)
     unit = ' g/mol' if molar else ' Da'
     label = '摩尔质量' if molar else '分子量'
+    if signed:
+        values = raw_descriptor_values([first, second], field) or (left, right)
+        return signed_descriptor_difference(signed, values, label, unit), True
     return (f"{first['smiles']}（{left}{unit}）与 {second['smiles']}（{right}{unit}）"
             f"的计算{label}相差 {abs(left-right)}{unit}。"), True
+
+
+def signed_descriptor_difference(positions, values, label, unit):
+    from decimal import Decimal
+    delta = Decimal(str(values[0])) - Decimal(str(values[1]))
+    return f'{label}（第 {positions[0]} 项 − 第 {positions[1]} 项） = {delta:.6g}{unit}。'
 
 
 @dataclass(frozen=True)

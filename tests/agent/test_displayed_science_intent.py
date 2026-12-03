@@ -22,6 +22,42 @@ def saved(table, operation, positions=(), **options):
             'scope': 'existing', 'remaining': '', **options}
 
 
+@pytest.mark.parametrize('query,operation,roles,expected', [
+    ('用第二项的 logP 减去第一项的 logP。', 'difference', {}, '-0.0334'),
+    ('第二项的 logP − 第一项的 logP 是多少？', 'difference', {}, '-0.0334'),
+    ('Subtract the second row from the first row for logP.', 'subtract',
+     {'minuend': 1, 'subtrahend': 2}, '= 0.0334'),
+    ('从第一项到第二项，logP 的有符号变化是多少？', 'subtract',
+     {'minuend': 2, 'subtrahend': 1}, '-0.0334'),
+    ('第 2 项和第 1 项的 logP 相差多少？', 'difference', {}, '相差 0.0334'),
+    ('用第二项的 logP 减去第一项的 logP。', 'subtract',
+     {'minuend': 1, 'subtrahend': 2}, None),
+])
+def test_descriptor_gap_and_signed_subtraction_read_raw_rows(tmp_path, query, operation, roles, expected):
+    record = descriptor_table()
+    record['batch_property_evidence']['tool_version'] = '1'
+    proposal = saved('descriptors', operation, [1, 2], field='logp', **roles)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'delta.sqlite'), ReadModel(proposal))
+    answer, frames = run_web_turn(handler, query, [record], 'owner')
+    if expected is None:
+        assert answer['status'] == 'partial' and '0.0334' not in answer['content'], answer
+    else:
+        assert answer['status'] == 'completed' and expected in answer['content'], answer
+    assert not any(f.get('tool_result_sequence') for f in frames)
+
+
+def test_legacy_descriptor_comparison_preserves_subtraction_roles():
+    from src.web.property_comparison import descriptor_difference
+    batch = descriptor_table()['batch_property_evidence']
+    query = '第二项的 logP 减去第一项的 logP。'
+    choice = dict(field='logp', rows=[1, 2], unit='logP')
+    answer, complete = descriptor_difference(batch, choice, query)
+    assert complete and '-0.0334' in answer
+    del batch['rows'][1]['raw_properties']
+    answer, complete = descriptor_difference(batch, choice, query)
+    assert not complete and '缺少' in answer
+
+
 def test_reading_a_recorded_weight_table_cannot_reverse_an_explicit_extremum():
     from src.web.result_readback import read_result
     from src.web.web_business import WebTurnProjection

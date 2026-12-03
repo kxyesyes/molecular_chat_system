@@ -8,6 +8,8 @@ from itertools import groupby
 
 
 _ENDPOINT = re.compile(r'[A-Za-z0-9_-]{1,100}')
+_MODEL_SOURCE = re.compile(r'版本|来源|出处|模型(?:名|信息)|(?:哪[个种一款]*|什么)模型|'
+                           r'\b(?:version|provenance|source|model name|(?:which|what) model)\b', re.I)
 PAIR_DIFFERENCES = ('subtract', 'absolute_difference')
 PRIORITY_READS = ('assess_priority', 'assess_priority_basis')
 ASSESSMENTS = ('assess_outcome', *PRIORITY_READS)
@@ -38,6 +40,7 @@ READ_INSTRUCTION = (
     'Ordering alone never asks for subtraction. If the user wants the gap as well as the winner, '
     'choose a difference field: it already returns the winner. For a numeric read that also asks '
     'for interpretation, meaning or causes, add include_explanation:true. Do not drop either request. '
+    'Only if asked for the producing model or version, include model_source_ref quoting that request verbatim. '
     'For signed change, choose subtract and add two named integer row references to this JSON: '
     'minuend (the value from which another is taken, the final value for a change) and '
     'subtrahend (the amount taken away, the starting value for a change). '
@@ -51,7 +54,7 @@ READ_INSTRUCTION = (
 
 
 def valid_admet_read(read):
-    return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'judgment', 'directions', 'endpoint_refs'}
+    return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'model_source_ref', 'judgment', 'directions', 'endpoint_refs'}
             == {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'}
             and read['source'] == 'admet' and read['field'] in READ_FIELDS
             and ('judgment' not in read or read['field'] == 'assess_outcome'
@@ -62,6 +65,8 @@ def valid_admet_read(read):
                  and all(d in ('higher', 'lower', 'unspecified') for d in read['directions']))
             and all(read.get(role) is None or type(read[role]) is int for role in ('minuend', 'subtrahend'))
             and type(read.get('include_explanation', False)) is bool
+            and ('model_source_ref' not in read or isinstance(read['model_source_ref'], str)
+                 and 0 < len(read['model_source_ref'].strip()) <= 180)
             and read['scope'] in ('current', 'existing') and isinstance(read['remaining'], str)
             and isinstance(read['positions'], list) and all(type(i) is int for i in read['positions'])
             and isinstance(read['endpoints'], list)
@@ -69,6 +74,10 @@ def valid_admet_read(read):
             and ('endpoint_refs' not in read or isinstance(read['endpoint_refs'], dict) and all(
                 key in read['endpoints'] and isinstance(term, str) and 0 < len(term.strip()) <= 180
                 for key, term in read['endpoint_refs'].items())))
+
+
+def requests_model_source(reference, positive_query):
+    return bool(reference and reference in positive_query and _MODEL_SOURCE.search(reference))
 
 
 _KNOWN = {
@@ -173,7 +182,7 @@ def default_pair_order(operation, row_count, minuend, subtrahend, referenced_row
 
 def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions, minuend=None, subtrahend=None,
                         include_explanation=False, quoted_values=None, full_precision=False, values_only=False,
-                        judgment=None, directions=None):
+                        judgment=None, directions=None, include_model_source=False):
     """Render trusted endpoint values. Arguments describe what to read; they carry no measurements."""
     rows = _rows(evidence, session_id)
     if not rows or not any(_prediction(row) for row in rows):
@@ -205,8 +214,9 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
         subject = row['canonical_smiles']
         prediction = _prediction(row)
         version = prediction.get('model_version')
-        model = f'（ADMET-AI {version}）' if version and explain else ''
-        lines.append(f'候选 {i} `{subject}`{model}')
+        lines.append(f'候选 {i} `{subject}`')
+        if include_model_source:
+            lines.append(f'预测模型：ADMET-AI {version}。' if version else '记录中缺少模型版本。')
         for key, values in scores.items():
             detail = prediction.get('endpoints', {}).get(key)
             value = _endpoint_value(key, detail)

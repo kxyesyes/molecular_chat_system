@@ -592,6 +592,7 @@ class WebTurnProjection:
         return self.read_admet(read['field'], read['endpoints'], read['positions'], query=query,
                                minuend=read.get('minuend'), subtrahend=read.get('subtrahend'),
                                include_explanation=read.get('include_explanation', False),
+                               model_source_ref=read.get('model_source_ref'),
                                judgment=read.get('judgment'), directions=read.get('directions'),
                                endpoint_refs=read.get('endpoint_refs'))
 
@@ -603,9 +604,10 @@ class WebTurnProjection:
 
     def read_admet(self, operation, endpoints, positions, *, minuend=None, subtrahend=None,
                    include_explanation=False, quoted_values=None, query=None, judgment=None, directions=None,
-                   endpoint_refs=None):
+                   endpoint_refs=None, model_source_ref=None):
         from src.agent.admet_readback import (
             ENDPOINT_ALIASES, PAIR_DIFFERENCES, admet_read_catalog, bind_admet_endpoints, default_pair_order, read_admet_evidence,
+            requests_model_source,
         )
         from src.agent.candidate_evidence_followup import _canonical
         from src.agent.contracts.displayed_row import descriptor_positions, separate_row_subtraction
@@ -683,6 +685,7 @@ class WebTurnProjection:
                                      endpoints=endpoints, positions=positions, minuend=minuend, subtrahend=subtrahend,
                                      quoted_values=quoted_values, include_explanation=include_explanation,
                                      full_precision=bool(full_precision), values_only=bool(values_only),
+                                     include_model_source=requests_model_source(model_source_ref, positive),
                                      judgment=judgment, directions=directions)
         if answer['status'] == 'needs_clarification':
             return self._clarify_admet_read(answer['content'])

@@ -650,11 +650,35 @@ def test_why_keeps_the_previous_endpoint_and_candidate_only_in_this_batch(eviden
     assert '0.40007' in view['content'] and '0.40008' not in view['content']
     next_turn = WebTurnProjection('为什么？', 'owner', [projection.entry])
     view = next_turn.read_admet('explain', [], [])
-    assert all(term in view['content'] for term in ('CCN', 'DILI', '校准', 'ADMET-AI', 'v-fixture'))
+    assert all(term in view['content'] for term in ('CCN', 'DILI', '校准'))
+    assert 'ADMET-AI' not in view['content'] and 'v-fixture' not in view['content']
     assert 'CCO' not in view['content']
     assert 'read_focus' not in evidence
     replacement = WebTurnProjection('为什么？', 'owner', [{'candidate_evidence': evidence}])
     assert replacement.read_admet('explain', [], [])['status'] == 'partial'
+
+
+@pytest.mark.parametrize('query,source_ref,visible', [
+    ('第二项的 DILI 分数是什么意思？', None, False),
+    ('第二项的 DILI 模型分数是什么意思？', '模型分数', False),
+    ('解释第二项的 DILI 分数，并告诉我模型版本。', '告诉我模型版本', True),
+    ('解释第二项的 DILI 分数，不要告诉我模型版本。', '告诉我模型版本', False),
+])
+def test_admet_explanation_displays_provenance_only_on_request(evidence, query, source_ref, visible):
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_readback_binding import propose
+    view = WebTurnProjection(query, 'owner', [{'candidate_evidence': evidence}])
+    read = dict(source='admet', field='value', positions=[2], endpoints=['DILI'], include_explanation=True)
+    if source_ref:
+        read['model_source_ref'] = source_ref
+    bound = propose(query, read, {'admet': {'endpoints': ['DILI'], 'rows': ['CCO', 'CCN']}})
+    assert bound and bound['field'] == 'value'
+    answer = read_result(view, bound, enable_tools=False)
+    assert answer['status'] == 'completed' and '校准' in answer['content']
+    assert ('v-fixture' in answer['content']) is visible
+    assert ('ADMET-AI' in answer['content']) is visible
+    assert view.entry['candidate_evidence']['candidates'][1]['admet']['model_version'] == 'v-fixture'
 
 
 def test_acknowledgement_carries_admet_focus_only_for_its_owner(evidence):

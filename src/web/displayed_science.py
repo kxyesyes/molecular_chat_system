@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from src.agent.contracts.displayed_row import descriptor_positions, displayed_row_position
 from src.agent.property_constraints import finite_number
-from .property_comparison import descriptor_context, raw_descriptor_values
+from .property_comparison import descriptor_context, raw_descriptor_values, signed_descriptor_difference, subtraction_rows
 
 FIELDS = {'molecular_weight': ('分子量', ' Da'), 'logp': ('logP', ''), 'tpsa': ('TPSA', ' Å²'),
           'hba': ('氢键受体数', ''), 'hbd': ('氢键供体数', ''), 'qed': ('QED', ''),
@@ -24,6 +24,7 @@ def read_prompt(catalog, *, repair=False):
         field = next(iter(catalog['descriptors']['fields']), 'molecular_weight')
         for operation in ('lowest', 'highest', 'values', 'difference'):
             shape('descriptors', operation, [1, 2] if operation == 'difference' else [], field=field)
+        shape('descriptors', 'subtract', [1, 2], field=field, minuend=2, subtrahend=1)
     if 'activity' in catalog:
         shape('activity', 'conversion', [2], unit='μM')
         shape('activity', 'inspect', [1])
@@ -43,6 +44,8 @@ def read_prompt(catalog, *, repair=False):
             'after the first clause. Otherwise use an empty string. For two requests separated by a dash read only '
             'the first and copy everything after the dash into remaining. A row identity (e.g., requested SMILES) '
             'uses operation identity; it needs no descriptor field. Use [] for a whole-table ranking. '
+            'For descriptors, difference is an absolute gap; for a signed change use subtract with '
+            'minuend (final value) and subtrahend (initial value), independent of display order. '
             'A superlative asks for the lowest/highest value, never a difference. If an earlier/replaced table '
             'is requested, always include batch:"previous" and batch_ref with its exact reference, even if the '
             'catalog has no previous table. Otherwise omit batch. Positions use original one-based numbering. '
@@ -167,6 +170,10 @@ def valid(read, offered):
     if source == 'descriptors':
         if op == 'identity':
             return bool(positions) and set(read) == keys
+        if op == 'subtract':
+            return (set(read) == keys | {'field', 'minuend', 'subtrahend'} and read['field'] in offered['fields']
+                    and len(positions) == 2 and all(type(read[k]) is int for k in ('minuend', 'subtrahend'))
+                    and {read['minuend'], read['subtrahend']} == set(positions))
         return (set(read) == keys | {'field'} and op in ('values', 'lowest', 'highest', 'difference')
                 and read['field'] in offered['fields'] and (op != 'difference' or len(positions) == 2))
     if source == 'activity':
@@ -295,7 +302,15 @@ def read_displayed(projection, read):
         if any(not finite_number(value) for value in numeric) or op != 'values' and field == 'logp':
             return {'status': 'partial', 'content': '这批记录缺少该比较所需的原始数值。'}
     label, unit = FIELDS[field]
-    if op == 'difference':
+    if op in ('difference', 'subtract'):
+        roles = (read['minuend'], read['subtrahend']) if op == 'subtract' else None
+        try:
+            pair = subtraction_rows(query, len(rows), positions, roles)
+        except ValueError:
+            return {'status': 'partial', 'content': '请确认要从哪一项的数值中减去哪一项。'}
+        if pair:
+            ordered = [numeric[positions.index(i)] for i in pair]
+            return {'status': 'completed', 'content': signed_descriptor_difference(pair, ordered, label, unit)}
         difference = abs(Decimal(str(numeric[0])) - Decimal(str(numeric[1])))
         return {'status': 'completed', 'content': f"{selected[0]['smiles']} 和 {selected[1]['smiles']} 的{label}相差 {difference:.6g}{unit}。"}
     if op in ('lowest', 'highest'):
