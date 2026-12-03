@@ -283,3 +283,35 @@ def test_card_table_and_preflight_share_ordinals_but_never_selection_authority(t
     p = WebTurnProjection('预检那份','session',[pending])
     answer = read_molecular_row(p,changed,references,pointer)
     assert '变化' in answer['content'] and 'SMILES：C。' not in answer['content']
+
+@pytest.mark.parametrize('position,expected', [(2, 'CCN'), (3, 'CCC'), (1, None)])
+def test_preflight_subset_reads_original_candidate_number(position, expected):
+    from src.web.docking_preflight import LigandPreflight
+    from src.web.molecular_row_readback import read_molecular_row
+    from src.web.web_business import WebTurnProjection
+
+    preview = LigandPreflight('owner', '6SAM', ('CCN', 'CCC'), [
+        (2, 'CCN', {'ok': True, 'canonical_smiles': 'CCN'}),
+        (3, 'CCC', {'ok': True, 'canonical_smiles': 'CCC'})])
+    projection = WebTurnProjection(f'预检清单第{position}项的 SMILES 是什么？', 'owner', [])
+    answer = read_molecular_row(projection, preview, None, None,
+                                selected_table='preflight', selected_position=position)
+    if expected:
+        assert answer['status'] == 'completed' and answer['content'].endswith(f'SMILES：{expected}。')
+    else:
+        assert answer['status'] == 'partial'
+
+
+def test_preflight_last_item_reads_last_displayed_number():
+    from src.web.docking_preflight import LigandPreflight
+    from src.web.molecular_row_readback import read_molecular_row
+    from src.web.web_business import WebTurnProjection
+
+    preview = LigandPreflight('owner', '6SAM', ('CCN', 'CCC'), [
+        (3, 'CCN', {'ok': True}), (2, 'CCC', {'ok': True})])
+    projection = WebTurnProjection('预检清单倒数第一个的 SMILES 是什么？', 'owner', [])
+    answer = read_molecular_row(projection, preview, None, None)
+    assert answer['status'] == 'completed' and '第 2 项的SMILES：CCC' in answer['content']
+    projection = WebTurnProjection('预检清单第3和第2项的 SMILES 是什么？', 'owner', [])
+    answer = read_molecular_row(projection, preview, None, None)
+    assert answer['status'] != 'completed' or all(s in answer['content'] for s in ('CCN', 'CCC'))

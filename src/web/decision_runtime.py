@@ -1907,7 +1907,8 @@ class WebDecisionRuntime:
                 owned, _ = await settle_owned_call(lambda: owned_tables(projection,
                     getattr(sender, '_ligand_preflight', None), self.references, envelope.reference),
                     worker_owner=turn.worker_owner)
-                identities = {f'list_{key}': {'field': 'identity', 'positions': len(rows), 'table_name': TABLES[key]}
+                identities = {f'list_{key}': {'field': 'identity', 'positions': len(rows),
+                              'ordinals': list(rows), 'table_name': TABLES[key]}
                               for key, rows in owned.items()}
             prior_projection = None
             previous_tables = {}

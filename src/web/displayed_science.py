@@ -63,7 +63,8 @@ def descriptor_rows(projection):
     if batch:
         return context, batch['rows']
     if single:
-        return context, [{**single, 'smiles': single['canonical_smiles']}]
+        row = single.get('descriptor_row') or single
+        return context, [{**row, 'smiles': single['canonical_smiles']}]
     # A mixed scientific workflow can publish descriptor cells inside its candidate table.
     # The view may read them, but only physical property_rows can authorize a future execution.
     entry = projection.history[-1] if projection.history else {}
@@ -206,7 +207,7 @@ def read_displayed(projection, read):
     projection._retain_acknowledged_results()
     positions = read['positions']
     from .default_tool_selection import selection_subjects
-    subjects = selection_subjects(query, for_read=source == 'descriptors')
+    subjects = selection_subjects(query, for_read=source in ('descriptors', 'activity'))
     if source == 'target':
         from src.agent.target_structure_followup import _target_summary
         from src.target_identifiers import canonical_target_identifier, target_mentions
@@ -232,7 +233,7 @@ def read_displayed(projection, read):
     except ValueError:
         named = [0]
     for key, value in subjects.items():
-        if source == 'descriptors' and key.startswith('smiles:'):
+        if source in ('descriptors', 'activity') and key.startswith('smiles:'):
             matches = descriptor_matches(value, order)
             if len(matches) > 1:
                 matches = [i for i in matches if i in named]

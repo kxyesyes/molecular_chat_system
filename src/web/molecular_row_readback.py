@@ -60,16 +60,17 @@ def owned_tables(projection, preflight, references, pointer):
     batch = descriptor_context(projection.history, owner).get('batch_property_evidence')
     if batch:
         from .property_rows import table_identity
-        rows['properties'] = [(row['smiles'], True) for row in batch['rows']]
+        rows['properties'] = {i: (row['smiles'], True) for i, row in enumerate(batch['rows'], 1)}
         batches['properties'] = table_identity(batch)
     if pointer and references:
         view = references.get(pointer, session_id=owner)
         if view:
-            rows['cards'] = [(r['candidate']['canonical_smiles'], True) for r in view['ordered_candidates']]
+            rows['cards'] = {i: (r['candidate']['canonical_smiles'], True)
+                             for i, r in enumerate(view['ordered_candidates'], 1)}
             batches['cards'] = pointer['revision']
     if preflight and preflight.owner == owner and preflight.rows:
-        rows['preflight'] = [(item.get('canonical_smiles') or raw, item['ok'])
-                             for _, raw, item in preflight.rows]
+        rows['preflight'] = {ordinal: (item.get('canonical_smiles') or raw, item['ok'])
+                             for ordinal, raw, item in preflight.rows}
         batches['preflight'] = (preflight.pdb, tuple(preflight.inputs))
     return rows, batches
 
@@ -91,23 +92,33 @@ def read_molecular_row(projection, preflight, references, pointer, *, selected_t
     rows, batches = owned_tables(projection, preflight, references, pointer)
     named = [key for key, pattern in _SOURCE.items() if re.search(pattern, question, re.I)]
     ordinal = _ORDINAL.search(question)
+    if len(_ORDINAL.findall(question)) > 1:
+        return {'status': 'partial', 'content': '请指定一个要读取的原表编号。'}
     if selected_position is not None:
-        count = len(rows.get(selected_table, ()))
+        ordinals = list(rows.get(selected_table, ()))
         try:
-            asked = descriptor_positions(question, count) or ([ordinal_number(ordinal[1])] if ordinal else [])
+            asked = descriptor_positions(question, len(ordinals), ordinals=ordinals) or (
+                [ordinal_number(ordinal[1])] if ordinal else [])
         except ValueError:
             asked = []
         if (asked != [selected_position] or named and named != [selected_table]
                 or not named and len(rows) > 1 and not pending):
             return {'status': 'partial', 'content': '请核对原表名称和显示序号。', 'awaiting_read_clarification': True}
         position = selected_position
+    elif ordinal and question[:ordinal.start()].rstrip().endswith('倒数'):
+        tables = [rows[key] for key in named if key in rows] if named else rows.values()
+        offset = ordinal_number(ordinal[1])
+        numbers = {list(table)[-offset] for table in tables if 0 < offset <= len(table)}
+        if len(numbers) > 1:
+            return {'status': 'partial', 'content': '请指定要按显示顺序读取的清单。'}
+        position = next(iter(numbers), 0)
     else:
         position = ordinal_number(ordinal[1]) if ordinal else pending['position']
     sources = [selected_table] if selected_table else named
     if not pending and len(rows) < 2 and not (sources and sources[0] in rows):
         return None
     projection._retain_acknowledged_results()
-    identities = {key: values[position - 1] for key, values in rows.items() if 0 < position <= len(values)}
+    identities = {key: values[position] for key, values in rows.items() if position in values}
     if pending and not ordinal and (batches != pending['batches'] or identities != pending['identities']):
         return {'status': 'partial', 'content': '清单已经变化，请按当前列表重新指定序号。'}
     if not sources and len(identities) == 1:

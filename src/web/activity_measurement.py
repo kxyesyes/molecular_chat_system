@@ -16,6 +16,7 @@ _NUMBER = rf'[+-]?(?:\d+(?:\.\d+|\.(?=\s*(?:{_UNIT}|[,，])))?|\.\d+)(?:[eE][+-]
 _VALUE_UNIT = rf'(?P<number>{_NUMBER})(?:\s*(?P<unit>{_UNIT}))?'
 _READING = re.compile(rf'(?<![A-Za-z0-9_+.\-]){_VALUE_UNIT}(?![A-Za-z0-9_/·μµ]|\.[0-9])')
 _RELATIONS = {
+    'not less than': '≥', 'no less than': '≥', 'not greater than': '≤', 'no greater than': '≤',
     '>=': '≥', '≥': '≥', '大于等于': '≥', '不小于': '≥', '不低于': '≥', '至少': '≥', 'at least': '≥',
     '<=': '≤', '≤': '≤', '小于等于': '≤', '不大于': '≤', '不高于': '≤', '不超过': '≤', 'at most': '≤',
     '>': '>', '大于': '>', '高于': '>', '超过': '>', 'greater than': '>', 'above': '>',
@@ -87,6 +88,16 @@ _PROPOSED_PIC50 = re.compile(
     rf'(?<![A-Za-z0-9_])pIC(?:50|₅₀)\s*(?:{_OPERATOR})\s*(?:{_NUMBER}|[-−]\s*log(?:10|₁₀)?\s*[(（])', re.I)
 
 
+def _requested_outputs(text, source):
+    from src.agent.planning.request_parsing import positive_intent_text
+    text = positive_intent_text(text)
+    text = re.sub(r'\b(?:not|except)\s+(?:in\s+)?(?:' + _UNIT + r'|pIC50)\b', '', text)
+    outputs = list(dict.fromkeys(_UNITS[u] for u in _OUTPUT_UNIT.findall(text)))
+    if source and _PIC50_SCALE.search(text):
+        outputs.append('pIC50')
+    return outputs
+
+
 def measurement_options(query):
     """Present a single explicitly labelled operand to Pi without choosing a user operation."""
     from src.agent.planning.request_parsing import positive_intent_text
@@ -100,17 +111,15 @@ def measurement_options(query):
     prefix = text[:reading.start()]
     relation = _BEFORE_NUMBER.search(prefix)
     left = (prefix[:relation.start()] if relation else prefix).rstrip()
-    label = re.search(_ENDPOINT.pattern + r'$', left, _ENDPOINT.flags)
+    label = re.search(_ENDPOINT.pattern + r'(?:\s+(?:is|was))?$', left, _ENDPOINT.flags)
     if label is None:
         return None
-    quantity = {'ic50': 'IC50', 'pic50': 'pIC50'}.get(label[0].casefold())
+    quantity = {'ic50': 'IC50', 'pic50': 'pIC50'}.get(label[0].split()[0].casefold())
     unit = _UNITS.get(reading['unit'])
     if quantity is None or (quantity == 'IC50') != bool(unit):
         return None
     rest = text[:label.start()] + ' ' + text[reading.end():]
-    outputs = list(dict.fromkeys(_UNITS[u] for u in _OUTPUT_UNIT.findall(rest)))
-    if unit and _PIC50_SCALE.search(rest):
-        outputs.append('pIC50')
+    outputs = _requested_outputs(rest, unit)
     if not outputs:
         return None
     op = _RELATIONS[relation[1].casefold()] if relation else '='
@@ -209,6 +218,7 @@ def convert_measurement(query: str, *, quantity: str, reading: str, output: str)
         left = (before[:relation.start()] if relation else before).rstrip()
         right = query[match.end():].lstrip()
         if ((left and (unicodedata.category(left[-1]) == 'Sm' or left.endswith(('!', '不', '未'))))
+                or re.search(r'\b(?:not|no)\b[^,，;；.!?。！？\n]*$', left, re.I)
                 or (right and (unicodedata.category(right[0]) == 'Sm' or right.startswith(('以上', '以下', '!='))))):
             continue
         if not relation:
@@ -267,39 +277,47 @@ def convert_measurement(query: str, *, quantity: str, reading: str, output: str)
         return 'IC50 必须大于零才能换算，请核对实验读数。', 'rejected'
     # Remove the bound input: its unit alone cannot authorize an output unit.
     rest = query[:match.start()] + ' ' + query[match.end():]
-    requested_units = {_UNITS[unit] for unit in _OUTPUT_UNIT.findall(rest)}
     unit_question = '请核对要换算到的目标单位或 pIC50。'
+    targets = _requested_outputs(rest, source)
+    proposed = 'M' if output == 'IC50' else _UNITS.get(output, output)
+    if targets and proposed not in targets:
+        return unit_question, 'partial'
+    if not targets and not (source and proposed == 'pIC50' or not source and proposed == 'M'):
+        return unit_question, 'partial'
+    answers = []
+    for target in targets or [proposed]:
+        display_unit = output if target == proposed and output in _UNITS else target
+        answer, status = _format_conversion(match['number'], value, source, op, target, display_unit)
+        if status != 'completed':
+            return answer, status
+        answers.append(answer)
+    return '\n'.join(answers), 'completed'
+
+
+def _format_conversion(number, value, source, op, target, display_unit):
     bounded = op in ('<', '>', '≤', '≥')
-    if output == 'pIC50' and source is not None:
-        if requested_units and not re.search(r'(?<![A-Za-z0-9_])pIC(?:50|₅₀)(?![A-Za-z0-9_])', rest, re.I):
-            return unit_question, 'partial'
+    if target == 'pIC50' and source is not None:
         power = _POWERS[source]
         pic50 = -math.log10(value) - power
         micromolar = value * 10 ** (power + 6)
         equivalent = (f'（IC50 {op} {micromolar:.8g} μM）' if source != 'μM'
                       and math.isfinite(micromolar) and micromolar > 0 else '')
-        formula = f'−log₁₀({match["number"]} × 10^{power})'
+        formula = f'−log₁₀({number} × 10^{power})'
         conclusion = (f'pIC50 {_REVERSE[op]} {pic50:.4f}（近似界值）。原始读数只给出限值，精确测量值未知。'
                       if bounded else f'结果约为 {pic50:.4f}。')
-        return (f'您提供的 IC50 {op} {match["number"]} {source}{equivalent}。'
+        return (f'您提供的 IC50 {op} {number} {source}{equivalent}。'
                 f'按 pIC50 = −log₁₀(IC50 / mol·L⁻¹)，pIC50 {_REVERSE[op]} {formula}，'
                 f'{conclusion}'), 'completed'
 
-    target = 'M' if output == 'IC50' else _UNITS.get(output)
-    if not target:
-        return '请说明要换算为 pIC50 还是哪一种摩尔浓度单位。', 'partial'
-    if target not in requested_units and not (source is None and target == 'M' and not requested_units):
-        return unit_question, 'partial'
-    display_unit = 'M' if output == 'IC50' else output
     if source is None:
         exponent = -value - _POWERS[target]
         if not -323 <= exponent <= 308:
             return _RANGE, 'partial'
         result = 10 ** exponent
         note = '（换算限值，精确测量值未知）' if bounded else ''
-        return (f'您提供的 pIC50 {op} {match["number"]}。按 IC50（M）= 10^(−pIC50)，'
+        return (f'您提供的 pIC50 {op} {number}。按 IC50（M）= 10^(−pIC50)，'
                 f'IC50 {_REVERSE[op]} {result:.8g} {display_unit}{note}。'), 'completed'
     result = value * 10 ** (_POWERS[source] - _POWERS[target])
     if not math.isfinite(result) or result <= 0:
         return _RANGE, 'partial'
-    return f'您提供的 IC50 {op} {match["number"]} {source}，换算后 IC50 {op} {result:.8g} {display_unit}。', 'completed'
+    return f'您提供的 IC50 {op} {number} {source}，换算后 IC50 {op} {result:.8g} {display_unit}。', 'completed'

@@ -244,3 +244,24 @@ def test_recovery_needs_a_single_typed_output_in_the_model_proposal(draft):
     from src.web.activity_measurement import recover_single_conversion
 
     assert recover_single_conversion('IC50 = 25 nM，换算成 pIC50', draft) is None
+
+@pytest.mark.parametrize('relation,expected', [('not less than', '≤'), ('no greater than', '≥'),
+                                              ('not greater than', '≥'), ('no less than', '≤')])
+def test_negated_english_limit_preserves_inclusive_bound(relation, expected):
+    answer, status = convert(f'IC50 is {relation} 25 nM; convert to pIC50', '25 nM')
+    assert status == 'completed' and f'pIC50 {expected} 7.6021' in answer
+
+
+def test_conversion_delivers_each_requested_unit():
+    answer, status = convert('pIC50=7，请分别换算成 nM 和 μM。', '7', 'nM', 'pIC50')
+    assert status == 'completed' and '100 nM' in answer and '0.1 μM' in answer
+
+
+def test_multiunit_conversion_respects_excluded_output():
+    answer, status = convert('IC50 is 25 nM, report μM only, not pM.', '25 nM', 'μM')
+    assert status == 'completed' and '0.025 μM' in answer and 'pM' not in answer
+
+
+def test_statistical_qualifier_is_not_a_measurement_limit():
+    _, status = convert('IC50 is not significantly less than 25 nM; convert to pIC50.', '25 nM')
+    assert status == 'partial'

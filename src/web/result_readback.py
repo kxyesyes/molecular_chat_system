@@ -271,7 +271,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     prompt = displayed_science.read_prompt(catalog, repair=repair) if only_science else _PROMPT
     if any(key.startswith('list_') for key in catalog):
         prompt += (' A list_ source has original displayed row identities in its named table. '
-                   'Select field identity and the requested one-based position only for this table.')
+                   'Select field identity and the requested original number from its ordinals.')
     if 'papers' in catalog:
         prompt += (' For an independent new search instead of a read of an article already listed, '
                    'return {"route":"new_work"}. Never select an earlier paper to answer a different topic.')
@@ -435,14 +435,18 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
             # Stay with the named table. Carry only a validated independent suffix.
             return {'source': 'admet', 'remaining': remaining}
         return read  # Multirow ordinals and explicit structures are bound together by read_admet.
+    ordinals = source.get('ordinals')
+    if ordinals is not None and read['position'] not in ordinals:
+        return None
     positions = []
     for ordinal in re.finditer(r'(?P<back>倒数)?第\s*(?P<n>' + ORDINAL + r')', read_part):
         position = ordinal_number(ordinal['n'])
         if ordinal['back']:
-            position = source['positions'] + 1 - position
+            position = (ordinals[-position] if ordinals is not None and 0 < position <= len(ordinals)
+                        else source['positions'] + 1 - position)
         positions.append(position)
     try:
-        positions.extend(descriptor_positions(read_part, source['positions']))
+        positions.extend(descriptor_positions(read_part, source['positions'], ordinals=ordinals))
     except ValueError:
         return None
     if positions and set(positions) != {read['position']}:

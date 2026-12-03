@@ -653,3 +653,25 @@ def test_existing_activity_cannot_be_relabeled_for_different_explicit_target():
     result = read_result(record, saved('activity','inspect',[2]), enable_tools=False)
     assert 'pIC50' not in result['content'] and result['status'] == 'partial'
     assert 'activity_position' not in record.entry
+
+def test_single_descriptor_reads_full_saved_row():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+
+    record = dict(session_id='owner', trace_id='single', evidence_id='one', canonical_smiles='CCO',
+                  descriptor_row={'smiles': 'CCO', 'tpsa': 20.23, 'raw_properties': {'tpsa': 20.23}})
+    projection = WebTurnProjection('刚才的 TPSA 是多少？', 'owner', [{'property_evidence': record}])
+    answer = read_displayed(projection, saved('descriptors', 'values', [1], field='tpsa'))
+    assert answer['status'] == 'completed' and '20.23' in answer['content']
+
+
+def test_activity_read_matches_equivalent_structure_in_display_order():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
+
+    history = [{'activity_evidence': accepted_snapshot(), 'activity_display_order': ['CCN', 'CCO']}]
+    projection = WebTurnProjection('把刚才 OCC 的活性预测换算成 nM。', SESSION, history)
+    answer = read_displayed(projection, saved('activity', 'conversion', [2], unit='nM'))
+    assert answer['status'] == 'completed' and 'CCO' in answer['content']
+    assert projection.entry['activity_position'] == 2
