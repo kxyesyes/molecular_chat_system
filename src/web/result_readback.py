@@ -35,7 +35,7 @@ def table_qualifier(question):
     return match[1] if match else None
 
 
-def interrupted_admet_table(projection):
+def interrupted_admet_table(projection, *, require_named_subject=False):
     """Limit cancellation recovery to the published rows being read, without focus or pending actions."""
     from src.agent.admet_readback import ENDPOINT_ALIASES, admet_read_catalog
     from src.agent.contracts.consultation_request import tool_free_consultation_requested
@@ -53,8 +53,12 @@ def interrupted_admet_table(projection):
         subjects = selection_subjects(question)
     except ValueError:
         return None
+    from src.agent.candidate_evidence_followup import _canonical
     smiles = {row['smiles'] for row in table['rows']}
-    if 0 in positions or any(not key.startswith('smiles:') or subject not in smiles for key, subject in subjects.items()):
+    if require_named_subject and not subjects:
+        return None
+    if 0 in positions or any(not key.startswith('smiles:') or _canonical(subject) not in smiles
+                             for key, subject in subjects.items()):
         return None
     endpoints = {key.casefold() for key in table['endpoints']}
     names = endpoints | {name.casefold() for name, key in ENDPOINT_ALIASES.items() if key.casefold() in endpoints}
@@ -118,6 +122,10 @@ def available_reads(projection, *, separate_action=False):
         needs_table = ('descriptors' in catalog or separate_action or previous_batch_requested(question)
                        or multiple_rows or bool(admet['focus']))
         previous_context = projection.readback_contexts.get('prior_candidate_context')
+        if previous_context and not needs_table:
+            # A named row from this endpoint table uses the same cancellable
+            # read as an ordinal, even when the structure is written differently.
+            needs_table = bool(interrupted_admet_table(projection, require_named_subject=True))
         # Select fields before considering an entire multi-endpoint model result for consultation.
         has_detail_table = len(admet['endpoints']) > ADMET_PREVIEW_ENDPOINTS
         action_text = without_past_result_actions(positive_intent_text(question))

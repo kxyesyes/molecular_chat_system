@@ -27,13 +27,13 @@ def test_interruption_cannot_bind_new_inputs_writes_or_revoked_selection(evidenc
     assert interrupted_admet_table(projection) is None
 
 
-def test_interruption_keeps_the_source_rows_and_never_authorizes_another_owner(evidence):
+@pytest.mark.parametrize('query', ['第一项与第二项的 DILI 哪个高？', '刚才 OCC 的 DILI 分数是多少？'])
+def test_interruption_keeps_the_source_rows_and_never_authorizes_another_owner(evidence, query):
     from src.web.result_readback import interrupted_admet_table
     from src.web.web_business import WebTurnProjection
     evidence.update(read_focus={'positions': [2], 'endpoints': ['DILI']}, selected_smiles='CCN')
     history = [{'candidate_evidence': evidence, 'pending_named_admet': 'pending'}]
     before = deepcopy(history)
-    query = '第一项与第二项的 DILI 哪个高？'
     projection = WebTurnProjection(query, 'owner', history)
     record = interrupted_admet_table(projection)
     assert record == {key: evidence[key] for key in ('session_id', 'trace_id', 'query', 'candidates')}
@@ -42,7 +42,8 @@ def test_interruption_keeps_the_source_rows_and_never_authorizes_another_owner(e
     assert history == before
 
 
-@pytest.mark.parametrize('question', ['第二项和第一项的 DILI 分数相差多少？', '按这张表的 DILI 谁最高？'])
+@pytest.mark.parametrize('question', ['第二项和第一项的 DILI 分数相差多少？', '按这张表的 DILI 谁最高？',
+                                      '刚才 OCC 的 DILI 分数是多少？'])
 def test_stopping_a_delayed_read_keeps_the_same_verified_table_for_followup_and_refresh(actual_app, evidence, question):
     async def run():
         entered, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
