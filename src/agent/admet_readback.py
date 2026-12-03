@@ -68,7 +68,8 @@ def whole_table_sort(query, table):
     if len(found) != 1:
         return None
     rest = pattern.sub('', query).replace(directions[0], '')
-    rest = re.sub(r'现在|本批|所有|全部|候选|分子|行|按|把|请|的|分数|数值|完整|排序|排列|列出|'
+    rest = re.sub(r'(?:只|仅)(?:列出?|显示|给出?|要)\s*(?:数值|原值|数表)|'
+                  r'现在|本批|所有|全部|候选|分子|行|按|把|请|的|分数|数值|完整|排序|排列|列出|'
                   r'也?保留原(?:始)?编号|[，,。！？!?、\s]', '', rest)
     if rest:
         return None
