@@ -152,7 +152,8 @@ class _Run:
     protocol_feedback: str | None = None
     tool_budget_reserved: int = 0
     reused_decisions: int = 0
-    response: Any = None
+    tool_call_id: str | None = None
+    server_admitted: bool = False
     decision: Any = None
     decision_id: str = ''
     observed: dict[str, Any] = field(default_factory=dict)
@@ -174,6 +175,8 @@ class _Run:
         if self.ordinary_admission is not None:
             counters.update(intent_requests=self.intent_requests,
                             total_model_requests=self.intent_requests + self.model_requests)
+        if self.server_admitted:
+            counters['decision_source'] = 'server_admission'
         return counters
 
 
@@ -550,11 +553,7 @@ class ScientificSession:
                 resolver = await owned(lambda: policy.resolver(session=session, requirements=requirements,
                     original_context=journal.context(0), adapters=adapters, input_journal=journal))
                 if policy.is_web and requirements.workflow_name == 'comprehensive_evaluation':
-                    query = requirements.request['query']
-                    if re.search(r'重复执行\s*\d+\s*次', query):
-                        # Admission already bounded this request. Validate its full molecule on the worker.
-                        repeat_evaluation = await owned(lambda: has_valid_molecular_input(
-                            query, required_tools, max_bytes=None))
+                    repeat_evaluation = bool(context.metadata.get('repeat_evaluation'))
             except DecisionBoundaryError as exc:
                 return AgentResult(context.trace_id, False, 'Binding admission rejected',
                     error=AgentExecutionError(AgentErrorCode.INVALID_INPUT, 'Binding admission rejected'),
@@ -819,12 +818,24 @@ class ScientificSession:
                 'name': 'protocol_feedback', 'arguments': {'feedback': feedback}}}
 
         next_system_message = model_system_message
+        admitted_query = getattr(self.runtime, 'admitted_activity_query', None)
 
         async def request_model(payload):
             nonlocal review_draft, next_system_message
             await boundary()
             if binding:
                 state.task_acceptance = await acceptance()
+            if admitted_query is not None:
+                if (not binding or not policy.is_web or request_kind != 'scientific'
+                        or restored is not None or state.proposals or admitted_query != context.query
+                        or required_tools != {'activity_predictor'}
+                        or len(catalog) != 1 or catalog[0]['name'] != 'activity_predictor'):
+                    raise DecisionBoundaryError('task_requirements_not_authorized')
+                state.messages = project_messages(payload['messages'], mode=self.runtime.mode, system_message=system_message)
+                state.decision_id = uuid4().hex
+                decision = ToolDecision(version='1', action='tool', tool_name=catalog[0]['name'],
+                    arguments=catalog[0]['arguments'], purpose='Execute the activity prediction admitted for this request.')
+                return await prepare_call(decision, state.decision_id, server_admitted=True)
             if state.intent_requests + state.model_requests >= self.runtime.max_model_requests:
                 raise DecisionBoundaryError('model_budget_exhausted')
             remaining = state.deadline - clock()
@@ -1057,22 +1068,26 @@ class ScientificSession:
                 if activity_input_target(session) is None:
                     decision = ClarifyDecision(version='1', action='clarify',
                         question='请补充活性预测靶点（PDE 或 BuChE），以继续本次任务。', missing_fields=['target'])
+            return await prepare_call(decision, response.tool_call_id)
+
+        async def prepare_call(decision, call_id, *, server_admitted=False):
             if self.runtime.mode == 'native':
-                call_id = response.tool_call_id
                 if (type(call_id) is not str or re.fullmatch(r'[A-Za-z0-9_-]{1,128}', call_id) is None
                         or call_id in state.call_ids):
                     raise DecisionBoundaryError('invalid_tool_call_id')
                 state.call_ids.add(call_id)
             state.proposals.append({
                 'decision_id': state.decision_id, 'input_turn': len(session.input_queries),
-                'tool_call_id': response.tool_call_id if self.runtime.mode == 'native' else None,
+                'tool_call_id': call_id if self.runtime.mode == 'native' else None,
                 'decision': decision.model_dump(),
             })
-            state.response, state.decision = response, decision
-            emit(TaskEventType.PLANNING_COMPLETED, 'Model decision validated',
+            state.tool_call_id, state.decision = call_id, decision
+            state.server_admitted = server_admitted
+            emit(TaskEventType.PLANNING_COMPLETED,
+                 'Server-admitted activity prediction' if server_admitted else 'Model decision validated',
                  {'round': state.model_requests, 'decision_id': state.decision_id,
                   'action': decision.action})
-            persist('prepared')
+            persist('server_admission_prepared' if server_admitted else 'prepared')
             if binding:
                 await boundary()
             if isinstance(decision, ToolDecision):
@@ -1083,8 +1098,7 @@ class ScientificSession:
                     raise DecisionBoundaryError('tool_forbidden_by_task')
                 if decision.tool_name not in adapters:
                     raise DecisionBoundaryError('tool_not_authorized')
-            return decision_tool_call(decision, response.tool_call_id if self.runtime.mode == 'native'
-                                      else state.decision_id)
+            return decision_tool_call(decision, call_id if self.runtime.mode == 'native' else state.decision_id)
 
         async def complete(decision):
             if isinstance(decision, ClarifyDecision):
@@ -1194,7 +1208,8 @@ class ScientificSession:
                               'request_input_digest': (initial_metadata['request_input_digest'] if binding else
                                                        decision_input_digest(session, decision.tool_name)),
                               'decision_id': state.decision_id, 'round': state.model_requests,
-                              'tool_call_id': state.response.tool_call_id,
+                              'tool_call_id': state.tool_call_id,
+                              **({'decision_source': 'server_admission'} if state.server_admitted else {}),
                               'model_version': str(getattr(getattr(getattr(adapter, 'tool', None),
                                                                    'llm_model', None), 'model_name', '')),
                               **initial_metadata, **domain_metadata},
@@ -1288,7 +1303,7 @@ class ScientificSession:
                     raise DecisionBoundaryError('invalid_decision_schema')
                 feedback, state.protocol_feedback = state.protocol_feedback, None
                 return {'content': feedback}
-            expected = decision_tool_call(state.decision, state.response.tool_call_id
+            expected = decision_tool_call(state.decision, state.tool_call_id
                 if self.runtime.mode == 'native' else state.decision_id)['toolCall']
             if EvidenceLedger.output_digest(call) != EvidenceLedger.output_digest(expected):
                 raise DecisionBoundaryError('invalid_decision_schema')

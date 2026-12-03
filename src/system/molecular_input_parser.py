@@ -107,6 +107,18 @@ def parse_molecular_smiles(text, tool, *, prose_pattern=None):
     ]
 
 
+def _wrapped_smiles_field(prefix, tail):
+    """Return the entire explicitly labelled value and the prose outside its full-width wrapper."""
+    if not prefix.rstrip().endswith('（'):
+        return None
+    value, closing, prose = tail.partition('）')
+    if not closing:
+        return None
+    if re.match(r'[A-Za-z0-9_]', prose):
+        raise ValueError(_INVALID)
+    return _unquote(value.strip()), prose
+
+
 def parse_molecular_inputs(text, tool, *, prose_pattern=None):
     """Return every full input SMILES or reject the batch; never repair/drop one.
 
@@ -131,11 +143,10 @@ def parse_molecular_inputs(text, tool, *, prose_pattern=None):
             # A full-width parenthesis can wrap the labelled field in Chinese
             # prose; SMILES itself uses ASCII parentheses, so this delimiter
             # cannot terminate an internal branch.
-            if text[:marker.start()].rstrip().endswith('（') and '）' in field_text:
-                value, prose = field_text.split('）', 1)
-                if prose and re.match(r'[A-Za-z0-9_]', prose):
-                    raise ValueError(_INVALID)
-                values.append(_labeled_field_value(value.strip(), tool))
+            wrapped = _wrapped_smiles_field(text[:marker.start()], field_text)
+            if wrapped is not None:
+                value, prose = wrapped
+                values.append(value)
                 values.extend(_bare_values(prose, tool, prose_pattern))
                 continue
             # A Chinese comma separates the labeled field from the following

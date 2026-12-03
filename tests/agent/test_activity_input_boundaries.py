@@ -8,6 +8,20 @@ from src.agent.tools.base_tool import execute_tool_compat
 from tests.agent.test_family_activity_tool import boundary  # shared synthetic service
 
 
+@pytest.mark.parametrize('smiles', ['CCN', 'CC(C)O'])
+def test_preposition_can_introduce_structure_with_separately_named_target(smiles):
+    from src.agent.tools.activity_input import parse_activity_input
+    from src.agent.tools.base_tool import BaseMolecularTool
+
+    parser = BaseMolecularTool('test', '')
+    query = f'模型对 {smiles} 在 BuChE 上的活性预测'
+    assert parse_activity_input(query, parser)[1:] == ([smiles], 'BuChE')
+    for invalid in (query.replace('BuChE', 'BuChE 和 PDE'), query.replace('对', '靶点：'),
+                    query.replace(smiles, smiles + '$no')):
+        with pytest.raises(ValueError):
+            parse_activity_input(invalid, parser)
+
+
 @pytest.mark.parametrize('smiles', ['CCO', 'CCO.Cl'])
 def test_labeled_activity_field_followed_by_separated_target(smiles):
     from src.agent.tools.activity_input import parse_activity_input
@@ -15,6 +29,25 @@ def test_labeled_activity_field_followed_by_separated_target(smiles):
     _, values, target = parse_activity_input(
         f'请预测 SMILES: {smiles} 对人丁酰胆碱酯酶（BuChE）的活性。', BaseMolecularTool('test', ''))
     assert values == [smiles] and target == '丁酰胆碱酯酶'
+
+
+@pytest.mark.parametrize('label,smiles', [('SMILES 为', 'CCO'), ('SMILES：', 'CC(C)(O)C'),
+    ('SMILES=', '[NH3+]C[C@@H](O)C.[Cl-]')])
+def test_parenthesized_labeled_activity_field_keeps_the_complete_structure(label, smiles, boundary):
+    tool, calls, _ = boundary
+    result = execute_tool_compat(tool, f'打算用模型看看这个分子（{label} {smiles}）对 BuChE 的 pIC50。')
+    assert result.success
+    assert calls == [([smiles], 'BuChE')]
+
+
+@pytest.mark.parametrize('value', ['CCO$bad', 'CC(C', '[Na+]..[Cl-]', 'CCO 的 错误字段',
+                                   'CCO后缀', 'CCO）invalid'])
+def test_parenthesized_activity_field_does_not_repair_an_invalid_value(value):
+    from src.agent.tools.activity_input import parse_activity_input
+    from src.agent.tools.base_tool import BaseMolecularTool
+    query = f'估计这个分子（SMILES 为 {value}）对 BuChE 的 pIC50。'
+    with pytest.raises(ValueError, match='SMILES'):
+        parse_activity_input(query, BaseMolecularTool('test', ''))
 
 
 def test_activity_target_reference_does_not_hide_new_explicit_target():

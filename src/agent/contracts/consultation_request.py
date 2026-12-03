@@ -2,6 +2,21 @@
 import re
 
 
+def unbound_molecular_question(query):
+    """Offer interpretation when a molecular analysis family was inferred without a molecular input."""
+    from src.agent.contracts.activity_training_request import requests_activity_training
+    from src.agent.scientific_session.decision_inputs import has_explicit_molecule
+    from src.agent.scientific_session.web_requirements import external_operation_requested, named_analysis_tools
+    from src.agent.tools.activity_input import is_bare_generic_activity_request
+    from src.target_identifiers import target_mentions
+    families = set(named_analysis_tools(query))
+    return (bool(families) and families <= {'activity_predictor', 'admet_predictor', 'property_calculator',
+                                            'drug_likeness_assessment'}
+            and not has_explicit_molecule(query) and not target_mentions(query)
+            and not (external_operation_requested(query) or requests_activity_training(query)
+                     or is_bare_generic_activity_request(query)))
+
+
 def selected_row_summary(query):
     """A request to restate the chosen row, with no new labelled structure input."""
     return (re.search(r'(?:选中|所选)(?:的)?(?:那|这)?一?(?:行|个分子|候选)|(?:当前这?|这|那)一?行|它的', query) is not None

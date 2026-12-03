@@ -6,6 +6,36 @@ import pytest
 from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, chat_decision, cookie_for, result_of
 
 
+def test_qualitative_chat_gets_only_the_current_validated_graph_without_scientific_calls(actual_app):
+    async def scenario():
+        systems = []
+        async def respond(payload):
+            if 'offered_count' in payload['messages'][-1]['content']:
+                return chat_decision('other')  # The user counted reasons, not executions.
+            systems.extend(m['content'] for m in payload['messages'] if 'Immutable result requirements' in m['content'])
+            return chat_decision('该结构规模小，键的连接顺序也容易从文字看出。')
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                for query, graph in [('给两个理由说明 CCO 为什么常用作示例。', ('CCO', {'C':2,'O':1}, {'SINGLE':2})),
+                                     ('请谈谈 C=C 为什么适合做小例子。', ('C=C', {'C':2}, {'DOUBLE':1})),
+                                     ('给两个理由说明为什么需要例子。', None)]:
+                    systems.clear()
+                    result = result_of(await socket.turn({'message':query}))
+                    assert result['status'] == 'completed', result['final_answer']
+                    assert not bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+                    assert systems
+                    if graph:
+                        literal, atoms, bonds = graph
+                        encoded = systems[-1].split('Immutable result requirements (not a tool sequence): ', 1)[1]
+                        metadata = json.JSONDecoder().raw_decode(encoded)[0]['request']['metadata']
+                        assert metadata['input_structures'] == [
+                            dict(smiles=literal, graph_atoms=atoms, graph_bonds=bonds)]
+                    else:
+                        assert 'input_structures' not in systems[-1]
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('question,retained', [
     ('你想比较分子量还是亲脂性？', True),
     ('CCO 的分子量是 99999 Da，请确认？', False),
@@ -90,6 +120,47 @@ def test_new_list_has_its_own_numbering(actual_app):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('fresh_question', [
+    '请改为比较 CO 和 CCC 的分子量。',
+    '这一轮给 CO 和 CCC 各称一下，按每摩尔的质量列出来。',
+])
+def test_new_descriptor_batch_recovers_from_a_model_reading_the_old_rows(actual_app, fresh_question):
+    async def run():
+        offers = []
+        async def respond(payload):
+            prompt = json.loads(payload['messages'][-1]['content'])
+            if 'catalog' in prompt and 'question' in prompt:
+                offers.append(prompt)
+                reply = dict(source='descriptors', operation='difference', positions=[1, 2],
+                             field='molecular_weight', remaining='')
+                if prompt['question'].startswith('读表看看'):
+                    reply = {'route': 'new_work'}
+                return chat_decision(json.dumps(reply, ensure_ascii=False))
+            if 'published_smiles' in prompt:
+                offers.append(prompt)
+                choice = 'evaluate_inputs' if prompt['question'] == fresh_question else 'table_only'
+                return chat_decision(json.dumps({'intent':choice}))
+            return dict(version='1', action='tool', tool_name='property_calculator', purpose='比较指定结构',
+                        arguments={'subject_ids': list(prompt['subjects'])})
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                first = result_of(await socket.turn({'message':'CCO 和 CCN，谁更重？'}))
+                assert first['status'] == 'completed'
+                fresh = result_of(await socket.turn({'message':fresh_question}))
+                assert fresh['status'] == 'completed', fresh['final_answer']
+                call, = fresh['tool_result_sequence']
+                assert [row['smiles'] for row in call['data']] == ['CO', 'CCC']
+                assert len(offers) == 2 and offers[1] == {'question':fresh_question,
+                    'requested_smiles':['CO','CCC'], 'published_smiles':['CCO','CCN']}
+                miss = result_of(await socket.turn({'message':'只用已有记录比较 CCO 和 CCN 的分子量，不要计算。'}))
+                assert miss['status'] == 'partial' and not bundle.app.agent_state_store.get_tool_executions(miss['trace_id'])
+                membership = result_of(await socket.turn({'message':'读表看看其中有无 CCO 和 CCN？'}))
+                assert membership['status'] == 'partial' and not bundle.app.agent_state_store.get_tool_executions(membership['trace_id'])
+                assert 'CCO、CCN' in membership['final_answer'] and offers[-1]['published_smiles'] == ['CO', 'CCC']
+    asyncio.run(run())
+
+
 def test_default_chat_selects_only_the_missing_real_check_and_keeps_the_batch(actual_app):
     async def run():
         proposals = []
@@ -122,19 +193,78 @@ def test_default_chat_selects_only_the_missing_real_check_and_keeps_the_batch(ac
                 assert not calls and not proposals
                 result, calls = await ask(query)
                 assert result["status"] == "completed" and calls == ["property_calculator"], result["final_answer"]
+                assert proposals == ["property_calculator"]
                 assert all(smiles in result["final_answer"] for smiles in ("CCO", "CCN", "CO"))
                 result, calls = await ask("只对上面第二个看看，它违反了几条 Lipinski 规则？")
                 assert calls == ["drug_likeness_assessment"], result["final_answer"]
                 rows = result["tool_result_sequence"][0]["data"]
                 assert [r["smiles"] for r in rows] == ["CCN"]
+                assert proposals == ["property_calculator", "drug_likeness_assessment"]
                 result, calls = await ask("它比最重的轻多少？")
                 assert not calls and "0.99 Da" in result["final_answer"], result["final_answer"]
-                assert proposals == ["property_calculator"]
+                assert proposals == ["property_calculator", "drug_likeness_assessment"]
             async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as other:
                 await other.ready()
                 result = result_of(await other.turn({"message": "它比最重的轻多少？"}))
                 assert "0.99" not in result["final_answer"] and not store.get_tool_executions(result["trace_id"])
+                assert proposals == ["property_calculator", "drug_likeness_assessment"]
 
+    asyncio.run(run())
+
+
+def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_goal_mode(actual_app):
+    from src.agent.evidence import EvidenceLedger
+
+    async def run():
+        followup = '只给较轻的那个查 Lipinski 规则。'
+        async def respond(payload):
+            prompt = json.loads(payload['messages'][-1]['content'])
+            if 'subjects' in prompt:
+                ids = list(prompt['subjects'])
+                if prompt['query'] == followup:
+                    return dict(version='1', action='tool', tool_name='plan_goal', purpose='按质量选择分子',
+                                arguments={'dependency': dict(field='molecular_weight', order='min', subject_ids=ids)})
+                return dict(version='1', action='tool', tool_name='property_calculator', purpose='比较质量',
+                            arguments={'subject_ids': ids})
+            observations = prompt.get('observations', [])
+            if not observations:
+                return dict(version='1', action='clarify', question='请提供要比较的分子。', missing_fields=['smiles'])
+            properties = next(r for r in observations if r['tool_name'] == 'property_calculator')
+            if any(row['tool_name'] == 'drug_likeness_assessment' for row in observations):
+                return dict(version='1', action='finish', response_kind='scientific', text='完成',
+                            evidence_ids=[row['id'] for row in observations])
+            rows = properties['facts']
+            winner = min(rows, key=lambda r: r['raw_properties']['molecular_weight'])['smiles']
+            args = {'steps': [
+                dict(tool_name='property_calculator', arguments={'smiles': [r['smiles'] for r in rows]}),
+                dict(tool_name='drug_likeness_assessment', arguments={'smiles': [winner]}),
+            ]}
+            if 'review_rule_subjects' in prompt:
+                args['dependency'] = dict(field='molecular_weight', order='min',
+                                          subject_ids=list(prompt['review_rule_subjects']))
+            return dict(version='1', action='tool', tool_name='plan_goal', purpose='只检查较轻分子', arguments=args)
+
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            store = bundle.app.agent_state_store
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                for mode, batch, winner in [('chat', ['CCO', 'CCN'], 'CCN'), ('goal_start', ['CO', 'CCC'], 'CO')]:
+                    first = result_of(await socket.turn({'type': 'chat', 'enable_tools': True,
+                        'message': f'比较 {batch[0]} 和 {batch[1]} 的分子量。'}))
+                    assert first['status'] == 'completed', first['final_answer']
+                    assert [r['tool_name'] for r in store.get_tool_executions(first['trace_id'])] == ['property_calculator']
+                    frames = await socket.turn({'type': mode, 'message': followup, 'enable_tools': True})
+                    result = result_of(frames)
+                    assert result['status'] == 'completed', result['final_answer']
+                    assert [f['tool'] for f in frames if f.get('phase') == 'running'] == ['drug_likeness_assessment']
+                    receipt, = store.get_run(result['trace_id'])['metadata']['goal_receipts']
+                    assert receipt['provenance']['input_digest'] == EvidenceLedger.output_digest(
+                        ['drug_likeness_assessment', receipt['tool_version'], {'query': winner}])
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as fresh:
+                await fresh.ready()
+                frames = await fresh.turn({'type': 'goal_start', 'message': followup, 'enable_tools': True})
+                assert result_of(frames)['status'] != 'completed'
+                assert not [f for f in frames if f.get('phase') == 'running']
     asyncio.run(run())
 
 
@@ -146,7 +276,9 @@ def test_colloquial_comparison_displays_units_then_reads_the_recorded_difference
                 return dict(version='1', action='tool', tool_name='compare_recorded_values', purpose='比较旧记录',
                             arguments={'field': 'molecular_weight', 'rows': [1, 2], 'unit': 'Da'})
             return dict(version='1', action='tool', tool_name='property_calculator', purpose='比较质量与亲油性',
-                        arguments={'subject_ids': ['smiles:1', 'smiles:2']})
+                        arguments={'subject_ids': ['smiles:1', 'smiles:2'], 'display_extrema': [
+                            dict(field='molecular_weight', order='max', request_ref='谁更重'),
+                            dict(field='logp', order='max', request_ref='谁更亲油')]})
         async with actual_app(ordinary_policy=None, respond=respond) as bundle:
             async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
                 await socket.ready()
@@ -158,6 +290,63 @@ def test_colloquial_comparison_displays_units_then_reads_the_recorded_difference
                 assert '14.03 g/mol' in answer['final_answer'] and 'CCCO' in answer['final_answer']
                 assert not bundle.app.agent_state_store.get_tool_executions(answer['trace_id'])
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('direction', [None, 'min', 'max'])
+def test_only_requested_extremum_uses_the_verified_precision(actual_app, direction):
+    rows = ['Cc1cc(O)cc(F)c1', 'CCc1cc(N)cc(OC)c1']
+    criterion = {'min': '哪一个更喜欢水相', 'max': '谁更偏爱油相'}.get(direction)
+    query = '这里有两种结构，' + ' 和 '.join(rows) + '。请把各自的数值列出来。'
+    if criterion:
+        query += criterion + '？'
+    async def scenario():
+        async def respond(payload):
+            prompt = json.loads(payload['messages'][-1]['content'])
+            if 'clauses' in prompt:
+                assert prompt == {'question':query, 'clauses':[criterion]}
+                return dict(version='1',action='finish',response_kind='chat',evidence_ids=[],
+                            text=json.dumps({'extrema':[{'clause':0, 'field':'logp', 'order':direction}]}))
+            args = {'subject_ids': list(prompt['subjects'])}
+            if criterion:
+                args['display_extrema'] = [dict(field='logp', order=direction, request_ref=criterion)]
+            return dict(version='1', action='tool', purpose='核对性质', tool_name='property_calculator', arguments=args)
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message': query}))
+                assert result['status'] == 'completed', result['final_answer']
+                assert [r['tool_name'] for r in result['tool_result_sequence']] == ['property_calculator']
+                text = result['display_answer']
+                assert all(row in text for row in rows) and '分子量最大' not in text
+                if direction:
+                    winner = rows[0 if direction == 'min' else 1]
+                    assert winner + '计算 logP 最' + ('低' if direction == 'min' else '高') in text
+                    assert '并列' not in text
+                else:
+                    assert 'logP 最高' not in text and 'logP 最低' not in text
+    asyncio.run(scenario())
+
+
+def test_unconfirmed_colloquial_extremum_never_delivers_a_scientific_winner(actual_app):
+    question = '这里有两种结构，CCO 和 CCN。哪一个更喜欢水相？'
+    async def scenario():
+        async def respond(payload):
+            prompt = json.loads(payload['messages'][-1]['content'])
+            if 'clauses' in prompt:
+                assert prompt == {'question': question, 'clauses':['哪一个更喜欢水相']}
+                return dict(version='1',action='finish',response_kind='chat',evidence_ids=[],
+                            text=json.dumps({'extrema':[{'clause':0,'field':'logp','order':'min'}]}))
+            return dict(version='1',action='tool',tool_name='property_calculator',purpose='比较候选',
+                arguments={'subject_ids':list(prompt['subjects']), 'display_extrema':[
+                    {'field':'logp','order':'max','request_ref':'哪一个更喜欢水相'}]})
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message':question}))
+                assert result['status'] != 'completed' and 'logP 最高' not in result['final_answer']
+                assert not bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+                assert len(bundle.calls) == 2 and not bundle.protocol_errors
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('question', ['第二个和第一个的 logP 差多少？', '沿用上面的数值，这两种结构的 logP 相差多少？'])

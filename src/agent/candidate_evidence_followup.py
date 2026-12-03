@@ -136,6 +136,62 @@ def accepted_generated_candidate_evidence(result, query, session_id):
             'smiles': candidates.candidates[0].canonical_smiles}
 
 
+def admet_readback_fields(admet):
+    """Detach the public readback fields of an already verified ADMET row."""
+    total, risk = (_safe_number(admet.get(key)) for key in ("total_endpoints", "risk_count"))
+    prediction = {"total_endpoints": total, "risk_count": risk}
+    if isinstance(admet.get('model_version'), str) and len(admet['model_version']) <= 40:
+        prediction['model_version'] = admet['model_version']
+    ids, endpoints = admet.get('risk_endpoint_ids'), admet.get('endpoints')
+    if (isinstance(ids, list) and isinstance(endpoints, dict)
+            and len(ids) <= 64 and all(isinstance(i, str) and i in endpoints for i in ids)):
+        names = [endpoints[i].get('name', i) for i in ids if isinstance(endpoints[i], dict)]
+        if len(names) == len(ids) and all(isinstance(n, str) and len(n) <= 160 for n in names):
+            prediction['risk_names'] = names
+        threshold = _safe_number(admet.get('risk_threshold'))
+        endpoint_records = {}
+        invalid_endpoints = []
+        if len(endpoints) <= 100:
+            for key, endpoint in endpoints.items():
+                if (not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', key)
+                        or not isinstance(endpoint, dict) or endpoint.get('source') != 'admet_ai_model'):
+                    continue
+                if endpoint.get('validity') == 'out_of_range':
+                    invalid_endpoints.append(key)
+                    continue
+                number = _safe_number(endpoint.get('value'))
+                unit = endpoint.get('unit')
+                task, category = endpoint.get('task_type'), endpoint.get('category')
+                if number is None or not isinstance(unit, str) or len(unit) > 80:
+                    continue
+                record = {'value': number, 'unit': unit, 'task_type': task}
+                dataset_url = endpoint.get('dataset_url')
+                if (isinstance(dataset_url, str) and len(dataset_url) <= 256
+                        and dataset_url.startswith('https://tdcommons.ai/')):
+                    record['dataset_url'] = dataset_url
+                adverse = (task == 'classification' and (category == 'Toxicity'
+                    or any(marker in key for marker in ('CYP', 'Pgp', 'hERG', 'DILI', 'NR-', 'SR-'))))
+                if (adverse and threshold is not None and 0 <= threshold <= 1 and 0 <= number <= 1
+                        and (key in ids) == (number >= threshold)):
+                    record.update(threshold=threshold, hit=number >= threshold)
+                endpoint_records[key] = record
+            prediction['endpoints'] = endpoint_records
+            prediction['invalid_endpoints'] = invalid_endpoints
+        dili = [(key, endpoints[key]) for key in endpoints if 'DILI' in key.upper()
+                and isinstance(endpoints[key], dict)]
+        if threshold is not None and 0 <= threshold <= 1 and len(dili) == 1:
+            endpoint = dili[0][1]
+            probability = _safe_number(endpoint.get('value'))
+            if (probability is not None and 0 <= probability <= 1
+                    and (dili[0][0] in ids) == (probability >= threshold)
+                    and endpoint.get('task_type') == 'classification'
+                    and endpoint.get('category') == 'Toxicity'
+                    and endpoint.get('source') == 'admet_ai_model'):
+                prediction['dili_risk'] = {'value': probability, 'threshold': threshold,
+                                            'hit': probability >= threshold}
+    return prediction
+
+
 def accepted_candidate_evidence(result, query, session_id):
     """Detach validated candidate/property/ADMET observations for later display."""
     if not isinstance(result, dict) or not isinstance(session_id, str) or not session_id:
@@ -198,57 +254,7 @@ def accepted_candidate_evidence(result, query, session_id):
                     admet = value.get("admet")
                     if not isinstance(admet, dict):
                         continue
-                    total, risk = (_safe_number(admet.get(key)) for key in ("total_endpoints", "risk_count"))
-                    row["admet"] = {"total_endpoints": total, "risk_count": risk}
-                    if isinstance(admet.get('model_version'), str) and len(admet['model_version']) <= 40:
-                        row['admet']['model_version'] = admet['model_version']
-                    ids, endpoints = admet.get('risk_endpoint_ids'), admet.get('endpoints')
-                    if (isinstance(ids, list) and isinstance(endpoints, dict)
-                            and len(ids) <= 64 and all(isinstance(i, str) and i in endpoints for i in ids)):
-                        names = [endpoints[i].get('name', i) for i in ids if isinstance(endpoints[i], dict)]
-                        if len(names) == len(ids) and all(isinstance(n, str) and len(n) <= 160 for n in names):
-                            row['admet']['risk_names'] = names
-                        threshold = _safe_number(admet.get('risk_threshold'))
-                        endpoint_records = {}
-                        invalid_endpoints = []
-                        if len(endpoints) <= 100:
-                            for key, endpoint in endpoints.items():
-                                if (not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', key)
-                                        or not isinstance(endpoint, dict) or endpoint.get('source') != 'admet_ai_model'):
-                                    continue
-                                if endpoint.get('validity') == 'out_of_range':
-                                    invalid_endpoints.append(key)
-                                    continue
-                                number = _safe_number(endpoint.get('value'))
-                                unit = endpoint.get('unit')
-                                task, category = endpoint.get('task_type'), endpoint.get('category')
-                                if number is None or not isinstance(unit, str) or len(unit) > 80:
-                                    continue
-                                record = {'value': number, 'unit': unit, 'task_type': task}
-                                dataset_url = endpoint.get('dataset_url')
-                                if (isinstance(dataset_url, str) and len(dataset_url) <= 256
-                                        and dataset_url.startswith('https://tdcommons.ai/')):
-                                    record['dataset_url'] = dataset_url
-                                adverse = (task == 'classification' and (category == 'Toxicity'
-                                    or any(marker in key for marker in ('CYP', 'Pgp', 'hERG', 'DILI', 'NR-', 'SR-'))))
-                                if (adverse and threshold is not None and 0 <= threshold <= 1 and 0 <= number <= 1
-                                        and (key in ids) == (number >= threshold)):
-                                    record.update(threshold=threshold, hit=number >= threshold)
-                                endpoint_records[key] = record
-                            row['admet']['endpoints'] = endpoint_records
-                            row['admet']['invalid_endpoints'] = invalid_endpoints
-                        dili = [(key, endpoints[key]) for key in endpoints if 'DILI' in key.upper()
-                                and isinstance(endpoints[key], dict)]
-                        if threshold is not None and 0 <= threshold <= 1 and len(dili) == 1:
-                            endpoint = dili[0][1]
-                            probability = _safe_number(endpoint.get('value'))
-                            if (probability is not None and 0 <= probability <= 1
-                                    and (dili[0][0] in ids) == (probability >= threshold)
-                                    and endpoint.get('task_type') == 'classification'
-                                    and endpoint.get('category') == 'Toxicity'
-                                    and endpoint.get('source') == 'admet_ai_model'):
-                                row['admet']['dili_risk'] = {'value': probability, 'threshold': threshold,
-                                                            'hit': probability >= threshold}
+                    row["admet"] = admet_readback_fields(admet)
                 _add_source(row, item)
         else:
             if not isinstance(data, dict):
@@ -284,6 +290,10 @@ def accepted_candidate_evidence(result, query, session_id):
             if (len(order) == len(candidates) and None not in order
                     and len(set(order)) == len(order) and set(order) == set(candidates)):
                 payload["generated_order"] = order
+    return checked_candidate_snapshot(payload)
+
+
+def checked_candidate_snapshot(payload):
     encoded = str(payload)
     if len(encoded.encode("utf-8")) > 262144 or contains_secret_material(encoded):
         return None

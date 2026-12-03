@@ -195,3 +195,21 @@ def test_target_ordinal_omits_an_unverified_pdb_example(monkeypatch, tmp_path, r
     assert 'P01308' in reply['content'] and '实验结构' in reply['content'], reply['content']
     assert '4INS' not in reply['content'] and '1AO6' not in reply['content'], reply['content']
     assert calls == [('P02768', True), ('P01308', True)]
+
+
+@pytest.mark.parametrize('structure_receipt', [None, 'different-lookup'])
+def test_unbound_structure_view_keeps_overlapping_target_tables_ambiguous(monkeypatch, tmp_path, structure_receipt):
+    handler, calls = make_batch_handler(monkeypatch, tmp_path)
+    history = []
+    run_web_turn(handler, QUERY, history, 'ordered')
+    structures = history[-1]['target_structure_evidence']
+    if structure_receipt is None:
+        structures.pop('evidence_id', None)  # Older saved structure records have no common receipt.
+    else:
+        structures['evidence_id'] = structure_receipt
+    before = len(handler.model.messages)
+    reply = read_back(handler, '第二个有实验结构吗？', history)
+    assert len(handler.model.messages) > before
+    assert reply['status'] == 'partial' and '请' in reply['content']
+    assert all(acc not in reply['content'] for acc in FUNCTIONS)
+    assert calls == [('P02768', True), ('P01308', True)]

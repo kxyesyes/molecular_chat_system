@@ -1,0 +1,370 @@
+"""Operations on published science records. Pi chooses a view, the server resolves every cell."""
+import re
+from decimal import Decimal
+
+from src.agent.contracts.displayed_row import descriptor_positions, displayed_row_position
+from src.agent.property_constraints import finite_number
+from .property_comparison import descriptor_context, raw_descriptor_values, signed_descriptor_difference, subtraction_rows
+
+FIELDS = {'molecular_weight': ('分子量', ' Da'), 'logp': ('logP', ''), 'tpsa': ('TPSA', ' Å²'),
+          'hba': ('氢键受体数', ''), 'hbd': ('氢键供体数', ''), 'qed': ('QED', ''),
+          'rotatable_bonds': ('可旋转键数', '')}
+SOURCES = {'descriptors', 'activity', 'target', 'target_batch'}
+FRESH = re.compile(r'重算|重新(?:计算|预测|评估|检查|检索)|再算一次|\b(?:recalculate|recompute|rerun|re-run)\b', re.I)
+
+
+def read_prompt(catalog, *, repair=False):
+    """Show a concrete schema only for sources actually offered by the server."""
+    import json
+    examples = []
+    def shape(source, operation, positions=(), **keys):
+        examples.append(dict(source=source, operation=operation, positions=list(positions), **keys, remaining=''))
+    if 'descriptors' in catalog:
+        shape('descriptors', 'identity', [1])
+        field = next(iter(catalog['descriptors']['fields']), 'molecular_weight')
+        for operation in ('lowest', 'highest', 'values', 'difference'):
+            shape('descriptors', operation, [1, 2] if operation == 'difference' else [], field=field)
+        shape('descriptors', 'subtract', [1, 2], field=field, minuend=2, subtrahend=1)
+    if 'activity' in catalog:
+        shape('activity', 'conversion', [2], unit='μM')
+        shape('activity', 'inspect', [1])
+        shape('activity', 'rank_consistent')
+    if 'target' in catalog:
+        shape('target', 'lookup', fields=['function', 'resolution'])
+    if 'target_batch' in catalog:
+        shape('target_batch', 'lookup', [1], fields=['function', 'experimental'])
+    return ('Resolve a reference to a previously displayed result. Propose one local view with action "tool", '
+            'tool_name "read_displayed_result", arguments containing the chosen object below, and a short purpose. '
+            'This is a read proposal only. The server computes all values. Do not invent a value or write an answer. '
+            + ('The preceding proposal did not bind a view. Choose the table, the FIRST operation and its field/position, '
+               'then copy any other requested operation into remaining. ' if repair else '')
+            + 'Use one of these argument shapes, replacing example values with the ones requested: '
+            + json.dumps(examples, ensure_ascii=False, separators=(',', ':'))
+            + '. Set remaining to the full verbatim suffix for ANY second instruction, including a second table read, '
+            'after the first clause. Otherwise use an empty string. For two requests separated by a dash read only '
+            'the first and copy everything after the dash into remaining. A row identity (e.g., requested SMILES) '
+            'uses operation identity; it needs no descriptor field. Use [] for a whole-table ranking. '
+            'For activity, inspect reads the classification, regression, and their consistency for one candidate. '
+            'Use rank_consistent only to rank candidates, never to answer whether one prediction is consistent. '
+            'For descriptors, difference is an absolute gap; for a signed change use subtract with '
+            'minuend (final value) and subtrahend (initial value), independent of display order. '
+            'A superlative asks for the lowest/highest value, never a difference. If an earlier/replaced table '
+            'is requested, always include batch:"previous" and batch_ref with its exact reference, even if the '
+            'catalog has no previous table. Otherwise omit batch. Positions use original one-based numbering. '
+            'For an implicit ordinal quote row_ref. Activity conversion uses unit μM or nM. '
+            'rank_consistent uses the entire activity batch, ranks accepted predictions and explains excluded rows. '
+            'For a new task, changed entity, rerun, or general explanation return {"route":"new_work"}. '
+            'For an ambiguous reference return {"route":"clarify"}.')
+
+
+def descriptor_rows(projection):
+    context = descriptor_context(projection.history, projection.session_id)
+    batch, single = context.get('batch_property_evidence'), context.get('property_evidence')
+    if batch:
+        return context, batch['rows']
+    if single:
+        row = single.get('descriptor_row') or single
+        return context, [{**row, 'smiles': single['canonical_smiles']}]
+    # A mixed scientific workflow can publish descriptor cells inside its candidate table.
+    # The view may read them, but only physical property_rows can authorize a future execution.
+    entry = projection.history[-1] if projection.history else {}
+    evidence = entry.get('descriptor_candidates', entry.get('candidate_evidence'))
+    return context, candidate_descriptor_rows(evidence, projection.session_id)
+
+
+def candidate_descriptor_rows(evidence, owner):
+    """Read a candidate table only when each displayed row cites its property's producer."""
+    if not owner or not isinstance(evidence, dict) or evidence.get('session_id') != owner or not evidence.get('trace_id'):
+        return []
+    candidates = evidence.get('candidates')
+    if not isinstance(candidates, list) or not candidates or not all(isinstance(row, dict)
+            and isinstance(row.get('canonical_smiles'), str) and isinstance(row.get('properties'), dict)
+            and row['properties'] and isinstance(row.get('sources'), list)
+            and any(isinstance(source, dict) and source.get('tool_name') == 'property_calculator'
+                    and isinstance(source.get('evidence_id'), str) and source['evidence_id']
+                    for source in row['sources']) for row in candidates):
+        return []
+    by_smiles = {row['canonical_smiles']: row for row in candidates}
+    order = evidence.get('generated_order') or list(by_smiles)
+    if (not isinstance(order, list) or len(order) != len(candidates)
+            or not all(isinstance(s, str) for s in order) or set(order) != set(by_smiles) or len(by_smiles) != len(order)):
+        return []
+    return [{'smiles': s, **by_smiles[s]['properties'],
+             'raw_properties': by_smiles[s].get('raw_properties', {})} for s in order]
+
+
+def descriptor_matches(smiles, rows):
+    """Resolve a structure against original row numbers without collapsing duplicate rows."""
+    from src.agent.candidate_evidence_followup import _canonical
+    identity = _canonical(smiles)
+    return [i for i, row in enumerate(rows, 1) if identity and _canonical(row) == identity]
+
+
+def overlaps_property_rows(projection, molecules):
+    """Only a submitted list with physical row sources can gain row-reuse authority."""
+    if len(molecules) < 2:
+        return False
+    context, rows = descriptor_rows(projection)
+    record = context.get('batch_property_evidence') or context.get('property_evidence', {})
+    return bool(not record.get('superseded_by_single') and record.get('row_sources')
+                and set(molecules).intersection(row['smiles'] for row in rows))
+
+
+def catalog(projection):
+    previous = projection.history[-1]
+    context, rows = descriptor_rows(projection)
+    result = {}
+    if rows:
+        result['descriptors'] = {
+            'rows': [row['smiles'] for row in rows], 'fields': [k for k in FIELDS if any(k in row for row in rows)],
+            'selected': context.get('property_evidence', {}).get('canonical_smiles'),
+            'previous_field': context.get('descriptor_metric')}
+    record = previous.get('activity_evidence')
+    if record and record.get('session_id') == projection.session_id and record.get('trace_id'):
+        from src.agent.activity_evidence_inspection import valid_inspection_evidence
+        from src.agent.evidence_followup import _accepted, _aligned_rows
+        order = previous.get('activity_display_order') or record['smiles']
+        observations = record.get('observations', [])
+        if (len(observations) == 1 and _accepted(observations[0]) and valid_inspection_evidence(record)
+                and _aligned_rows(observations[0], order) and set(order) == set(record['smiles'])):
+            result['activity'] = {'rows': list(order), 'selected_position': previous.get('activity_position'),
+                                  'previous_conversion': previous.get('activity_conversion'),
+                                  'targets': list(dict.fromkeys(row['requested_target'] for row in record['observations'][0]['data']))}
+    target = projection._target_facts(previous, projection.session_id)
+    batch = target.get('target_batch_evidence')
+    if batch and batch.get('evidence_id') and batch.get('rows'):
+        result['target_batch'] = {'rows': [row['uniprot_id'] for row in batch['rows']],
+                                  'fields': ['function', 'experimental'], 'previous_field': batch['topic']}
+    if 'target_structure_evidence' in target or 'target_function_evidence' in target:
+        function = target.get('target_function_evidence', {})
+        structures = target.get('target_structure_evidence', {}).get('structures', [])
+        result['target'] = {'fields': ['function', 'resolution'],
+                            'target_ids': list(dict.fromkeys(filter(None, [function.get('uniprot_id'),
+                                function.get('gene_symbol'), *(r.get('uniprot_id') for r in structures),
+                                *(r.get('target') for r in structures)])))}
+    return result
+
+
+def receipt_backed(projection, offered):
+    """Legacy records without a producing version still support their original readbacks."""
+    if 'target_batch' in offered:
+        return True
+    previous = projection.history[-1]
+    if 'descriptors' in offered:
+        context, rows = descriptor_rows(projection)
+        record = context.get('batch_property_evidence') or context.get('property_evidence', {})
+        if record.get('tool_version') or record.get('row_sources') or (not record and rows):
+            return True
+    if 'activity' in offered:
+        record = previous['activity_evidence']['observations'][0]
+        if record['provenance'].get('tool_version') and record['provenance'].get('output_digest'):
+            return True
+    if 'target' in offered:
+        records = projection._target_facts(previous, projection.session_id)
+        return bool(records.get('target_function_evidence', {}).get('source_url') or any(
+            row.get('record_status') == 'retrieved' for row in records.get('target_structure_evidence', {}).get('structures', [])))
+    return False
+
+
+def valid(read, offered):
+    keys = {'source', 'scope', 'remaining', 'operation', 'positions'}
+    if 'row_ref' in read:
+        if not isinstance(read['row_ref'], str) or not 0 < len(read['row_ref'].strip()) <= 60:
+            return False
+        keys.add('row_ref')
+    positions = read.get('positions')
+    if (read.get('scope') != 'existing' or not isinstance(positions, list) or len(positions) > 32
+            or any(type(n) is not int or not 1 <= n <= 99 for n in positions) or len(set(positions)) != len(positions)):
+        return False
+    source, op = read['source'], read.get('operation')
+    if source == 'descriptors':
+        if op == 'identity':
+            return bool(positions) and set(read) == keys
+        if op == 'subtract':
+            return (set(read) == keys | {'field', 'minuend', 'subtrahend'} and read['field'] in offered['fields']
+                    and len(positions) == 2 and all(type(read[k]) is int for k in ('minuend', 'subtrahend'))
+                    and {read['minuend'], read['subtrahend']} == set(positions))
+        return (set(read) == keys | {'field'} and op in ('values', 'lowest', 'highest', 'difference')
+                and read['field'] in offered['fields'] and (op != 'difference' or len(positions) == 2))
+    if source == 'activity':
+        return (len(positions) <= 1 and (op == 'inspect' and set(read) == keys
+                or op == 'rank_consistent' and not positions and set(read) == keys
+                or op == 'conversion' and set(read) == keys | {'unit'} and read['unit'] in ('nM', 'μM')))
+    fields = read.get('fields')
+    return (source in ('target', 'target_batch') and op == 'lookup' and (bool(positions) == (source == 'target_batch'))
+            and set(read) == keys | {'fields'}
+            and isinstance(fields, list) and 0 < len(fields) <= 2 and all(k in offered['fields'] for k in fields)
+            and len(set(fields)) == len(fields))
+
+
+def read_displayed(projection, read):
+    previous = projection.history[-1]
+    source = read['source']
+    offered = catalog(projection).get(source)
+    query = projection.query.removesuffix(read['remaining']) if read['remaining'] else projection.query
+    if offered is None or not valid(read, offered):
+        return {'content': '请核对要读取的本批记录、序号和字段。', 'status': 'partial'}
+    projection._retain_acknowledged_results()
+    positions = read['positions']
+    from .default_tool_selection import selection_subjects
+    subjects = selection_subjects(query, for_read=source in ('descriptors', 'activity'))
+    if source in ('descriptors', 'activity') and not subjects:
+        from src.system.molecular_input_parser import _MARKER
+        if any(re.match(r'[`\'"A-Za-z0-9\[]', query[m.end():]) for m in _MARKER.finditer(query)):
+            return {'status': 'partial', 'content': '请核对指定的 SMILES 或提供原表编号。'}
+    if source == 'target':
+        from src.agent.target_structure_followup import _target_summary
+        from src.target_identifiers import canonical_target_identifier, target_mentions
+        names = {canonical_target_identifier(name) or name.upper() for name in offered['target_ids']}
+        if (any(subject.upper() not in names for subject in subjects.values())
+                or set(target_mentions(query)) - names):
+            return {'status': 'partial', 'content': '指定对象与本次靶点检索记录不一致。', 'awaiting_read_clarification': True}
+        target = projection._target_facts(previous, projection.session_id)
+        structures = target.get('target_structure_evidence')
+        pdb_ids = {s.upper() for s in re.findall(r'(?<![a-zA-Z0-9])[0-9][a-zA-Z0-9]{3}(?![a-zA-Z0-9])', query)}
+        if pdb_ids:
+            rows = [r for r in (structures or {}).get('structures', []) if r['structure_id'] in pdb_ids]
+            if {row['structure_id'] for row in rows} != pdb_ids:
+                return {'status': 'partial', 'content': '指定结构未全部出现在本会话的靶点检索中。'}
+            structures = {**structures, 'structures': rows}
+        views = [_target_summary('', structures, target.get('target_function_evidence'),
+                                 function_question=field == 'function', docking_choice=False) for field in read['fields']]
+        return {'status': 'completed' if all(view['status'] == 'completed' for view in views) else 'partial',
+                'content': '\n\n'.join(view['content'] for view in views)}
+    order = offered['rows']
+    try:
+        named = descriptor_positions(query, len(order))
+    except ValueError:
+        named = [0]
+    for key, value in subjects.items():
+        if source in ('descriptors', 'activity') and key.startswith('smiles:'):
+            matches = descriptor_matches(value, order)
+            if len(matches) > 1:
+                matches = [i for i in matches if i in named]
+            if len(matches) != 1:
+                return {'status': 'partial', 'content': '请核对该结构在本批表格中的原始序号。'}
+            if matches[0] not in named:
+                named.append(matches[0])
+            continue
+        if value not in order:
+            return {'status': 'partial', 'content': '指定对象与这批结果不一致，请核对原清单。'}
+        pos = order.index(value) + 1
+        if pos not in named:
+            named.append(pos)
+    if not named and positions:
+        active = offered.get('selected_position')
+        if offered.get('selected') in order:
+            active = order.index(offered['selected']) + 1
+        resolved = displayed_row_position(query, active, count=len(order))
+        if resolved is not None:
+            named = [resolved]
+        elif (source == 'descriptors' and read['operation'] == 'difference'
+              and len(order) == 2 and set(positions) == {1, 2}
+              and re.match(r'\s*(?:请\s*)?(?:(?:比较|计算|对比|看看)\s*)?'
+                           r'(?:(?:这|那)(?:两|2)(?:项|行|个(?:分子|候选)?)|两者|它们)(?=的|\s|相差|之间)'
+                           r'|\s*(?:compare\s+)?(?:these|those|both)\s+(?:two\s+)?(?:rows|molecules|candidates)\b',
+                           query, re.I)):
+            named = [1, 2]
+        elif read.get('row_ref') and read['row_ref'] in query:
+            ref = read['row_ref'].strip().casefold()
+            reference_position = {'榜首': 1, '首位': 1, '首项': 1, 'first': 1, '末位': len(order),
+                                  '末项': len(order), 'last': len(order)}.get(ref)
+            if reference_position is None:
+                reference_position = displayed_row_position(ref, active, count=len(order))
+            named = [reference_position]
+        elif positions != [active] and len(order) > 1:
+            return {'status': 'partial', 'content': '请指定要查看的本批序号或结构。'}
+    if (named and set(named) != set(positions)) or any(pos > len(order) for pos in positions):
+        return {'status': 'partial', 'content': f'请核对本批 {len(order)} 项中的原始序号。'}
+    op = read['operation']
+    if source == 'target_batch':
+        from src.agent.target_structure_followup import target_batch_row
+        batch = previous['target_batch_evidence']
+        views = [target_batch_row(batch, pos, 'structure' if field == 'experimental' else field)
+                 for pos in positions for field in read['fields']]
+        projection.entry['target_batch_evidence'] = views[-1]['batch']
+        return {'status': 'completed' if all(view['status'] == 'completed' for view in views) else 'partial',
+                'content': '\n\n'.join(view['content'] for view in views)}
+    if source == 'activity':
+        from src.agent.activity_evidence_inspection import inspection_answer
+        from src.agent.evidence_followup import _canonical, _converted_activity
+        from src.target_identifiers import canonical_target_identifier, target_mentions
+        if set(target_mentions(query)) - {canonical_target_identifier(name) for name in offered['targets']}:
+            return {'status': 'partial', 'content': '指定靶点与本批活性预测记录不一致。', 'awaiting_read_clarification': True}
+        record = previous['activity_evidence']
+        if op == 'rank_consistent':
+            from src.agent.evidence_followup import _render
+            view = _render(order, record['observations'], record['trace_id'], ('activity_predictor',), reused=True)
+            return {'status': view['status'], 'content': view['final_answer'], 'summary_content': view['summary_answer']}
+        position = next(iter(positions), offered.get('selected_position') or (1 if len(order) == 1 else 0))
+        if op == 'conversion':
+            projection.entry['activity_conversion'] = {'unit': read['unit'], 'explain': False}
+        if not 1 <= position <= len(order):
+            return {'status': 'partial', 'content': '请指定本批活性预测的分子序号或 SMILES。'}
+        selected = order[position - 1]
+        projection.entry.update(activity_position=position, activity_display_order=order)
+        if op == 'inspect':
+            projection.entry.pop('activity_conversion', None)
+            result = inspection_answer(record, {'selectors': [selected], 'all': False, 'brief': True})
+        else:
+            row = next(row for row in record['observations'][0]['data'] if _canonical(row['smiles']) == selected)
+            result = _converted_activity(row, read['unit'], False)
+        return {'status': result['status'], 'content': result['final_answer']}
+    context, rows = descriptor_rows(projection)
+    if op == 'identity':
+        from .scientific_obligations import DESCRIPTOR_COMPARATIVE, requested_descriptor_metrics
+        metrics = ['molecular_weight' if m == 'mw' else m for m in requested_descriptor_metrics(query)]
+        if not metrics:
+            return {'status': 'completed', 'content': '；'.join(
+                f"性质表第 {i} 项的 SMILES：{order[i - 1]}" for i in positions) + '。'}
+        if (len(order) != 1 or len(metrics) != 1 or metrics[0] not in offered['fields']
+                or DESCRIPTOR_COMPARATIVE.search(query)):
+            return {'status': 'partial', 'content': '请核对要读取的性质字段和原表编号。'}
+        op, field = 'values', metrics[0]
+    else:
+        field = read['field']
+    if op in ('lowest', 'highest'):
+        from .descriptor_display_intent import extremum_basis
+        if extremum_basis(query, field, 'min' if op == 'lowest' else 'max') is False:
+            return {'status':'partial','content':'请确认要比较的性质，以及需要最大值还是最小值。',
+                    'awaiting_read_clarification':True}
+    if not positions and op == 'values':
+        current = offered.get('selected')
+        positions = ([order.index(current) + 1] if current in order else [1] if len(order) == 1 else [])
+        if not positions:
+            return {'status': 'partial', 'content': '请指定要查看的分子序号或 SMILES。'}
+    row_numbers = positions or range(1, len(rows) + 1)
+    selected = [rows[i - 1] for i in row_numbers]
+    numeric = raw_descriptor_values(selected, field)
+    if numeric is None:
+        numeric = [row.get(field) for row in selected]
+        if any(not finite_number(value) for value in numeric) or op != 'values' and field == 'logp':
+            return {'status': 'partial', 'content': '这批记录缺少该比较所需的原始数值。'}
+    label, unit = FIELDS[field]
+    if op in ('difference', 'subtract'):
+        roles = (read['minuend'], read['subtrahend']) if op == 'subtract' else None
+        try:
+            pair = subtraction_rows(query, len(rows), positions, roles)
+        except ValueError:
+            return {'status': 'partial', 'content': '请确认要从哪一项的数值中减去哪一项。'}
+        if pair:
+            ordered = [numeric[positions.index(i)] for i in pair]
+            return {'status': 'completed', 'content': signed_descriptor_difference(pair, ordered, label, unit)}
+        difference = abs(Decimal(str(numeric[0])) - Decimal(str(numeric[1])))
+        return {'status': 'completed', 'content': f"{selected[0]['smiles']} 和 {selected[1]['smiles']} 的{label}相差 {difference:.6g}{unit}。"}
+    if op in ('lowest', 'highest'):
+        extremum = (min if op == 'lowest' else max)(numeric)
+        cells = [(i, value) for i, value in zip(row_numbers, numeric) if value == extremum]
+        title = '最低' if op == 'lowest' else '最高'
+    else:
+        cells = list(zip(row_numbers, numeric))
+        title = ''
+    display = '、'.join(f"第 {i} 项 {order[i - 1]}（{value:.6g}{unit}）" for i, value in cells)
+    if op == 'values' and len(cells) == 1:
+        batch = context.get('batch_property_evidence')
+        if batch:
+            from .property_rows import selected_property_evidence
+            projection.entry.update(context, property_evidence=selected_property_evidence(batch, positions[0]),
+                                    descriptor_metric=field)
+            projection.entry.pop('descriptor_carry', None)
+    return {'status': 'completed', 'content': f'{label}{title}：{display}。'}

@@ -141,13 +141,16 @@ def resolve_ranked_structures(boundary, context, *, session_id, http=None):
 def rank_followup_kind(message):
     if _fresh_molecule_reverse_request(message):
         return None
+    ranked_row = re.search(r'排名第|排行第|第[一二三四五六七八九十0-9]+(?:名|个)[^，,；;。.!！?？\n]*?靶点|'
+                           r'\brank(?:ed)?\s*(?:one|first|1)\b|\btop\s*1\b', message, re.I)
     if (re.search(r'反向寻靶|反向靶点预测|reverse.target', message, re.I)
-            and not re.search(r'排名第|排行第|第[一二三四五六七八九十0-9]+(?:名|个).*?靶点|\brank(?:ed)?\s*(?:one|first|1)\b|\btop\s*1\b', message, re.I)):
+            and not ranked_row):
         # A fresh ranking request still goes through the normal molecular-input
         # and negation/routing checks. Merely saying "排名" is not a reference.
         return None
-    if not (re.search(r'排名|排行|第(?:一|1)名|\brank(?:ed)?\b|\btop\s*1\b', message, re.I)
-            and re.search(r'靶点|结构|对接|target|structure|dock', message, re.I)):
+    ranked_structure = (re.search(r'排名|排行|第(?:一|1)名|\brank(?:ed)?\b|\btop\s*1\b', message, re.I)
+                        and re.search(r'结构|受体|对接|structure|receptor|dock', message, re.I))
+    if not ranked_structure and not (ranked_row and re.search(r'靶点|target', message, re.I)):
         return None
     compact = re.sub(r'\s+', '', message)
     if re.fullmatch(r'(?:请)?(?:查找|查询|搜索)(?:排名第[一1]|第[一1]名)的靶点结构'
@@ -166,15 +169,25 @@ def ranked_structure_followup(message, history, *, session_id, enable_tools, bou
     kind = rank_followup_kind(message)
     if kind is None:
         return None
-    unavailable = dict(status='partial', content='排名证据不可用：缺少同会话最后选定、已接受且仍有效的排名。需要先在本会话重新运行反向寻靶。', context=None)
     if kind != 'first':
         return dict(status='partial', content='请明确要引用的排名、靶点及物种；当前仅支持查询刚才排名第一的靶点结构。结构查询不授权对接。', context=None)
-    if not enable_tools:
-        return dict(status='partial', content='工具已关闭，未查询排名靶点结构，也未启动对接。', context=None)
+    return read_first_rank_structures(history, session_id=session_id, enable_tools=enable_tools, boundary=boundary)
+
+
+def read_first_rank_structures(history, *, session_id, enable_tools, boundary, refresh=False):
+    unavailable = dict(status='partial', content='排名证据不可用：需要本会话中仍有效的反向寻靶排名。', context=None)
     if boundary is None or type(history) is not list or not history or type(history[-1]) is not dict:
         return unavailable
     context = history[-1].get('reverse_target_evidence')
-    result = resolve_ranked_structures(boundary, context, session_id=session_id)
+    cached = history[-1].get('ranked_structure_record')
+    if (not refresh and isinstance(cached, dict) and cached.get('version') == 1 and context
+            and isinstance(cached.get('ranked_record'), dict)
+            and boundary.resolve(context, session_id=session_id, rank=1) == cached['ranked_record']):
+        result = cached
+    elif not enable_tools:
+        return dict(status='partial', content='工具已关闭，未查询排名靶点结构，也未启动对接。', context=None)
+    else:
+        result = resolve_ranked_structures(boundary, context, session_id=session_id)
     if result['status'] != 'resolved':
         if result['reason'] == 'rank_source_unavailable':
             return unavailable
@@ -203,4 +216,5 @@ def ranked_structure_followup(message, history, *, session_id, enable_tools, bou
     content = '\n'.join(lines)
     if boundary.resolve(context, session_id=session_id, rank=1) != ranked:
         return unavailable
-    return dict(status='succeeded', content=content, context=deepcopy(context))
+    record = dict(result, version=1)
+    return dict(status='succeeded', content=content, context=deepcopy(context), record=record)

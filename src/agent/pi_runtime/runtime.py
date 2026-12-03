@@ -12,10 +12,11 @@ class PiAgentRuntime:
 
     def __init__(self, model, registry, state_store, *, mode='native',
                  max_model_requests=16, max_tool_attempts=12, timeout_seconds=300,
-                 config_generation=None, binding_profile=None):
+                 config_generation=None, binding_profile=None, admitted_activity_query: str | None = None):
         get_binding_policy(binding_profile)
         self.binding_profile = binding_profile
         self.config_generation = validate_generation(config_generation)
+        self.admitted_activity_query = admitted_activity_query
         if mode not in {'native', 'json'}:
             raise ValueError('unsupported decision mode')
         for value, limit in ((max_model_requests, 16), (max_tool_attempts, 12)):

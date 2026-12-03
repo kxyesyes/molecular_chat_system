@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 
 from src.agent.planning.request_parsing import positive_intent_text, restricted_properties
+from src.agent.property_constraints import LIPINSKI_LIMITS, finite_number, lipinski_checks
 from src.agent.utils.validators import InputValidator
 from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, displayed_row_position
 
@@ -62,7 +63,7 @@ _PRIOR_TURN = r'(?:刚才|上轮|上一轮|之前|前面)'
 _DESCRIPTOR_QUESTION = re.compile(
     rf'(?:请问\s*|请\s*)?(?P<prior>(?:使用|根据|基于|查看)?\s*{_PRIOR_TURN}的?'
     r'(?:(?:计算)?(?:结果|记录)[，,：:]\s*)?)?'
-    rf'(?P<subject>[\w-]{{1,80}}?)?(?P<subject_prior>{_PRIOR_TURN}(?=的))?(?:的)?\s*'
+    rf'(?P<subject>[\w-]{{1,80}}?)?\s*(?P<subject_prior>{_PRIOR_TURN}(?=的))?(?:的)?\s*'
     r'(?:(?P<metric>分子量|MW|log\s*P)\s*(?:分别)?(?:是多少|为多少|多少|呢)|有多重)'
     r'(?:来着)?[？?。]?\s*(?P<read_only>(?:请)?(?:不要|不用|无需)重新计算[。.!！]?)?', re.I)
 _DEICTIC = ('它', '那', '这个', '那个', '该分子', '这个分子', '那个分子')
@@ -73,13 +74,14 @@ _NAMED_COMPARISON_MEMBER = re.compile(
 
 def descriptor_context(history, session_id):
     """Return the current molecule and its ordered batch from the last turn."""
+    from .property_rows import table_identity
     previous = history[-1] if history else {}
     context = previous.get('descriptor_carry', previous)
     records = {}
     for field in ('property_evidence', 'batch_property_evidence'):
         record = context.get(field)
         if (session_id and isinstance(record, dict) and record.get('session_id') == session_id
-                and record.get('trace_id') and record.get('evidence_id')):
+                and record.get('trace_id') and table_identity(record)):
             records[field] = record
     if records:
         records['descriptor_metric'] = context.get('descriptor_metric')
@@ -120,24 +122,67 @@ def difference_metric(query, *, unspecified=None):
     return unspecified
 
 
+def subtraction_rows(query, count, positions, roles=None):
+    """Bind a signed change independently of table order. None denotes an absolute gap."""
+    from src.agent.contracts.displayed_row import separate_row_subtraction
+
+    text = positive_intent_text(query)
+    if re.search(r'绝对(?:值|差)|\babsolute\b', text, re.I):
+        return None
+    _, literal = separate_row_subtraction(text, count)
+    operator = re.search(r'减去?|−|(?<=\s)-(?=\s)|\b(?:minus|subtract)\b', text, re.I)
+    if operator and literal is None:
+        left, right = text[:operator.start()], text[operator.end():]
+        if operator[0].lower() == 'subtract':
+            parts = re.split(r'\bfrom\b', right, maxsplit=1, flags=re.I)
+            if len(parts) == 2:
+                right, left = parts
+        a, b = descriptor_positions(left, count), descriptor_positions(right, count)
+        if len(a) == len(b) == 1:
+            literal = (a[0], b[0])
+    if literal and roles and literal != roles:
+        raise ValueError('conflicting_subtraction_roles')
+    pair = literal or roles
+    if pair is None and not operator and not re.search(r'有符号|\bsigned\b', text, re.I):
+        return None
+    if not pair or len(set(pair)) != 2 or set(pair) != set(positions):
+        raise ValueError('unbound_subtraction_roles')
+    return pair
+
+
 def descriptor_difference(batch, choice, query):
     """Render only the two bound rows and the requested unit from verified measurements."""
     from decimal import Decimal
 
     field = choice['field']
-    first, second = (batch['rows'][index - 1] for index in choice['rows'])
+    try:
+        signed = subtraction_rows(query, len(batch['rows']), choice['rows'])
+    except ValueError:
+        return '请确认要从哪一项的数值中减去哪一项。', False
+    first, second = (batch['rows'][index - 1] for index in signed or choice['rows'])
     if field == 'logp':
         raw = raw_descriptor_values([first, second], field)
         pair = f"{first['smiles']} 与 {second['smiles']}"
         if not raw:
             return f'{pair} 的记录只有显示值，缺少计算差值所需的原始 logP。', False
+        if signed:
+            return signed_descriptor_difference(signed, raw, 'logP', ''), True
         return f'{pair} 的 logP 差值为 {abs(raw[0] - raw[1]):.6g}（按原始值）。', True
     left, right = (Decimal(str(row[field])) for row in (first, second))
     molar = choice['unit'] == 'g/mol' or re.search(r'g\s*/\s*mol|每摩尔|摩尔质量', query, re.I)
     unit = ' g/mol' if molar else ' Da'
     label = '摩尔质量' if molar else '分子量'
+    if signed:
+        values = raw_descriptor_values([first, second], field) or (left, right)
+        return signed_descriptor_difference(signed, values, label, unit), True
     return (f"{first['smiles']}（{left}{unit}）与 {second['smiles']}（{right}{unit}）"
             f"的计算{label}相差 {abs(left-right)}{unit}。"), True
+
+
+def signed_descriptor_difference(positions, values, label, unit):
+    from decimal import Decimal
+    delta = Decimal(str(values[0])) - Decimal(str(values[1]))
+    return f'{label}（第 {positions[0]} 项 − 第 {positions[1]} 项） = {delta:.6g}{unit}。'
 
 
 @dataclass(frozen=True)
@@ -206,9 +251,9 @@ def recorded_descriptor(query, history, session_id, *, selected_smiles=None):
                 'history_update': {**context, 'descriptor_metric': key}}
     if selected:
         row = selected[0]
-        if not single or single.get('canonical_smiles') != row['smiles']:
-            single = {k: batch[k] for k in ('session_id', 'trace_id', 'evidence_id')}
-            single.update(row, canonical_smiles=row['smiles'])
+        from .property_rows import selected_property_evidence
+        position = next(i for i, fact in enumerate(rows, 1) if fact is row)
+        single = selected_property_evidence(batch, position)
     elif not current:
         single = None
     if not single and (selected_smiles or not question or not (question.prior or unnamed)):
@@ -380,12 +425,24 @@ def accepted_property_evidence(result, query, session_id):
     molecule = Chem.MolFromSmiles(row.get("smiles", ""))
     if molecule is None or Chem.MolToSmiles(molecule) != identity[0].canonical_smiles:
         return None
-    return {
+    saved = {
         **values, "smiles": row["smiles"], "canonical_smiles": Chem.MolToSmiles(molecule),
         "molecule_label": _adjacent_molecule_label(query, identity[0].smiles),
         "session_id": session_id, "trace_id": result["trace_id"],
         "evidence_id": quality["evidence_id"], "tool_version": provenance.get("tool_version"),
     }
+    if item['tool_name'] == 'property_calculator' and saved['tool_version']:
+        from src.agent.evidence import EvidenceLedger
+        from .goal_tools import molecular_facts
+        from .property_rows import row_sources
+        digest = EvidenceLedger.output_digest(data)
+        if (provenance.get('output_digest') in (None, digest) and all(finite_number(properties.get(k))
+                for k in ('tpsa', 'qed', 'hba', 'hbd', 'rotatable_bonds'))):
+            facts, _ = molecular_facts('property_calculator', data)
+            saved.update(descriptor_row=facts[0], row_sources=row_sources(facts, owner=session_id,
+                trace=result['trace_id'], evidence_id=quality['evidence_id'],
+                provenance=dict(provenance, output_digest=digest)))
+    return saved
 
 
 def accepted_batch_property_evidence(result, query, session_id):
@@ -422,15 +479,34 @@ def accepted_batch_property_evidence(result, query, session_id):
         if any(type(value) not in (int, float) or not math.isfinite(value) for value in values.values()):
             return None
         rows[canonical] = values
-        if raw is not None:
-            rows[canonical]['raw_properties'] = {key: raw[key] for key in ('molecular_weight', 'logp')}
+        if isinstance(raw, dict):
+            rows[canonical]['raw_properties'] = {key: raw[key] for key in ('molecular_weight', 'logp')
+                                                if finite_number(raw.get(key))}
     labels = {m['smiles']: m['label'] for m in _NAMED_COMPARISON_MEMBER.finditer(query)}
     for identity in identities:
         if identity.smiles in labels:
             rows[identity.canonical_smiles]['molecule_label'] = labels[identity.smiles]
-    return {'session_id': session_id, 'trace_id': result['trace_id'],
-            'evidence_id': sequence[0]['quality']['evidence_id'],
-            'rows': [{'smiles': smiles, **values} for smiles, values in rows.items()]}
+    batch = {'session_id': session_id, 'trace_id': result['trace_id'],
+             'evidence_id': sequence[0]['quality']['evidence_id'],
+             'rows': [{'smiles': smiles, **values} for smiles, values in rows.items()]}
+    provenance = sequence[0]['provenance']
+    version = provenance.get('tool_version')
+    from src.agent.evidence import EvidenceLedger
+    if (isinstance(version, str) and version and provenance.get('demo_mode') is False
+            and provenance.get('fallback_used') is False
+            and provenance.get('output_digest') in (None, EvidenceLedger.output_digest(data))
+            and all(all(finite_number(row['properties'].get(key)) for key in ('qed', 'tpsa', 'rotatable_bonds'))
+                    for row in data)):
+        from .goal_tools import molecular_facts
+        facts, _ = molecular_facts('property_calculator', data)
+        batch['tool_version'] = version
+        for fact, saved in zip(facts, batch['rows']):
+            saved.update(fact, smiles=saved['smiles'])
+        from .property_rows import row_sources
+        if provenance.get('input_digest'):
+            batch['row_sources'] = row_sources(batch['rows'], owner=session_id, trace=result['trace_id'],
+                evidence_id=batch['evidence_id'], provenance=dict(provenance, output_digest=EvidenceLedger.output_digest(data)))
+    return batch
 
 
 def batch_property_followup(query, history, session_id) -> tuple[dict, dict] | None:
@@ -465,8 +541,9 @@ def batch_lipinski_followup(query, history, session_id):
         r'\s*(?:和|与|、)\s*(?:SMILES\s*[:：=]\s*)?(?P<two>[A-Za-z0-9@+\-\[\]()\\/=#$%.*:]+?)'
         r'[。.!！?？]?\s*', query, re.I)
     if (selection or structure_selection) and isinstance(pending, dict):
+        from .property_rows import table_identity
         if (pending.get('session_id') != session_id or not pending.get('trace_id')
-                or not pending.get('evidence_id') or not pending.get('rows')):
+                or not table_identity(pending) or not pending.get('rows')):
             return {'content': '无法核对待选择的分子记录，请重新提交。', 'status': 'not_calculated'}
         if structure_selection:
             from src.agent.candidate_evidence_followup import _canonical
@@ -480,6 +557,8 @@ def batch_lipinski_followup(query, history, session_id):
             return {'content': f"请从上一轮的 {len(pending['rows'])} 个结构中指定两个不同的结构或序号。",
                     'status': 'not_calculated', 'pending': pending}
         evidence = {**pending, 'rows': [pending['rows'][index - 1] for index in indices]}
+        if pending.get('row_sources'):
+            evidence['row_sources'] = [pending['row_sources'][index - 1] for index in indices]
         previous = {'agent_used': True, 'batch_property_evidence': evidence}
         query = '根据刚才的结果，分别判断这两个分子是否符合 Lipinski 五规则。'
     match = re.fullmatch(
@@ -498,15 +577,15 @@ def batch_lipinski_followup(query, history, session_id):
     lines = ['| SMILES | MW (Da) | logP | HBA | HBD | 阈值检查 |', '|---|---:|---:|---:|---:|---|']
     uncertain = False
     for row in evidence['rows']:
-        checks = [('molecular_weight', 500, 0.005), ('logp', 5, 0.0005), ('hba', 10, 0), ('hbd', 5, 0)]
-        values = {**row, **row.get('raw_properties', {})}
-        ambiguous = not row.get('raw_properties') and any(
-            tolerance and abs(row[key] - limit) <= tolerance for key, limit, tolerance in checks)
-        violations = sum(values[key] > limit for key, limit, _ in checks)
+        checks = lipinski_checks(row, rounded=True, raw_properties=row.get('raw_properties'))
+        ambiguous = any(c['satisfied'] is None for c in checks)
+        violations = sum(c['satisfied'] is False for c in checks)
         verdict = '舍入导致边界未确定' if ambiguous else (f'超过 {violations} 项阈值' if violations else '四项均未超过阈值')
         uncertain |= ambiguous
         lines.append(f"| `{row['smiles']}` | {row['molecular_weight']:.2f} | {row['logp']:.3f} | {row['hba']} | {row['hbd']} | {verdict} |")
-    lines.append('阈值为 MW ≤ 500、logP ≤ 5、HBA ≤ 10、HBD ≤ 5；规则筛选不能证明口服生物利用度或疗效。')
+    labels = {'molecular_weight': 'MW', 'logp': 'logP', 'hba': 'HBA', 'hbd': 'HBD'}
+    limits = '、'.join(f'{labels[key]} ≤ {value}' for key, value in LIPINSKI_LIMITS.items())
+    lines.append(f'阈值为 {limits}；规则筛选不能证明口服生物利用度或疗效。')
     return {'content': '\n'.join(lines), 'status': 'partial' if uncertain else 'completed',
             'reused_evidence': evidence}
 
@@ -516,6 +595,55 @@ def raw_descriptor_values(rows, key):
     if all(type(value) in (int, float) and math.isfinite(value) for value in values):
         return values
     return None
+
+
+def bind_display_extrema(requests, query):
+    from src.agent.contracts.comparison_presentation import without_comparison_presentation
+    from src.agent.planning.request_parsing import request_clauses
+    if type(requests) is not list or len(requests) > 4:
+        raise ValueError
+    punctuation = ' \t\n\r，,。.!！?？；;'
+    clauses = {c.strip(punctuation) for c in request_clauses(positive_intent_text(query))}
+    seen = set()
+    for request in requests:
+        if type(request) is not dict or set(request) != {'field', 'order', 'request_ref'}:
+            raise ValueError
+        field, order, ref = request['field'], request['order'], request['request_ref']
+        if (field not in ('molecular_weight', 'logp') or order not in ('min', 'max') or (field, order) in seen
+                or type(ref) is not str or ref.strip(punctuation) not in clauses
+                or not without_comparison_presentation(ref.strip(punctuation)).strip()):
+            raise ValueError
+        seen.add((field, order))
+    return requests
+
+
+def descriptor_extrema(rows, requests):
+    """Compare at verified precision; a shared rounded display alone cannot establish a tie."""
+    labels = {'molecular_weight': ('分子量', '小', '大'), 'logp': (' logP ', '低', '高')}
+    lines = []
+    complete = True
+    for request in requests:
+        field, order = request['field'], request['order']
+        label, low, high = labels[field]
+        raw = raw_descriptor_values(rows, field)
+        shown = [r['properties'].get(field) for r in rows]
+        if not all(finite_number(value) for value in shown):
+            lines.append(f'{label.strip()} 的记录不全，无法确定极值。')
+            complete = False
+            continue
+        values = raw or shown
+        extreme = (max if order == 'max' else min)(values)
+        winners = [r['smiles'] for r, value in zip(rows, values) if value == extreme]
+        if len(winners) > 1 and raw is None:
+            lines.append('、'.join(winners) + f' 的{label.strip()}显示值相同，现有精度无法确认高低。')
+            complete = False
+            continue
+        conclusion = '、'.join(winners) + ('并列' if len(winners) > 1 else '') + '计算' + label
+        conclusion += '最' + (high if order == 'max' else low)
+        if raw and len(set(shown)) < len(set(raw)):
+            conclusion += f'（按原始值 {extreme:.12g}）'
+        lines.append(conclusion + '。')
+    return lines, complete
 
 
 def batch_logp_followup(query, history, session_id):

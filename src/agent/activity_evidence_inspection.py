@@ -16,6 +16,7 @@ _FIELDS_ZH = (r'(?:原始\s*)?(?:活性概率|pIC50|活性分类|分类结果|�
 _FIELDS_EN = (r'(?:(?:original|raw)\s+)?(?:activity\s+probabilit(?:y|ies)|pIC50|'
               r'activity\s+class(?:es)?|consistency(?:\s+checks?)?|exclusion\s+reasons|'
               r'model\s+provenance|predictions?|results?|values?)')
+ACTIVITY_EXPLANATION = re.compile(r'(?:请\s*)?(?:为什么|为何|解释)|(?:please\s+)?\b(?:why|explain)\b', re.I)
 _WHY_ZH = re.compile(rf'(?:为什么|为何)\s*{_PRIOR_ZH}{_SUBJECT_ZH}\s*'
                      r'(?:被排除|未参与(?:比较|排序)|没有参与(?:比较|排序))', re.I)
 _WHY_EN = re.compile(rf'why\s+(?:was|were|is)\s+({_SMILES})\s+excluded'
@@ -135,8 +136,8 @@ def inspection_request(query, *, batch=None):
     # in unrelated chat must not disable scientific work in subsequent turns.
     inspection_intent = any(_ACTIVITY_FIELDS.search(clause) and (
         re.search(r'上一轮|上次|刚才|上述|\b(?:previous|last)\b', clause, re.I) or
-        re.match(r'(?:请\s*)?(?:为什么|为何|解释|列出|展示|显示|提供|查看)|'
-                 r'(?:please\s+)?(?:why|explain|show|list|display|provide)\b', clause, re.I))
+        ACTIVITY_EXPLANATION.match(clause) or re.match(r'(?:请\s*)?(?:列出|展示|显示|提供|查看)|'
+                 r'(?:please\s+)?(?:show|list|display|provide)\b', clause, re.I))
         for clause in intent_clauses)
     # Permission detection is independent of the closed clause grammar. A
     # qualifier after a prohibition cannot restore permission to run tools.

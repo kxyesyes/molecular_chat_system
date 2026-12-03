@@ -6,6 +6,55 @@ import pytest
 from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, cookie_for
 
 
+def test_goal_missing_activity_target_resumes_only_on_its_socket(actual_app, monkeypatch):
+    from src.agent.tools.activity_input import parse_activity_input
+    from src.agent.tools.activity_predictor_tool import ActivityPredictorTool
+    from tests.agent.test_browser_evidence_followup import SyntheticActivity, prediction
+    from tests.agent.test_home_partial_cases import CASES
+
+    query = CASES['DIVERSE-003']
+    activity = SyntheticActivity([prediction('CCO', 4.3)])
+    monkeypatch.setattr(ActivityPredictorTool, 'execute', lambda self, payload: activity.execute(payload))
+
+    async def respond(payload):
+        current = json.loads(payload['messages'][-1]['content'])
+        if 'activity' in current.get('catalog', {}):
+            return dict(version='1', action='tool', tool_name='read_displayed_result', purpose='换算记录',
+                        arguments=dict(source='activity', operation='conversion', positions=[1],
+                                       unit='μM', scope='existing', remaining=''))
+        if current.get('query') == query:
+            return dict(version='1', action='tool', tool_name='interpret_activity',
+                        arguments={'prediction': query}, purpose='识别新预测所需的输入')
+        return dict(version='1', action='clarify', missing_fields=['goal'], question='请补充具体分析请求。')
+
+    async def ask(socket, message):
+        return (await socket.turn(dict(type='goal_start', message=message, enable_tools=True)))[-1]
+
+    async def scenario():
+        async with actual_app(ordinary_policy=None, optional_tools=True, respond=respond) as bundle:
+            cookie = await cookie_for(bundle.app)
+            async with ActualSocket(bundle.app, cookie) as first, ActualSocket(bundle.app, cookie) as other:
+                await first.ready()
+                await other.ready()
+                waiting = await ask(first, query)
+                assert waiting['status'] == 'waiting_for_input' and '靶点' in waiting['content'], waiting
+                assert not activity.calls
+                await ask(other, 'BuChE')
+                assert not activity.calls
+                answer = await ask(first, 'BuChE')
+                assert answer['status'] == 'completed' and '4.3' in answer['content'], answer
+                assert len(activity.calls) == 1
+                converted = await ask(first, '把刚才预测的 pIC50 换算成 μM。')
+                assert converted['status'] == 'completed' and '50.1' in converted['content'], converted
+                assert 'μM' in converted['content'] and len(activity.calls) == 1
+                _, smiles, target = parse_activity_input(activity.calls[0], ActivityPredictorTool())
+                assert smiles == ['CCO'] and target == 'BuChE'
+                await ask(first, 'BuChE')
+                assert len(activity.calls) == 1
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("display_row", [3, "CO"])
 def test_candidate_question_is_consumed_only_by_a_selection_on_its_socket(actual_app, display_row):
     async def scenario():
@@ -13,7 +62,14 @@ def test_candidate_question_is_consumed_only_by_a_selection_on_its_socket(actual
         pending_goal = "只查我选中的分子的类药规则，先让我选择"
         async def respond(payload):
             current = json.loads(payload["messages"][-1]["content"])
+            if reply := current.get("pending_candidate_reply"):
+                replacing = reply.startswith(("换一批", "先不选了，请用"))
+                return dict(version="1", action="finish", response_kind="chat", evidence_ids=[],
+                            text=json.dumps(dict(action="replace" if replacing else "inspect", request_ref=reply)))
             goal = current["goal"]
+            if current.get("review_descriptor_refresh"):
+                assert current["verified_smiles"] == ["CO", "CCO"] and "重新计算分子量" in goal
+                return dict(version="1", action="finish", response_kind="chat", text="refresh", evidence_ids=[])
             observations = current["observations"]
             selection = current.get("candidate_selection")
             if goal == "换一批 CCCC、CCCCC，先让我选":
@@ -52,7 +108,8 @@ def test_candidate_question_is_consumed_only_by_a_selection_on_its_socket(actual
                             evidence_ids=[r["id"] for r in observations if r["arguments"]["smiles"] == inputs])
             args = {"steps":[dict(tool_name=tool, arguments={"smiles": inputs})]}
             if replacing:
-                args["replace_candidate_batch"] = True
+                args["replace_candidate_batch"] = {"request_ref": goal} if current.get("review_candidate_change") else True
+                args["steps"][0]["arguments"]["refresh_request"] = "重新计算分子量"
             return dict(version="1", action="tool", tool_name="plan_goal", purpose="执行请求", arguments=args)
         async def ask(ws, message):
             await ws.send(dict(type="goal_start", message=message, enable_tools=True))

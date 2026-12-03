@@ -23,6 +23,18 @@ def test_subjects_bind_only_whole_literal_or_verified_inputs():
         "smiles:1": "CCO", "smiles:2": "CCN", "smiles:3": "C"}
 
 
+def test_input_graph_context_cannot_import_an_external_or_ambiguous_identity():
+    from src.web.decision_request import DecisionAdmissionError
+    from src.web.web_request import prepare_web_request
+    assert selection.literal_structure_context('Vitamin C 为什么常作举例？') == []
+    assert selection.literal_structure_context('解释一下 UniProt: P01308。') == []
+    with pytest.raises(DecisionAdmissionError, match='subject_identifier_ambiguous'):
+        selection.literal_structure_context('C1CCC1 是哪个蛋白？')
+    with pytest.raises(DecisionAdmissionError, match='untrusted_request_field'):
+        prepare_web_request({'message':'为什么使用 CCO？', 'input_structures':[{'smiles':'CCN'}]},
+                            session_id='owner', trace_id='trace')
+
+
 @pytest.mark.parametrize("query, expected", [
     ("CCO、C1CCC1，谁的块头更大？", {"smiles:1": "CCO", "smiles:2": "C1CCC1"}),
     ("SMILES: C1COC1，这个分子能不能过血脑屏障？", {"smiles:1": "C1COC1"}),
@@ -46,6 +58,62 @@ def test_ambiguous_single_identifier_requires_its_role():
                                     "先核对 CCO 的理化性质，接着训练并保存分类模型。"])
 def test_reserved_actions_do_not_open_default_tool_selection(query):
     assert selection.selection_subjects(query) == {}
+
+
+@pytest.mark.parametrize('query', ['为什么在课堂上用 CCO 来讲分子性质？',
+                                   'CCO 的类药性是一条规则的名称吗？'])
+def test_a_descriptor_topic_offers_a_model_proposal_without_admitting_a_scientific_workflow(query):
+    from src.web.scientific_obligations import ScientificObligationCompiler
+    from src.web.web_request import prepare_web_request
+    assert not ScientificObligationCompiler.is_profile_candidate(query)
+    prepared = prepare_web_request({'message': query, 'enable_rag': False}, session_id='owner', trace_id='new')
+    assert prepared.request_kind == 'chat' and not prepared.allowed_tools
+    assert selection.selection_subjects(query) == {'smiles:1': 'CCO'}
+
+
+@pytest.mark.parametrize('query', [
+    '请不要保存结果；我想知道 CCO 在脂质环境中亲不亲和。',
+    '先不要计算 CCN 的分子量。仅检查 CCO 是否符合 Lipinski。',
+])
+def test_prohibited_operation_does_not_hide_an_independent_read_or_add_its_subject(query):
+    assert selection.selection_subjects(query) == {'smiles:1': 'CCO'}
+
+
+def test_compiled_likeness_check_does_not_receive_the_excluded_descriptor_subject():
+    from src.web.web_request import prepare_web_request
+    from src.agent.scientific_session.web_requirements import workflow_steps
+    query = '先不要计算 CCN 的分子量。仅检查 CCO 是否符合 Lipinski。'
+    prepared = prepare_web_request({'message': query, 'enable_rag': False}, session_id='owner', trace_id='new')
+    assert prepared.context.query == query
+    step, = workflow_steps(prepared.requirements)
+    assert step.tool_name == 'drug_likeness_assessment' and 'CCN' not in str(step.input_data)
+
+
+def test_selected_prediction_uses_the_affirmative_subject_and_keeps_the_original_controls():
+    from src.web.web_request import prepare_web_request
+    from src.agent.scientific_session.web_requirements import workflow_steps
+    query = '先不要计算 CCN 的分子量。想了解 CCO 的血脑屏障通透性。'
+    prepared = prepare_web_request({'message': query, 'enable_rag': False}, session_id='owner', trace_id='new',
+                                   prediction_tool='admet_predictor', prediction_smiles=['CCO'])
+    assert prepared.context.query == query and prepared.required_tools == {'admet_predictor'}
+    step, = workflow_steps(prepared.requirements)
+    assert step.input_data == 'CCO' and 'property_calculator' in prepared.requirements.forbidden_tools
+
+
+@pytest.mark.parametrize('excluded,conflict', [('CCN', False), ('OCC', True), ('', True)])
+def test_scoped_descriptor_prohibition_cannot_be_overridden_for_an_equivalent_or_unbound_structure(excluded, conflict):
+    from src.web.decision_request import DecisionAdmissionError
+    from src.web.web_request import prepare_web_request
+    from src.agent.scientific_session.web_requirements import workflow_steps
+    query = f'不需要计算 {excluded} 的 logP；请给出 CCO 的分子量。'
+    if conflict:
+        with pytest.raises(DecisionAdmissionError):
+            prepare_web_request({'message': query}, session_id='owner', trace_id='new')
+        return
+    prepared = prepare_web_request({'message': query}, session_id='owner', trace_id='new')
+    step, = workflow_steps(prepared.requirements)
+    assert step.tool_name == 'property_calculator' and 'CCO' in step.input_data and 'CCN' not in step.input_data
+    assert prepared.context.query == query
 
 
 def run_proposal(decision, *, timeout=6, subjects=None, catalog=None, query=None, **extra):
@@ -85,6 +153,51 @@ def test_single_structured_call_preserves_original_request_and_binds_order():
     prompt = json.loads(model.messages[-1]["content"])
     assert prompt["query"] == "这两个 CCO 和 CCN 哪个更容易拿来做先导？"
     assert set(prompt["catalog"]) == {"drug_likeness_assessment"}
+
+
+def test_plan_catalog_only_marks_tools_with_goal_receipt_validation():
+    catalog = {name: {"description": name} for name in
+               ("property_calculator", "admet_predictor", "reverse_target_predictor")}
+    model, _ = run_proposal(proposal("plan_goal", {}), catalog=catalog)
+    request = json.loads(model.messages[-1]["content"])
+    assert request['goal_tools'] == ['property_calculator', 'admet_predictor']
+
+
+@pytest.mark.parametrize('modification', [
+    {'value': 'CCN'}, {'field': 'toxicity'}, {'order': 'sort'}, {'request_ref': '强行凭空补充'},
+    {'request_ref': '指出谁更亲脂'},
+])
+def test_unbound_display_cannot_add_metrics_or_guessed_winners(modification):
+    display = dict(field='logp', order='max', request_ref='谁更重')
+    display.update(modification)
+    _, result = run_proposal(proposal('property_calculator', {
+        'subject_ids': ['smiles:1','smiles:2'], 'display_extrema': [display]}),
+        catalog={'property_calculator': {'description':'Descriptors'}},
+        query='给出 CCO 和 CCN 的数值，谁更重？不要指出谁更亲脂。')
+    assert isinstance(result, ClarifyDecision)
+
+
+def test_legacy_display_matches_cannot_confirm_a_tie_without_raw_values():
+    from src.web.property_comparison import descriptor_extrema
+    rows = [dict(smiles=s, properties={'logp': 1.84}) for s in ('CO', 'CCO')]
+    text, complete = descriptor_extrema(rows, [dict(field='logp', order='max')])
+    assert not complete and '现有精度无法确认高低' in text[0]
+    for row in rows:
+        row['raw_properties'] = {'logp': 1.839723}
+    text, complete = descriptor_extrema(rows, [dict(field='logp', order='max')])
+    assert complete and 'CO、CCO并列' in text[0]
+
+
+@pytest.mark.parametrize('query,ref,field,order', [
+    ('给出 CCO 和 CCN 的数值，谁更重？不要指出谁更亲脂。', '谁更重', 'logp', 'max'),
+    ('CCO 和 CCN，谁更轻？', '谁更轻', 'molecular_weight', 'max'),
+    ('CCO 和 CCN，请列出分子量。', '请列出分子量', 'molecular_weight', 'max'),
+])
+def test_extrema_cannot_relabel_an_affirmative_clause_or_a_plain_list(query, ref, field, order):
+    _, result = run_proposal(proposal('property_calculator', {'subject_ids':['smiles:1','smiles:2'],
+        'display_extrema':[{'field':field,'order':order,'request_ref':ref}]}),
+        catalog={'property_calculator':{'description':'Descriptors'}}, query=query)
+    assert isinstance(result, ClarifyDecision) or not result.arguments.get('display_extrema')
 
 
 @pytest.mark.parametrize("decision", [
@@ -184,7 +297,8 @@ def test_model_cannot_narrow_an_explicit_whole_batch_rules_check():
 def test_web_target_description_covers_real_function_lookup():
     from src.web.goal_tools import GoalTools
 
-    registry = SimpleNamespace(resolve=lambda *a, **k: SimpleNamespace(health=lambda: {"available": True}))
+    registry = SimpleNamespace(resolve=lambda name, **k: SimpleNamespace(
+        spec=SimpleNamespace(description=name, side_effects='none'), health=lambda: {"available": True}))
     model, result = run_proposal(proposal("target_database_search", {"subject_ids": ["uniprot:1"]}),
         catalog=GoalTools(registry).catalog, query="P02768 平时做什么？", subjects={"uniprot:1": "P02768"})
     prompt = json.loads(model.messages[-1]["content"])

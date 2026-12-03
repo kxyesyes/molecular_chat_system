@@ -9,6 +9,7 @@ import re
 _METRIC = re.compile(r"(?<![A-Za-z0-9_])(?:molecular\s+weight|MW|分子量|logP|TPSA|QED|HBA|HBD)(?![A-Za-z0-9_])", re.I)
 _UNITS = {"molecular_weight": "Da", "logp": "dimensionless", "tpsa": "Å²",
           "qed": "dimensionless", "hba": "count", "hbd": "count"}
+LIPINSKI_LIMITS = {"molecular_weight": 500, "logp": 5, "hba": 10, "hbd": 5}
 _DISPLAY_DIGITS = {'molecular_weight': 2, 'logp': 3, 'tpsa': 2, 'qed': 3}
 _EXPLICIT_UNITS = {
     "molecular_weight": re.compile(r"\s*(?:Da|g/mol|g·mol-1)(?![A-Za-z0-9_/])", re.I),
@@ -101,6 +102,13 @@ def check_reported_property_bounds(bounds, row):
     """Old records contain only rounded descriptors. New records retain RDKit precision."""
     row = row or {}
     return check_property_bounds(bounds, row.get('properties'), rounded=True, raw_properties=row.get('raw_properties'))
+
+
+def lipinski_checks(properties, *, rounded=False, raw_properties=None):
+    """Apply the four fixed rule-of-five bounds with the precision of the source."""
+    bounds = (dict(metric=metric, operator='<=', threshold=limit, unit=_UNITS[metric])
+              for metric, limit in LIPINSKI_LIMITS.items())
+    return check_property_bounds(bounds, properties, rounded=rounded, raw_properties=raw_properties)
 
 
 def check_property_bounds(bounds, properties, *, rounded=False, raw_properties=None):

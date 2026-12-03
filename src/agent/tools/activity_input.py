@@ -7,7 +7,7 @@ from src.agent.contracts.comparison_presentation import without_comparison_prese
 from src.agent.contracts.activity_training_request import requests_activity_training
 from src.agent.contracts.concept_request import is_concept_explanation
 from src.agent.contracts.target_request import _TARGET_ROLE, UNSUPPORTED_TARGET_SPECIES, analyze_target_request
-from src.system.molecular_input_parser import LABELED_ACTIVITY_COMPARISON
+from src.system.molecular_input_parser import LABELED_ACTIVITY_COMPARISON, _wrapped_smiles_field
 from src.target_identifiers import TARGET_PATTERN, canonical_target_identifier, target_mentions
 from .molecular_input import (
     _FIELD_END, _MARKER, _looks_like_structure, _unquote, parse_molecular_smiles,
@@ -282,6 +282,7 @@ def activity_target(text, validate_smiles):
                     and validate_smiles(match["smiles"])):
                 molecule_name_positions.add(match.start("name"))
     positions = re.finditer(_TARGET_LABEL, text, re.I)
+    named_targets = target_mentions(text)
     # Preserve the legacy 'predict activity for CCO' molecule position. Explicit
     # target labels above are still authoritative, including target: CCO.
     positioned = []
@@ -302,6 +303,12 @@ def activity_target(text, validate_smiles):
         if value_match is None:
             raise ValueError("Missing explicit target")
         value = value_match[1]
+        if (label == '对' and len(named_targets) == 1
+                and not canonical_target_identifier(value) and validate_smiles(value)):
+            # A preposition may introduce the molecule. The independent target
+            # identifier is still checked below, and the molecule parser must
+            # validate the original, complete structure before execution.
+            continue
         values = [value]
         tail = text[match.end() + value_match.end():]
         alias = re.match(r'\s*(?:（([^（）]+)）|\(([^()]+)\))', tail)
@@ -441,9 +448,10 @@ def parse_activity_input(payload, tool):
     for index in range(0, len(clauses), 2):
         clause = clauses[index]
         marker = _MARKER.search(clause)
-        if marker and not clause[marker.end():].isascii():
-            # Some RDKit versions tolerate an attached Unicode suffix even with
-            # parseName=False. Explicit fields cannot contain prose suffixes.
+        if (marker and not clause[marker.end():].isascii()
+                and _wrapped_smiles_field(clause[:marker.start()], clause[marker.end():]) is None):
+            # The shared parser validates the full value inside a matched wrapper.
+            # Keep unbounded activity fields strict when prose follows the marker.
             raise ValueError(_INVALID)
         clauses[index] = (
             _molecular_context(clause[:marker.start()], tool) + clause[marker.start():]

@@ -102,6 +102,27 @@ def _status(result):
     return 'completed' if result.success else 'partial' if result.partial else 'failed'
 
 
+def _activity_needs_only_review(acceptance, observed):
+    """Separate completed, disagreeing stages from an unfulfilled activity step."""
+    checks = [check for check in acceptance.get('checks', ()) if isinstance(check, dict)
+              and check.get('tool_name') == 'activity_predictor' and check.get('passed') is False]
+    review_ids = set()
+    for block in observed or ():
+        if not isinstance(block, dict) or block.get('tool') != 'activity_predictor':
+            continue
+        rows = block.get('data')
+        if (isinstance(rows, list) and rows
+                and all(isinstance(row, dict) and row.get('execution_status') == 'passed'
+                        and row.get('activity_probability') is not None
+                        and row.get('predicted_pIC50') is not None for row in rows)
+                and any(row.get('classification_regression_consistent') is False for row in rows)):
+            review_ids.add(block.get('evidence_id'))
+    return bool(checks) and all(
+        check.get('evidence_ids') and all(identity in review_ids for identity in check['evidence_ids'])
+        and set(check.get('reason_codes', ())) <= {'incomplete_activity_batch', 'observation_not_usable'}
+        for check in checks)
+
+
 def prepare_summary(handler, result, *, business_view=None):
     """Build a small public envelope and detached full details before storage."""
     from .agent_result_presentation import partial_projection
@@ -142,17 +163,17 @@ def prepare_summary(handler, result, *, business_view=None):
     validate_json({'answer': result.final_answer, 'message': result.message},
                   max_bytes=4 * 1024 * 1024, reason='result_display_invalid')
     body_without_details = None
-    if terminal_failure:
-        body = handler._agent_failure_content({**details,
-            'final_answer': result.final_answer or result.message, 'success': False,
-            'metadata': result.metadata})
+    if terminal_failure or status == 'waiting_for_input':
+        body = result.final_answer or result.message
+        if terminal_failure:
+            body = handler._agent_failure_content({**details, 'final_answer': body,
+                'success': False, 'metadata': result.metadata})
         if (business_view is not None and business_view.get('mixed_history_failure') is True
                 and type(business_view.get('summary_answer')) is str):
             body = business_view['summary_answer'] + '\n\n' + body
-    elif status == 'waiting_for_input' or not has_observations:
+    elif not has_observations:
         body = result.final_answer or result.message
-        if (status != 'waiting_for_input' and business_view is not None
-                and type(business_view.get('summary_answer')) is str):
+        if business_view is not None and type(business_view.get('summary_answer')) is str:
             body = business_view['summary_answer']
     else:
         if business_view is not None and type(business_view.get('summary_answer')) is str:
@@ -294,7 +315,8 @@ def prepare_summary(handler, result, *, business_view=None):
             issues.append(reason)
         acceptance = result.metadata.get('task_acceptance') or {}
         missing_tools = [TOOL_LABELS[name] for name in acceptance.get('missing_required_tools', ())
-                         if name in TOOL_LABELS]
+                         if name in TOOL_LABELS and not (name == 'activity_predictor'
+                             and _activity_needs_only_review(acceptance, observed))]
         if missing_tools:
             issues.append('尚缺' + '、'.join(missing_tools) + '。')
         if (any(item.tool_name == 'reverse_target_predictor' and item.success and item.data == []
@@ -302,7 +324,7 @@ def prepare_summary(handler, result, *, business_view=None):
                 and plan.get('workflow_name') == 'comprehensive_evaluation'
                 and not any(item.tool_name == 'target_database_search' for item in result.tool_results)):
             issues.append('当前相似度阈值下没有匹配靶点，已跳过后续结构检索。')
-        if re.search(r'重复执行\s*\d+\s*次', str(plan.get('request', {}).get('query', ''))):
+        if plan.get('request', {}).get('metadata', {}).get('repeat_evaluation'):
             issues.append('本轮只执行了一次工作流，尚未完成多轮一致性比较。')
         for step in diagnostic['failed_steps']:
             name = TOOL_LABELS.get(step.get('tool_name'), '计算步骤')

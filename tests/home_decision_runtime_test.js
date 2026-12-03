@@ -222,6 +222,19 @@ async function run() {
     assert(h.chat.textContent.includes("已恢复上一轮可核验的研究结果"));
     assert(!socket.sent.some(f => f.type === "chat" || f.type === "resume"));
   });
+  await test("refresh restores only the pointer returned with the cancelled read", () => {
+    for (const authorized of [true, false]) {
+      const h = loadHome(); h.ready("pi"); start(h);
+      h.socket.emit(result("cancelled"));
+      h.socket.emit({...complete("cancelled"), metadata: authorized ? {research_context: nonce} : {}});
+      h.reconnect();
+      const socket = h.sockets.at(-1);
+      socket.open();
+      socket.emit({type:"connection_ready", normal_chat_mode:"pi", capabilities:{research_readback:true}});
+      assert.deepEqual(socket.sent.filter(f => f.type !== "ping"),
+        authorized ? [{type:"restore_research_context", pointer:nonce}] : []);
+    }
+  });
   await test("a default chat can revise a server-selected scientific plan", () => {
     const h = loadHome(); h.ready("pi", false, false, true);
     h.input.value = "比较两个结构，只检查较轻的那个"; h.send();
@@ -373,6 +386,33 @@ async function run() {
     assert(!h.socket.sent.some(frame => frame.type === "chat"));
   });
   const repeatQuery = "请重复执行 3 次 CCO 的综合评价，比较每次调用的工具顺序、事件流和最终结论是否一致。";
+  await test("the wording of a question cannot start a second run by itself", () => {
+    const h = loadHome(); h.ready("pi"); h.input.value = repeatQuery; h.send();
+    h.socket.emit(accepted()); h.socket.emit(result("completed")); h.socket.emit(complete("completed"));
+    assert.equal(h.socket.sent.filter(f => f.type === "chat").length, 1);
+  });
+  function repeatComplete(status, t = turn, tr = trace, run = 1, series = trace) {
+    return {...complete(status, t, tr), model_generation: "gen-A",
+      metadata: {repeat_evaluation: {series, run, count: 3}}};
+  }
+  await test("a reviewed alternate phrasing uses the server's count and last trace", () => {
+    const h = loadHome(); h.ready("pi");
+    h.input.value = "同一份 CCO 帮我完整评两遍，把两份结论连同工具顺序摆在一起。";
+    h.send(); h.socket.emit(accepted()); h.socket.emit(result("completed"));
+    const first = repeatComplete("completed");
+    first.metadata.repeat_evaluation.count = 2;
+    h.socket.emit(first);
+    const sends = () => h.socket.sent.filter(f => f.type === "chat");
+    assert.equal(sends().length, 2);
+    assert.equal(sends()[1].repeat_of, trace);
+    const t = "9".repeat(32), tr = "7".repeat(32);
+    h.socket.emit(accepted(t, tr)); h.socket.emit(result("completed", t, tr));
+    const second = repeatComplete("completed", t, tr, 2);
+    second.metadata.repeat_evaluation.count = 2;
+    h.socket.emit(second);
+    assert.equal(sends().length, 2);
+    assert(h.chat.textContent.includes("2 次运行的工具顺序"));
+  });
   for (const [subject, punctuation] of [["次 CCO", "?"], ["次 CCO", "？"], ["次CCO", "?"], ["次CCO", "？"]]) {
     await test("three repeat turns with " + subject + " and " + punctuation, () => {
       const h = loadHome(); h.ready("pi", false, true);
@@ -380,7 +420,7 @@ async function run() {
       for (let i = 0; i < 3; i++) {
         const t = String(i + 1).repeat(32), tr = String(i + 4).repeat(32);
         assert.equal(h.socket.sent.filter(f => f.type === "chat").length, i + 1);
-        h.socket.emit(accepted(t, tr)); h.socket.emit(result("completed", t, tr)); h.socket.emit(complete("completed", t, tr));
+        h.socket.emit(accepted(t, tr)); h.socket.emit(result("completed", t, tr)); h.socket.emit(repeatComplete("completed", t, tr, i + 1, "4".repeat(32)));
       }
       assert.equal(h.socket.sent.filter(f => f.type === "chat").length, 3);
       assert(h.chat.textContent.includes("3 次运行的工具顺序"));
@@ -389,7 +429,7 @@ async function run() {
   await test("repeat pins the first executed model generation and stops on a configuration change", () => {
     const h = loadHome(); h.ready("pi", false, true);
     h.input.value = repeatQuery; h.send(); h.socket.emit(accepted());
-    h.socket.emit(result("completed")); h.socket.emit({...complete("completed"), model_generation: "gen-A"});
+    h.socket.emit(result("completed")); h.socket.emit(repeatComplete("completed"));
     const chats = () => h.socket.sent.filter(f => f.type === "chat");
     assert.equal(chats()[1].expected_model_generation, "gen-A");
     const t = "3".repeat(32), tr = "4".repeat(32);
@@ -413,7 +453,7 @@ async function run() {
     frame.error = {code: "validation_error", message: "模型服务返回 HTTP " + statusCode + "。"};
     frame.result_format = "summary_details_v1"; frame.details_state = "available";
     frame.details = {view_id: "00000000000040008000000000000001", revision: "a".repeat(64), byte_length: 100};
-    h.socket.emit(frame); h.socket.emit(complete("partial"));
+    h.socket.emit(frame); h.socket.emit(repeatComplete("partial"));
     assert.equal(h.socket.sent.filter(f => f.type === "chat").length, 1);
     assert(h.chat.textContent.includes(frame.final_answer) && h.chat.textContent.includes("已停止比较"));
     assert(h.chat.textContent.includes(frame.error.message));
@@ -433,14 +473,16 @@ async function run() {
         h.render.toggleRAG();
         Object.assign(advancedConfig, {ragCount: 8, temperature: 0.2, molCount: 4});
       }
-      h.socket.emit(result("completed", t, tr)); h.socket.emit(complete("completed", t, tr));
+      h.socket.emit(result("completed", t, tr)); h.socket.emit(repeatComplete("completed", t, tr, i + 1, "4".repeat(32)));
     }
-    assert.deepEqual(h.socket.sent.filter(f => f.type === "chat"), [first, first, first]);
+    const sent = h.socket.sent.filter(f => f.type === "chat");
+    assert.deepEqual(sent, [first, {...first, expected_model_generation: "gen-A", repeat_of: "4".repeat(32)},
+      {...first, expected_model_generation: "gen-A", repeat_of: "5".repeat(32)}]);
     h.input.value = "另一个请求"; h.send();
     assert.equal(h.socket.sent.at(-1).temperature, 0.2);
     assert.equal(h.socket.sent.at(-1).enable_rag, true);
   });
-  for (const selected of [false, true]) await test(`an explicit SMILES repeat supersedes a prior ${selected ? "selection" : "collection"}`, async () => {
+  for (const selected of [false, true]) await test(`a repeat retains the submitted binding for the server to validate against explicit SMILES and a prior ${selected ? "selection" : "collection"}`, async () => {
     const h = loadHome(); h.ready("pi"); start(h);
     h.socket.emit(result("partial")); h.socket.emit(candidateEvent()); h.socket.emit(complete("partial"));
     await tick();
@@ -451,11 +493,14 @@ async function run() {
     h.input.value = repeatQuery; h.send();
     for (let i = 0; i < 3; i++) {
       const t = String(i + 3).repeat(32), tr = String(i + 6).repeat(32);
-      h.socket.emit(accepted(t, tr)); h.socket.emit(result("completed", t, tr)); h.socket.emit(complete("completed", t, tr));
+      h.socket.emit(accepted(t, tr)); h.socket.emit(result("completed", t, tr)); h.socket.emit(repeatComplete("completed", t, tr, i + 1, "6".repeat(32)));
     }
     const requests = h.socket.sent.filter(f => f.message === repeatQuery);
     assert.equal(requests.length, 3);
-    assert(requests.every(f => !f.reference && !f.selection));
+    for (const request of requests) {
+      assert.deepEqual(request.reference, previous.reference);
+      assert.deepEqual(request.selection, previous.selection);
+    }
     h.input.value = "计算上次候选的 logP"; h.send();
     assert.deepEqual(h.socket.sent.at(-1).reference, previous.reference);
     assert.deepEqual(h.socket.sent.at(-1).selection, previous.selection);
@@ -472,7 +517,7 @@ async function run() {
       h.socket.emit({type: "agent_event", turn_id: t, event: {trace_id: tr, event: "tool_started", tool: "reverse_target_predictor"}});
       h.socket.emit(result("partial", t, tr));
       assert.equal(h.socket.sent.length, firstCount + i);
-      h.socket.emit(complete("partial", t, tr));
+      h.socket.emit(repeatComplete("partial", t, tr, i + 1, "4".repeat(32)));
       assert.equal(h.socket.sent.length, firstCount + Math.min(i + 1, 2));
     }
     assert.equal(h.input.value, "草稿");
@@ -486,7 +531,7 @@ async function run() {
     for (const [i, status] of ["partial", "failed"].entries()) {
       const t = String(i + 1).repeat(32), tr = String(i + 4).repeat(32);
       h.socket.emit(accepted(t, tr));
-      h.socket.emit(result(status, t, tr)); h.socket.emit(complete(status, t, tr));
+      h.socket.emit(result(status, t, tr)); h.socket.emit(repeatComplete(status, t, tr, i + 1, "4".repeat(32)));
     }
     assert.equal(h.socket.sent.length, count + 1);
     assert(h.chat.querySelectorAll(".message-box").some(box =>
@@ -498,7 +543,7 @@ async function run() {
     h.send(); h.socket.emit(accepted());
     const frame = result("partial");
     frame.metadata.stop_reason = "tool_not_authorized";
-    h.socket.emit(frame); h.socket.emit(complete("partial"));
+    h.socket.emit(frame); h.socket.emit(repeatComplete("partial"));
     assert.equal(h.socket.sent.filter(f => f.type === "chat").length, 1);
     const body = h.chat.querySelectorAll(".message-box").at(-1).getAttribute("data-content");
     assert(body.includes(frame.final_answer) && body.includes("已停止比较"));
@@ -1421,7 +1466,7 @@ async function run() {
     const scripts = [...template.matchAll(/<script\s+src="([^"]*\/home\/(?:main|scientific_references)\.js[^"]*)"/g)].map(m => m[1]);
     assert.deepEqual(scripts, [
       "/static/js/home/scientific_references.js?v=20261203-preflight",
-      "/static/js/home/main.js?v=20261203-preflight",
+      "/static/js/home/main.js?v=20261203-pi-delivery",
     ]);
   });
   await test("WebSocket transport follows the page protocol", () => {

@@ -11,6 +11,7 @@ _ROW_TOKEN = (rf'(?:(?:倒数\s*)?第\s*{ORDINAL}(?:\s*[、,，和与及到至-]
               rf'(?:个|项|行|种)(?:分子|候选)?|\b(?:the\s+(?:{_EN_ORDINAL})\b(?:\s+(?:one|molecule|row|candidate))?'
               rf'|(?:{_EN_ORDINAL})\s+(?:one|molecule|row|candidate)\b|row\s+\d+\b))')
 _PREDICTION_ROW = re.compile(_ROW_TOKEN, re.I)
+_ROW_SUBTRACTION = re.compile(rf'(?P<left>{_ROW_TOKEN})\s*(?:减去?|[−-]|\bminus\b)\s*(?P<right>{_ROW_TOKEN})', re.I)
 _NEGATION = r'(?:不要|不用|无需|别|不)\s*(?:再)?'
 _NEGATIVE_ACTION = rf'{_NEGATION}\s*(?:预测|计算|评估|跳过|排除)'
 _ROW_SELECTION = re.compile(
@@ -62,8 +63,9 @@ def _row_selections(query):
     return matches
 
 
-def _selected_positions(match, count):
+def _selected_positions(match, count, ordinals=None):
     """Resolve one complete row expression against the original display."""
+    labels = range(1, count + 1) if ordinals is None else ordinals
     expression = match['rows']
     positions = []
     end = 0
@@ -73,10 +75,12 @@ def _selected_positions(match, count):
         if not numbers:
             word = re.search(_EN_ORDINAL, token, re.I)[0].lower()
             numbers = [_EN_ORDINALS.index(word) + 1]
-        if not all(1 <= n <= count for n in numbers):
-            return [0]
         if token.startswith('倒数'):
-            numbers = [count + 1 - n for n in numbers]
+            if not all(1 <= n <= len(labels) for n in numbers):
+                return [0]
+            numbers = [labels[-n] for n in numbers]
+        elif not all(n in labels for n in numbers):
+            return [0]
         connector = expression[end:row.start()].strip().lower()
         if connector in ('到', '至', '-', 'to'):
             numbers.insert(0, positions.pop())
@@ -87,12 +91,29 @@ def _selected_positions(match, count):
         positions.extend(numbers)
         end = row.end()
     if match['exclude'] or match['skip']:
-        return [i for i in range(1, count + 1) if i not in positions] or [0]
+        return [i for i in labels if i not in positions] or [0]
     return positions
 
 
-def descriptor_positions(query, count):
-    return [n for match in _row_selections(query) for n in _selected_positions(match, count)]
+def descriptor_positions(query, count, *, ordinals=None):
+    return [n for match in _row_selections(query) for n in _selected_positions(match, count, ordinals)]
+
+
+def separate_row_subtraction(query, count):
+    """Bind literal row arithmetic independently of any other row references in the request."""
+    directions = set()
+
+    def bind(match):
+        left, right = (descriptor_positions(match[side], count) for side in ('left', 'right'))
+        if len(left) != 1 or len(right) != 1 or not (left[0] and right[0]):
+            raise ValueError('invalid_subtraction_row')
+        directions.add((left[0], right[0]))
+        return ' '
+
+    rest = _ROW_SUBTRACTION.sub(bind, query)
+    if len(directions) > 1:
+        raise ValueError('multiple_subtraction_directions')
+    return rest, next(iter(directions), None)
 
 
 def has_prediction_row(query):

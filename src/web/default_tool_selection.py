@@ -2,16 +2,17 @@
 import asyncio
 import json
 import re
+import time
 
 from src.agent.contracts.concept_request import is_concept_explanation
-from src.agent.contracts.consultation_request import tool_free_consultation_requested
 from src.agent.contracts.decision import ClarifyDecision, DecisionProtocolError, FinishDecision, ToolDecision
 from src.agent.contracts.displayed_row import has_prediction_row
-from src.agent.contracts.docking_intent import explicit_docking_action
 from src.agent.evidence_followup import MAX_CANDIDATES
 from src.agent.pi_runtime.provider import ModelProviderAdapter
 from src.agent.planning.request_parsing import positive_intent_text
-from src.agent.scientific_session.web_requirements import PREDICTION_SKILLS, external_operation_requested
+from src.agent.scientific_session.web_requirements import (
+    PREDICTION_SKILLS, forbidden_analysis_tools, readonly_operation_text,
+)
 from src.agent.tools.base_tool import BaseMolecularTool
 from src.agent.tools.molecular_input import MolecularInputMissing, _MARKER, parse_molecular_smiles
 from src.target_search.remote_clients import _is_uniprot_accession
@@ -19,25 +20,17 @@ from src.target_search.exact_pdb import has_pdb_constraint
 from src.target_identifiers import MAX_TARGET_LOOKUPS
 from .decision_request import DecisionAdmissionError
 from .goal_tools import GOAL_TOOL_NAMES, GoalTools, WEB_TARGET_FUNCTION
-from .property_comparison import difference_metric
+from .property_comparison import bind_display_extrema, difference_metric
 
 
 def chat_tool_catalog(registry):
     """Include registered Web predictors alongside tools supported by goal analysis."""
-    catalog = GoalTools(registry).catalog
-    for name, adapter in registry.as_mapping().items():
-        if name in PREDICTION_SKILLS and adapter.health()['available'] is not False:
-            catalog[name] = {'description': adapter.spec.description}
-    return catalog
+    return GoalTools(registry).available_catalog(PREDICTION_SKILLS)
 
 
 _IDENTIFIER = re.compile(r"(?<![A-Za-z0-9_./-])(?:UniProt(?:\s+ID)?\s*[:：=]?\s*)?"
                          r"([A-Za-z0-9]{6,10})(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])", re.I)
-_RESERVED = re.compile(
-    r"训练|保存|写入|删除|上传|下载|确认单|只(?:解释|解读)|不(?:要)?计算"
-    r"|\b(?:train(?:ing)?|save|persist|delete|upload|download)\b", re.I)
-_ONLY_BY_WEIGHT = re.compile(r"(?:只|仅)(?:对|看|给|查)?(?:较|更|最)(轻|重)"
-                             r"|\bonly\s+(?:for\s+)?the\s+(light(?:er|est)|heav(?:ier|iest))\b", re.I)
+_WEIGHT_RANK = re.compile(r"(?:较|更|最)(轻|重)|\b(light(?:er|est)|heav(?:ier|iest))\b", re.I)
 _ONLY_BY_LOGP = re.compile(r"(?:只|仅)(?:对|看|给|查)?\s*log\s*p\s*(?:较|更|最)(高|低)"
                            r"|\bonly\b[^,;.!?\n]*?\b(high(?:er|est)|low(?:er|est))\s+log\s*p\b", re.I)
 _RULE_NAME = r'(?:规则|类药|Lipinski|Veber|drug[- ]?likeness|rules?)'
@@ -58,19 +51,21 @@ def requests_ranked_rule_check(query):
                 and not _WHOLE_BATCH_RULES.search(query))
 
 
+def all_rule_subjects_requested(query):
+    return bool(_WHOLE_BATCH_RULES.search(positive_intent_text(query)))
+
+
 def eligible_default_question(query):
-    from src.agent.contracts.displayed_row import prediction_operation_text
-    operation = prediction_operation_text(query)
-    return bool(operation and operation.strip() and not _RESERVED.search(operation) and not external_operation_requested(query)
-                and not explicit_docking_action(query)
-                and not is_concept_explanation(query) and not tool_free_consultation_requested(query)
-                and positive_intent_text(operation) == operation)
+    operation = readonly_operation_text(query)
+    return bool(operation and not re.search(r'只(?:解释|解读)|不(?:要)?计算', operation)
+                and not is_concept_explanation(query))
 
 
-def selection_subjects(query, *, referenced_smiles=()):
+def selection_subjects(query, *, referenced_smiles=(), for_read=False):
     """Explicit, whole user inputs take priority over already verified socket references."""
-    if not eligible_default_question(query):
+    if not for_read and not eligible_default_question(query):
         return {}
+    query = positive_intent_text(query)
     accessions = []
     ambiguous = set()
     markers = {marker.end() for marker in _MARKER.finditer(query)}
@@ -103,7 +98,7 @@ def selection_subjects(query, *, referenced_smiles=()):
     if len(smiles) == 1 and smiles[0] in ambiguous and not re.search(
             r'分子|化合物|\b(?:SMILES|molecule|compound)\b', query, re.I):
         raise DecisionAdmissionError('subject_identifier_ambiguous')
-    if not markers and any(len(value) == 1 for value in smiles):
+    if not for_read and not markers and any(len(value) == 1 for value in smiles):
         # Single letters in prose (e.g. vitamin C) are ambiguous. A complete
         # ordered list, including CCO、CCN、C, identifies all its members.
         separator = r"\s*(?:[、，,；;\n]|和|与|以及|\band\b)\s*"
@@ -145,6 +140,24 @@ def requested_goal_checks(query, *, referenced_smiles=()):
     return checks
 
 
+def literal_structure_context(query):
+    """Describe only structures that the current request bound to literal SMILES slots."""
+    from collections import Counter
+    from rdkit import Chem
+    subjects = selection_subjects(query)
+    if not subjects or not all(slot.startswith('smiles:') for slot in subjects):
+        return []
+    structures = []
+    for smiles in subjects.values():
+        molecule = Chem.MolFromSmiles(smiles)
+        if molecule is None:
+            return []
+        structures.append(dict(smiles=smiles,
+            graph_atoms=dict(Counter(atom.GetSymbol() for atom in molecule.GetAtoms())),
+            graph_bonds=dict(Counter(str(bond.GetBondType()) for bond in molecule.GetBonds()))))
+    return structures
+
+
 _INSTRUCTION = """Decide what the user is requesting in their complete original message.
 The catalog lists the only available read-only tools. The server supplies verified subjects.
 For a request fully answered by ONE catalog capability, choose action "tool", that tool_name,
@@ -152,10 +165,15 @@ and arguments {"subject_ids":["<supplied ID>", ...]} in the requested order. For
 call target_database_search ONCE with every requested UniProt slot in order, e.g. {"subject_ids":["uniprot:1","uniprot:2"]}.
 Clarify if only a subset is intended. For a molecular computation choose the requested SMILES IDs. Do not supply literal
 structures or a new accession. For absorption, distribution, metabolism, excretion or toxicity questions
-about a supplied structure, use admet_predictor. For activity against an explicitly named target use
-activity_predictor. For discovering possible targets of ONE molecule use reverse_target_predictor.
+about a supplied structure, use admet_predictor. For property_calculator, a list or table of values is the default.
+Only if the user requests a winner for molecular weight or logP, add display_extrema alongside subject_ids:
+[{"field":"molecular_weight" or "logp","order":"max" or "min","request_ref":"complete original comparison clause"}].
+Include only the requested fields/directions. Do not supply a winner, numeric value, explanation or extra metric.
+For activity against an explicitly named target use activity_predictor. For discovering possible targets of
+ONE molecule use reverse_target_predictor.
 Keep the requested species, endpoints and other constraints in the original question, never invent them.
-Use "plan_goal" for a combination of descriptors, drug-likeness and UniProt lookups only.
+Use "plan_goal" to combine operations listed in goal_tools, or when one of those operations depends
+on another's result. Only these tools have receipt validation in the goal planner.
 When the rules check is limited to the molecule chosen by comparing a descriptor, declare its dependency:
 {"dependency":{"field":"molecular_weight" or "logp","order":"min" or "max","subject_ids":["smiles:1",...]}}.
 Specify the direction selecting the molecule for the RULES check, and ALL the original molecule IDs in
@@ -178,43 +196,58 @@ from selected_smiles. Ask a clarification if the rows or field are ambiguous. Ne
 or difference. This comparison reads existing evidence and does not authorize a fresh scientific call."""
 
 
-def bind_rule_dependency(rule, subjects, query):
+def bind_rule_dependency(rule, subjects, query, *, infer_explicit=False):
     """Verify a proposed ranking against this goal's complete, ordered subject slots."""
-    restrictions = list(_ONLY_BY_WEIGHT.finditer(query))
-    logp_restriction = _ONLY_BY_LOGP.search(query)
-    if rule is None and not restrictions and not logp_restriction:
+    criteria = set()
+    for subject in _RANKED_RULE_SUBJECT.finditer(query):
+        for match in _WEIGHT_RANK.finditer(subject[0]):
+            word = (match[1] or match[2]).lower()
+            criteria.add(('molecular_weight', 'min' if word == '轻' or word.startswith('light') else 'max'))
+    for match in _ONLY_BY_LOGP.finditer(query):
+        word = (match[1] or match[2]).lower()
+        criteria.add(('logp', 'max' if word == '高' or word.startswith('high') else 'min'))
+    if rule is None and not criteria:
         return None
     if _WHOLE_BATCH_RULES.search(query):
         raise ValueError("请对本次指定的全部候选检查类药规则。")
     ids = [key for key in subjects if key.startswith("smiles:")]
-    if (type(rule) is not dict or set(rule) != {"field", "order", "subject_ids"}
+    if infer_explicit and rule is None and len(criteria) == 1:
+        field, order = next(iter(criteria))
+        rule = {'field': field, 'order': order, 'subject_ids': ids}
+    if (type(rule) is not dict or set(rule) - {"display_order"} != {"field", "order", "subject_ids"}
+            or rule.get("display_order", "input") not in ("ascending", "descending", "input")
             or rule["field"] not in ("molecular_weight", "logp") or rule["order"] not in ("min", "max")
             or len(ids) < 2 or rule["subject_ids"] != ids):
         raise ValueError("请确认用哪个性质、按什么顺序选择要检查的候选。")
-    for match in restrictions:
-        word = (match[1] or match[2]).lower()
-        order = "min" if word == "轻" or word.startswith("light") else "max"
-        if (rule["field"], rule["order"]) != ("molecular_weight", order):
-            raise ValueError("拟选择的比较条件与请求不一致，请确认要检查的候选。")
-    if logp_restriction:
-        word = (logp_restriction[1] or logp_restriction[2]).lower()
-        order = 'max' if word == '高' or word.startswith('high') else 'min'
-        if (rule['field'], rule['order']) != ('logp', order):
-            raise ValueError("拟选择的比较条件与请求不一致，请确认要检查的候选。")
-    return {"field": rule["field"], "order": rule["order"], "smiles": [subjects[key] for key in ids]}
+    if criteria and criteria != {(rule['field'], rule['order'])}:
+        raise ValueError("拟选择的比较条件与请求不一致，请确认要检查的候选。")
+    bound = {"field": rule["field"], "order": rule["order"], "smiles": [subjects[key] for key in ids]}
+    if "display_order" in rule:
+        bound["display_order"] = rule["display_order"]
+    return bound
 
 
 async def propose_default_tool(model, *, mode, query, subjects, catalog, input_limit, timeout_seconds,
-                               descriptor_table=None, max_tokens=512, rank_then_check=False):
+                               descriptor_table=None, max_tokens=512, rank_then_check=False, reserve_review=None):
     """Return one chat/clarification or a proposal with server-resolved GoalTools arguments."""
     unavailable = ClarifyDecision(version="1", action="clarify",
         question="模型选择的分析步骤与本次输入或要求不符。请确认要检查的对象和所需结果。", missing_fields=["analysis"])
     available = {name: {"description": entry["description"]} for name, entry in catalog.items()
         if (name in GOAL_TOOL_NAMES or name in PREDICTION_SKILLS) and any(key.startswith(
                      "uniprot:" if name == "target_database_search" else "smiles:") for key in subjects)}
+    try:
+        for name in forbidden_analysis_tools(query, positive_descriptor_inputs=True):
+            available.pop(name, None)
+    except ValueError:
+        return unavailable
     if "target_database_search" in available:
         available["target_database_search"]["description"] += " " + WEB_TARGET_FUNCTION
+    if "property_calculator" in available:
+        from typing import get_args
+        from .scientific_obligations import Metric
+        available['property_calculator']['metrics'] = list(get_args(Metric))
     timeout = min(30, timeout_seconds)
+    deadline = time.monotonic() + timeout
     table_rows = descriptor_table["rows"] if descriptor_table else ()
     can_compare = len(table_rows) >= 2
     if not available and not can_compare:
@@ -223,8 +256,14 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
         raise DecisionAdmissionError('task_deadline_exceeded')
     if max_tokens <= 0:
         raise DecisionAdmissionError('model_budget_exhausted')
-    request = {"query": query, "catalog": available, "subjects": subjects}
+    request = {"query": query, "catalog": available, "subjects": subjects,
+               "goal_tools": [name for name in available if name in GOAL_TOOL_NAMES]}
     instruction = _INSTRUCTION
+    if 'property_calculator' in available:
+        instruction += (' For property_calculator include metrics alongside subject_ids: the ordered list of '
+                        'catalog field IDs that answers the request, even when the user describes the property '
+                        'informally. For an expressly general profile choose all applicable fields. '
+                        'Never substitute a different field for an unavailable measurement.')
     if rank_then_check:
         request['required_decision'] = 'rank_then_check'
         instruction = (
@@ -271,6 +310,8 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
         if available.keys() == {'target_database_search'} and len(subjects) > 1:
             return unavailable
         if not decision.arguments:
+            if len(available) == 1 and available.keys() <= PREDICTION_SKILLS.keys():
+                return unavailable  # A lone Web predictor already has its own subject-bound action.
             return decision if available.keys() & GOAL_TOOL_NAMES else unavailable
         rule = decision.arguments.get("dependency")
         if (set(decision.arguments) != {"dependency"} or rule is None
@@ -294,7 +335,32 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
                        or type(table_rows[i-1].get(field)) not in (int, float) for i in rows)):
             return unavailable
         return decision
-    if decision.tool_name not in available or set(decision.arguments) != {"subject_ids"}:
+    args = dict(decision.arguments)
+    metrics = None
+    extrema = ()
+    if decision.tool_name == 'property_calculator' and decision.tool_name in available and 'metrics' in args:
+        from .scientific_obligations import requested_descriptor_metrics
+        metrics = args.pop('metrics')
+        permitted = available[decision.tool_name]['metrics']
+        if (not isinstance(metrics, list) or not 1 <= len(metrics) <= len(permitted)
+                or any(type(m) is not str or m not in permitted for m in metrics)
+                or len(set(metrics)) != len(metrics)
+                or set(requested_descriptor_metrics(query)) - set(metrics)):
+            return unavailable
+    if decision.tool_name == 'property_calculator' and 'display_extrema' in args:
+        try:
+            extrema = bind_display_extrema(args.pop('display_extrema'), query)
+        except ValueError:
+            return unavailable
+        metric_for = {'molecular_weight': 'mw', 'logp': 'logp'}
+        if metrics and any(metric_for[item['field']] not in metrics for item in extrema):
+            return unavailable
+        from .descriptor_display_intent import verify_extrema
+        if not await verify_extrema(model, mode, query, extrema, reserve=reserve_review,
+                timeout_seconds=deadline - time.monotonic(), max_tokens=max_tokens,
+                input_budget={'max_chars': input_limit, 'history_max_chars': 0, 'history': []}):
+            return unavailable
+    if decision.tool_name not in available or set(args) != {"subject_ids"}:
         return unavailable
     ids = decision.arguments["subject_ids"]
     target = decision.tool_name == "target_database_search"
@@ -316,4 +382,11 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
                    or not key.startswith("smiles:") for key in ids)
             or len(set(ids)) != len(ids)):
         return unavailable
-    return decision.model_copy(update={"arguments": {"smiles": [subjects[key] for key in ids]}})
+    if extrema and len(ids) < 2:
+        return unavailable
+    inputs = {"smiles": [subjects[key] for key in ids]}
+    if metrics:
+        inputs['metrics'] = metrics
+    if extrema:
+        inputs['display_extrema'] = extrema
+    return decision.model_copy(update={"arguments": inputs})

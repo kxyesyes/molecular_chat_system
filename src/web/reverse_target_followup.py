@@ -154,7 +154,7 @@ class RankedReverseEvidence:
         except Exception:
             return None
 
-    def render_prefix(self, context, *, session_id, count, concise=False):
+    def render_prefix(self, context, *, session_id, count, concise=False, include_sources=False):
         try:
             if type(count) is not int or not 1 <= count <= 10:
                 return None
@@ -185,13 +185,23 @@ class RankedReverseEvidence:
                 '局限：相似化合物可能具有不同作用谱；物种、测定条件及覆盖度限制仍需核验。', '',
                 '| 排名 | 靶点 | 物种 | 综合相似度 | Morgan | MACCS | 匹配分子数 |',
                 '|---|---|---|---|---|---|---|']
+            if include_sources:
+                lines[-2] += ' 支持来源 |'
+                lines[-1] += '---|'
             for rank, row in enumerate(rows[:shown], 1):
-                lines.append('| ' + ' | '.join(cell(v) for v in (rank, row['target_name'], row['organism'],
-                    row['final_similarity'], row['morgan_similarity'], row['maccs_similarity'], row['similar_count'])) + ' |')
+                fields = [rank, row['target_name'], row['organism'], row['final_similarity'],
+                          row['morgan_similarity'], row['maccs_similarity'], row['similar_count']]
+                if include_sources:
+                    source = row['evidence'].get('source')
+                    identifiers = [row[key] for key in ('molecule_chembl_id', 'document_chembl_id')
+                                   if row.get(key)]
+                    fields.append(' · '.join(filter(None, (source, *identifiers))) or '未记录来源')
+                lines.append('| ' + ' | '.join(cell(v) for v in fields) + ' |')
             if shown < len(rows) and rows[shown - 1]['final_similarity'] == rows[shown]['final_similarity']:
                 lines.extend(['', '截断处还有综合相似度相同的候选；行序不代表同分候选之间有可靠的优先级。'])
             if concise:
-                lines[0] = f'反向寻靶：前 {shown} 个候选靶点'
+                lines[0] = (f'本次排名只返回 {shown} 个候选靶点。' if count > shown
+                            else f'反向寻靶：前 {shown} 个候选靶点')
                 lines[2] = '结果是结构相似性线索，不能视为已确认靶点、结合能或活性预测；仍需实验验证。'
             else:
                 lines.extend(['', '来源 trace：' + cell(pointer['trace_id']),

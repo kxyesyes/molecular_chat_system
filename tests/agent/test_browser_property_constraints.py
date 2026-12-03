@@ -234,6 +234,28 @@ def test_lipinski_clarification_does_not_use_foreign_or_out_of_range_selection()
     assert batch_lipinski_followup('CCO 和 CCC，另外预测活性。', history, 's') is None
 
 
+def test_batch_lipinski_raw_precision_is_checked_per_descriptor():
+    from src.web.property_comparison import accepted_batch_property_evidence, batch_lipinski_followup
+    from src.agent.tools.drug_likeness_assessment import DrugLikenessAssessment
+
+    result = _generation_result()
+    result['tool_result_sequence'] = [result['tool_result_sequence'][1]]
+    rows = result['tool_result_sequence'][0]['data']
+    for row in rows:
+        row['properties'].update(molecular_weight=500, logp=5, hba=10, hbd=5)
+        row['raw_properties'] = dict(molecular_weight=500)
+        if row['smiles'] == 'CCN':
+            row['raw_properties']['logp'] = 5.0001
+    evidence = accepted_batch_property_evidence(result, '比较 CCO 和 CCN 的性质。', 's')
+    followup = '分别判断这两个分子是否符合 Lipinski 五规则。'
+    readback = batch_lipinski_followup(followup, [dict(agent_used=True, batch_property_evidence=evidence)], 's')
+    assert readback['status'] == 'partial'
+    assert '舍入' in next(line for line in readback['content'].splitlines() if 'CCO' in line)
+    assert '超过 1 项阈值' in next(line for line in readback['content'].splitlines() if 'CCN' in line)
+    assessment = DrugLikenessAssessment()._assess_lipinski_violations(500, 5.0001, 10, 5)
+    assert assessment['violations'] == ['logp'] and assessment['compliance']
+
+
 @pytest.mark.parametrize("mass,status", [(449.9, "supported"), (450.0, "unverified"),
                                          (500.0, "evaluated_not_improved"), (None, "unverified")])
 def test_optimization_cannot_ignore_explicit_molecular_weight_bound(mass, status):

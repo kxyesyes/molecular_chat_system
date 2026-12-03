@@ -327,6 +327,28 @@ def test_reviewed_property_activity_comparison_without_admet_executes(tmp_path, 
     assert "ADMET 风险提示（描述性）" not in complete["content"]
 
 
+def test_displaying_raw_activity_and_consistency_keeps_both_ordered_comparison_observations(tmp_path):
+    query = '比较 CCO 和 CCN 的理化性质与 BuChE 活性，保留原始预测和一致性。'
+    raw_rows = [prediction('CCO', 4.5), prediction('CCN', 4.9)]
+    handler, activity, admet = handler_for(tmp_path, raw_rows)
+    history = []
+    complete, frames = turn(handler, query, history)
+    assert complete['status'] == 'completed', complete['content']
+    result = next(f for f in frames if f['type'] == 'agent_result')
+    assert [i['tool_name'] for i in result['tool_result_sequence']] == ['property_calculator', 'activity_predictor']
+    assert len(activity.calls) == 1 and not admet.calls
+    saved = history[-1]
+    assert saved['activity_display_order'] == ['CCO', 'CCN']
+    evidence = saved['activity_evidence']
+    assert evidence['smiles'] == ['CCO', 'CCN'] and evidence['session_id'] == 'synthetic-socket'
+    assert [r['predicted_pIC50'] for r in evidence['observations'][0]['data']] == [4.5, 4.9]
+    assert all(r['requested_target'] == 'BuChE' and r['classification_regression_consistent'] is True
+               for r in evidence['observations'][0]['data'])
+    candidates = saved['candidate_evidence']['candidates']
+    assert [row['canonical_smiles'] for row in candidates] == evidence['smiles']
+    assert all('logp' in row['raw_properties'] for row in candidates)
+
+
 @pytest.mark.parametrize("suffix,ranked", [
     ("", False), ("不要排序。", False), ("do not rank.", False),
     ("按活性证据排序。", True), ("按预测 pIC50 降序排序。", True),
@@ -466,6 +488,7 @@ def test_plain_view_keeps_input_order_without_rank_title_column_or_raw_mutation(
 @pytest.mark.parametrize("query", [UI_QUERY, DISPLAY_QUERY])
 def test_plain_view_retains_concrete_disagreement_exclusion_and_failed_raw_data(query):
     result = accepted_result([prediction("CCO", 4.5), prediction("CCN", 6.4, consistent=False)])
+    result["tool_result_sequence"][0].update(status="partial", success=False)
     result["tool_result_sequence"].append({
         "tool_name": "admet_predictor", "status": "failed", "success": False, "data": None,
         "error": {"message": "synthetic model unavailable"}, "warnings": [], "quality": {}, "provenance": {},
@@ -475,6 +498,8 @@ def test_plain_view_retains_concrete_disagreement_exclusion_and_failed_raw_data(
     assert view is not None and view["status"] == "partial"
     assert "`CCN`：分类与回归不一致，需复核" in view["summary_answer"]
     assert "| CCN | BuChE |" not in view["summary_answer"]
+    excluded = next(line for line in view["summary_answer"].splitlines() if "`CCN`：" in line)
+    assert "活性概率 0.2" in excluded and "pIC50 6.4" in excluded
     assert "6.4" in view["final_answer"] and "synthetic model unavailable" in view["final_answer"]
     assert "ADMET 预测：" in view["summary_answer"]
     assert result == before

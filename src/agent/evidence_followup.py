@@ -64,6 +64,10 @@ def comparison_tools(query):
     return tuple(tools + ["activity_predictor"]) if tools else ()
 
 
+def recorded_ranking_requested(query):
+    return bool(_FOLLOWUP.fullmatch(query))
+
+
 def ranking_requested(query):
     """Share positive evidence-ordering intent between planning and display."""
     from src.agent.planning.request_parsing import positive_intent_text
@@ -283,7 +287,16 @@ def _render(smiles, observations, trace_id, tools, *, reused=False, activity_bou
                 values.append(risk)
             lines.append("| " + " | ".join(_cell(value) for value in values) + " |")
     lines.extend(["", "排除原因："])
-    lines.extend(f"- `{_cell(smi)}`：{reason}。原始预测保留。" for smi, reason in excluded)
+    from .activity_evidence_inspection import valid_inspection_evidence
+    raw_available = bool(excluded and activity and valid_inspection_evidence(
+        {"observations": [by_tool["activity_predictor"]]}))
+    for smi, reason in excluded:
+        row = activity.get(smi) or {}
+        note = f"- `{_cell(smi)}`：{reason}。"
+        if raw_available and row.get("classification_regression_consistent") is False:
+            note += (f"原始活性概率 {_cell(row['activity_probability'])}，"
+                     f"预测 pIC50 {_cell(row['predicted_pIC50'])}。")
+        lines.append(note)
     if not excluded:
         lines.append("无候选被排除：全部候选通过检查；不因用户提到‘另外的候选’而虚构排除。")
     if issues:
@@ -345,16 +358,23 @@ def _converted_activity(row, unit, explain):
             'success': not bool(review)}
 
 
-def named_activity_readback(query, history, session_id):
-    """Resolve a named batch within this socket, then use ordinary read-only evidence handling."""
+def activity_conversion(query):
+    return _PIC50_CONVERSION.fullmatch(query) or _PIC50_NATURAL_CONVERSION.fullmatch(query)
+
+
+def named_activity_request(query):
     from .activity_evidence_inspection import inspection_request
     name = _NAMED_ACTIVITY_BATCH.fullmatch(query)
+    if name and (activity_conversion(name['question']) or isinstance(inspection_request(name['question']), dict)):
+        return name
+
+
+def named_activity_readback(query, history, session_id):
+    """Resolve a named batch within this socket, then use ordinary read-only evidence handling."""
+    name = named_activity_request(query)
     if not name or history is None:
         return None
     question = name['question']
-    if not (_PIC50_NATURAL_CONVERSION.fullmatch(question) or _PIC50_CONVERSION.fullmatch(question)
-            or isinstance(inspection_request(question), dict)):
-        return None
     batches = {}
     target = name['target'].casefold()
     for entry in reversed(history):
@@ -443,7 +463,7 @@ def followup_answer(query, history, session_id):
     owned = isinstance(previous, dict) and session_id and previous.get('session_id') == session_id
     order = last.get('activity_display_order', ()) if owned else ()
     current = last.get('activity_position') if order else None
-    conversion = _PIC50_CONVERSION.fullmatch(query) or _PIC50_NATURAL_CONVERSION.fullmatch(query)
+    conversion = activity_conversion(query)
     request = None
     selector = None
     position = current
@@ -556,7 +576,7 @@ def followup_answer(query, history, session_id):
                 '可查看上一轮的原始活性概率、pIC50、分类、一致性和排除原因；'
                 '新增指标或其他靶点没有可对应证据，请拆分请求。',
                 'status': 'not_calculated', 'success': False}
-    if inspection is None and not _FOLLOWUP.fullmatch(query):
+    if inspection is None and not recorded_ranking_requested(query):
         return None
     if owned:
         # Recheck detached data; never trust a history flag or assistant prose.

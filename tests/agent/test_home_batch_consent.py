@@ -34,7 +34,8 @@ def test_invalid_batch_gets_specific_clarification_without_starting_docking():
     async def run():
         controller = object.__new__(DockingChatController)
         controller.enabled = True
-        controller.runtime = SimpleNamespace(sockets=[], closing=False, references=None)
+        controller.runtime = SimpleNamespace(sockets=[], closing=False, references=None,
+                                             application=SimpleNamespace(model=None))
         frames = []
         async def send(_text, *, capture):
             frames.append(json.loads(capture()))

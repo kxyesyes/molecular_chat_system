@@ -26,6 +26,7 @@ _HANDLERS = []
 
 class PlannedWebModel:
     """Propose each immutable compiled step once; Pi still owns the loop."""
+    accepts_repeat = False
     def __init__(self):
         self.messages = []
         self.errors = []
@@ -34,9 +35,19 @@ class PlannedWebModel:
         pytest.fail('scientific presentation must not invoke model prose generation')
 
     async def decide(self, messages, **kwargs):
+        if 'offered_count' in (messages[-1].get('content') or ''):
+            return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                text='repeat' if self.accepts_repeat else 'other', evidence_ids=[]), None, 'repeat-review',
+                {'model': 'offline-business-protocol', 'request_attempts': 1})
         self.messages.append(deepcopy(messages))
         try:
             prompt = messages[0]['content']
+            if prompt.startswith('Resolve a reference to a previously displayed result.'):
+                # This fixture scripts compiled obligations. A structured read it did not
+                # select is an abstention, rather than a malformed scientific protocol.
+                decision = FinishDecision(version='1', action='finish', response_kind='chat',
+                                          text='{}', evidence_ids=[])
+                return DecisionResponse(decision, None, 'read-' + str(len(self.messages)), {})
             marker = '. Immutable result requirements (not a tool sequence): '
             requirements, _ = json.JSONDecoder().raw_decode(prompt.split(marker, 1)[1])
             assert requirements['profile'] == 'medchat-web-v1'

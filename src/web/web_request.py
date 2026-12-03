@@ -40,7 +40,8 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
                         prior_candidate_context=None, prior_activity_context=None, tool_free_consultation=False,
                         implicit_records=None,
                         descriptor_repeat_of=None, prediction_tool=None, prediction_smiles=(), prediction_rows=None,
-                        prediction_row_count=None, target_accessions=None):
+                        prediction_row_count=None, target_accessions=None, repeat_evaluation=None, reviewed_card=None,
+                        describe_literal_structures=False):
     envelope = validate_request_envelope(payload, session_id=session_id, trace_id=trace_id,
                                         config_generation=config_generation)
     from src.agent.contracts.activity_training_request import requests_activity_training
@@ -58,9 +59,12 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
         query = envelope.query
         if tool_free_consultation:
             from src.agent.contracts.consultation_request import (
-                asks_about_given_information, mentions_assay_concentration, tool_free_consultation_requested)
+                asks_about_given_information, mentions_assay_concentration, tool_free_consultation_requested,
+                unbound_molecular_question)
+            from src.agent.contracts.docking_intent import explicit_docking_action
             if (tool_free_consultation is not True
                     or not (tool_free_consultation_requested(query) or mentions_assay_concentration(query)
+                            or explicit_docking_action(query) or unbound_molecular_question(query)
                             or asks_about_given_information(query, prior_activity_context=prior_activity_context,
                                                             prior_candidate_context=prior_candidate_context))
                     or envelope.reference is not None or envelope.selection is not None):
@@ -82,7 +86,10 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
             if references is not None and not missing_subject:
                 try:
                     selected = references.resolve(query, envelope.reference, envelope.selection,
-                        session_id=session_id, enable_tools=envelope.enable_tools)
+                        session_id=session_id, enable_tools=envelope.enable_tools,
+                        **({'conditional_goal': True} if repeat_evaluation or reviewed_card else {}))
+                    if reviewed_card is not None and selected != reviewed_card:
+                        raise ValueError('The selected card is no longer current.')
                     query = references.continuation_query(query, selected, session_id=session_id)
                 except ValueError:
                     raise DecisionAdmissionError('scientific_reference_unavailable') from None
@@ -97,6 +104,10 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
                       'decision_output_limit': max_output_tokens,
                       'decision_input_max_chars': input_max_chars,
                       'decision_history_max_chars': history_max_chars})
+        if repeat_evaluation is not None:
+            repeat_evaluation.validate(envelope, molecular_input, selected)
+            context.active_skill = 'comprehensive_evaluation'
+            context.metadata['repeat_evaluation'] = repeat_evaluation.metadata()
         if descriptor_repeat_of is not None and selected is not None:
             # A requested recomputation has its own reference claim. Retrying that
             # same calculation still uses the same prior trace and claim.
@@ -144,6 +155,11 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
             # complete record set or omit it, never silently drop rows or fields.
             if len(json.dumps(available, ensure_ascii=False, separators=(',', ':'))) <= history_max_chars:
                 records = available
+        if (describe_literal_structures and not required and envelope.reference is None
+                and envelope.selection is None and query == envelope.query):
+            from .default_tool_selection import literal_structure_context
+            if structures := literal_structure_context(query):
+                records = {**records, 'input_structures': structures}
         if not required and records:
             # A server-owned snapshot supports interpretation only. Seal it in
             # the same immutable request and provider budget as the question.
@@ -179,9 +195,9 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
     except DecisionAdmissionError:
         raise
     except (ValueError, TypeError) as exc:
-        from src.agent.scientific_session.web_requirements import UnroutedPrediction
-        if isinstance(exc, UnroutedPrediction):
-            # Only the closed tool name is available to the server-side selector.
+        from src.agent.scientific_session.web_requirements import UnroutedDocking, UnroutedPrediction
+        if isinstance(exc, (UnroutedPrediction, UnroutedDocking)):
+            # The compiler reason lets the runtime review intent without granting a tool.
             raise DecisionAdmissionError('request_clarification_required') from exc
         if exc.args == ('decision_input_budget_exceeded',):
             raise DecisionAdmissionError('decision_input_budget_exceeded') from None

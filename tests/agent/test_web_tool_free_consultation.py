@@ -19,12 +19,115 @@ QUESTIONS = [QUESTION,
     'Why can docking scores disagree with measured binding affinity? Do not run any tools.',
 ]
 
+
+@pytest.mark.parametrize('query,previous', [
+    ('为什么 Ki 和 IC50 不能当作同一个指标？', False),
+    ('科研新人常把 ADMET 模型不可用理解成化合物安全，错在哪里？', False),
+    ('如果软件提示活性模型不可用，这代表分子没有活性吗？', True),
+    ('为什么通过 Lipinski 规则仍不能证明一种药物安全？', True),
+])
+def test_unbound_concepts_are_interpreted_before_a_predictor_claim(actual_app, query, previous):
+    async def run():
+        stages = []
+        async def respond(payload):
+            prompt = '\n'.join(m['content'] for m in payload['messages'] if m['role'] == 'system')
+            if 'Resolve a reference to a previously displayed result' in prompt:
+                return chat_decision('{"route":"new_work"}')
+            if 'Classify the entire unchanged current request' in prompt:
+                stages.append('intent')
+                assert payload['messages'][-1]['content'] == query
+                return intent_http_response('general_knowledge')
+            marker = '. Immutable result requirements (not a tool sequence): '
+            assert marker in prompt
+            assert 'state each unverified premise conditionally before the inference' in prompt
+            assert 'Do not attach invented example measurements' in prompt
+            requirements, _ = json.JSONDecoder().raw_decode(prompt.split(marker,1)[1])
+            assert requirements['steps'] == []
+            meta = requirements['request']['metadata']
+            assert meta['capabilities'] == {'scientific_tools':False, 'rag':False}
+            assert not any(key.startswith('prior_') for key in meta)
+            assert 'CCO' not in payload['messages'][-1]['content']
+            stages.append('answer')
+            return chat_decision('这是两个不同的概念。')
+        async with actual_app(ordinary_policy=None, respond=respond) as b:
+            async with ActualSocket(b.app, await cookie_for(b.app)) as socket:
+                await socket.ready()
+                if previous:
+                    sender, = b.app.decision_runtime.sockets
+                    from tests.agent.test_displayed_science_intent import descriptor_table
+                    record = descriptor_table()
+                    record['batch_property_evidence'].update(session_id=sender.scope['agent_session_id'],tool_version='1')
+                    sender.scientific_memory[:] = [record]
+                result = result_of(await socket.turn({'message':query}))
+                assert result['success'] and stages == ['intent','answer'], (result, stages, b.protocol_errors)
+                if previous:
+                    assert sender.scientific_memory[-1]['descriptor_carry']['batch_property_evidence'] == record['batch_property_evidence']
+                assert not b.app.agent_state_store.get_tool_executions(result['trace_id'])
+                b.rag.retrieve.assert_not_called()
+    asyncio.run(run())
+
+
+def test_concept_and_requested_prediction_are_not_replaced_by_a_zero_tool_answer(actual_app):
+    query = '活性模型不可用是什么意思？同时请预测我的新分子的活性。'
+    async def run():
+        selected = []
+        async def respond(payload):
+            prompts = ' '.join(m['content'] for m in payload['messages'] if m['role'] == 'system')
+            if 'Classify the entire unchanged current request' in prompts:
+                selected.append(payload['messages'][-1]['content'])
+                return intent_http_response('mixed', unresolved=True)
+            assert '"tool_free_consultation":true' not in prompts.replace(' ', '')
+            return chat_decision('请提供新分子的结构。')
+        async with actual_app(ordinary_policy=None, respond=respond) as b:
+            async with ActualSocket(b.app, await cookie_for(b.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message':query}))
+                assert selected == [query] and not result['success']
+                assert not b.app.agent_state_store.get_tool_executions(result['trace_id'])
+                assert not b.protocol_errors
+    asyncio.run(run())
+
+
+def test_mixed_concept_with_a_complete_structure_stays_with_its_scientific_executor():
+    from src.agent.contracts.consultation_request import unbound_molecular_question
+    assert not unbound_molecular_question('Ki 与 IC50 为什么不能互换？再算 CCO 的分子量。')
+    assert not unbound_molecular_question('ADMET 分数怎么看？再把候选导出到文件。')
+
 ASSAY_QUESTION = ('组会要讨论两个化合物。假设同一靶点的 Vina 分数 A 为 −9.1、B 为 −7.4 kcal/mol，'
                   '同一生化实验的 IC50 则是 A 为 300 nM、B 为 30 nM。哪个在这个实验里更强？'
                   '哪个结合更紧？如果只能补做一种实验来回答第二个问题，你会选什么？')
 
 NEIGHBOR_QUESTION = ('假设这个新骨架与训练集最近邻的 ECFP4 Tanimoto 是 0.88，近邻在同一测定中有阳性也有阴性。'
                      '仅据这些信息，我能在组会上说它一定域外，或者这个分子的预测一定可靠吗？请用三句话回答。')
+
+
+@pytest.mark.parametrize('extra,kind', [('', 'general_knowledge'), ('讲完就实际运行对接。', 'mixed')])
+def test_docking_example_after_controller_fallback_only_permits_discussion(actual_app, monkeypatch, extra, kind):
+    question = '用一段示例说明为什么选择 PDB 6SAM 和配体 CCO 进行分子对接。' + extra
+    explanation = '可以把 6SAM 当作受体示例、CCO 当作配体示例，演示如何提出可检验的结合姿势假设。'
+    async def scenario():
+        async def respond(payload):
+            if any(tool['function']['name'] == 'ordinary_intent' for tool in payload.get('tools', [])):
+                assert payload['messages'][-1]['content'] == question
+                return intent_http_response(kind, unresolved=bool(extra))
+            return chat_decision(explanation)
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async def defer(prompt, **kwargs):
+                assert json.loads(prompt.split('\n')[-1])['question'] == question
+                return 'other'
+            monkeypatch.setattr(bundle.model, 'generate', defer)
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message': question}))
+                assert result['status'] == ('rejected' if extra else 'completed')
+                if not extra:
+                    assert explanation == result['final_answer']
+                assert not bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+                assert not result['tool_result_sequence']
+                controller = bundle.app.chat_handler.docking_controller
+                if controller:
+                    assert not controller.coordinator._roots
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('extra,kind', [('', 'general_knowledge'), ('再计算 CCO 和 CCN 的相似度。', 'mixed')])

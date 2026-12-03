@@ -147,6 +147,41 @@ def test_exact_pdb_request_does_not_hide_unknown_molecular_metric():
     assert 'metric:unreviewed' in _unreviewed_metric_capabilities(query)
 
 
+def test_requested_endpoint_after_prediction_subject():
+    from src.web.decision_chat import _requested_admet_endpoints
+    query = '请预测 CCO 的 DILI，只显示这个端点的数值。'
+    plan = ScientificObligationCompiler().compile(query)
+    assert plan.status == 'ready' and plan.required_tools == ('admet_predictor',)
+    assert plan.smiles == 'CCO' and _requested_admet_endpoints(query) == ('DILI',)
+
+
+def test_ordered_structures_and_display_instruction_are_not_metric_names():
+    query = '请按 CCO、CCN 的顺序计算这两个分子的 logP，列出各自的结果。'
+    plan = ScientificObligationCompiler().compile(query)
+    assert plan.status == 'ready' and plan.required_tools == ('property_calculator',)
+
+
+@pytest.mark.parametrize('subjects', ['CCO 和阿司匹林', '阿司匹林、CCN'])
+def test_forward_prediction_requires_every_subject(subjects):
+    plan = ScientificObligationCompiler().compile(f'请预测 {subjects} 的 DILI。')
+    assert plan.status != 'ready' and not plan.steps
+
+
+@pytest.mark.parametrize('separator', ['，', ',', '、'])
+def test_forward_prediction_keeps_entire_endpoint_list(separator):
+    from src.web.decision_chat import _requested_admet_endpoints
+    query = f'预测 CCO 和 CCN 的 BBB{separator}DILI 和 hERG，只显示这三个端点。'
+    plan = ScientificObligationCompiler().compile(query)
+    assert plan.status == 'ready' and plan.smiles.splitlines() == ['CCO', 'CCN']
+    assert _requested_admet_endpoints(query) == ('BBB_Martins', 'DILI', 'hERG')
+
+
+def test_descriptor_count_must_agree_with_supplied_structures():
+    query = '请按 CCO、CCN 的顺序计算这三个分子的 logP，列出各自的结果。'
+    plan = ScientificObligationCompiler().compile(query)
+    assert plan.status != 'ready' and not plan.steps
+
+
 def test_direct_cyp3a4_inhibition_request_uses_admet_tool():
     query = '请预测分子 SMILES: CCO 的 CYP3A4 抑制风险，给出预测结果并说明能否直接当作人体不良反应概率。'
     compiler = ScientificObligationCompiler()
@@ -389,6 +424,15 @@ def test_named_labeled_structures_are_compared():
     assert set(plan.metrics) == {'mw', 'logp', 'tpsa'}
 
 
+@pytest.mark.parametrize(('subjects', 'expected'), [
+    ('CCO、CCN 二者', ['CCO', 'CCN']), ('CCO、CCN、CO 三者', ['CCO', 'CCN', 'CO']),
+    ('CCO、CCN 三者', []), ('CCO、阿司匹林 两者', []), ('CCO、CCN$bad 二者', []),
+])
+def test_a_collective_subject_count_checks_the_complete_structure_list(subjects, expected):
+    plan = ScientificObligationCompiler().compile(f'请比较 {subjects} 的分子量。')
+    assert (plan.smiles.splitlines() if plan.status == 'ready' else []) == expected
+
+
 def test_oral_significance_explanation_retains_both_calculation_and_explanation():
     from src.web.web_business import WebTurnProjection
     query = ('比较阿司匹林（CC(=O)Oc1ccccc1C(=O)O）和布洛芬（CC(C)Cc1ccc(C(C)C(=O)O)cc1）'
@@ -558,6 +602,25 @@ def test_property_comparison_does_not_drop_unknown_metric():
     plan = ScientificObligationCompiler().compile('比较 CCO 和 CCN 的分子量、LogP 和 FooMetric。')
     assert plan.status == 'rejected'
     assert not plan.steps
+
+
+@pytest.mark.parametrize('prefix, question, metric', [
+    ('请比较 CCO 和 CCN 的分子量', '告诉我谁更重', 'mw'),
+    ('请计算 CCN 和 CCO 的 TPSA 与分子量', '哪项的 TPSA 较大', 'tpsa'),
+    ('请计算 CCO 和 CCN 的 logP', '请指出哪一个较低', 'logp'),
+])
+def test_rank_read_binds_an_existing_descriptor_without_swallowing_other_operations(prefix, question, metric):
+    from src.web.web_business import WebTurnProjection
+    compiler = ScientificObligationCompiler()
+    query = prefix + '，' + question + '？'
+    view = WebTurnProjection(query, 'session-check', [])
+    assert view.property_comparison_requested
+    assert view.comparison_metric == metric
+    assert compiler.compile(query).status == 'ready'
+    assert compiler.compile(view.execution_query()).status == 'ready'
+    for malformed in (prefix + ' 和 FooMetric，' + question, query + '再计算 LogD。',
+                      prefix + '，' + question + '并生成新分子'):
+        assert compiler.compile(WebTurnProjection(malformed, 'session-check', []).execution_query()).status == 'rejected'
 
 
 @pytest.mark.parametrize('query', [

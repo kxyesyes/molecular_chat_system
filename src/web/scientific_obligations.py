@@ -21,6 +21,10 @@ from pydantic import (
 )
 
 from src.agent.orchestrators.base import WorkflowStep
+from src.agent.contracts.descriptor_request import (
+    DRUG_LIKENESS_REQUEST as _DRUG_LIKENESS_REQUEST, PREDICT_ACTION as _PREDICT_ACTION,
+    PROFILE_ACTION as _PROFILE_ACTION, PROPERTY_REQUEST as _PROPERTY_REQUEST, descriptor_topic_without_action,
+)
 from src.agent.planning.request_parsing import positive_intent_text, without_past_result_actions
 from src.agent.tools.base_tool import BaseMolecularTool
 from src.agent.tools.molecular_input import (
@@ -415,27 +419,9 @@ _METRIC_PATTERNS: tuple[tuple[Metric, tuple[re.Pattern[str], ...]], ...] = (
         ),
     ),
 )
-_PROPERTY_REQUEST = re.compile(
-    r"分子(?:的)?(?:理化)?(?:性质|属性)|理化性质|描述符|"
-    r"molecular\s+(?:properties?|descriptors?)|"
-    r"\b(?:properties?|descriptors?|property_calculator)\b",
-    re.I,
-)
 _NAMED_MOLECULE_HINT = re.compile(
     r"[\u4e00-\u9fff]{2,32}的(?:分子|理化|类药|成药|LogP|TPSA|QED|分子量)|"
     r"\b(?:of|for)\s+[A-Za-z][A-Za-z0-9 -]{1,40}(?=$|[,.!?;，。；])",
-    re.I,
-)
-_DRUG_LIKENESS_REQUEST = re.compile(
-    r"类药性|成药性|药物相似性|drug[-\s]?likeness|druglike|"
-    r"lipinski|rule\s+of\s+five|五规则",
-    re.I,
-)
-_PREDICT_ACTION = r"预测(?!\s*(?:值|数值|结果|分数|概率\s*分(?:组|箱)))"
-_PROFILE_ACTION = re.compile(
-    rf"计算|分析|评估|{_PREDICT_ACTION}|返回|"
-    r"(?<!写进|写入|放进|纳入|用于)报告|给出|展示|显示|比较|对比|"
-    r"\b(?:calculate|compute|evaluate|predict|analy[sz]e|report|return|show|compare)\b",
     re.I,
 )
 _UNREVIEWED_METRICS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -565,6 +551,19 @@ _ADMET_ENDPOINT_PREDICTION = re.compile(
     r'(?<![A-Za-z0-9_])(?:hERG|DILI|BBB)'
     r'(?:\s*(?:和|与|及|、|,|，|and)\s*(?:hERG|DILI|BBB))*'
     r'\s*(?:的\s*)?预测(?:结果|值)?(?![A-Za-z0-9_])', re.I)
+_PREDICT_SUBJECT_ENDPOINT = re.compile(
+    r'预测\s*([^，,。；;！？!?\n]{1,500}?)\s*的\s*'
+    r'((?:DILI|hERG|BBB)(?:\s*(?:和|与|及|、|，|,|and)\s*(?:DILI|hERG|BBB))*)'
+    r'(?=\s*(?:[，,。；;！？!?]|$))', re.I)
+_MOLECULE_COUNT = re.compile(r'这\s*([两一二三四五六七八九十\d]+)\s*个分子')
+
+
+def endpoint_prediction_text(query: str) -> str:
+    """Keep endpoint separators out of the molecular input parser's batch fields."""
+    def normalize(match):
+        endpoints = re.sub(r'[，,]', '和', match[2])
+        return f'预测 {match[1]} 的 {endpoints}预测值'
+    return _PREDICT_SUBJECT_ENDPOINT.sub(normalize, query)
 
 
 def solubility_prediction_requested(query: str) -> bool:
@@ -578,7 +577,7 @@ _ADMET_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_])(?:hERG\s*(?:和|与|、|,)\s*DILI|DILI\s*(?:和|与|、|,)\s*hERG)(?![A-Za-z0-9_])|"
     r"absorption|distribution|metabolism|excretion|toxicity|toxic|"
     r"吸收|分布|代谢|排泄|毒性|" + _BBB_REQUEST.pattern + '|' + _CYP3A4_INHIBITION.pattern + '|' + _CYP3A4_SUBSTRATE.pattern
-    + '|' + _ADMET_ENDPOINT_PREDICTION.pattern,
+    + '|' + _ADMET_ENDPOINT_PREDICTION.pattern + '|' + _PREDICT_SUBJECT_ENDPOINT.pattern,
     re.I,
 )
 _FOCUSED_ADMET_ENDPOINTS = re.compile(
@@ -645,9 +644,53 @@ def requested_descriptor_metrics(query: str) -> tuple[Metric, ...]:
     return ()
 
 
+DESCRIPTOR_COMPARATIVE = re.compile(r'(?:更|较|最)(轻|重|高|低|大|小|亲脂|亲油|疏水)'
+                                    r'|\b(heavier|heaviest|lighter|lightest|higher|highest|lower|lowest)\b', re.I)
+
+
+def descriptor_rank_read(query: str) -> tuple[str, Metric] | None:
+    """Bind a presentation clause to a descriptor independently requested in the preceding calculation."""
+    parts = re.split(r'[，,；;。！？!?\n]', query.rstrip(' \t\r\n。.!！?？'))
+    if len(parts) < 2 or not parts[-1].strip():
+        return None
+    clause = parts[-1].strip()
+    direction = DESCRIPTOR_COMPARATIVE.search(clause)
+    if not direction:
+        return None
+    order = direction[0].casefold()
+    previous = query[:query.rfind(clause)].rstrip(' \t\r\n，,；;。！？!?')
+    present = requested_descriptor_metrics(previous)
+    clause = clause[:direction.start()] + ' ' + clause[direction.end():]
+    # Bind the field and comparison separately. Only grammatical words may remain;
+    # an extra endpoint, condition, unit or action stays in the scientific request.
+    fields = set()
+    for metric, aliases in _METRIC_PATTERNS:
+        for alias in aliases:
+            if alias.search(clause):
+                fields.add(metric)
+                clause = alias.sub(' ', clause)
+    if re.search(r'轻|重|heav|light', order):
+        fields.add('mw')
+    elif re.search(r'亲脂|亲油|疏水', order):
+        fields.add('logp')
+    fields = fields or set(present)
+    if len(fields) != 1 or not fields.issubset(present) or 'formula' in fields:
+        return None
+    if not re.search(r'谁|哪|\bwhich\b', clause, re.I):
+        return None
+    rest = re.sub(r'告诉我|指出|说明|判断|看看|比较|并且|以及|分子|结构|候选|哪一个|哪个|'
+                  r'哪一项|哪项|哪一种|哪种|哪|谁|请|并|再|的|是|一些|一点|些|吗|呢|'
+                  r'\b(?:and|please|tell|me|show|say|which|one|is|the|molecule|compound|has|value)\b', '', clause, flags=re.I)
+    if rest.strip():
+        return None
+    return previous, fields.pop()
+
+
 def _unreviewed_metric_capabilities(query: str) -> tuple[str, ...]:
     from src.agent.contracts.comparison_presentation import without_comparison_presentation
     query = without_comparison_presentation(positive_intent_text(query))
+    if rank_read := descriptor_rank_read(query):
+        query = rank_read[0]
     # A separate, reviewed assessment action is not another descriptor name.
     # Keep surrounding words so unknown metrics remain subject to validation.
     query = re.sub(r'(?:并且?|以及)?\s*(?:评估|评价|分析|检查|核对|判断是否符合)\s*'
@@ -739,6 +782,8 @@ def _metric_list_is_explicit(query: str) -> bool:
 def _metric_list_has_unknown_token(query: str) -> bool:
     """Reject explicit metric lists instead of treating unknown terms as prose."""
     query = OPTIMIZATION_INTERPRETATION.sub('', query)
+    query = re.sub(r'([，,；;])\s*(?:列出|显示|给出)\s*(?:各自|分别)(?:的)?(?:结果|数值)'
+                   r'(?=\s*[，,。；;！？!?]|\s*$)', r'\1', query)
     # A forward reference introduces the explicit structure list, not a metric.
     # Only strip the complete grammatical subject; keep every following metric.
     query = re.sub(r'^\s*(?:请\s*)?(?:计算|比较|对比)\s*(?:以下|下列|下面)'
@@ -894,7 +939,7 @@ def _metric_list_has_unknown_token(query: str) -> bool:
         # The bare subject in "计算分子的分子量" is not a metric. Consume
         # only this complete leading qualifier, so metrics after 的 (including
         # unknown ones) are still scanned rather than hidden by that boundary.
-        clause = re.sub(r"^\s*(?:分子|它|这个分子|该分子)\s*的\s*", "", clause, count=1)
+        clause = re.sub(r"^\s*(?:(?:这[两一二三四五六七八九十\d]+个|这个|该)?分子|它)\s*的\s*", "", clause, count=1)
         end = _METRIC_LIST_END.search(clause)
         if end:
             clause = clause[:end.start()]
@@ -1091,10 +1136,8 @@ class ScientificObligationCompiler:
         positive = positive_intent_text(query)
         from src.agent.utils.validators import InputValidator
         if (re.search(r'综合评价|全面评价', positive)
-                and (re.search(r'反向寻靶|潜在靶点', positive)
-                     or re.search(r'重复执行\s*\d+\s*次', positive))
-                and not (set(_unreviewed_metric_capabilities(
-                    re.sub(r'比较每次调用的工具顺序、事件流和最终结论是否一致', '', positive)))
+                and re.search(r'反向寻靶|潜在靶点', positive)
+                and not (set(_unreviewed_metric_capabilities(positive))
                     - {'metric:activity', 'metric:pic50'})):
             return False
         if (_explicit_admet_request(positive)
@@ -1138,7 +1181,7 @@ class ScientificObligationCompiler:
             # Candidate selection uses positive intent, never prohibited names.
             query = positive
         if _PROPERTY_REQUEST.search(query) or _DRUG_LIKENESS_REQUEST.search(query):
-            return True
+            return not descriptor_topic_without_action(query)
         if _activity_agent_request(query) and not _explicit_admet_request(query):
             # Activity/pIC50 requests are owned by the full-Web activity
             # workflow.  Keep this profile scoped to property/ADMET work so
@@ -1262,6 +1305,15 @@ class ScientificObligationCompiler:
             metrics = _STANDARD_METRICS
         parser = BaseMolecularTool("scientific_obligation_compiler", "")
         input_query = expand_labeled_comparison(original_query)
+        for match in _PREDICT_SUBJECT_ENDPOINT.finditer(input_query):
+            subjects = match[1]
+            if re.search(r'和|与|及|、|\band\b', subjects, re.I):
+                from src.agent.planning.comparison_request import _whole_subject_list
+                subjects = re.sub(r'(?:分子\s*)?SMILES\s*[:：=]\s*', '', subjects, flags=re.I)
+                if not _whole_subject_list(subjects):
+                    return self._plan(status='clarification', original_query=original_query,
+                                      missing_fields=('smiles',), message='请为每个待预测分子提供有效 SMILES。')
+        input_query = endpoint_prediction_text(input_query)
         try:
             parsed_values = parse_molecular_inputs(input_query, parser, prose_pattern=_ADMET_ENDPOINT_PREDICTION)
         except MolecularInputMissing:
@@ -1313,6 +1365,13 @@ class ScientificObligationCompiler:
                 missing_capabilities=unsupported + unreviewed_metrics,
             )
 
+        from src.agent.contracts.displayed_row import ordinal_number
+        for count in _MOLECULE_COUNT.finditer(positive):
+            expected = ordinal_number(count[1].replace('两', '二'))
+            if expected != len(parsed_values):
+                return self._plan(status='clarification', original_query=original_query,
+                                  missing_fields=('smiles',),
+                                  message=f'请求写的是{count[0]}，实际读到 {len(parsed_values)} 个结构。请核对清单和数量。')
         subject = re.match(r'^\s*(?:请\s*)?(?:比较|对比)\s*(.+?)的', input_query)
         if subject and re.search(r'和|与|、|\band\b', subject.group(1), re.I):
             from src.agent.planning.comparison_request import _whole_subject_list
@@ -1347,6 +1406,17 @@ class ScientificObligationCompiler:
                 missing_capabilities=("molecular_properties",),
             )
 
+        return self._ready_plan(original_query, smiles, canonical_smiles, metrics, required_tools, batch)
+
+    def compile_bound_descriptors(self, query, tool, rows, *, metrics=()):
+        """Build the reviewed step from already bound structures and retain the user's question."""
+        if tool not in ('property_calculator', 'drug_likeness_assessment') or not 1 <= len(rows) <= 16:
+            raise ScientificObligationError('Unsupported descriptor tool or batch size.')
+        canonical = '\n'.join(ScientificPlan._canonicalize_direct_smiles(row) for row in rows)
+        metrics = tuple(metrics) or requested_descriptor_metrics(query) or _STANDARD_METRICS
+        return self._ready_plan(query, '\n'.join(rows), canonical, metrics, (tool,), len(rows) > 1)
+
+    def _ready_plan(self, original_query, smiles, canonical_smiles, metrics, required_tools, batch):
         steps: list[WorkflowStep] = []
         if "property_calculator" in required_tools:
             steps.append(

@@ -274,6 +274,10 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
         and requirement_payload.get('request', {}).get('metadata', {}).get('prior_candidate_context') is not None
         else '')
     if (candidate_context_guidance
+            and requirement_payload['request']['metadata']['prior_candidate_context'].get('admet_reads')):
+        from src.agent.admet_readback import READ_INSTRUCTION
+        candidate_context_guidance += READ_INSTRUCTION + ' For a broader consultation answer the complete request. '
+    if (candidate_context_guidance
             and requirement_payload['request']['metadata']['prior_candidate_context'].get('scope') == 'selected_descriptor'):
         candidate_context_guidance = (
             'Summarize the selected_smiles and its recorded properties from prior_candidate_context. '
@@ -349,6 +353,13 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
         'Never invent scientific inputs, numbers or citations. '
         + input_instructions + 'Failed or unavailable tools are not successful science. '
         + agent_role_instruction
+        + ('The input_structures in this request describe verified literal SMILES from the current user message. '
+           'Use each spelling as the molecular structure represented by its graph, never as an abbreviation for a '
+           'different compound. Graph atom and bond counts describe the parsed graph; hydrogens may be implicit. '
+           'Ground explanations in those structural features. Use the SMILES if a common name is uncertain. '
+           'These are input identities only; they do not imply measured properties or authorize calculations. '
+           if request_kind == 'chat' and policy is not None and policy.is_web
+           and requirement_payload.get('request', {}).get('metadata', {}).get('input_structures') else '')
         + scientific_concept_guidance + target_context_guidance + candidate_context_guidance + activity_context_guidance
         + ('For a free-form follow-up, first identify the user\'s goal and whether a supplied record answers it. '
            'Use only the relevant recorded facts. Ignore unrelated records when the topic changes. '
@@ -357,6 +368,11 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
            if target_context_guidance or candidate_context_guidance or activity_context_guidance else '')
         + ('This turn is a tool-free consultation. Explain concepts or interpret supplied/accepted records. '
            'Do not invent new candidate-specific computed values, retrieved sources, execution or readiness. '
+           'When illustrating a method with a real identifier, state each unverified premise conditionally '
+           'before the inference (for example, “若核实该结构含有参考配体，则…”). A final caveat cannot qualify '
+           'an earlier factual claim. Do not attach invented example measurements, co-crystal or pocket '
+           'features, ligand identities or similarity to a real PDB ID or SMILES. Explain which recorded '
+           'facts would justify the choice and what remains unknown. '
            'User premises and hypotheses are not verified observations. If a new result is requested, '
            'state that it has not been calculated or retrieved and ask the user to submit a separate execution request. '
            if requirement_payload.get('request', {}).get('metadata', {}).get('tool_free_consultation') is True else '')

@@ -20,6 +20,7 @@ from src.agent.tools.target_observation import resolution_preview, target_resolu
 
 
 MAX_PENDING_EVENTS = 128
+ADMET_PREVIEW_ENDPOINTS = 8
 SEND_TIMEOUT_SECONDS = 30
 _DISPLAY_WARNING = '部分显示内容已脱敏或省略，请查阅授权证据记录。'
 _TERMINAL_EVENTS = frozenset({'task_completed', 'task_partial', 'task_failed',
@@ -83,7 +84,7 @@ def scientific_display_answer(results, *, concise=False, metrics=None):
     return '\n'.join(lines)
 
 
-def property_table(rows, metrics):
+def property_table(rows, metrics, *, original_positions=None):
     """Display verified (SMILES, properties) rows in their supplied order."""
     columns = (
         ('formula', '分子式', 'molecular_formula'),
@@ -99,11 +100,13 @@ def property_table(rows, metrics):
     lines = [
         '## 分子性质计算结果',
         '',
-        '| SMILES | ' + ' | '.join(column[1] for column in selected) + ' |',
-        '|---|' + '|'.join('---' if column[0] == 'formula' else '---:' for column in selected) + '|',
+        ('| 原编号 ' if original_positions else '') + '| SMILES | ' + ' | '.join(column[1] for column in selected) + ' |',
+        ('|---:' if original_positions else '') + '|---|' + '|'.join('---' if column[0] == 'formula' else '---:' for column in selected) + '|',
     ]
-    for smiles, props in rows:
+    for i, (smiles, props) in enumerate(rows):
         structure = f'`{_display_cell(smiles)}`'
+        if original_positions:
+            structure = f'{original_positions[i]} | {structure}'
         lines.append('| ' + ' | '.join((structure, *(_display_cell(props.get(column[2]))
             for column in selected))) + ' |')
     return '\n'.join(lines)
@@ -113,7 +116,8 @@ def _requested_admet_endpoints(query):
     from src.agent.planning.request_parsing import positive_intent_text
     from .scientific_obligations import (_BBB_REQUEST, _COLLOQUIAL_BBB, _CYP3A4_INHIBITION,
                                          _CYP3A4_SUBSTRATE, _FOCUSED_ADMET_ENDPOINTS,
-                                         _ADMET_ENDPOINT_PREDICTION, solubility_prediction_requested)
+                                         _ADMET_ENDPOINT_PREDICTION, endpoint_prediction_text,
+                                         solubility_prediction_requested)
     if not isinstance(query, str):
         return ()
     positive = positive_intent_text(query)
@@ -128,15 +132,17 @@ def _requested_admet_endpoints(query):
     names = [name for match in matches
         for name in re.findall(r'[A-Za-z][A-Za-z0-9_-]{0,63}', match.group(1) or match.group(2))
         if name.casefold() not in {'adme', 'admet', 'and'}]
-    for match in _ADMET_ENDPOINT_PREDICTION.finditer(positive):
+    endpoint_query = endpoint_prediction_text(positive)
+    for match in _ADMET_ENDPOINT_PREDICTION.finditer(endpoint_query):
         names.extend({'herg': 'hERG', 'dili': 'DILI', 'bbb': 'BBB_Martins'}[name.casefold()]
                      for name in re.findall(r'hERG|DILI|BBB', match.group(), re.I))
+    from src.agent.admet_readback import ENDPOINT_ALIASES
+    endpoint_name = '(?:' + '|'.join(map(re.escape, ENDPOINT_ALIASES)) + r'|[A-Za-z][A-Za-z0-9_-]{0,63})'
     focused_lists = re.finditer(
-        r'重点(?:列出|查看|关注|给出)\s*(?:各自的)?\s*'
-        r'([A-Za-z][A-Za-z0-9_-]{0,63}(?:\s*(?:、|，|,|和|与|及|and)\s*'
-        r'[A-Za-z][A-Za-z0-9_-]{0,63})*)\s*(?=[，,。；;！？!?]|$)', positive, re.I)
-    names.extend(name for match in focused_lists
-                 for name in re.findall(r'[A-Za-z][A-Za-z0-9_-]{0,63}', match.group(1))
+        rf'重点(?:列出|查看|关注|给出)\s*(?:各自的)?\s*({endpoint_name}'
+        rf'(?:\s*(?:、|，|,|和|与|及|and)\s*{endpoint_name})*)\s*(?=[，,。；;！？!?]|$)', positive, re.I)
+    names.extend(ENDPOINT_ALIASES.get(name.casefold(), name) for match in focused_lists
+                 for name in re.split(r'\s*(?:、|，|,|和|与|及|\band\b)\s*', match[1], flags=re.I)
                  if name.casefold() not in {'adme', 'admet', 'and'})
     included_lists = re.finditer(
         r'(?:包括|包含)\s*([A-Za-z][A-Za-z0-9_-]{0,63}'
@@ -176,7 +182,56 @@ def _requested_admet_endpoints(query):
     return tuple(dict.fromkeys('BBB_Martins' if name.casefold() == 'bbb' else name for name in names))
 
 
-def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_endpoints=(), focused_only=False):
+def focused_admet_table(rows, requested_endpoints, *, details_available):
+    """Render named model predictions in subject order and track coverage of every cell."""
+    lines = ['## ADMET 预测结果', '',
+             '| 端点 | ' + ' | '.join(f"`{_display_cell(row.get('smiles'))}`" for row, _, _ in rows) + ' |',
+             '|---|' + '---|' * len(rows)]
+    complete = True
+    for name in requested_endpoints:
+        values = []
+        for _, admet, endpoints in rows:
+            if not admet:
+                complete = False
+                values.append('该分子预测失败')
+                continue
+            endpoint = next((value for key, value in endpoints.items() if key.casefold() == name.casefold()), None)
+            if not isinstance(endpoint, dict) or endpoint.get('source') != 'admet_ai_model':
+                complete = False
+                values.append('未返回可用预测')
+            elif endpoint.get('validity') == 'out_of_range':
+                complete = False
+                values.append('超出物理范围，预测不可用')
+            else:
+                kind = {'classification': '分类', 'regression': '回归'}.get(endpoint.get('task_type'), '未标明')
+                number = endpoint.get('value')
+                display_value = _display_prediction_value(number)
+                if name.casefold() in {'herg', 'dili'} and endpoint.get('task_type') == 'classification':
+                    threshold = admet.get('risk_threshold')
+                    if (type(threshold) in (int, float) and math.isfinite(threshold) and 0 <= threshold <= 1
+                            and type(number) in (int, float) and math.isfinite(number) and 0 <= number <= 1):
+                        hit = number >= threshold
+                        if (float(display_value) >= threshold) != hit:
+                            display_value = str(number)
+                        verdict = ('命中（≥ ' if hit else '未命中（< ') + str(threshold) + '）'
+                    else:
+                        verdict = '阈值判定未提供'
+                    values.append(f'{display_value}；{verdict}')
+                else:
+                    values.append(f"{display_value} ({_display_cell(endpoint.get('unit'))}, {kind})")
+        label = {'Solubility_AqSolDB': '水溶解度',
+                 'BBB_Martins': '血脑屏障通透性（分类分数）'}.get(name, name)
+        lines.append('| ' + _display_cell(label) + ' | ' + ' | '.join(values) + ' |')
+    toxicity_names = [name for name in requested_endpoints if name.casefold() in {'herg', 'dili'}]
+    if toxicity_names:
+        lines.append('\n' + '、'.join(toxicity_names) + ' 数值为模型分类分数，不是人体发生率；阈值命中仅表示筛查信号。')
+    if details_available:
+        lines.append('\n其他预测及异常见明细。')
+    return '\n'.join(lines), complete
+
+
+def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_endpoints=(), focused_only=False,
+                          include_provenance=True):
     """Render only validated ADMET-AI fields for the Web result card."""
     rows = []
     for row in data or ():
@@ -199,50 +254,13 @@ def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_en
         return ''
 
     if focused_only and concise and requested_endpoints:
-        lines = ['## ADMET 预测结果', '',
-                 '| 端点 | ' + ' | '.join(f"`{_display_cell(row.get('smiles'))}`" for row, _, _ in rows) + ' |',
-                 '|---|' + '---|' * len(rows)]
-        for name in requested_endpoints:
-            values = []
-            for _, admet, endpoints in rows:
-                if not admet:
-                    values.append('该分子预测失败')
-                    continue
-                endpoint = next((value for key, value in endpoints.items() if key.casefold() == name.casefold()), None)
-                if not isinstance(endpoint, dict) or endpoint.get('source') != 'admet_ai_model':
-                    values.append('未返回可用预测')
-                elif endpoint.get('validity') == 'out_of_range':
-                    values.append('超出物理范围，预测不可用')
-                else:
-                    kind = {'classification': '分类', 'regression': '回归'}.get(endpoint.get('task_type'), '未标明')
-                    number = endpoint.get('value')
-                    display_value = _display_prediction_value(number)
-                    if name.casefold() in {'herg', 'dili'} and endpoint.get('task_type') == 'classification':
-                        threshold = admet.get('risk_threshold')
-                        if (type(threshold) in (int, float) and math.isfinite(threshold) and 0 <= threshold <= 1
-                                and type(number) in (int, float) and math.isfinite(number) and 0 <= number <= 1):
-                            hit = number >= threshold
-                            if (float(display_value) >= threshold) != hit:
-                                display_value = str(number)
-                            verdict = ('命中（≥ ' if hit else '未命中（< ') + str(threshold) + '）'
-                        else:
-                            verdict = '阈值判定未提供'
-                        values.append(f'{display_value}；{verdict}')
-                    else:
-                        values.append(f"{display_value} ({_display_cell(endpoint.get('unit'))}, {kind})")
-            label = {'Solubility_AqSolDB': '水溶解度',
-                     'BBB_Martins': '血脑屏障通透性（分类分数）'}.get(name, name)
-            lines.append('| ' + _display_cell(label) + ' | ' + ' | '.join(values) + ' |')
-        toxicity_names = [name for name in requested_endpoints if name.casefold() in {'herg', 'dili'}]
-        if toxicity_names:
-            lines.append('\n' + '、'.join(toxicity_names) + ' 数值为模型分类分数，不是人体发生率；阈值命中仅表示筛查信号。')
-        lines.append('\n其他预测及异常见明细。')
-        return '\n'.join(lines)
+        return focused_admet_table(rows, requested_endpoints, details_available=True)[0]
 
     model_name = _display_cell(first.get('model_name'))
     model_version = _display_cell(first.get('model_version'))
-    lines = ['## ADMET 预测结果' if concise else '## ADMET-AI 预测结果', '']
-    if not concise:
+    detailed_sources = include_provenance and not concise
+    lines = ['## ADMET-AI 预测结果' if detailed_sources else '## ADMET 预测结果', '']
+    if detailed_sources:
         lines.extend([f'模型：{model_name} {model_version}',
                       '结果来自本地 ADMET-AI 模型；模型预测不等于实验结果。'])
     batch_comparison = concise and len(rows) > 1
@@ -258,7 +276,7 @@ def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_en
         endpoint_ids.sort(key=lambda name: (name.casefold() not in requested, name not in risk_ids))
         lines.extend(['', '| 端点 | ' + ' | '.join(f"`{_display_cell(row.get('smiles'))}`" for row, _, _ in rows) + ' |',
                       '|---|' + '---|' * len(rows)])
-        for endpoint_id in endpoint_ids[:max(8, len(requested_endpoints))]:
+        for endpoint_id in endpoint_ids[:max(ADMET_PREVIEW_ENDPOINTS, len(requested_endpoints))]:
             values = []
             for _, admet, endpoints in rows:
                 if not admet:
@@ -277,7 +295,7 @@ def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_en
                               f"({_display_cell(endpoint.get('unit'))}, {kind}{source})")
             label = '血脑屏障通透性' if endpoint_id == 'BBB_Martins' and endpoint_id.casefold() in requested else endpoint_id
             lines.append('| ' + _display_cell(label) + ' | ' + ' | '.join(values) + ' |')
-        if len(endpoint_ids) > max(8, len(requested_endpoints)):
+        if len(endpoint_ids) > max(ADMET_PREVIEW_ENDPOINTS, len(requested_endpoints)):
             lines.extend(['', '完整端点请展开“查看明细”。'])
     for row, admet, endpoints in rows:
         if not admet:
@@ -322,26 +340,29 @@ def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_en
             requested = {name.casefold() for name in requested_endpoints}
             endpoint_rows.sort(key=lambda item: (item[0].casefold() not in requested,
                                                 item[0] not in risk_ids if isinstance(risk_ids, list) else True))
-        value_label = '模型预测值' if concise and endpoint_rows and all(
+        value_label = '模型预测值' if not detailed_sources and endpoint_rows and all(
             endpoint.get('source') == 'admet_ai_model' for _, endpoint in endpoint_rows) else '数值'
         lines.extend([
             '',
-            f'| 端点 | {value_label} | 单位 | 类型 |' if concise else '| 端点 | 预测值 | 单位 | 类别 | 来源 |',
-            '|---|---:|---|---|' if concise else '|---|---:|---|---|---|',
+            '| 端点 | 预测值 | 单位 | 类别 | 来源 |' if detailed_sources else f'| 端点 | {value_label} | 单位 | 类型 |',
+            '|---|---:|---|---|---|' if detailed_sources else '|---|---:|---|---|',
         ])
         shown = 0
         for endpoint_id, endpoint in endpoint_rows:
-            if concise and shown == max(8, len(requested_endpoints)):
+            if concise and shown == max(ADMET_PREVIEW_ENDPOINTS, len(requested_endpoints)):
                 break
             label = ('血脑屏障通透性' if concise and endpoint_id == 'BBB_Martins'
                      and endpoint_id.casefold() in requested else endpoint_id)
             value = ('超出物理范围，预测不可用' if endpoint.get('validity') == 'out_of_range'
                      else _display_prediction_value(endpoint.get('value')))
             values = (label, value, endpoint.get('unit'))
-            if concise:
-                values += ({'classification': '分类', 'regression': '回归'}.get(endpoint.get('task_type'), '未标明'),)
-            else:
+            if detailed_sources:
                 values += (endpoint.get('category'), endpoint.get('source'))
+            else:
+                kind = {'classification': '分类', 'regression': '回归'}.get(endpoint.get('task_type'), '未标明')
+                if not concise and endpoint.get('source') != 'admet_ai_model':
+                    kind = '非模型端点'
+                values += (kind,)
             lines.append('| ' + ' | '.join(
                 value if index == 1 else _display_cell(value)
                 for index, value in enumerate(values)
@@ -355,7 +376,7 @@ def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_en
                     and endpoints['BBB_Martins'].get('task_type') == 'classification'
                     for _, _, endpoints in rows)):
         lines.extend(['', '血脑屏障通透性数值是模型分类分数，不是实测通透率。'])
-    if evidence_id and not concise:
+    if evidence_id and detailed_sources:
         lines.extend(['', f'证据 ID：{_display_cell(evidence_id)}。'])
     if not concise:
         lines.append('风险汇总是筛查启发式，不是安全性结论；端点需要结合研究目标和实验验证解释。')
@@ -398,6 +419,8 @@ def _activity_display_answer(data, *, concise=False):
         lines.append(f'模型物种范围：{species_name}' + ('；不能视为人源特异预测。' if species == 'mixed' else '。'))
         if row.get('predicted_pIC50') is not None:
             lines.append(f"预测 pIC50：{_display_prediction_value(row.get('predicted_pIC50'))}")
+        elif row.get('family_id') and row.get('execution_status') == 'partial':
+            lines.append('缺少回归阶段的 pIC50 预测值。')
         if row.get('activity_probability') is not None:
             lines.append(f"活性概率：{_display_prediction_value(row.get('activity_probability'))}")
         if row.get('activity_class') is not None:

@@ -133,7 +133,15 @@ def test_docking_preparation_with_extra_action_is_not_split():
     '检索布洛芬与阿司匹林口服生物利用度的文献，列出来源。',
     '请给出支持刚才两药口服生物利用度比较的具体数据和文献来源。',
 ])
-def test_literature_request_does_not_claim_molecular_index_is_literature(web_handler, query):
+def test_literature_request_does_not_claim_molecular_index_is_literature(web_handler, query, monkeypatch):
+    from src.agent.decision_transport import DecisionResponse
+
+    async def unavailable_search_plan(messages, **kwargs):
+        assert messages[-1]['content'] == query
+        decision = FinishDecision(version='1', action='finish', response_kind='chat', text='{}', evidence_ids=[])
+        return DecisionResponse(decision, None, 'no-search-terms', {})
+
+    monkeypatch.setattr(web_handler.model, 'decide', unavailable_search_plan)
     _, frames = run_web_turn(web_handler, query)
     result = result_of(frames)
     assert result['status'] == 'not_calculated'

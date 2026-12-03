@@ -20,6 +20,51 @@ from src.agent.tools.property_calculator import PropertyCalculator
 from src.agent.tools.reverse_target_tool import ReverseTargetTool
 
 
+@pytest.mark.parametrize('decision', ['clarify', 'unexpected'])
+def test_unresolved_repeat_intent_cannot_silently_run_one_tool(actual_app, decision):
+    from tests.agent.test_web_decision_runtime import chat_decision
+
+    async def scenario():
+        seen = []
+        async def respond(payload):
+            seen.append(json.loads(payload['messages'][-1]['content']))
+            if 'offered_count' in seen[-1]:
+                return chat_decision(decision)
+            return chat_decision('随意选择了一种计算。')
+        async with actual_app(ordinary_policy=None, respond=respond) as server:
+            async with ActualSocket(server.app, await cookie_for(server.app)) as socket:
+                await socket.ready()
+                frames = await socket.turn({'message': '对 CCO 做两份独立结果对照一下。'})
+                result = result_of(frames)
+                assert result['status'] != 'completed' and '两次' in result['final_answer']
+                assert len(seen) == 1 and not result['tool_result_sequence']
+    asyncio.run(scenario())
+
+
+def test_count_of_reasons_is_reviewed_without_starting_a_repeat(actual_app):
+    from tests.agent.test_web_decision_runtime import chat_decision
+
+    query = '给两个理由说明 CCO 为什么常用作示例。'
+    reviews = []
+    async def scenario():
+        async def respond(payload):
+            content = payload['messages'][-1]['content']
+            if 'offered_count' in content:
+                reviews.append(json.loads(content))
+                return chat_decision('other')
+            return chat_decision('它的结构简短，且包含常见的羟基。')
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message': query}))
+                assert reviews == [{'request': query, 'offered_count': 2}]
+                assert result['status'] == 'completed' and not result['tool_result_sequence']
+                assert 'repeat_evaluation' not in result['metadata']
+                sender, = bundle.app.decision_runtime.sockets
+                assert sender.next_evaluation is None
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('faults', [
     # All three rounds return a result, with zero or one mismatch per round.
     (0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1),
@@ -48,11 +93,19 @@ def test_home_repeat_correction_matrix(faults, actual_app, strict_source_factory
 
     async def exercise():
         model = PlannedWebModel()
+        model.accepts_repeat = True
+        async def review_concept(*args, **kwargs):
+            raise AssertionError('A confirmed evaluation already has a bound operation and molecule')
+        model.propose_ordinary_intent = review_concept
         remaining = 0
+        reviews = 0
 
         async def decide(messages, **kwargs):
-            nonlocal remaining
+            nonlocal remaining, reviews
             response = await model.decide(messages, **kwargs)
+            if 'offered_count' in (messages[-1].get('content') or ''):
+                reviews += 1
+                return response
             if remaining:
                 decision = response.decision
                 assert decision.tool_name == 'property_calculator'
@@ -76,8 +129,19 @@ def test_home_repeat_correction_matrix(faults, actual_app, strict_source_factory
                     remaining = count
                     before = calculate.call_count
                     first_request = len(model.messages)
+                    repeat = (dict(repeat_of=rounds[-1][-1]['trace_id'],
+                                   expected_model_generation=rounds[0][-1]['model_generation']) if rounds else {})
+                    if len(rounds) == 1:
+                        await socket.send(dict(type='chat', message=query.replace('CCO', 'CCN'),
+                            enable_rag=False, enable_tools=True, result_format='summary_details_v1', **repeat))
+                        assert (await socket.receive())['code'] == 'invalid_control'
+                        async with ActualSocket(server.app, await cookie_for(server.app)) as other:
+                            await other.ready()
+                            await other.send(dict(type='chat', message=query, enable_rag=False, enable_tools=True,
+                                result_format='summary_details_v1', **repeat))
+                            assert (await other.receive())['code'] == 'invalid_control'
                     frames = await socket.turn(dict(type='chat', message=query, enable_tools=True,
-                        enable_rag=False, result_format='summary_details_v1'))
+                        enable_rag=False, result_format='summary_details_v1', **repeat))
                     result = result_of(frames)
                     trace = result['trace_id']
                     events = [f['event'] for f in frames if f['type'] == 'agent_event']
@@ -127,6 +191,11 @@ def test_home_repeat_correction_matrix(faults, actual_app, strict_source_factory
                     assert payload['trace_id'] == trace
                     assert [r['tool_name'] for r in payload['tool_result_sequence']] == expected_tools
                     details[url] = response.text
+                assert reviews == 1
+                await socket.send(dict(type='chat', message=query, enable_rag=False, enable_tools=True,
+                    result_format='summary_details_v1', repeat_of=rounds[-1][-1]['trace_id'],
+                    expected_model_generation=rounds[0][-1]['model_generation']))
+                assert (await socket.receive())['code'] == 'invalid_control'
         # Check the catalog actually sent to the model, including on decisions
         # after the first two observations when ADMET is the next compiled step.
         for messages in model.messages:
