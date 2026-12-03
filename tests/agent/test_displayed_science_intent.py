@@ -690,3 +690,19 @@ def test_invalid_or_absent_activity_subject_cannot_read_the_selected_row(subject
     projection = WebTurnProjection(f'请读回 {subject} 的活性预测并换成 nM。', SESSION, history)
     answer = read_displayed(projection, saved('activity', 'conversion', [2], unit='nM'))
     assert answer['status'] == 'partial' and 'CCO' not in answer['content']
+
+@pytest.mark.parametrize('operation,positions,query,labels', [
+    ('values', [2], '第2项的分子量是多少？', ['第 2 项 CCO']),
+    ('highest', [], '哪个分子的分子量最高？', ['第 1 项 CCO', '第 2 项 CCO']),
+])
+def test_duplicate_smiles_keep_displayed_row_numbers(operation, positions, query, labels):
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+
+    record = descriptor_table()
+    rows = record['batch_property_evidence']['rows']
+    rows[1] = deepcopy(rows[0])
+    projection = WebTurnProjection(query, 'owner', [record])
+    answer = read_displayed(projection, saved('descriptors', operation, positions, field='molecular_weight'))
+    assert answer['status'] == 'completed'
+    assert all(answer['content'].count(label) == 1 for label in labels)

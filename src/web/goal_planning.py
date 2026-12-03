@@ -321,7 +321,7 @@ def _checked_report(steps, observations, *, notice='', status='completed', diffe
                     if not complete and status == 'completed':
                         status = 'partial'
                 else:
-                    paragraphs.append(_admet_display_answer(facts))
+                    paragraphs.append(_admet_display_answer(facts, include_provenance=False))
             elif not observation['ok']:
                 name = 'Lipinski 规则检查' if lipinski and step.tool_name == 'drug_likeness_assessment' else TOOL_LABELS[step.tool_name]
                 subjects = step.arguments.get('smiles', [step.arguments.get('uniprot_id')])

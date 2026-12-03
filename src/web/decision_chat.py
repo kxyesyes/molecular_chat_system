@@ -230,7 +230,8 @@ def focused_admet_table(rows, requested_endpoints, *, details_available):
     return '\n'.join(lines), complete
 
 
-def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_endpoints=(), focused_only=False):
+def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_endpoints=(), focused_only=False,
+                          include_provenance=True):
     """Render only validated ADMET-AI fields for the Web result card."""
     rows = []
     for row in data or ():
@@ -257,8 +258,9 @@ def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_en
 
     model_name = _display_cell(first.get('model_name'))
     model_version = _display_cell(first.get('model_version'))
-    lines = ['## ADMET 预测结果' if concise else '## ADMET-AI 预测结果', '']
-    if not concise:
+    detailed_sources = include_provenance and not concise
+    lines = ['## ADMET-AI 预测结果' if detailed_sources else '## ADMET 预测结果', '']
+    if detailed_sources:
         lines.extend([f'模型：{model_name} {model_version}',
                       '结果来自本地 ADMET-AI 模型；模型预测不等于实验结果。'])
     batch_comparison = concise and len(rows) > 1
@@ -338,12 +340,12 @@ def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_en
             requested = {name.casefold() for name in requested_endpoints}
             endpoint_rows.sort(key=lambda item: (item[0].casefold() not in requested,
                                                 item[0] not in risk_ids if isinstance(risk_ids, list) else True))
-        value_label = '模型预测值' if concise and endpoint_rows and all(
+        value_label = '模型预测值' if not detailed_sources and endpoint_rows and all(
             endpoint.get('source') == 'admet_ai_model' for _, endpoint in endpoint_rows) else '数值'
         lines.extend([
             '',
-            f'| 端点 | {value_label} | 单位 | 类型 |' if concise else '| 端点 | 预测值 | 单位 | 类别 | 来源 |',
-            '|---|---:|---|---|' if concise else '|---|---:|---|---|---|',
+            '| 端点 | 预测值 | 单位 | 类别 | 来源 |' if detailed_sources else f'| 端点 | {value_label} | 单位 | 类型 |',
+            '|---|---:|---|---|---|' if detailed_sources else '|---|---:|---|---|',
         ])
         shown = 0
         for endpoint_id, endpoint in endpoint_rows:
@@ -354,10 +356,13 @@ def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_en
             value = ('超出物理范围，预测不可用' if endpoint.get('validity') == 'out_of_range'
                      else _display_prediction_value(endpoint.get('value')))
             values = (label, value, endpoint.get('unit'))
-            if concise:
-                values += ({'classification': '分类', 'regression': '回归'}.get(endpoint.get('task_type'), '未标明'),)
-            else:
+            if detailed_sources:
                 values += (endpoint.get('category'), endpoint.get('source'))
+            else:
+                kind = {'classification': '分类', 'regression': '回归'}.get(endpoint.get('task_type'), '未标明')
+                if not concise and endpoint.get('source') != 'admet_ai_model':
+                    kind = '非模型端点'
+                values += (kind,)
             lines.append('| ' + ' | '.join(
                 value if index == 1 else _display_cell(value)
                 for index, value in enumerate(values)
@@ -371,7 +376,7 @@ def _admet_display_answer(data, evidence_id=None, *, concise=False, requested_en
                     and endpoints['BBB_Martins'].get('task_type') == 'classification'
                     for _, _, endpoints in rows)):
         lines.extend(['', '血脑屏障通透性数值是模型分类分数，不是实测通透率。'])
-    if evidence_id and not concise:
+    if evidence_id and detailed_sources:
         lines.extend(['', f'证据 ID：{_display_cell(evidence_id)}。'])
     if not concise:
         lines.append('风险汇总是筛查启发式，不是安全性结论；端点需要结合研究目标和实验验证解释。')

@@ -333,7 +333,8 @@ def read_displayed(projection, read):
         positions = ([order.index(current) + 1] if current in order else [1] if len(order) == 1 else [])
         if not positions:
             return {'status': 'partial', 'content': '请指定要查看的分子序号或 SMILES。'}
-    selected = [rows[i - 1] for i in positions] if positions else rows
+    row_numbers = positions or range(1, len(rows) + 1)
+    selected = [rows[i - 1] for i in row_numbers]
     numeric = raw_descriptor_values(selected, field)
     if numeric is None:
         numeric = [row.get(field) for row in selected]
@@ -353,12 +354,12 @@ def read_displayed(projection, read):
         return {'status': 'completed', 'content': f"{selected[0]['smiles']} 和 {selected[1]['smiles']} 的{label}相差 {difference:.6g}{unit}。"}
     if op in ('lowest', 'highest'):
         extremum = (min if op == 'lowest' else max)(numeric)
-        cells = [(row, value) for row, value in zip(selected, numeric) if value == extremum]
+        cells = [(i, value) for i, value in zip(row_numbers, numeric) if value == extremum]
         title = '最低' if op == 'lowest' else '最高'
     else:
-        cells = list(zip(selected, numeric))
+        cells = list(zip(row_numbers, numeric))
         title = ''
-    display = '、'.join(f"第 {order.index(row['smiles']) + 1} 项 {row['smiles']}（{value:.6g}{unit}）" for row, value in cells)
+    display = '、'.join(f"第 {i} 项 {order[i - 1]}（{value:.6g}{unit}）" for i, value in cells)
     if op == 'values' and len(cells) == 1:
         batch = context.get('batch_property_evidence')
         if batch:

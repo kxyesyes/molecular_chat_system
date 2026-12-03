@@ -834,7 +834,9 @@ def test_goal_can_choose_an_admet_batch_after_an_observation_and_recheck_its_sou
         state = GoalState('比较 CCN、CCO 的分子量，并给出它们的 ADMET 预测。')
         answer = asyncio.run(run(state, Model(decide), tools))
         assert answer['status'] == 'completed' and 'HIA_Hou' in answer['text']
-        assert '0.91' in answer['text'] and 'ADMET-AI' in answer['text']
+        assert '0.91' in answer['text'] and 'ADMET-AI' not in answer['text']
+        prediction = next(r for r in state.completed_observations.values() if r['tool_name'] == 'admet_predictor')
+        assert prediction['facts'][0]['admet']['model_name'] == 'ADMET-AI'
         backend.weights_id = 'sha256:' + 'f' * 64
         next_state = GoalState('再看 CCN、CCO 的分子量。', previous=state.completed_observations)
         result = asyncio.run(run(next_state, Model(inspect_previous), tools))
@@ -1519,6 +1521,20 @@ def test_goal_revision_during_real_worker_reuses_only_shared_verified_inputs():
         assert any(e[0:2] == (2, "reused") and e[3] == PROPERTY[0] for e in events)
         assert not any(e[0:2] == (1, "observed") for e in events)
     asyncio.run(scenario())
+
+def test_unfiltered_admet_goal_keeps_technical_sources_in_the_record():
+    from src.web.goal_planning import _checked_report
+
+    endpoint = dict(value=0.12, unit='-', task_type='classification', source='admet_ai_model')
+    row = dict(smiles='CCO', admet=dict(model_name='ADMET-AI', model_version='1.4.0',
+               prediction_method='admet_ai', endpoints={'DILI': endpoint}))
+    step = SimpleNamespace(key='admet', tool_name='admet_predictor')
+    record = {'facts': [row], 'ok': True, 'revision': 1}
+    result = _checked_report([step], {step.key: record}, query='请预测 CCO 的 ADMET。')
+    assert result['status'] == 'completed'
+    assert 'DILI' in result['text'] and '0.12' in result['text']
+    assert all(s not in result['text'] for s in ('ADMET-AI', '1.4.0', 'admet_ai_model', '查看明细'))
+    assert row['admet']['model_version'] == '1.4.0'
 
 
 @pytest.mark.parametrize("wrapped_position", [False, True])
