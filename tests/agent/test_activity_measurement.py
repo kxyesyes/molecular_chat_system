@@ -265,3 +265,10 @@ def test_multiunit_conversion_respects_excluded_output():
 def test_statistical_qualifier_is_not_a_measurement_limit():
     _, status = convert('IC50 is not significantly less than 25 nM; convert to pIC50.', '25 nM')
     assert status == 'partial'
+
+
+@pytest.mark.parametrize('query', ['pIC50=7 和 pIC50=8，请分别换算成 nM。',
+                                   'pIC50 分别为 7 和 8，请换算成 nM。'])
+def test_one_selected_scalar_cannot_complete_a_multiple_reading_conversion(query):
+    answer, status = convert(query, '7', 'nM', 'pIC50')
+    assert status == 'partial' and '读数' in answer

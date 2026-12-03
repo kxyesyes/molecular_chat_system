@@ -209,6 +209,10 @@ def convert_measurement(query: str, *, quantity: str, reading: str, output: str)
     if not proposal or proposal['label'] and proposal['label'].lower() != label:
         return _CHECK, 'partial'
     candidates = list(_READING.finditer(query))
+    if quantity == 'pIC50' and len(candidates) > 1:
+        return '有多个可能的读数，请明确本次要换算的 pIC50。', 'partial'
+    if sum(bool(item['unit']) for item in candidates) > 1:
+        return '有多个浓度读数，请明确要换算的是哪一项 IC50。', 'partial'
     quoted = []
     for match in candidates:
         before = query[:match.start()]
@@ -238,10 +242,6 @@ def convert_measurement(query: str, *, quantity: str, reading: str, output: str)
         if re.search(r'[0-9]\s*[,，–—~～至到-]\s*$', before) or re.match(
                 r'\s*(?:[,，]\d|[–—~～至到-]\s*[0-9])', query[match.end():]):
             continue
-        # A second concentration could belong to a different assay or molecule.
-        # Keep a single unambiguous measured operand for this operation.
-        if sum(bool(item['unit']) for item in candidates) > 1:
-            return '有多个浓度读数，请明确要换算的是哪一项 IC50。', 'partial'
         quoted.append((match, op))
     if len(quoted) != 1:
         return _CHECK, 'partial'
