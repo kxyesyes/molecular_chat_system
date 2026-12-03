@@ -23,7 +23,8 @@ from src.agent.persistence.redaction import contains_secret_material
 
 SOCIAL_TURN = re.compile(r'\s*(?:你好|您好|谢谢|再见|hi|hello|thanks|thank\s+you)[!！。.\s]*', re.I)
 _FIELDS = frozenset({'type', 'message', 'enable_tools', 'enable_rag', 'mol_count',
-    'rag_count', 'temperature', 'timestamp', 'client_id', 'reference', 'selection'})
+    'rag_count', 'temperature', 'timestamp', 'client_id', 'reference', 'selection',
+    'unselected_candidate_collections'})
 _EXPLAIN = re.compile(r'^\s*(?:请)?(?:解释|介绍|什么是|讲解)|^\s*(?:please\s+)?'
     r'(?:explain|describe|define|what\s+(?:is|are))\b', re.I)
 _UNSUPPORTED = re.compile(r'生成|设计|优化|筛选|排序|反向|寻靶|对接|文献|知识库|溶解度|毒性|'
@@ -479,7 +480,8 @@ def validate_request_envelope(payload, *, session_id, trace_id, config_generatio
         if contains_secret_material(payload):
             raise DecisionAdmissionError('sensitive_input_rejected')
         enable_tools, enable_rag = payload.get('enable_tools', True), payload.get('enable_rag', True)
-        if type(enable_tools) is not bool or type(enable_rag) is not bool:
+        if (type(enable_tools) is not bool or type(enable_rag) is not bool
+                or type(payload.get('unselected_candidate_collections', False)) is not bool):
             raise DecisionAdmissionError('invalid_options')
         mol_count, rag_count = payload.get('mol_count'), payload.get('rag_count', 5)
         mol_count = 5 if mol_count is None else validate_generation_count(mol_count, field='mol_count')

@@ -98,7 +98,7 @@ def selection_subjects(query, *, referenced_smiles=(), for_read=False):
     if len(smiles) == 1 and smiles[0] in ambiguous and not re.search(
             r'分子|化合物|\b(?:SMILES|molecule|compound)\b', query, re.I):
         raise DecisionAdmissionError('subject_identifier_ambiguous')
-    if not markers and any(len(value) == 1 for value in smiles):
+    if not for_read and not markers and any(len(value) == 1 for value in smiles):
         # Single letters in prose (e.g. vitamin C) are ambiguous. A complete
         # ordered list, including CCO、CCN、C, identifies all its members.
         separator = r"\s*(?:[、，,；;\n]|和|与|以及|\band\b)\s*"

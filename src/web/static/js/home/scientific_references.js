@@ -21,8 +21,11 @@
         storage.setItem(key, JSON.stringify({...saved, ...(index >= 0 ? {selected:index} : {})}));
       } catch (_) { onStatus("当前标签页存储不可用，刷新后无法自动恢复科研引用。"); }
     }
-    function outgoing() {
+    function outgoing({includeUnselected = false} = {}) {
       const current = active && collections.get(active);
+      if (includeUnselected && !current && Array.from(collections.values()).some(c => c.confirmed)) {
+        return {unselected_candidate_collections: true};
+      }
       return current?.confirmed ? {reference: pointer(current.reference), ...(selection ? {selection: clone(selection)} : {})} : {};
     }
     function changed() {onChange(outgoing());}

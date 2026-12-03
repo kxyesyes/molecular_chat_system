@@ -1465,8 +1465,8 @@ async function run() {
     const template = fs.readFileSync(path.join(root, "src/web/templates/index.html"), "utf8");
     const scripts = [...template.matchAll(/<script\s+src="([^"]*\/home\/(?:main|scientific_references)\.js[^"]*)"/g)].map(m => m[1]);
     assert.deepEqual(scripts, [
-      "/static/js/home/scientific_references.js?v=20261130-research-readback",
-      "/static/js/home/main.js?v=20261130-research-readback",
+      "/static/js/home/scientific_references.js?v=20261203-preflight",
+      "/static/js/home/main.js?v=20261203-pi-delivery",
     ]);
   });
   await test("WebSocket transport follows the page protocol", () => {

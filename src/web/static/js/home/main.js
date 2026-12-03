@@ -421,7 +421,7 @@
       const config = HomeAdvancedOptions.getConfig();
       payload = {type: "chat", message, enable_rag: ragEnabled, enable_tools: toolsEnabled,
         rag_count: config.ragCount, temperature: config.temperature, mol_count: config.molCount,
-        ...format, ...scientificReferences?.outgoing()};
+        ...format, ...scientificReferences?.outgoing({includeUnselected: true})};
     }
     if (!sendDecisionControl(payload)) return;
     decisionTurn = {socket: ws, phase: "pending", turnId: null, traceId: null, requestText: message,
@@ -1971,7 +1971,7 @@
         temperature: advancedConfig.temperature, // 生成温度
         mol_count: advancedConfig.molCount, // 分子生成数量
         timestamp: Date.now(),
-        ...(scientificReferences?.outgoing() || {}),
+        ...(scientificReferences?.outgoing({includeUnselected: true}) || {}),
       };
 
       const payloadStr = JSON.stringify(payload);

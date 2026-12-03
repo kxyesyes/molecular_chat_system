@@ -675,3 +675,16 @@ def test_activity_read_matches_equivalent_structure_in_display_order():
     answer = read_displayed(projection, saved('activity', 'conversion', [2], unit='nM'))
     assert answer['status'] == 'completed' and 'CCO' in answer['content']
     assert projection.entry['activity_position'] == 2
+
+
+@pytest.mark.parametrize('subject', ['SMILES: C1CC', 'C'])
+def test_invalid_or_absent_activity_subject_cannot_read_the_selected_row(subject):
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
+
+    history = [{'activity_evidence': accepted_snapshot(), 'activity_position': 2,
+                'activity_display_order': ['CCN', 'CCO']}]
+    projection = WebTurnProjection(f'请读回 {subject} 的活性预测并换成 nM。', SESSION, history)
+    answer = read_displayed(projection, saved('activity', 'conversion', [2], unit='nM'))
+    assert answer['status'] == 'partial' and 'CCO' not in answer['content']

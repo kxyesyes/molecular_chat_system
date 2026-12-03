@@ -208,6 +208,10 @@ def read_displayed(projection, read):
     positions = read['positions']
     from .default_tool_selection import selection_subjects
     subjects = selection_subjects(query, for_read=source in ('descriptors', 'activity'))
+    if source in ('descriptors', 'activity') and not subjects:
+        from src.system.molecular_input_parser import _MARKER
+        if any(re.match(r'[`\'"A-Za-z0-9\[]', query[m.end():]) for m in _MARKER.finditer(query)):
+            return {'status': 'partial', 'content': '请核对指定的 SMILES 或提供原表编号。'}
     if source == 'target':
         from src.agent.target_structure_followup import _target_summary
         from src.target_identifiers import canonical_target_identifier, target_mentions
