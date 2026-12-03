@@ -944,7 +944,8 @@ def test_goal_shows_the_requested_prediction_at_the_end_of_a_long_endpoint_table
     answer = _checked_report([step], {step.key: record}, query='请预测 CCN、CCO 的水溶解度。')
     assert answer['status'] == expected
     text = answer['text']
-    assert '水溶解度' in text and '-1.25 (log(mol/L)' in text and 'ADMET-AI' in text
+    assert '水溶解度' in text and '-1.25 (log(mol/L)' in text
+    assert 'ADMET-AI' not in text and '1.4.0' not in text
     assert text.index('CCN') < text.index('CCO')
     assert 'Other_0' not in text and '见明细' not in text
     if second == 'out_of_range':

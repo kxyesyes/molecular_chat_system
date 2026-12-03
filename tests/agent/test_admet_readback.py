@@ -65,6 +65,11 @@ def test_chat_goal_publishes_its_verified_admet_batch_for_the_next_turn(tmp_path
         assert answer['status'] == 'completed' and 'CCO' in answer['content'], answer
         assert '0.81234' in answer['content'] and '0.91' not in answer['content']
         assert not any(f.get('tool_result_sequence') or f.get('phase') == 'running' for f in frames)
+        named, frames = run_web_turn(handler, '读一下 OCC 的 HIA_Hou 预测值。', history, 'owner')
+        assert named['status'] == 'completed' and 'CCO' in named['content'], named
+        assert '0.81234' in named['content'] and '0.91' not in named['content']
+        assert not any(f.get('tool_result_sequence') or f.get('phase') == 'running' for f in frames)
+        assert history[-1]['candidate_evidence']['candidates'][1]['admet']['model_version'] == backend.version
         assert [smiles for smiles, _ in backend.calls] == [batch]
     finally:
         handler.agent_system.tool_registry.close()
@@ -140,6 +145,19 @@ def test_compare_read_keeps_requested_order_and_compares_recorded_precision(evid
     assert content.index('CCN') < content.index('CCO')
     assert all(term in content for term in ('0.40007', '0.40008', '最高', 'CCO', '最低', 'CCN'))
     assert evidence == original
+
+
+@pytest.mark.parametrize('query,status,expected', [
+    ('读一下 OCC 的 DILI。', 'completed', '0.40008'),
+    ('读一下第 2 个分子 OCC 的 DILI。', 'partial', '编号不一致'),
+    ('读一下 COC 的 DILI。', 'not_calculated', '没有所指定的结构'),
+])
+def test_named_admet_read_binds_structure_independently_of_the_proposed_row(evidence, query, status, expected):
+    from src.web.web_business import WebTurnProjection
+    turn = WebTurnProjection(query, 'owner', [{'candidate_evidence': evidence}])
+    reply = turn.read_admet('value', ['DILI'], [2])
+    assert reply['status'] == status and expected in reply['content'], reply
+    assert '0.40007' not in reply['content']
 
 
 def test_recognizing_one_endpoint_does_not_discard_other_semantically_selected_columns(evidence):

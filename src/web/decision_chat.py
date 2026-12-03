@@ -225,9 +225,6 @@ def focused_admet_table(rows, requested_endpoints, *, details_available):
         lines.append('\n' + '、'.join(toxicity_names) + ' 数值为模型分类分数，不是人体发生率；阈值命中仅表示筛查信号。')
     if details_available:
         lines.append('\n其他预测及异常见明细。')
-    else:
-        first = next(admet for _, admet, _ in rows if admet)
-        lines.append(f"\n模型：{_display_cell(first.get('model_name'))} {_display_cell(first.get('model_version'))}。")
     return '\n'.join(lines), complete
 
 

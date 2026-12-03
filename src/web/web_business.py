@@ -607,6 +607,7 @@ class WebTurnProjection:
         from src.agent.admet_readback import (
             ENDPOINT_ALIASES, PAIR_DIFFERENCES, admet_read_catalog, bind_admet_endpoints, default_pair_order, read_admet_evidence,
         )
+        from src.agent.candidate_evidence_followup import _canonical
         from src.agent.contracts.displayed_row import descriptor_positions, separate_row_subtraction
         from src.agent.planning.request_parsing import positive_intent_text
         from .default_tool_selection import selection_subjects
@@ -630,7 +631,8 @@ class WebTurnProjection:
                 return self._clarify_admet_read('请核对算式中的候选编号。')
         try:
             named_positions = descriptor_positions(display_query, len(rows))
-            named = [subject for key, subject in selection_subjects(positive).items() if key.startswith('smiles:')]
+            named = [_canonical(subject) for key, subject in selection_subjects(positive).items()
+                     if key.startswith('smiles:')]
         except (ValueError, DecisionAdmissionError):
             return self._clarify_admet_read('请确认要读取的候选编号。')
         explicit_rows = named_positions
