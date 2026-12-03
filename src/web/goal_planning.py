@@ -82,7 +82,9 @@ Never invent a molecular structure, protein accession, observation, numeric conc
 Submit one MedChat decision per round, version "1". At the start of each revision propose the whole current plan:
 {"version":"1","action":"tool","tool_name":"plan_goal","arguments":{"steps":[{"tool_name":"<catalog name>",
 "arguments":{}}]},"purpose":"a short explanation"}. Supply actual arguments following each tool schema.
-For ADMET include every endpoint the user wants to see in the step's optional endpoints array, in order.
+An unfiltered or full ADMET profile takes only {"smiles":[...]} as its step arguments.
+Omit endpoints and endpoint_refs for that profile. Do not enumerate the catalog or choose representative fields.
+When the user requests specific endpoints, include those in the optional endpoints array in order.
 For indirect descriptions select an offered endpoint_id and quote the criterion in endpoint_refs.
 Use a literal requested ID even if it is unavailable. A different display of the same batch reuses its prediction.
 For a condition, first plan only the checks justified now; reconsider the condition when their facts arrive.

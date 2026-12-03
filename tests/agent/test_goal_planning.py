@@ -1537,6 +1537,15 @@ def test_unfiltered_admet_goal_keeps_technical_sources_in_the_record():
     assert row['admet']['model_version'] == '1.4.0'
 
 
+def test_unfiltered_admet_plan_can_recover_from_invented_endpoint_filters():
+    from src.web.goal_admet import EndpointProjectionError, plan_endpoints
+
+    query = '请预测 CCO 的完整 ADMET 性质。'
+    with pytest.raises(EndpointProjectionError, match='省略 endpoints 和 endpoint_refs'):
+        plan_endpoints(query, ['DILI'], {}, {'DILI'})
+    assert plan_endpoints(query, [], {}, {'DILI'}) == ((), ())
+
+
 @pytest.mark.parametrize("wrapped_position", [False, True])
 def test_followup_comparison_uses_the_new_order_and_rejects_missing_rows(wrapped_position):
     async def scenario():

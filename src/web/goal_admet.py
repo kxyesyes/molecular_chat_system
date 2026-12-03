@@ -29,7 +29,8 @@ def plan_endpoints(query, proposed, refs, schema):
     # Unknown literal endpoint IDs can be reported as unavailable. For a paraphrase
     # require both an actual catalog entry and a source span from this request.
     if any(key not in explicit and (key not in schema or key not in refs) for key in names):
-        correction = '本轮明确点名的端点为 ' + '、'.join(explicit) + '。' if explicit else ''
+        correction = ('本轮明确点名的端点为 ' + '、'.join(explicit) + '。' if explicit
+                      else '若请求完整 ADMET 预测，省略 endpoints 和 endpoint_refs，只提交 smiles。')
         raise EndpointProjectionError('请按当前问题及可用端点目录选择 ADMET 指标。' + correction)
     selected, unresolved, _ = bind_admet_endpoints(catalog, names, query, positive, refs, '', None)
     if unresolved or not set(names) <= set(selected):
