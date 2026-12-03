@@ -32,7 +32,7 @@ AGENT_PI_PARTITIONS = {
     'agent-decision-bindings': 'tests/agent/test_decision_binding*.py',
     'agent-decision': 'tests/agent/test_decision_*.py',
     'agent-pi': 'tests/agent/test_pi_*.py',
-    'agent-web': 'tests/agent/test_web_*.py',
+    'agent-web': 'tests/agent/test_web_*.py tests/agent/test_home_*.py tests/agent/test_review_web_*.py',
 }
 
 
@@ -162,7 +162,7 @@ def test_agent_timeout_diagnostics_only_add_named_progress_and_durations():
         "pytest_exclude": ' '.join((AGENT_DOCKING_TARGET,
             'tests/agent/test_browser_*.py', 'tests/agent/test_chat_*.py',
             'tests/agent/test_decision_*.py', 'tests/agent/test_decision_binding*.py',
-            'tests/agent/test_pi_*.py', 'tests/agent/test_web_*.py')),
+            'tests/agent/test_pi_*.py', AGENT_PI_PARTITIONS['agent-web'])),
         "pytest_args": "-vv --durations=25", "command_timeout": 1200,
     }
     assert matrix["agent-web-lifecycle"] == {
@@ -567,6 +567,7 @@ def test_agent_partition_inline_verifier_actual_synthetic_collection(tmp_path, f
     assert len(matrix) == len(rows)
     assert 'agent-docking' in matrix, 'missing bounded docking partition'
     files = (*AGENT_WEB_TARGET.split(), AGENT_WEB_REPEAT_TARGET, 'tests/agent/test_future_agent.py',
+             'tests/agent/test_home_future.py', 'tests/agent/test_review_web_future.py',
              'tests/agent/test_ordinary_web_runtime_future.py',
              'tests/agent/future/test_nested.py',
              'tests/agent/future/test_web_decision_runtime_lifecycle.py',
@@ -666,8 +667,8 @@ def test_agent_partition_inline_verifier_actual_synthetic_collection(tmp_path, f
     if fault is None:
         assert completed.returncode == 0, completed.stdout
         assert completed.stdout.strip() == (
-            'AGENT_COLLECTION_OK baseline=48 agent=18 agent-browser-chat=4 '
-            'agent-decision-bindings=2 agent-decision=2 agent-pi=2 agent-web=2 '
+            'AGENT_COLLECTION_OK baseline=52 agent=18 agent-browser-chat=4 '
+            'agent-decision-bindings=2 agent-decision=2 agent-pi=2 agent-web=6 '
             'agent-web-repeat=2 agent-web-lifecycle=6 agent-docking=6 agent-docking-publication=4')
         baseline = _collect_agent_with_actual_bash(tmp_path,
             dict(name='baseline', pytest_target='tests/agent', pytest_args=''), environment)
@@ -677,7 +678,7 @@ def test_agent_partition_inline_verifier_actual_synthetic_collection(tmp_path, f
         assert baseline == expected
         assert set.union(*partitions) == baseline
         assert all(left.isdisjoint(right) for i, left in enumerate(partitions) for right in partitions[i + 1:])
-        assert [len(ids) for ids in partitions] == [18, 4, 2, 2, 2, 2, 2, 6, 6, 4]
+        assert [len(ids) for ids in partitions] == [18, 4, 2, 2, 2, 6, 2, 6, 6, 4]
         assert 'tests/agent/future/test_docking_publication_future.py::test_case[1]' in partitions[0]
         assert 'tests/agent/test_docking_publication_extra/test_nested_publication.py::test_case[2]' in partitions[0]
         assert 'tests/agent/future/test_pi_future.py::test_case[1]' in partitions[0]
