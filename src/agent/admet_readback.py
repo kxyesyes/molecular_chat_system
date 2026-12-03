@@ -56,6 +56,26 @@ READ_INSTRUCTION = (
     'Leave ambiguous singular references empty. Never turn a rerun or a new molecule into a read.')
 
 
+def whole_table_sort(query, table):
+    """Bind a complete single-column sort; leave filters and other operations to the planner."""
+    directions = re.findall(r'升序|从低到高|从小到大|降序|从高到低|从大到小', query)
+    if len(directions) != 1 or not re.search(r'(?:所有|全部)(?:候选|分子|行)', query):
+        return None
+    columns = {key.casefold(): key for key in table['endpoints']}
+    names = {**{alias: key for alias, key in ENDPOINT_ALIASES.items() if key.casefold() in columns}, **columns}
+    pattern = re.compile('|'.join(re.escape(key) for key in sorted(names, key=len, reverse=True)), re.I)
+    found = {names[name.casefold()] for name in pattern.findall(query)}
+    if len(found) != 1:
+        return None
+    rest = pattern.sub('', query).replace(directions[0], '')
+    rest = re.sub(r'现在|本批|所有|全部|候选|分子|行|按|把|请|的|分数|数值|完整|排序|排列|列出|'
+                  r'也?保留原(?:始)?编号|[，,。！？!?、\s]', '', rest)
+    if rest:
+        return None
+    return dict(source='admet', field='compare', positions=[], endpoints=list(found), scope='existing',
+                directions=['lower' if directions[0] in ('升序', '从低到高', '从小到大') else 'higher'], remaining='')
+
+
 def valid_admet_read(read):
     return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'model_source_ref', 'judgment', 'directions', 'endpoint_refs'}
             == {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'}

@@ -189,6 +189,17 @@ def test_explicit_whole_table_and_sort_direction_override_incomplete_proposal(ev
     assert result['content'].index('候选 2') < result['content'].index('候选 1')
 
 
+def test_numeric_order_can_be_bound_when_read_model_abstains(evidence):
+    from src.web.result_readback import propose_read
+    from src.agent.admet_readback import admet_read_catalog
+    from tests.agent.test_result_readback import ReadModel
+    query = '现在按 DILI 从高到低列出全部候选，也保留原编号。'
+    catalog = {'admet': admet_read_catalog(evidence, 'owner')}
+    result = asyncio.run(propose_read(ReadModel({}), 'native', query, catalog, timeout_seconds=5,
+                                      max_tokens=400, input_budget=None))
+    assert result and result['field'] == 'compare' and result['directions'] == ['higher']
+
+
 @pytest.mark.parametrize('query,status,expected', [
     ('读一下 OCC 的 DILI。', 'completed', '0.40008'),
     ('读一下第 2 个分子 OCC 的 DILI。', 'partial', '编号不一致'),

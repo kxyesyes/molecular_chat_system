@@ -306,6 +306,20 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
     read = await _read_decision(model, mode, prompt, payload,
         timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget, local_view=bool(science))
+    if set(catalog) == {'admet'}:
+        from src.agent.admet_readback import whole_table_sort
+        sort = whole_table_sort(question, catalog['admet'])
+        if sort:
+            return sort
+    if (set(catalog) == {'descriptors'} and not (focus_previous or bound_previous)
+            and qualifier and re.fullmatch(r'(?:只|仅)?(?:读|看|查看|使用)?(?:已有|现有|当前|本批)(?:的)?表格?', qualifier)):
+        from .property_comparison import DescriptorQuestion
+        cell = DescriptorQuestion.parse(question[len(qualifier):].lstrip(' ，,；;'))
+        if cell and cell.subject and cell.metric in catalog['descriptors']['fields']:
+            positions = catalog['descriptors'].get('matched_positions', {}).get(cell.subject, [])
+            if len(positions) == 1:
+                return dict(source='descriptors', operation='values', field=cell.metric, positions=positions,
+                            scope='existing', remaining='')
     if read is None:
         return None
     if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or 'papers' in catalog):
