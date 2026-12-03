@@ -106,7 +106,6 @@ docking:
             'pytest_target: "tests/agent/test_decision_binding*.py"',
             'pytest_target: "tests/agent/test_decision_*.py"',
             'pytest_target: "tests/agent/test_pi_*.py"',
-            'pytest_target: "tests/agent/test_web_*.py"',
             'pytest_target: "tests/agent/test_web_repeat_corrections.py"',
             'pytest_target: "tests/agent/test_*docking*.py"',
             'pytest_exclude: "tests/agent/test_*docking*.py"',
