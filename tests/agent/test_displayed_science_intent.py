@@ -69,6 +69,16 @@ def test_unspecified_pair_in_a_larger_batch_still_needs_row_numbers():
     assert answer['status'] == 'partial' and '序号' in answer['content']
 
 
+def test_difference_proposal_cannot_substitute_a_table_for_named_drugs(tmp_path):
+    record = descriptor_table()
+    record['batch_property_evidence']['tool_version'] = '1'
+    read = saved('descriptors', 'difference', [1, 2], field='logp')
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'pair.sqlite'), ReadModel(read))
+    reply, frames = run_web_turn(handler, '阿司匹林和布洛芬的 logP 相差多少？', [record], 'owner')
+    assert reply['status'] != 'completed' and '0.0334' not in reply['content'], reply
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
 def test_reading_a_recorded_weight_table_cannot_reverse_an_explicit_extremum():
     from src.web.result_readback import read_result
     from src.web.web_business import WebTurnProjection

@@ -161,6 +161,27 @@ def test_ordered_structures_and_display_instruction_are_not_metric_names():
     assert plan.status == 'ready' and plan.required_tools == ('property_calculator',)
 
 
+@pytest.mark.parametrize('subjects', ['CCO 和阿司匹林', '阿司匹林、CCN'])
+def test_forward_prediction_requires_every_subject(subjects):
+    plan = ScientificObligationCompiler().compile(f'请预测 {subjects} 的 DILI。')
+    assert plan.status != 'ready' and not plan.steps
+
+
+@pytest.mark.parametrize('separator', ['，', ',', '、'])
+def test_forward_prediction_keeps_entire_endpoint_list(separator):
+    from src.web.decision_chat import _requested_admet_endpoints
+    query = f'预测 CCO 和 CCN 的 BBB{separator}DILI 和 hERG，只显示这三个端点。'
+    plan = ScientificObligationCompiler().compile(query)
+    assert plan.status == 'ready' and plan.smiles.splitlines() == ['CCO', 'CCN']
+    assert _requested_admet_endpoints(query) == ('BBB_Martins', 'DILI', 'hERG')
+
+
+def test_descriptor_count_must_agree_with_supplied_structures():
+    query = '请按 CCO、CCN 的顺序计算这三个分子的 logP，列出各自的结果。'
+    plan = ScientificObligationCompiler().compile(query)
+    assert plan.status != 'ready' and not plan.steps
+
+
 def test_direct_cyp3a4_inhibition_request_uses_admet_tool():
     query = '请预测分子 SMILES: CCO 的 CYP3A4 抑制风险，给出预测结果并说明能否直接当作人体不良反应概率。'
     compiler = ScientificObligationCompiler()

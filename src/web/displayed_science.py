@@ -235,6 +235,13 @@ def read_displayed(projection, read):
         resolved = displayed_row_position(query, active, count=len(order))
         if resolved is not None:
             named = [resolved]
+        elif (source == 'descriptors' and read['operation'] == 'difference'
+              and len(order) == 2 and set(positions) == {1, 2}
+              and re.match(r'\s*(?:请\s*)?(?:(?:比较|计算|对比|看看)\s*)?'
+                           r'(?:(?:这|那)(?:两|2)(?:项|行|个(?:分子|候选)?)|两者|它们)(?=的|\s|相差|之间)'
+                           r'|\s*(?:compare\s+)?(?:these|those|both)\s+(?:two\s+)?(?:rows|molecules|candidates)\b',
+                           query, re.I)):
+            named = [1, 2]
         elif read.get('row_ref') and read['row_ref'] in query:
             ref = read['row_ref'].strip().casefold()
             reference_position = {'榜首': 1, '首位': 1, '首项': 1, 'first': 1, '末位': len(order),
@@ -242,9 +249,6 @@ def read_displayed(projection, read):
             if reference_position is None:
                 reference_position = displayed_row_position(ref, active, count=len(order))
             named = [reference_position]
-        elif (source == 'descriptors' and read['operation'] == 'difference'
-              and len(order) == 2 and set(positions) == {1, 2}):
-            named = [1, 2]
         elif positions != [active] and len(order) > 1:
             return {'status': 'partial', 'content': '请指定要查看的本批序号或结构。'}
     if (named and set(named) != set(positions)) or any(pos > len(order) for pos in positions):

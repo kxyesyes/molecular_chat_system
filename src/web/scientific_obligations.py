@@ -553,8 +553,17 @@ _ADMET_ENDPOINT_PREDICTION = re.compile(
     r'\s*(?:的\s*)?预测(?:结果|值)?(?![A-Za-z0-9_])', re.I)
 _PREDICT_SUBJECT_ENDPOINT = re.compile(
     r'预测\s*([^，,。；;！？!?\n]{1,500}?)\s*的\s*'
-    r'((?:DILI|hERG|BBB)(?:\s*(?:和|与|及|、)\s*(?:DILI|hERG|BBB))*)'
+    r'((?:DILI|hERG|BBB)(?:\s*(?:和|与|及|、|，|,|and)\s*(?:DILI|hERG|BBB))*)'
     r'(?=\s*(?:[，,。；;！？!?]|$))', re.I)
+_MOLECULE_COUNT = re.compile(r'这\s*([两一二三四五六七八九十\d]+)\s*个分子')
+
+
+def endpoint_prediction_text(query: str) -> str:
+    """Keep endpoint separators out of the molecular input parser's batch fields."""
+    def normalize(match):
+        endpoints = re.sub(r'[，,]', '和', match[2])
+        return f'预测 {match[1]} 的 {endpoints}预测值'
+    return _PREDICT_SUBJECT_ENDPOINT.sub(normalize, query)
 
 
 def solubility_prediction_requested(query: str) -> bool:
@@ -1296,7 +1305,15 @@ class ScientificObligationCompiler:
             metrics = _STANDARD_METRICS
         parser = BaseMolecularTool("scientific_obligation_compiler", "")
         input_query = expand_labeled_comparison(original_query)
-        input_query = _PREDICT_SUBJECT_ENDPOINT.sub(r'预测 \1 的 \2预测值', input_query)
+        for match in _PREDICT_SUBJECT_ENDPOINT.finditer(input_query):
+            subjects = match[1]
+            if re.search(r'和|与|及|、|\band\b', subjects, re.I):
+                from src.agent.planning.comparison_request import _whole_subject_list
+                subjects = re.sub(r'(?:分子\s*)?SMILES\s*[:：=]\s*', '', subjects, flags=re.I)
+                if not _whole_subject_list(subjects):
+                    return self._plan(status='clarification', original_query=original_query,
+                                      missing_fields=('smiles',), message='请为每个待预测分子提供有效 SMILES。')
+        input_query = endpoint_prediction_text(input_query)
         try:
             parsed_values = parse_molecular_inputs(input_query, parser, prose_pattern=_ADMET_ENDPOINT_PREDICTION)
         except MolecularInputMissing:
@@ -1348,6 +1365,13 @@ class ScientificObligationCompiler:
                 missing_capabilities=unsupported + unreviewed_metrics,
             )
 
+        from src.agent.contracts.displayed_row import ordinal_number
+        for count in _MOLECULE_COUNT.finditer(positive):
+            expected = ordinal_number(count[1].replace('两', '二'))
+            if expected != len(parsed_values):
+                return self._plan(status='clarification', original_query=original_query,
+                                  missing_fields=('smiles',),
+                                  message=f'请求写的是{count[0]}，实际读到 {len(parsed_values)} 个结构。请核对清单和数量。')
         subject = re.match(r'^\s*(?:请\s*)?(?:比较|对比)\s*(.+?)的', input_query)
         if subject and re.search(r'和|与|、|\band\b', subject.group(1), re.I):
             from src.agent.planning.comparison_request import _whole_subject_list
