@@ -44,6 +44,8 @@ def read_prompt(catalog, *, repair=False):
             'after the first clause. Otherwise use an empty string. For two requests separated by a dash read only '
             'the first and copy everything after the dash into remaining. A row identity (e.g., requested SMILES) '
             'uses operation identity; it needs no descriptor field. Use [] for a whole-table ranking. '
+            'For activity, inspect reads the classification, regression, and their consistency for one candidate. '
+            'Use rank_consistent only to rank candidates, never to answer whether one prediction is consistent. '
             'For descriptors, difference is an absolute gap; for a signed change use subtract with '
             'minuend (final value) and subtrahend (initial value), independent of display order. '
             'A superlative asks for the lowest/highest value, never a difference. If an earlier/replaced table '

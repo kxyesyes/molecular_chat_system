@@ -278,9 +278,19 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if science and not only_science:
         prompt += ' ' + displayed_science.read_prompt(catalog, repair=repair)
     qualifier = table_qualifier(question) if science else None
+    payload = {'question': question, 'catalog': catalog}
+    if 'descriptors' in catalog:
+        from .default_tool_selection import selection_subjects
+        rows = catalog['descriptors']['rows']
+        matches = {value: displayed_science.descriptor_matches(value, rows)
+                   for key, value in selection_subjects(question, for_read=True).items() if key.startswith('smiles:')}
+        if matches:
+            catalog['descriptors'] = {**catalog['descriptors'], 'matched_positions': matches}
+            prompt += ' matched_positions gives verified original row numbers for each supplied SMILES spelling.'
     if qualifier and not bound_previous:
+        payload['table_qualifier'] = qualifier
         prompt += (' The question specifies a table before its first clause separator. For a displayed result '
-                   'identify its batch as current or previous and copy the complete table qualifier into batch_ref. '
+                   'identify its batch as current or previous and copy the supplied table_qualifier into batch_ref exactly. '
                    'If that previous table does not exist, still select previous; never substitute the current table.')
     if 'previous_tables' in catalog:
         prompt += (' previous_tables contains the earlier, distinct table of each listed source. '
@@ -294,7 +304,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if 'admet' in catalog:
         from src.agent.admet_readback import READ_INSTRUCTION
         prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
-    read = await _read_decision(model, mode, prompt, {'question': question, 'catalog': catalog},
+    read = await _read_decision(model, mode, prompt, payload,
         timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget, local_view=bool(science))
     if read is None:
         return None

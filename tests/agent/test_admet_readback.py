@@ -180,10 +180,11 @@ def test_admet_sort_uses_all_raw_scores_with_original_numbers(evidence, directio
     assert offsets == sorted(offsets)
 
 
-def test_explicit_whole_table_and_sort_direction_override_incomplete_proposal(evidence):
+@pytest.mark.parametrize('operation', ['compare', 'value'])
+def test_explicit_whole_table_and_sort_direction_override_incomplete_proposal(evidence, operation):
     from src.web.web_business import WebTurnProjection
     view = WebTurnProjection('把所有候选按 DILI 从低到高排列。', 'owner', [{'candidate_evidence': evidence}])
-    result = view.read_admet('compare', ['DILI'], [1], directions=['higher'])
+    result = view.read_admet(operation, ['DILI'], [1], directions=['higher'] if operation == 'compare' else None)
     assert result['status'] == 'completed' and '升序' in result['content']
     assert result['content'].index('候选 2') < result['content'].index('候选 1')
 

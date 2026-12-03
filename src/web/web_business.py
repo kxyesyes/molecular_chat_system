@@ -673,12 +673,13 @@ class WebTurnProjection:
         if catalog:
             endpoints, unresolved, directions = bind_admet_endpoints(
                 catalog['endpoints'], endpoints, query, positive, endpoint_refs or {}, judgment, directions)
-            if operation == 'compare' and len(endpoints) == 1:
+            if operation in ('value', 'compare') and len(endpoints) == 1:
                 ascending = re.search(r'升序|从(?:低到高|小到大)|\bascending\b', positive, re.I)
                 descending = re.search(r'降序|从(?:高到低|大到小)|\bdescending\b', positive, re.I)
                 if ascending and descending:
                     return self._clarify_admet_read('请确认这个端点要按升序还是降序排列。')
                 if ascending or descending:
+                    operation = 'compare'
                     directions = ['lower' if ascending else 'higher']
                     if not explicit_rows and re.search(r'(?:所有|全部)候选(?:按|[，,。；;！？!?]|\s*$)|'
                                                        r'\ball (?:candidates|rows)\b', positive, re.I):

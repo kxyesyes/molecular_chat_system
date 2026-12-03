@@ -39,6 +39,7 @@ READ_INSTRUCTION = (
     'verbatim words naming that criterion. An outcome being judged is not an extra requested predictor. '
     'For a complete numerical ranking use compare with directions in endpoint order: lower for ascending '
     'and higher for descending. Include every requested row using original positions, never pre-sort them. '
+    'Keeping original row numbers is part of this same operation; leave remaining empty. '
     'Ordering alone never asks for subtraction. If the user wants the gap as well as the winner, '
     'choose a difference field: it already returns the winner. For a numeric read that also asks '
     'for interpretation, meaning or causes, add include_explanation:true. Do not drop either request. '

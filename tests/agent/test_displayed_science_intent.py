@@ -71,12 +71,17 @@ def test_unspecified_pair_in_a_larger_batch_still_needs_row_numbers():
 
 def test_descriptor_read_matches_equivalent_smiles_in_the_owned_table(tmp_path):
     read = saved('descriptors', 'values', [1], field='logp', batch='current', batch_ref='只读已有表格')
-    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'alias.sqlite'), ReadModel(read))
+    model = ReadModel(read)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'alias.sqlite'), model)
     record = descriptor_table()
     record['batch_property_evidence']['tool_version'] = '1'
     answer, frames = run_web_turn(handler, '只读已有表格，OCC 的 logP 是多少？', [record], 'owner')
     assert answer['status'] == 'completed' and '-0.0014' in answer['content'], answer
     assert 'CCO' in answer['content'] and 'CCN' not in answer['content']
+    import json
+    offered = json.loads(model.calls[0][-1]['content'])
+    assert offered['catalog']['descriptors']['matched_positions'] == {'OCC': [1]}
+    assert offered['table_qualifier'] == '只读已有表格'
     assert not any(f.get('phase') == 'running' for f in frames)
 
 
