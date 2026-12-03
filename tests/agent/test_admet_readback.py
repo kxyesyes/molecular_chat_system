@@ -161,6 +161,33 @@ def test_compare_read_keeps_requested_order_and_compares_recorded_precision(evid
     assert evidence == original
 
 
+@pytest.mark.parametrize('direction,order', [('lower', [2, 4, 1, 3]), ('higher', [3, 1, 4, 2])])
+def test_admet_sort_uses_all_raw_scores_with_original_numbers(evidence, direction, order):
+    from src.agent.admet_readback import read_admet_evidence, valid_admet_read
+    for smiles in ('CO', 'C'):
+        evidence['candidates'].append(dict(deepcopy(evidence['candidates'][0]), canonical_smiles=smiles))
+    for row, value in zip(evidence['candidates'], (.300000003, .1, .4, .300000002)):
+        row['admet']['endpoints']['DILI']['value'] = value
+    read = dict(source='admet', field='compare', positions=[], endpoints=['DILI'],
+                directions=[direction], scope='existing', remaining='')
+    assert valid_admet_read(read)
+    answer = read_admet_evidence(evidence, 'owner', operation='compare', endpoints=['DILI'],
+                                 positions=[], directions=[direction])
+    assert answer['status'] == 'completed'
+    ranking = answer['content']
+    assert '排序' in ranking
+    offsets = [ranking.index(f'候选 {i} ') for i in order]
+    assert offsets == sorted(offsets)
+
+
+def test_explicit_whole_table_and_sort_direction_override_incomplete_proposal(evidence):
+    from src.web.web_business import WebTurnProjection
+    view = WebTurnProjection('把所有候选按 DILI 从低到高排列。', 'owner', [{'candidate_evidence': evidence}])
+    result = view.read_admet('compare', ['DILI'], [1], directions=['higher'])
+    assert result['status'] == 'completed' and '升序' in result['content']
+    assert result['content'].index('候选 2') < result['content'].index('候选 1')
+
+
 @pytest.mark.parametrize('query,status,expected', [
     ('读一下 OCC 的 DILI。', 'completed', '0.40008'),
     ('读一下第 2 个分子 OCC 的 DILI。', 'partial', '编号不一致'),

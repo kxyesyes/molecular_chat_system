@@ -40,6 +40,7 @@ class GoalState:
         self.model_requests = 0
         self.previous = previous or {}
         self.completed_observations = {}
+        self.delivered_activity = None
         self.pending_candidate = pending_candidate
         self.candidate_reply = None
         self.choice_after_table = None
@@ -1031,6 +1032,7 @@ class _GoalRun:
                         return {'content': 'Goal revised.'}
                     record = self.observations.get(step.key)
                     if record is not None:
+                        self.state.delivered_activity = record.get('activity_evidence')
                         if not record['ok']:
                             status = 'partial' if text or record['facts'] else 'not_calculated'
                         text = '\n\n'.join(filter(None, (text, record['message'])))
@@ -1341,6 +1343,15 @@ class _GoalRun:
         record = dict(tool_name=step.tool_name, tool_version=result.get('tool_version'),
                       arguments=physical.arguments, revision=revision, ok=result['ok'],
                       facts=result['facts'], message=result['message'])
+        if 'activity_observation' in result and self.state.trace_id and self.state.session_id:
+            from src.agent.evidence_followup import accepted_activity_evidence
+            observation = result['activity_observation']
+            observation['quality'] = dict(observation['quality'], evidence_id=f'r{len(self.state.receipts)}')
+            query = step.arguments['query']
+            if step.arguments.get('target'):
+                query += '，靶点：' + step.arguments['target']
+            record['activity_evidence'] = accepted_activity_evidence(
+                dict(trace_id=self.state.trace_id, tool_result_sequence=[observation]), query, self.state.session_id)
         if record['ok']:
             record['id'] = audit['id'] = 'r' + str(len(self.state.receipts))
             if (step.tool_name in {'property_calculator', 'admet_predictor'}

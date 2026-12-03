@@ -90,6 +90,13 @@ def candidate_descriptor_rows(evidence, owner):
              'raw_properties': by_smiles[s].get('raw_properties', {})} for s in order]
 
 
+def descriptor_matches(smiles, rows):
+    """Resolve a structure against original row numbers without collapsing duplicate rows."""
+    from src.agent.candidate_evidence_followup import _canonical
+    identity = _canonical(smiles)
+    return [i for i, row in enumerate(rows, 1) if identity and _canonical(row) == identity]
+
+
 def overlaps_property_rows(projection, molecules):
     """Only a submitted list with physical row sources can gain row-reuse authority."""
     if len(molecules) < 2:
@@ -197,7 +204,7 @@ def read_displayed(projection, read):
     projection._retain_acknowledged_results()
     positions = read['positions']
     from .default_tool_selection import selection_subjects
-    subjects = selection_subjects(query)
+    subjects = selection_subjects(query, for_read=source == 'descriptors')
     if source == 'target':
         from src.agent.target_structure_followup import _target_summary
         from src.target_identifiers import canonical_target_identifier, target_mentions
@@ -223,6 +230,15 @@ def read_displayed(projection, read):
     except ValueError:
         named = [0]
     for key, value in subjects.items():
+        if source == 'descriptors' and key.startswith('smiles:'):
+            matches = descriptor_matches(value, order)
+            if len(matches) > 1:
+                matches = [i for i in matches if i in named]
+            if len(matches) != 1:
+                return {'status': 'partial', 'content': '请核对该结构在本批表格中的原始序号。'}
+            if matches[0] not in named:
+                named.append(matches[0])
+            continue
         if value not in order:
             return {'status': 'partial', 'content': '指定对象与这批结果不一致，请核对原清单。'}
         pos = order.index(value) + 1

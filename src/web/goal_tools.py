@@ -203,6 +203,8 @@ class GoalTools:
             if not message:
                 return receipt
             complete = result.status == ObservationStatus.SUCCEEDED
+            receipt['activity_observation'] = dict(result.to_legacy_dict(), tool_name=step.tool_name,
+                provenance={**provenance.to_dict(), 'input_digest': provenance.input_digest or step.key})
         elif step.tool_name == 'admet_predictor':
             from .goal_admet import checked_prediction
             facts = checked_prediction(result, step.arguments['smiles'], getattr(adapter.tool, 'backend', None))

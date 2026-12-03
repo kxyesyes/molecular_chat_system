@@ -252,7 +252,7 @@ def descriptor_subject_conflict(question, rows, *, existing_only):
     from .default_tool_selection import selection_subjects
     requested = [value for key, value in selection_subjects(question, for_read=True).items()
                  if key.startswith('smiles:')]
-    if any(value not in rows for value in requested):
+    if any(not displayed_science.descriptor_matches(value, rows) for value in requested):
         if existing_only or _EXISTING.search(question):
             return {'source': 'unresolved_read', 'remaining': ''}
         return {'source': 'unbound_descriptor_inputs', 'subjects': requested, 'remaining': ''}

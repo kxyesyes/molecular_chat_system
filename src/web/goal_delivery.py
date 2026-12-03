@@ -131,6 +131,28 @@ async def bind_candidate_workflow(runtime, handler, turn, query):
     return True
 
 
+async def _read_goal_activity(runtime, handler, turn, owner):
+    from .result_readback import available_reads, propose_read, read_result
+    from .web_business import WebTurnProjection
+
+    state = turn.goal
+    history = turn.scientific_update
+    if (not history or not history[-1].get('activity_evidence') or state.revision != 1
+            or state.pending_candidate or state.prior_read or state.model_requests >= runtime.max_model_requests):
+        return None
+    projection = WebTurnProjection(state.goal, owner, history)
+    catalog = available_reads(projection)
+    if 'activity' not in catalog:
+        return None
+    state.model_requests += 1
+    read = await runtime._literature_model_request(handler, turn, propose_read, state.goal, catalog,
+                                                   timeout_seconds=30, max_tokens=400)
+    if state.revision != 1 or not read or read['source'] != 'activity' or read.get('remaining'):
+        return None
+    view = read_result(projection, read, enable_tools=False)
+    return {'status': view['status'], 'text': view['content']}, projection.entry
+
+
 async def execute_goal(runtime, handler, sender, turn, destination, *, model_held=False):
     from .goal_planning import run_goal
     from .goal_tools import GoalTools
@@ -164,12 +186,19 @@ async def execute_goal(runtime, handler, sender, turn, destination, *, model_hel
     try:
         if not model_held:
             await runtime.application._refresh_llm_config_from_env()
+        activity_read = (await _read_goal_activity(runtime, handler, turn, owner)
+                         if not from_chat and not model_held else None)
         async with (nullcontext() if model_held else runtime._model_request(turn)):
-            answer = await run_goal(state, model=runtime.application.model, mode=runtime.wire_mode,
-                tools=tools, progress=progress, cancelled=turn.cancel_event.is_set,
-                input_limit=handler._input_limit(),
-                max_model_requests=runtime.max_model_requests - int(model_held or bool(prior_read)),
-                max_tool_attempts=12, worker_owner=turn.worker_owner, deadline=deadline)
+            if activity_read and state.revision == 1:
+                answer, entry = activity_read
+                state.sealed = True
+            else:
+                entry = None
+                answer = await run_goal(state, model=runtime.application.model, mode=runtime.wire_mode,
+                    tools=tools, progress=progress, cancelled=turn.cancel_event.is_set,
+                    input_limit=handler._input_limit(),
+                    max_model_requests=runtime.max_model_requests - int(model_held or bool(prior_read)),
+                    max_tool_attempts=12, worker_owner=turn.worker_owner, deadline=deadline)
             # Seal the revision before releasing the lease or queueing delivery.
             if turn.cancel_event.is_set():
                 raise asyncio.CancelledError
@@ -185,11 +214,13 @@ async def execute_goal(runtime, handler, sender, turn, destination, *, model_hel
                 if (status == 'completed' and not verified) or (status == 'not_calculated' and verified):
                     status = 'partial'
         message = turn.payload['message'] if prior_read and revision == 1 else state.goal
-        turn.scientific_update = [{'user': message, 'agent_used': True}]
+        turn.scientific_update = [entry or {'user': message, 'agent_used': True}]
         if state.condition and status in {'completed', 'partial'} and state.completed_observations:
             turn.scientific_update[0]['conditional_goal'] = dict(session_id=owner, trace_id=trace,
                 condition=state.condition, observations=state.completed_observations)
         if status in {'completed', 'partial'}:
+            if state.delivered_activity:
+                turn.scientific_update[0]['activity_evidence'] = state.delivered_activity
             properties = [record for record in state.completed_observations.values()
                           if record['tool_name'] == 'property_calculator' and record['revision'] > 0]
             if len(properties) == 1 and len(properties[0]['facts']) == 1 and properties[0]['revision'] == revision:

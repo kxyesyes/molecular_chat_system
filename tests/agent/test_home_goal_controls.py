@@ -18,6 +18,10 @@ def test_goal_missing_activity_target_resumes_only_on_its_socket(actual_app, mon
 
     async def respond(payload):
         current = json.loads(payload['messages'][-1]['content'])
+        if 'activity' in current.get('catalog', {}):
+            return dict(version='1', action='tool', tool_name='read_displayed_result', purpose='换算记录',
+                        arguments=dict(source='activity', operation='conversion', positions=[1],
+                                       unit='μM', scope='existing', remaining=''))
         if current.get('query') == query:
             return dict(version='1', action='tool', tool_name='interpret_activity',
                         arguments={'prediction': query}, purpose='识别新预测所需的输入')
@@ -40,6 +44,9 @@ def test_goal_missing_activity_target_resumes_only_on_its_socket(actual_app, mon
                 answer = await ask(first, 'BuChE')
                 assert answer['status'] == 'completed' and '4.3' in answer['content'], answer
                 assert len(activity.calls) == 1
+                converted = await ask(first, '把刚才预测的 pIC50 换算成 μM。')
+                assert converted['status'] == 'completed' and '50.1' in converted['content'], converted
+                assert 'μM' in converted['content'] and len(activity.calls) == 1
                 _, smiles, target = parse_activity_input(activity.calls[0], ActivityPredictorTool())
                 assert smiles == ['CCO'] and target == 'BuChE'
                 await ask(first, 'BuChE')

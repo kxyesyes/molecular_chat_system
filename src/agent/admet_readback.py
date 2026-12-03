@@ -37,6 +37,8 @@ READ_INSTRUCTION = (
     'Never add a desirable endpoint as if the user had requested it. Do not propose scores or conclusions. '
     'For each endpoint described indirectly, include endpoint_refs, an object mapping its ID to the '
     'verbatim words naming that criterion. An outcome being judged is not an extra requested predictor. '
+    'For a complete numerical ranking use compare with directions in endpoint order: lower for ascending '
+    'and higher for descending. Include every requested row using original positions, never pre-sort them. '
     'Ordering alone never asks for subtraction. If the user wants the gap as well as the winner, '
     'choose a difference field: it already returns the winner. For a numeric read that also asks '
     'for interpretation, meaning or causes, add include_explanation:true. Do not drop either request. '
@@ -59,7 +61,7 @@ def valid_admet_read(read):
             and read['source'] == 'admet' and read['field'] in READ_FIELDS
             and ('judgment' not in read or read['field'] == 'assess_outcome'
                  and isinstance(read['judgment'], str) and 0 < len(read['judgment']) <= 180)
-            and ('directions' not in read or read['field'] in PRIORITY_READS
+            and ('directions' not in read or read['field'] in ('compare', *PRIORITY_READS)
                  and isinstance(read['directions'], list) and isinstance(read['endpoints'], list)
                  and len(read['directions']) == len(read['endpoints'])
                  and all(d in ('higher', 'lower', 'unspecified') for d in read['directions']))
@@ -209,11 +211,13 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     scores = {key: [] for key in endpoints}
     explanations = {}
     explain = operation == 'explain' or include_explanation
+    row_blocks = {}
     for i in positions:
         row = rows[i - 1]
         subject = row['canonical_smiles']
         prediction = _prediction(row)
         version = prediction.get('model_version')
+        start = len(lines)
         lines.append(f'候选 {i} `{subject}`')
         if include_model_source:
             lines.append(f'预测模型：ADMET-AI {version}。' if version else '记录中缺少模型版本。')
@@ -244,14 +248,27 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                         explanations['calibration'] = '该端点记录未提供概率校准证据，不能由此推断人体事件发生概率。'
                     else:
                         explanations[key] = f'{name}的回归值是模型对该端点的数值估计，实验测量需要单独核实。'
+        if operation == 'compare' and directions and len(endpoints) == 1:
+            row_blocks[i] = lines[start:]
     if operation not in ('explain', 'assess_outcome') and len(positions) > 1 and (
             operation in (*PAIR_DIFFERENCES, *PRIORITY_READS) or not values_only):
-        for key, values in scores.items():
+        for index, (key, values) in enumerate(scores.items()):
             if len(values) != len(positions):
                 continue
             if len({item[2] for item in values}) > 1 or any(not item[2][2] for item in values):
                 lines.append(f'{key} 的任务、单位或模型版本不同，无法直接比较。')
                 missing = True
+                continue
+            if operation == 'compare' and directions and directions[index] in ('lower', 'higher'):
+                descending = directions[index] == 'higher'
+                ranked = sorted(zip(positions, values), key=lambda entry: (
+                    -entry[1][0] if descending else entry[1][0], entry[0]))
+                heading = f'{key} 按数值{"降序" if descending else "升序"}排序'
+                if row_blocks:
+                    lines = [heading, *(line for position, _ in ranked for line in row_blocks[position])]
+                else:
+                    labels = '、'.join(f'候选 {position} `{subject}`' for position, (_, subject, _) in ranked)
+                    lines.append(f'{heading}：{labels}。')
                 continue
             if operation in PAIR_DIFFERENCES:
                 numbers = {position: Decimal(str(item[0])) for position, item in zip(positions, values)}
