@@ -242,6 +242,9 @@ def read_displayed(projection, read):
             if reference_position is None:
                 reference_position = displayed_row_position(ref, active, count=len(order))
             named = [reference_position]
+        elif (source == 'descriptors' and read['operation'] == 'difference'
+              and len(order) == 2 and set(positions) == {1, 2}):
+            named = [1, 2]
         elif positions != [active] and len(order) > 1:
             return {'status': 'partial', 'content': '请指定要查看的本批序号或结构。'}
     if (named and set(named) != set(positions)) or any(pos > len(order) for pos in positions):

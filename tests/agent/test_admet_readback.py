@@ -136,6 +136,20 @@ def evidence():
         tool_result_sequence=[observation('admet_predictor', rows, 'accepted')]), 'predict ADMET', 'owner')
 
 
+@pytest.mark.parametrize('query', [
+    '刚才 CCO 的 DILI 分数是什么意思？',
+    '解释一下刚才这个 DILI 分数，并告诉我产生这次预测的模型名称和版本。',
+])
+def test_explaining_previous_prediction_offers_its_owned_endpoint_table(evidence, query):
+    from src.web.result_readback import available_reads
+    from src.web.web_business import WebTurnProjection
+    row = evidence['candidates'][0]['admet']['endpoints']
+    row.update({f'Example_{i}': row['DILI'] for i in range(12)})
+    evidence['query'] = '预测 CCO 的 ADMET，给出 DILI 的预测值。'
+    projection = WebTurnProjection(query, 'owner', [{'candidate_evidence': evidence}])
+    assert 'admet' in available_reads(projection)
+
+
 def test_compare_read_keeps_requested_order_and_compares_recorded_precision(evidence):
     from src.agent.admet_readback import read_admet_evidence
     original = deepcopy(evidence)

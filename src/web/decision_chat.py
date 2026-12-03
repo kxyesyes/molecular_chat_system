@@ -116,7 +116,8 @@ def _requested_admet_endpoints(query):
     from src.agent.planning.request_parsing import positive_intent_text
     from .scientific_obligations import (_BBB_REQUEST, _COLLOQUIAL_BBB, _CYP3A4_INHIBITION,
                                          _CYP3A4_SUBSTRATE, _FOCUSED_ADMET_ENDPOINTS,
-                                         _ADMET_ENDPOINT_PREDICTION, solubility_prediction_requested)
+                                         _ADMET_ENDPOINT_PREDICTION, _PREDICT_SUBJECT_ENDPOINT,
+                                         solubility_prediction_requested)
     if not isinstance(query, str):
         return ()
     positive = positive_intent_text(query)
@@ -131,7 +132,8 @@ def _requested_admet_endpoints(query):
     names = [name for match in matches
         for name in re.findall(r'[A-Za-z][A-Za-z0-9_-]{0,63}', match.group(1) or match.group(2))
         if name.casefold() not in {'adme', 'admet', 'and'}]
-    for match in _ADMET_ENDPOINT_PREDICTION.finditer(positive):
+    endpoint_query = _PREDICT_SUBJECT_ENDPOINT.sub(r'预测 \1 的 \2预测值', positive)
+    for match in _ADMET_ENDPOINT_PREDICTION.finditer(endpoint_query):
         names.extend({'herg': 'hERG', 'dili': 'DILI', 'bbb': 'BBB_Martins'}[name.casefold()]
                      for name in re.findall(r'hERG|DILI|BBB', match.group(), re.I))
     from src.agent.admet_readback import ENDPOINT_ALIASES

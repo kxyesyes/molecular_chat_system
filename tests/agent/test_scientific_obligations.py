@@ -147,6 +147,20 @@ def test_exact_pdb_request_does_not_hide_unknown_molecular_metric():
     assert 'metric:unreviewed' in _unreviewed_metric_capabilities(query)
 
 
+def test_requested_endpoint_after_prediction_subject():
+    from src.web.decision_chat import _requested_admet_endpoints
+    query = '请预测 CCO 的 DILI，只显示这个端点的数值。'
+    plan = ScientificObligationCompiler().compile(query)
+    assert plan.status == 'ready' and plan.required_tools == ('admet_predictor',)
+    assert plan.smiles == 'CCO' and _requested_admet_endpoints(query) == ('DILI',)
+
+
+def test_ordered_structures_and_display_instruction_are_not_metric_names():
+    query = '请按 CCO、CCN 的顺序计算这两个分子的 logP，列出各自的结果。'
+    plan = ScientificObligationCompiler().compile(query)
+    assert plan.status == 'ready' and plan.required_tools == ('property_calculator',)
+
+
 def test_direct_cyp3a4_inhibition_request_uses_admet_tool():
     query = '请预测分子 SMILES: CCO 的 CYP3A4 抑制风险，给出预测结果并说明能否直接当作人体不良反应概率。'
     compiler = ScientificObligationCompiler()

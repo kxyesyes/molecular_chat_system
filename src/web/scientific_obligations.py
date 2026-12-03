@@ -551,6 +551,10 @@ _ADMET_ENDPOINT_PREDICTION = re.compile(
     r'(?<![A-Za-z0-9_])(?:hERG|DILI|BBB)'
     r'(?:\s*(?:和|与|及|、|,|，|and)\s*(?:hERG|DILI|BBB))*'
     r'\s*(?:的\s*)?预测(?:结果|值)?(?![A-Za-z0-9_])', re.I)
+_PREDICT_SUBJECT_ENDPOINT = re.compile(
+    r'预测\s*([^，,。；;！？!?\n]{1,500}?)\s*的\s*'
+    r'((?:DILI|hERG|BBB)(?:\s*(?:和|与|及|、)\s*(?:DILI|hERG|BBB))*)'
+    r'(?=\s*(?:[，,。；;！？!?]|$))', re.I)
 
 
 def solubility_prediction_requested(query: str) -> bool:
@@ -564,7 +568,7 @@ _ADMET_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_])(?:hERG\s*(?:和|与|、|,)\s*DILI|DILI\s*(?:和|与|、|,)\s*hERG)(?![A-Za-z0-9_])|"
     r"absorption|distribution|metabolism|excretion|toxicity|toxic|"
     r"吸收|分布|代谢|排泄|毒性|" + _BBB_REQUEST.pattern + '|' + _CYP3A4_INHIBITION.pattern + '|' + _CYP3A4_SUBSTRATE.pattern
-    + '|' + _ADMET_ENDPOINT_PREDICTION.pattern,
+    + '|' + _ADMET_ENDPOINT_PREDICTION.pattern + '|' + _PREDICT_SUBJECT_ENDPOINT.pattern,
     re.I,
 )
 _FOCUSED_ADMET_ENDPOINTS = re.compile(
@@ -769,6 +773,8 @@ def _metric_list_is_explicit(query: str) -> bool:
 def _metric_list_has_unknown_token(query: str) -> bool:
     """Reject explicit metric lists instead of treating unknown terms as prose."""
     query = OPTIMIZATION_INTERPRETATION.sub('', query)
+    query = re.sub(r'([，,；;])\s*(?:列出|显示|给出)\s*(?:各自|分别)(?:的)?(?:结果|数值)'
+                   r'(?=\s*[，,。；;！？!?]|\s*$)', r'\1', query)
     # A forward reference introduces the explicit structure list, not a metric.
     # Only strip the complete grammatical subject; keep every following metric.
     query = re.sub(r'^\s*(?:请\s*)?(?:计算|比较|对比)\s*(?:以下|下列|下面)'
@@ -924,7 +930,7 @@ def _metric_list_has_unknown_token(query: str) -> bool:
         # The bare subject in "计算分子的分子量" is not a metric. Consume
         # only this complete leading qualifier, so metrics after 的 (including
         # unknown ones) are still scanned rather than hidden by that boundary.
-        clause = re.sub(r"^\s*(?:分子|它|这个分子|该分子)\s*的\s*", "", clause, count=1)
+        clause = re.sub(r"^\s*(?:(?:这[两一二三四五六七八九十\d]+个|这个|该)?分子|它)\s*的\s*", "", clause, count=1)
         end = _METRIC_LIST_END.search(clause)
         if end:
             clause = clause[:end.start()]
@@ -1290,6 +1296,7 @@ class ScientificObligationCompiler:
             metrics = _STANDARD_METRICS
         parser = BaseMolecularTool("scientific_obligation_compiler", "")
         input_query = expand_labeled_comparison(original_query)
+        input_query = _PREDICT_SUBJECT_ENDPOINT.sub(r'预测 \1 的 \2预测值', input_query)
         try:
             parsed_values = parse_molecular_inputs(input_query, parser, prose_pattern=_ADMET_ENDPOINT_PREDICTION)
         except MolecularInputMissing:

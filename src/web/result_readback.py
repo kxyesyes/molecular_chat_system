@@ -107,6 +107,7 @@ def available_reads(projection, *, separate_action=False):
     # Established consultation turns already call Pi with the accepted facts.
     # They can propose this read in their existing response without another request.
     if admet:
+        from src.agent.planning.request_parsing import positive_intent_text, without_past_result_actions
         from .decision_chat import ADMET_PREVIEW_ENDPOINTS
         from .molecular_row_readback import table_action_requested
         try:
@@ -118,11 +119,10 @@ def available_reads(projection, *, separate_action=False):
                        or multiple_rows or bool(admet['focus']))
         previous_context = projection.readback_contexts.get('prior_candidate_context')
         # Select fields before considering an entire multi-endpoint model result for consultation.
-        has_detail_table = previous_context and any(
-            len(row.get('admet', {}).get('endpoints', {})) > ADMET_PREVIEW_ENDPOINTS
-            for row in previous_context.get('candidates', ()))
+        has_detail_table = len(admet['endpoints']) > ADMET_PREVIEW_ENDPOINTS
+        action_text = without_past_result_actions(positive_intent_text(question))
         if (not previous_context or needs_table
-                or has_detail_table and not table_action_requested(question)):
+                or has_detail_table and not table_action_requested(action_text)):
             catalog['admet'] = {**admet, 'fields': list(READ_FIELDS)}
     # These are domains with live evidence, not complete question templates.
     descriptor = descriptor_context(projection.history, projection.session_id).get('property_evidence')

@@ -253,6 +253,7 @@ def without_past_result_actions(query: str) -> str:
     """Remove action words used as references to past results."""
     # In “刚才的水溶解度预测是多少”, prediction is a result noun.
     # Retain its endpoint and predicate, and leave new action clauses intact.
+    query = re.sub(r'(?:这次|该次|本次|上次)\s*预测(?=\s*的\s*(?:模型|来源|版本))', '该结果', query)
     query = re.sub(r'((?:刚才|上一轮|之前|上次)\s*的[^，。？！!?；;\n]+?)'
                    r'预测(?=\s*(?:是多少|为多少))', r'\1', query)
     return re.sub(r'(刚才|上一轮|之前|上次)\s*'

@@ -30,6 +30,7 @@ def saved(table, operation, positions=(), **options):
     ('从第一项到第二项，logP 的有符号变化是多少？', 'subtract',
      {'minuend': 2, 'subtrahend': 1}, '-0.0334'),
     ('第 2 项和第 1 项的 logP 相差多少？', 'difference', {}, '相差 0.0334'),
+    ('这两项的 logP 相差多少？只给绝对差。', 'difference', {}, '相差 0.0334'),
     ('用第二项的 logP 减去第一项的 logP。', 'subtract',
      {'minuend': 1, 'subtrahend': 2}, None),
 ])
@@ -56,6 +57,16 @@ def test_legacy_descriptor_comparison_preserves_subtraction_roles():
     del batch['rows'][1]['raw_properties']
     answer, complete = descriptor_difference(batch, choice, query)
     assert not complete and '缺少' in answer
+
+
+def test_unspecified_pair_in_a_larger_batch_still_needs_row_numbers():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    record = descriptor_table()
+    record['batch_property_evidence']['rows'].append({'smiles': 'CO', 'logp': 0.1})
+    projection = WebTurnProjection('这两项的 logP 相差多少？', 'owner', [record])
+    answer = read_displayed(projection, saved('descriptors', 'difference', [1, 2], field='logp'))
+    assert answer['status'] == 'partial' and '序号' in answer['content']
 
 
 def test_reading_a_recorded_weight_table_cannot_reverse_an_explicit_extremum():
