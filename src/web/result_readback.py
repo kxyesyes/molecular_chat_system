@@ -87,11 +87,19 @@ def displayed_papers(previous, owner):
 
 
 def available_reads(projection, *, separate_action=False):
+    from src.agent.contracts.concept_request import is_concept_explanation
     if (not projection.session_id or not projection.history or projection.acknowledgement
-            or SOCIAL_TURN.fullmatch(projection.query) or projection.mixed_execution_query):
+            or SOCIAL_TURN.fullmatch(projection.query) or projection.mixed_execution_query
+            or is_concept_explanation(projection.query)):
         return {}
     previous = projection.history[-1]
     question = projection.query
+    from src.agent.utils.validators import InputValidator
+    if any(item.validation != 'valid'
+           for item in InputValidator().analyze_molecular_input(question).labeled_candidates):
+        # A malformed supplied structure belongs to ordinary input admission.
+        # Reading an old row would retain the wrong molecule for the next turn.
+        return {}
     catalog = displayed_science.catalog(projection)
     from src.agent.admet_readback import READ_FIELDS, admet_read_catalog
     candidate = previous.get('candidate_evidence')
@@ -99,7 +107,6 @@ def available_reads(projection, *, separate_action=False):
     # Established consultation turns already call Pi with the accepted facts.
     # They can propose this read in their existing response without another request.
     if admet:
-        from src.agent.contracts.concept_request import is_concept_explanation
         from .decision_chat import ADMET_PREVIEW_ENDPOINTS
         from .molecular_row_readback import table_action_requested
         try:
@@ -112,7 +119,7 @@ def available_reads(projection, *, separate_action=False):
         has_detail_table = previous_context and any(
             len(row.get('admet', {}).get('endpoints', {})) > ADMET_PREVIEW_ENDPOINTS
             for row in previous_context.get('candidates', ()))
-        if (not previous_context or (needs_table and not is_concept_explanation(question))
+        if (not previous_context or needs_table
                 or has_detail_table and not table_action_requested(question)):
             catalog['admet'] = {**admet, 'fields': list(READ_FIELDS)}
     # These are domains with live evidence, not complete question templates.
@@ -133,6 +140,15 @@ def available_reads(projection, *, separate_action=False):
             catalog['rank_list'] = {'field': 'rows', 'max_rows': 10}
         if re.search(r'结构|受体|structure|receptor', question, re.I):
             catalog['ranked_targets'] = {'field': 'structures', 'positions': 1}
+    # A single legacy display already supplies owned context to the explanation
+    # decision. A separate table lookup can only return cells, not their meaning.
+    if (len(catalog) == 1 and set(catalog) <= displayed_science.SOURCES
+            and not displayed_science.receipt_backed(projection, catalog)
+            and not (separate_action or previous_batch_requested(question) or table_qualifier(question)
+                     or independent_read_clause(question)[1])
+            and re.search(r'解释|说明|概括|摘要|\b(?:explain|interpret|summari[sz]e)\b', question, re.I)
+            and projection.readback_contexts):
+        return {}
     return catalog
 
 

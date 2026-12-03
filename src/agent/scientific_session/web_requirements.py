@@ -384,7 +384,9 @@ def _prediction_plan(context, tool, selected=None):
         count = selected['row_count'] if 'row_count' in selected else max(map(int, rows))
         if type(count) is not int or not 1 <= count <= 100 or set(rows) != {str(i) for i in descriptor_positions(query, count)}:
             raise ValueError('molecular_input_required')
-        molecular_query = bind_descriptor_ordinals(molecular_query, rows, count)
+        # Bind the complete selection before removing negated operations. Trimming
+        # “rows 2–3 should not be predicted” changes which rows the range denotes.
+        molecular_query = positive_intent_text(bind_descriptor_ordinals(query, rows, count))
     if tool == 'activity_predictor':
         from src.agent.tools.activity_input import parse_activity_input, requested_activity_endpoint
         source = {'query': query, 'smiles': [reference.canonical_smiles]} if reference else molecular_query
@@ -531,7 +533,9 @@ def compile_web_requirements(context, *, allowed_tools):
             plan = _prediction_plan(context, tool)
         else:
             work_query = context.query
-            if not context.active_skill and policy.name == 'admet_assessment':
+            # A resumed molecular input binds against the original step query.
+            if (not context.active_skill and policy.name == 'admet_assessment'
+                    and context.metadata.get('allow_molecular_clarification') is not True):
                 work_query = positive_intent_text(context.query)
             plan = TaskPlanner().plan(replace(context, active_skill=policy.name, query=work_query))
         repeated_evaluation = (policy.name == 'comprehensive_evaluation'

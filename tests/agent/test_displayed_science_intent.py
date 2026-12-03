@@ -67,6 +67,29 @@ def test_model_reads_selected_activity_row_in_display_order(tmp_path):
     assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
+def test_no_recalculation_reads_previous_activity_batch_in_its_display_order(tmp_path):
+    from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
+
+    history = []
+    for trace, order in [('older', ['CCN', 'CCO']), ('current', ['CCO', 'CCN'])]:
+        evidence = accepted_snapshot()
+        evidence['trace_id'] = trace
+        observation = evidence['observations'][0]
+        observation['quality']['evidence_id'] = f'{trace}-activity'
+        observation['provenance']['output_digest'] = 'synthetic-output'
+        history.append({'activity_evidence': evidence, 'activity_display_order': order})
+    model = ReadModel(saved('activity', 'inspect', [2]))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'prior-activity.sqlite'), model)
+
+    result, frames = run_web_turn(handler, '请列出上一批第二个分子的活性概率，不要重新计算。', history, SESSION)
+
+    assert result['status'] == 'completed', result
+    assert 'CCO' in result['content'] and '0.13' in result['content']
+    assert 'CCN' not in result['content'] and '0.21' not in result['content']
+    assert history[-1]['activity_evidence']['trace_id'] == 'current'
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
 def test_model_reads_target_function_and_resolution_as_one_request(tmp_path):
     model = ReadModel(saved('target', 'lookup', fields=['function','resolution']))
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'saved.sqlite'), model)

@@ -93,7 +93,8 @@ def overlaps_property_rows(projection, molecules):
         return False
     context, rows = descriptor_rows(projection)
     record = context.get('batch_property_evidence') or context.get('property_evidence', {})
-    return bool(record.get('row_sources') and set(molecules).intersection(row['smiles'] for row in rows))
+    return bool(not record.get('superseded_by_single') and record.get('row_sources')
+                and set(molecules).intersection(row['smiles'] for row in rows))
 
 
 def catalog(projection):

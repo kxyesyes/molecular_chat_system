@@ -22,6 +22,9 @@ from .scientific_obligations import OPTIMIZATION_INTERPRETATION, descriptor_rank
 
 
 logger = logging.getLogger(__name__)
+DESCRIPTOR_REPEAT = re.compile(
+    r'\s*(?:请)?(?:(?:把|将)?(?:它|(?:这|那)个分子|该分子|所选分子)的\s*'
+    r'(?P<metric>分子量|MW|log\s*P)\s*)?(?:重新|再)(?:计算|算)(?:一次|一遍)[。.!！]?\s*', re.I)
 _AFFINITY_COMPARISON = re.compile(
     r'\s*这是否意味着\s*(?P<first>[A-Za-z0-9_-]+)\s*的结合亲和力是\s*'
     r'(?P<second>[A-Za-z0-9_-]+)\s*的\s*\d+(?:\.\d+)?\s*倍[？?。]?\s*', re.I)
@@ -764,10 +767,7 @@ class WebTurnProjection:
             if descriptor is not None:
                 self.entry.update(descriptor.pop('history_update', {}))
                 return descriptor
-        repeat = re.fullmatch(
-            r'\s*(?:请)?(?:(?:把|将)?(?:它|(?:这|那)个分子|该分子|所选分子)的\s*'
-            r'(?P<metric>分子量|MW|log\s*P)\s*)?(?:重新|再)(?:计算|算)(?:一次|一遍)[。.!！]?\s*',
-            self.query, re.I)
+        repeat = DESCRIPTOR_REPEAT.fullmatch(self.query)
         if enable_tools and repeat:
             prior = property_comparison.descriptor_context(self.history, self.session_id)
             evidence = prior.get('property_evidence')
@@ -2084,6 +2084,9 @@ class WebTurnProjection:
 
     def literature_search_offer(self, enable_tools, positive):
         # This advertises an available capability. Only Pi's validated search proposal starts retrieval.
+        from src.agent.contracts.concept_request import is_concept_explanation
+        if is_concept_explanation(self.query):
+            return None
         if not re.search(r'文献|论文|期刊|同行评审|一手证据|原始研究|'
                          r'\b(?:literature|papers?|publications?|peer.reviewed|primary studies|PubMed|Europe PMC)\b',
                          positive, re.I):
@@ -2136,7 +2139,7 @@ class WebTurnProjection:
         for key, fields in (
             ('target_batch_evidence', ('session_id', 'evidence_id', 'rows', 'topic')),
             ('target_function_evidence', ('session_id', 'uniprot_id', 'gene_symbol', 'function', 'source_url')),
-            ('target_structure_evidence', ('session_id', 'trace_id', 'structures', 'selected_structure_id',
+            ('target_structure_evidence', ('session_id', 'trace_id', 'evidence_id', 'structures', 'selected_structure_id',
                                            'component', 'mechanism', 'binding_sites')),
         ):
             record = previous.get(key)
@@ -2212,7 +2215,9 @@ class WebTurnProjection:
         if self.repeated_batch and result.outcome == RunOutcome.COMPLETED and 'property_evidence' in self.entry:
             current = self.entry['property_evidence']
             if any(row['smiles'] == current['canonical_smiles'] for row in self.repeated_batch['rows']):
-                self.entry['batch_property_evidence'] = self.repeated_batch
+                # The prior ordering still resolves follow-up ordinals. This turn
+                # physically published a new single-molecule calculation.
+                self.entry['batch_property_evidence'] = dict(self.repeated_batch, superseded_by_single=True)
                 metrics = current.get('requested_metrics', [])
                 if len(metrics) == 1:
                     self.entry['descriptor_metric'] = {'mw': 'molecular_weight', 'logp': 'logp'}[metrics[0]]
@@ -2556,6 +2561,8 @@ class WebTurnProjection:
                 resolution_limit=target_resolution_limit(query), accession_functions=block['accession_functions'])
             if answer:
                 self.entry['target_batch_evidence'] = displayed_target_batch(block, self.session_id)
+                if target_evidence is not None:
+                    target_evidence['evidence_id'] = block['evidence_id']
                 incomplete = result.outcome != RunOutcome.COMPLETED or (experimental and any(
                     not any(structure.get('structure_type') == 'experimental'
                             for structure in row.get('recommended_structures', []))

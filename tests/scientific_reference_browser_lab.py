@@ -66,6 +66,11 @@ def create_lab(directory):
         async def decide(self, messages, **kwargs):
             # Script only the model boundary. All actions still traverse Pi,
             # compiled authorization, real adapters and real scientific tools.
+            if messages[0]['content'].startswith('Resolve a reference to a previously displayed result.'):
+                # This lab calculates properties for the referenced card. The identity table
+                # alone cannot answer the request, so let the compiled action proceed.
+                return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                    text='{}', evidence_ids=[]), None, 'lab-read-review', {'model': self.model_name})
             marker = '. Immutable result requirements (not a tool sequence): '
             requirements = json.loads(messages[0]['content'].split(marker, 1)[1])
             observations = []

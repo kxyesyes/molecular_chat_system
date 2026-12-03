@@ -1893,9 +1893,14 @@ class WebDecisionRuntime:
                         if (choice and choice['position'] == table_question['position'] and not choice['remaining']
                                 and choice['scope'] == 'current'):
                             followup = await settle_owned_call(lambda: read_table(choice['source']), worker_owner=turn.worker_owner)
-            from .result_readback import available_reads, independent_read_clause, prior_catalog_projection
+            from .result_readback import (available_reads, independent_read_clause, previous_batch_requested,
+                                          prior_catalog_projection, table_qualifier)
             initial_catalog = available_reads(projection) if followup is None and not (
                 envelope.selection or envelope.reference or table_question) else {}
+            if set(initial_catalog) == {'descriptors'}:
+                from .web_business import DESCRIPTOR_REPEAT
+                if DESCRIPTOR_REPEAT.fullmatch(envelope.query):
+                    initial_catalog = {}
             identities = {}
             if (followup is None and not envelope.selection and not table_question and has_row_reference(envelope.query) and
                     (envelope.reference or getattr(sender, '_ligand_preflight', None))):
@@ -1912,11 +1917,32 @@ class WebDecisionRuntime:
                                    if key in SOURCES}
             # A phrase-only shortcut cannot decide which of two published tables the user meant,
             # nor declare a composite complete after its read. Resolve those turns with Pi first.
-            competing = len(SOURCES.intersection(initial_catalog)) > 1
+            # The same search can publish both ordered proteins and their structure details.
+            target_lookup_views = False
+            if initial_catalog.keys() == {'target_batch', 'target'}:
+                targets = projection._target_facts(projection.history[-1], envelope.session_id)
+                receipt = targets['target_batch_evidence']['evidence_id']
+                target_lookup_views = ('target_function_evidence' not in targets and
+                    targets.get('target_structure_evidence', {}).get('evidence_id') == receipt)
+            competing = len(SOURCES.intersection(initial_catalog)) > 1 and not target_lookup_views
             separate_clause = bool(initial_catalog and independent_read_clause(envelope.query)[1])
             current_receipt = bool(initial_catalog and receipt_backed(projection, initial_catalog))
             whole_request = bool(competing or identities or current_receipt)
-            model_first = whole_request or separate_clause
+            qualified_table = bool(initial_catalog and (
+                previous_batch_requested(envelope.query) or table_qualifier(envelope.query)))
+            model_first = whole_request or separate_clause or qualified_table
+            # These complete request grammars already bind the domain. A bare row
+            # number still goes to Pi when more than one table could answer it.
+            if initial_catalog and not (identities or separate_clause or qualified_table):
+                from src.agent.activity_evidence_inspection import inspection_request
+                from src.agent.evidence_followup import activity_conversion, named_activity_request
+                from .property_comparison import DescriptorQuestion
+                if ('activity' in initial_catalog and (inspection_request(envelope.query) is not None
+                        or activity_conversion(envelope.query) or named_activity_request(envelope.query))
+                        or set(initial_catalog) == {'descriptors'}
+                        and len(initial_catalog['descriptors']['rows']) == 1
+                        and DescriptorQuestion.parse(envelope.query)):
+                    model_first = False
             if (followup is None and not model_first and envelope.reference is None and envelope.selection is None
                     and selected_activity_values_requested(envelope.query)):
                 followup = await settle_owned_call(projection.selected_activity_values, worker_owner=turn.worker_owner)
@@ -1931,9 +1957,8 @@ class WebDecisionRuntime:
                 followup = None
             read = None
             if followup is None:
-                from .result_readback import (available_reads, clarify_paper_reference, independent_read_clause, table_qualifier,
-                    previous_batch_requested, prior_catalog_projection, propose_read, read_result,
-                    repair_admet_refs, unbound_admet_fields)
+                from .result_readback import (clarify_paper_reference, propose_read, read_result,
+                                              repair_admet_refs, unbound_admet_fields)
                 card = envelope.selection is not None or envelope.reference is not None
                 read_question, next_action = independent_read_clause(envelope.query)
                 historical = not card and previous_batch_requested(read_question)
@@ -1962,19 +1987,17 @@ class WebDecisionRuntime:
                     scoped_table = table_qualifier(read_question)
                     protected_read = bool(competing or scoped_table and SOURCES.intersection(catalog)
                         or current_receipt and (has_row_reference(read_question) or previous_tables or '—' in read_question))
-                    if (protected_read and set(catalog) == {'descriptors'} and not (historical or next_action)
-                            and '—' not in read_question and not scoped_table):
-                        from .property_comparison import descriptor_context, difference_metric
-                        from src.agent.planning.request_parsing import positive_intent_text
-                        batch = descriptor_context(projection.history, envelope.session_id).get('batch_property_evidence')
-                        new_subjects = set(selection_subjects(read_question).values()) - set(catalog['descriptors']['rows'])
+                    if (protected_read and not (competing or identities or historical or next_action or scoped_table)
+                            and '—' not in read_question):
                         simple_request = not re.search(r'[？?！!；;。\n]\s*\S', read_question)
-                        if batch and (new_subjects or simple_request and (
-                                set(named_analysis_tools(positive_intent_text(read_question))) - {'property_calculator'}
-                                or difference_metric(read_question, unspecified='unspecified'))):
-                            # The ordinary selector can bind mixed inputs and compare exact recorded values.
-                            # Only a single current descriptor table can fall through to that admission.
-                            protected_read = False
+                        # If Pi abstains, the current table's typed reader can still resolve a single request.
+                        if set(initial_catalog) in ({'activity'}, {'target_batch'}) or target_lookup_views:
+                            protected_read = not simple_request
+                        elif set(initial_catalog) == {'descriptors'}:
+                            from .property_comparison import descriptor_context
+                            batch = descriptor_context(projection.history, envelope.session_id).get('batch_property_evidence')
+                            new_subjects = set(selection_subjects(read_question).values()) - set(catalog['descriptors']['rows'])
+                            protected_read = not (new_subjects or batch and simple_request)
                     repaired_read = False
                     async def resolve_read(question, available, *, needs_verified):
                         nonlocal repaired_read
@@ -2122,6 +2145,8 @@ class WebDecisionRuntime:
                     followup = None
                 elif plan:
                     followup.update(plan)
+                else:
+                    followup = {'content': '未获得可用的文献检索式，本次未检索文献。', 'status': 'not_calculated'}
             from .activity_quantity import request_activity_intent, review_activity_request
             if (followup is None and envelope.reference is None and envelope.selection is None
                     and not turn.tool_free_consultation and not projection.mixed_execution_query
@@ -2550,7 +2575,9 @@ class WebDecisionRuntime:
                         and envelope.reference is None and envelope.selection is None
                         and not quantity_prediction and not projection.concept_history and not projection.mixed_execution_query
                         and execution_payload['message'] == envelope.query and not is_concept_explanation(envelope.query)
-                        and (turn.scientific_plan is None or turn.scientific_plan.status in ('rejected', 'clarification'))
+                        # A compiled request with a missing structure already has a specific
+                        # admission decision and, when appropriate, a resumable obligation.
+                        and (turn.scientific_plan is None or turn.scientific_plan.status == 'rejected')
                         and callable(getattr(model, 'propose_ordinary_intent', None))):
                     from src.agent.contracts.consultation_request import unbound_molecular_question
                     from src.agent.contracts.displayed_row import has_prediction_row
@@ -2660,6 +2687,7 @@ class WebDecisionRuntime:
                                 only_prediction = exc.__cause__.tool_name
                                 prepared = None
                             elif (isinstance(exc.__cause__, UnroutedDocking)
+                                  and callable(getattr(model, 'propose_ordinary_intent', None))
                                   or exc.code == 'activity_target_conflict_or_unknown' and mentions_assay_concentration(envelope.query)
                                   or exc.code == 'scientific_reference_unavailable' and asks_about_given_information(
                                       envelope.query, prior_candidate_context=projection.readback_contexts.get('prior_candidate_context'))

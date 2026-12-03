@@ -358,16 +358,23 @@ def _converted_activity(row, unit, explain):
             'success': not bool(review)}
 
 
-def named_activity_readback(query, history, session_id):
-    """Resolve a named batch within this socket, then use ordinary read-only evidence handling."""
+def activity_conversion(query):
+    return _PIC50_CONVERSION.fullmatch(query) or _PIC50_NATURAL_CONVERSION.fullmatch(query)
+
+
+def named_activity_request(query):
     from .activity_evidence_inspection import inspection_request
     name = _NAMED_ACTIVITY_BATCH.fullmatch(query)
+    if name and (activity_conversion(name['question']) or isinstance(inspection_request(name['question']), dict)):
+        return name
+
+
+def named_activity_readback(query, history, session_id):
+    """Resolve a named batch within this socket, then use ordinary read-only evidence handling."""
+    name = named_activity_request(query)
     if not name or history is None:
         return None
     question = name['question']
-    if not (_PIC50_NATURAL_CONVERSION.fullmatch(question) or _PIC50_CONVERSION.fullmatch(question)
-            or isinstance(inspection_request(question), dict)):
-        return None
     batches = {}
     target = name['target'].casefold()
     for entry in reversed(history):
@@ -456,7 +463,7 @@ def followup_answer(query, history, session_id):
     owned = isinstance(previous, dict) and session_id and previous.get('session_id') == session_id
     order = last.get('activity_display_order', ()) if owned else ()
     current = last.get('activity_position') if order else None
-    conversion = _PIC50_CONVERSION.fullmatch(query) or _PIC50_NATURAL_CONVERSION.fullmatch(query)
+    conversion = activity_conversion(query)
     request = None
     selector = None
     position = current

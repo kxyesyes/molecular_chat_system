@@ -65,6 +65,8 @@ def test_mixed_turn_delivers_both_parts_without_reusing_old_science(tmp_path, ne
     class MixedModel(PlannedWebModel):
         async def decide(self, messages, **kwargs):
             marker = '. Immutable result requirements (not a tool sequence): '
+            if marker not in messages[0]['content']:
+                return await super().decide(messages, **kwargs)
             requirements, _ = json.JSONDecoder().raw_decode(messages[0]['content'].split(marker, 1)[1])
             if not requirements['steps']:
                 self.messages.append(deepcopy(messages))

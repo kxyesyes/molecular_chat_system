@@ -7,6 +7,7 @@ from .activity_training_request import ACTIVITY_TRAINING_QUESTION
 _TOPIC = (
     r'(?:ADMET|ADME|(?:药物)?分子设计|药物设计|分子对接|反向寻靶|'
     r'理化性质|类药性|分子活性|(?:分配系数\s*)?logP|logD|TPSA|QED|分子量|'
+    r'氢键(?:供体|受体)?|hydrogen\s+bond(?:s|ing|\s+(?:donors?|acceptors?))?|'
     r'(?:drug|molecular)\s+design|molecular\s+docking|'
     r'pIC50|IC50|活性概率|活性分类|分类(?:与|和)回归不一致|'
     r'activity\s+(?:probability|classification)|'
