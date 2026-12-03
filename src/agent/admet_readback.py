@@ -271,17 +271,19 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                         explanations[key] = f'{name}的回归值是模型对该端点的数值估计，实验测量需要单独核实。'
         if operation == 'compare' and directions and len(endpoints) == 1:
             row_blocks[i] = lines[start:]
-    if operation not in ('explain', 'assess_outcome') and len(positions) > 1 and (
-            operation in (*PAIR_DIFFERENCES, *PRIORITY_READS) or not values_only):
+    if operation not in ('explain', 'assess_outcome') and len(positions) > 1:
         for index, (key, values) in enumerate(scores.items()):
+            sort_direction = directions[index] if operation == 'compare' and directions else None
+            if values_only and operation not in (*PAIR_DIFFERENCES, *PRIORITY_READS) and sort_direction not in ('lower', 'higher'):
+                continue
             if len(values) != len(positions):
                 continue
             if len({item[2] for item in values}) > 1 or any(not item[2][2] for item in values):
                 lines.append(f'{key} 的任务、单位或模型版本不同，无法直接比较。')
                 missing = True
                 continue
-            if operation == 'compare' and directions and directions[index] in ('lower', 'higher'):
-                descending = directions[index] == 'higher'
+            if sort_direction in ('lower', 'higher'):
+                descending = sort_direction == 'higher'
                 ranked = sorted(zip(positions, values), key=lambda entry: (
                     -entry[1][0] if descending else entry[1][0], entry[0]))
                 heading = f'{key} 按数值{"降序" if descending else "升序"}排序'

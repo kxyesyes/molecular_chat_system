@@ -818,6 +818,17 @@ def test_explicit_values_only_format_omits_comparison(evidence):
     assert not any(term in answer['content'] for term in ('最高', '最低'))
 
 
+@pytest.mark.parametrize('direction,labels', [('升序', [2, 1]), ('降序', [1, 2])])
+def test_values_only_keeps_explicit_endpoint_sort(evidence, direction, labels):
+    from src.web.web_business import WebTurnProjection
+    turn = WebTurnProjection(f'所有候选按 DILI {direction}排列，只列出数值。', 'owner',
+                             [{'candidate_evidence': evidence}])
+    answer = turn.read_admet('compare', ['DILI'], [1, 2], directions=['lower' if direction == '升序' else 'higher'])
+    assert answer['status'] == 'completed'
+    assert answer['content'].index(f'候选 {labels[0]}') < answer['content'].index(f'候选 {labels[1]}')
+    assert direction in answer['content'] and not any(term in answer['content'] for term in ('最高', '最低'))
+
+
 def test_explicit_previous_batch_reads_previous_admet_without_replacing_current(evidence):
     from src.web.result_readback import available_reads, prior_catalog_projection, read_result
     from src.web.web_business import WebTurnProjection
