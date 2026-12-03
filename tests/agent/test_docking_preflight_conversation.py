@@ -118,6 +118,140 @@ def test_current_batch_question_is_not_a_replacement_list(question):
     assert read_turn(question, "another-owner", previous, 100) is None
 
 
+@pytest.mark.parametrize("query,reply,error", [
+    ("把第 3、1 项拿去对接。", None, None),
+    ("选第 3、1 项。", None, None),
+    ("选第 3、1 项，对接。", None, None),
+    ("把本批预检的第 3、1 项与 PDB 6SAM 对接。", None, None),
+    ("把候选 3 和 1 都与 PDB 6SAM 对接。", "预检那份", None),
+    ("把候选 3 和 1 都与 PDB 6SAM 对接。", "生成卡片那份", None),
+    ("把候选 #3 和候选 #1 都与 PDB 6SAM 对接。", "预检那份", None),
+    ("把候选 3、1 与 PDB 6SAM 对接。", "unselected:预检那份", None),
+    ("把候选 3、1 与 PDB 6SAM 对接。", "unselected:生成卡片那份", "选择"),
+    ("把候选 3 和 1 与刚才的受体对接。", "预检那份", "PDB"),
+    ("把候选 3 和 1 与 PDB 6SAM 对接。", "changed cards", "重新"),
+    ("把候选 3 和 1 与 PDB 6SAM 对接。", "replaced batch", None),
+    ("把候选 3 和 1 与 PDB 1CRN 对接。", "预检那份", "6SAM"),
+    ("把候选 3、1、2 与 PDB 6SAM 对接。", "生成卡片那份", "最多"),
+    ("把第 1、1 项拿去对接。", None, "重复"),
+    ("把第 4、1 项拿去对接。", None, "没有候选 4"),
+])
+def test_dock_verified_ordinals_from_named_list(tmp_path, monkeypatch, query, reply, error):
+    from src.web import docking_preflight
+    from src.web.scientific_references import ScientificReferenceService
+    from tests.agent.test_scientific_reference_web import pointer, seed
+
+    async def run():
+        rig = Rig(tmp_path)
+        runtime, sender = runtime_sender(socket_for("owner"))
+        runtime.application.model = object()
+        runtime.references = ScientificReferenceService(rig.state)
+        extra = {}
+        if reply and reply.startswith("unselected:"):
+            extra["unselected_candidate_collections"] = True
+        elif reply:
+            event, = runtime.references.project(seed(rig.state, (("CO", "CCC", "O"),)), session_id="owner")
+            assert runtime.references.confirm(event["reference"], session_id="owner")
+            extra["reference"] = pointer(event)
+
+        checked = []
+        prepared = []
+        async def inspect(*args):
+            return "inspect"
+        async def check(batch, live):
+            assert live()
+            batch.rows = [(i, smi, {"ok": True, "canonical_smiles": smi, "sdf_bytes": smi.encode()})
+                          for i, smi in enumerate(batch.inputs, 1)]
+            checked.append(batch.rows)
+        async def begin(*args, **kwargs):
+            prepared.append(kwargs)
+            return True
+        monkeypatch.setattr(docking_preflight, "choose_policy", inspect)
+        monkeypatch.setattr(docking_preflight, "check_ligands", check)
+
+        async with rig.client() as client:
+            c = controller(runtime, rig.coordinator(client), enabled=True)
+            monkeypatch.setattr(c, "_begin", begin)
+            async def send(message):
+                assert await c.handle(sender, {"message": message, **extra})
+                await settle(runtime)
+            await send("PDB 6SAM，配体 CCO、CCN、C，先检查能不能用。")
+            assert len(checked) == 1
+            await send(query)
+            if reply:
+                last = frames(sender.websocket)[-1]
+                answer = last.get("content") or last["message"]
+                assert "预检" in answer and "生成" in answer
+                assert not prepared and not rig.calls and not c.coordinator._roots
+                if reply == "changed cards":
+                    extra.clear()
+                    reply_text = "生成卡片那份"
+                else:
+                    reply_text = reply.removeprefix("unselected:")
+                if reply == "replaced batch":
+                    await send("换一批，PDB 6SAM，配体 C、CC，先预检。")
+                    assert not await c.handle(sender, {"message": "预检那份", **extra})
+                    assert sender._ligand_preflight.inputs == ("C", "CC") and not prepared
+                    return
+                if error == "最多":
+                    monkeypatch.setenv("MEDCHAT_DOCKING_MAX_BATCH_LIGANDS", "2")
+                await send(reply_text)
+            if error:
+                assert error in frames(sender.websocket)[-1]["content"] and not prepared
+                assert sender._ligand_preflight.inputs == ("CCO", "CCN", "C")
+                return
+            result, = prepared
+            ligands = result["batch"]["ligands"]
+            assert result["batch"]["pdb_id"] == "6SAM"
+            expected = ["O", "CO"] if reply == "生成卡片那份" else ["C", "CCO"]
+            assert [(row["ordinal"], row["smiles"]) for row in ligands] == list(zip([3, 1], expected))
+            if reply != "生成卡片那份":
+                assert result["prepared"] == {3: checked[0][2][2], 1: checked[0][0][2]}
+            assert len(checked) == 1
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("query", [
+    "如果选第 3、1 项会怎样？", "选第 3、1 项，暂时不对接。", "不要把候选 3 和 1 与 PDB 6SAM 对接。",
+])
+def test_question_or_negation_does_not_select_preflight_rows(query):
+    from src.web.docking_batch_request import read_preflight_selection
+    from src.web.docking_preflight import LigandPreflight
+
+    current = LigandPreflight("owner", "6SAM", ("C", "O"), rows=[(1, "C", {"ok": True})])
+    assert read_preflight_selection(query, current, None) is None
+
+
+@pytest.mark.parametrize("query", [
+    "比较配体 CCO、CCN 的 logP。",
+    "请检查配体 CCO 和 CCN 的 logP。",
+    "PDB 6SAM，检查配体 CCO、CCN 的分子量。",
+    "PDB 6SAM，计算配体 CCO、CCN 的溶解度。",
+    "请比较配体 CCO、CCN 的对接分数。",
+    "Compare ligands CCO and CCN for logP with PDB 6SAM.",
+])
+def test_new_list_with_cards_does_not_steal_a_property_question(query):
+    from src.web.docking_preflight import read_turn
+
+    assert read_turn(query, "owner", None, 100, allow_followup=False) is None
+
+
+def test_unselected_collections_signal_is_only_a_boolean_chat_hint():
+    import json
+    from src.web.decision_request import DecisionAdmissionError, validate_request_envelope
+    from src.web.legacy_websocket_protocol import LegacyFrameError, decode_legacy_frame
+
+    payload = {"type": "chat", "message": "选第 3、1 项。", "unselected_candidate_collections": True}
+    identity = dict(session_id="owner", trace_id="test")
+    assert validate_request_envelope(payload, **identity).reference is None
+    assert decode_legacy_frame(json.dumps(payload))["unselected_candidate_collections"] is True
+    payload["unselected_candidate_collections"] = {"presentation_id": "not-a-reference"}
+    with pytest.raises(DecisionAdmissionError):
+        validate_request_envelope(payload, **identity)
+    with pytest.raises(LegacyFrameError):
+        decode_legacy_frame(json.dumps(payload))
+
+
 @pytest.mark.parametrize("replacement", [
     "换一批。PDB 1CRN，配体 C、bad_smiles，先预检。",
     "换一批。请预检配体 C、bad_smiles 和受体白蛋白。",

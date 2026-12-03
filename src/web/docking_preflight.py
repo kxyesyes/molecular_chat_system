@@ -9,6 +9,7 @@ from src.agent.contracts.docking_intent import LIGAND_LIST_LABEL
 from src.agent.persistence.redaction import contains_secret_material
 from src.docking import chat_preparation
 from src.system.model_lifecycle import finish_on_cancel
+from .docking_batch_request import PreflightSelection
 
 
 _PDB = re.compile(r"(?<![A-Za-z0-9])([1-9][A-Za-z0-9]{3})(?![A-Za-z0-9])")
@@ -29,6 +30,10 @@ _RECEPTOR_CLAUSE = re.compile(
     r"|\b(?:against|with)\s+)", re.I)
 _SMILES = re.compile(r"(?:\[[^\[\]]+\]|Br|Cl|[BCNOPSFIHbcnops0-9@+\-()=#\\/%.*:$])+")
 _DOMAIN = re.compile(r"配体|受体|对接|预检|dock|ligand|preflight|receptor|PDB", re.I)
+_LIGAND_ACTION = re.compile(
+    r"预检|制备配体|配体制备|(?:开始|执行|进行|拿去|用于|适合)(?:分子)?对接"
+    r"|(?:能不能|能否|是否可(?:以)?)(?:用(?:于对接)?|使用|制备|对接)(?=[。，,；;?!？！\s]|$)"
+    r"|\b(?:preflight|ligand preparation)\b|\b(?:dock|prepare)\s+(?:(?:the|these)\s+)?ligands?\b", re.I)
 _STAGES = {
     "embedding": "未能生成初始三维构象",
     "force_field_parameters": "缺少所需的 MMFF94 力场参数",
@@ -56,6 +61,7 @@ class LigandPreflight:
     rows: list = field(default_factory=list)
     input_error: str = ""
     previous_report: PreflightReport | None = None
+    pending_selection: PreflightSelection | None = None
 
     def last_checked_report(self):
         if self.rows:
@@ -78,10 +84,12 @@ def receptor_ids(query):
     return {match.upper() for match in _PDB.findall(query)}
 
 
-def read_turn(query, owner, previous, max_ligands):
+def read_turn(query, owner, previous, max_ligands, *, allow_followup=True):
     if len(query) > 16384 or contains_secret_material(query):
         return None
     pdbs = receptor_ids(query)
+    if not allow_followup and not _LIGAND_ACTION.search(query):
+        return None
     batch_pdbs = pdbs
     label = LIGAND_LIST_LABEL.search(query)
     explicit = ""
@@ -142,7 +150,7 @@ def read_turn(query, owner, previous, max_ligands):
             return replace(previous)
         prior = previous.last_checked_report() if previous and previous.owner == owner else None
         return LigandPreflight(owner, pdb, inputs, previous_report=prior)
-    if previous and previous.owner == owner:
+    if allow_followup and previous and previous.owner == owner:
         # A follow-up may name the receptor of the report it wants to read.
         # Resolve that reference after the model selects the operation.
         return previous

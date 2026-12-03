@@ -78,8 +78,10 @@ async function run() {
   assert.deepEqual(reload.outgoing(), savedChoice, "restore the specific card only after verifying its collection");
   await controller.present(payloads, mounted);
   assert.deepEqual(controller.outgoing(), {}, "multiple collections cannot default to latest");
+  assert.deepEqual(controller.outgoing({includeUnselected: true}), {unselected_candidate_collections: true});
   assert.equal(JSON.parse(storage.value()).collections.length, 2);
   assert(controller.select(second.reference.presentation_id, second.reference.ordered_keys[0]));
+  assert.deepEqual(controller.outgoing({includeUnselected: true}), controller.outgoing());
   const many = api.createController({storage, request: async (_action, ptr) => {
     const source = ptr.presentation_id === e.reference.presentation_id ? e : second;
     return {reference:source.reference, events:[source], source_status:"succeeded", warnings:[], expires_at:Date.now()/1000+100};
@@ -89,6 +91,7 @@ async function run() {
   assert.deepEqual(groups, [[e.reference.presentation_id,3],[second.reference.presentation_id,3]]);
   assert.deepEqual(many.outgoing(), controller.outgoing());
   controller.clear(); assert.deepEqual(controller.outgoing(), {});
+  assert.deepEqual(controller.outgoing({includeUnselected: true}), {});
   const acknowledgements = new Map();
   const concurrent = api.createController({storage, request: (_action, body) => new Promise(resolve => {
     acknowledgements.set(body.presentation_id, resolve);

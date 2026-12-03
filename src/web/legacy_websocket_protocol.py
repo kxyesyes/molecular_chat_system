@@ -10,7 +10,7 @@ from typing import Any
 MAX_FRAME_CHARS = 24 * 1024
 _ALLOWED_KEYS = frozenset({
     "type", "message", "enable_rag", "enable_tools", "rag_count",
-    "temperature", "mol_count", "reference", "selection", "timestamp",
+    "temperature", "mol_count", "reference", "selection", "timestamp", "unselected_candidate_collections",
 })
 
 
@@ -94,6 +94,10 @@ def decode_legacy_frame(raw: str, *, allow_docking_controls: bool = False) -> di
         "reference": payload.get("reference"),
         "selection": payload.get("selection"),
     }
+    if "unselected_candidate_collections" in payload:
+        if type(payload["unselected_candidate_collections"]) is not bool:
+            raise LegacyFrameError("invalid_frame", "unselected_candidate_collections must be boolean")
+        normalized["unselected_candidate_collections"] = payload["unselected_candidate_collections"]
     for name in ("enable_rag", "enable_tools"):
         if type(normalized[name]) is not bool:
             raise LegacyFrameError("invalid_frame", f"{name} must be boolean")

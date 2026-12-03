@@ -167,7 +167,7 @@ class DockingChatController:
         if not self.enabled or type(payload) is not dict:
             return False
         kind = payload.get('type', 'chat')
-        batch, clarification, preflight = None, None, None
+        batch, clarification, preflight, ordinal_request = None, None, None, None
         control = kind in {'docking_watch', 'docking_refine'} if type(kind) is str else False
         if control:
             try:
@@ -179,7 +179,19 @@ class DockingChatController:
             query = payload.get('message')
             if kind != 'chat' or not isinstance(query, str) or payload.get('enable_tools', True) is not True:
                 return False
-            if self._live(sender) and ('对接' in query or 'dock' in query.lower()):
+            live = self._live(sender)
+            owner = sender.websocket.scope.get('agent_session_id')
+            current = getattr(sender, '_ligand_preflight', None)
+            unselected_collections = payload.get('unselected_candidate_collections') is True
+            if live and current and current.owner == owner:
+                from .docking_batch_request import read_preflight_selection
+                ordinal_request = read_preflight_selection(query, current, payload.get('reference'),
+                    unselected_collections=unselected_collections)
+                if ordinal_request:
+                    preflight = current
+                if not self.busy(sender):
+                    current.pending_selection = None
+            if live and not ordinal_request and ('对接' in query or 'dock' in query.lower()):
                 from .docking_batch_request import parse_batch_request
                 from src.system.env import get_int_env
                 try:
@@ -192,17 +204,16 @@ class DockingChatController:
                         batch = dict(pdb_id=parsed[0], ligands=parsed[1])
                 except ValueError as exc:
                     clarification = str(exc)
-            single = (not batch and clarification is None and
+            single = (not ordinal_request and not batch and clarification is None and
                       assess_docking_request_text(query, enabled=True, enable_tools=True)['assessed'])
-            if (not single and not batch and clarification is None and self._live(sender)
-                    and not payload.get('reference') and not payload.get('selection')
+            has_cards = bool(payload.get('reference') or payload.get('selection') or unselected_collections)
+            if (live and not ordinal_request and not single and not batch and clarification is None
                     and getattr(self.runtime.application, 'model', None) is not None):
                 from .docking_preflight import read_turn
                 from src.system.env import get_int_env
                 try:
-                    preflight = read_turn(query, sender.websocket.scope['agent_session_id'],
-                        getattr(sender, '_ligand_preflight', None),
-                        get_int_env('MEDCHAT_DOCKING_MAX_BATCH_LIGANDS', 100))
+                    preflight = read_turn(query, owner, current,
+                        get_int_env('MEDCHAT_DOCKING_MAX_BATCH_LIGANDS', 100), allow_followup=not has_cards)
                 except ValueError as exc:
                     clarification = str(exc)
             if (not preflight and not batch and clarification is None and (payload.get('reference') is not None
@@ -306,7 +317,9 @@ class DockingChatController:
             return True
         history = [dict(item) for item in history]
         query = payload['message']
-        if preflight:
+        if ordinal_request:
+            policy = 'select_ordinals'
+        elif preflight:
             from .docking_preflight import choose_policy, receptor_ids
             refresh = getattr(self.runtime.application, '_refresh_llm_config_from_env', None)
             if refresh:
@@ -341,13 +354,13 @@ class DockingChatController:
         if delivered and self._live(sender, attachment):
             if not preflight or policy != 'previous_report':
                 sender._ligand_preflight = preflight
-            operation = (self._preflight(sender, attachment, query, history, structure, preflight, policy)
+            operation = (self._preflight(sender, attachment, query, history, structure, preflight, policy, ordinal_request)
                          if preflight else self._begin(sender, attachment, query, history, structure,
                              **({'batch': batch} if batch else {})))
             self._launch(sender, attachment, operation)
         return True
 
-    async def _preflight(self, sender, attachment, query, history, structure, preflight, policy):
+    async def _preflight(self, sender, attachment, query, history, structure, preflight, policy, ordinal_request=None):
         from .docking_preflight import check_ligands, receptor_ids
 
         def live():
@@ -357,7 +370,24 @@ class DockingChatController:
         if not live():
             return True
         text = None
-        if policy == 'previous_report':
+        if ordinal_request:
+            from src.system.env import get_int_env
+            try:
+                selected = await asyncio.to_thread(ordinal_request.resolve, preflight, self.runtime.references,
+                    structure, get_int_env('MEDCHAT_DOCKING_MAX_BATCH_LIGANDS', 100))
+            except ValueError as exc:
+                text = str(exc)
+            else:
+                if not live():
+                    return True
+                if selected is None:
+                    preflight.pending_selection = ordinal_request
+                    text = '这些编号指预检清单，还是生成卡片？'
+                else:
+                    batch, prepared = selected
+                    await self._begin(sender, attachment, query, history, structure, batch=batch, prepared=prepared)
+                    return False
+        elif policy == 'previous_report':
             # A history question can quote an entire older ligand list.
             # Read the saved batch without installing this turn's parsed inputs.
             current = getattr(sender, '_ligand_preflight', None)
