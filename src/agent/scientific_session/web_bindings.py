@@ -413,7 +413,8 @@ class WebBindingResolver:
                 raise DecisionBoundaryError('web_clarification_changes_request')
             if species == 'mouse':
                 payload['organism'] = 'Mus musculus'
-            if re.search(r'功能|\bfunction\b', positive_intent_text(original.query), re.I):
+            if ('selected_target_accessions' in original.metadata
+                    or re.search(r'功能|\bfunction\b', positive_intent_text(original.query), re.I)):
                 payload['include_function'] = True
             limit = target_resolution_limit(original.query)
             if limit is not None:

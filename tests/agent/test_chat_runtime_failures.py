@@ -59,12 +59,12 @@ def test_agent_reports_model_authentication_failure(local_web, result_format):
     assert_single_dispatch(state)
 
 
-def assert_failure(terminal, frames, code):
+def assert_failure(terminal, frames, code, reason='model_decision_unavailable'):
     public, = [frame for frame in frames if frame['type'] == 'agent_result']
     assert terminal['status'] == 'failed'
     assert terminal['error'] == public['error']
     assert terminal['error']['code'] == 'validation_error'
-    assert terminal['error']['details']['reason'] == 'model_decision_unavailable'
+    assert terminal['error']['details']['reason'] == reason
     # Pi reports the run's failed decision boundary and retains the original
     # transport classification in its structured call audit.
     call, = public['metadata']['model_calls']
@@ -77,7 +77,7 @@ def test_ollama_http_failure_is_one_failed_chat_completion(local_web, streaming)
     handler, state = local_web(lambda request: httpx.Response(503, text='private-provider-body'),
                                streaming=streaming)
     terminal, frames = run_web_turn(handler, 'Explain logP', enable_tools=False)
-    assert_failure(terminal, frames, 'provider_error')
+    assert_failure(terminal, frames, 'provider_error', 'model_service_unavailable')
     assert not [frame for frame in frames if frame['type'] == 'stream']
     assert 'private-provider-body' not in json.dumps(frames)
     assert not handler.conversation_history
@@ -99,7 +99,9 @@ def test_ollama_runtime_failures_have_one_bounded_terminal(local_web, streaming,
 
     handler, state = local_web(respond, streaming=streaming)
     terminal, frames = run_web_turn(handler, 'Explain logP', enable_tools=False)
-    assert_failure(terminal, frames, code)
+    expected = {'disconnect': 'model_decision_unavailable', 'timeout': 'task_deadline_exceeded',
+                'malformed-json': 'invalid_decision_schema', 'truncated-json': 'invalid_decision_schema'}
+    assert_failure(terminal, frames, code, expected[failure])
     assert 'private-provider-body' not in json.dumps(frames)
     assert not handler.conversation_history
     assert_single_dispatch(state)

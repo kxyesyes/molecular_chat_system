@@ -4,6 +4,7 @@ import re
 import sqlite3
 from dataclasses import dataclass, replace
 
+from src.agent.contracts.docking_intent import LIGAND_LIST_LABEL
 from src.molecular_design.chemistry import canonicalize_smiles
 from src.web.docking_request import OwnedDockingStructureEvidence, assess_docking_request_text
 from src.web.scientific_references import view_reference
@@ -209,6 +210,7 @@ def parse_batch_request(query, *, reference, references, session_id, structure_c
 
     rows = []
     for index, item in enumerate(items, 1):
-        item = item.removeprefix("配体").strip()
+        if label := LIGAND_LIST_LABEL.match(item):
+            item = item[label.end():]
         rows.append({"ordinal": index, "smiles": _checked_smiles(item, index)})
     return pdb_id, rows

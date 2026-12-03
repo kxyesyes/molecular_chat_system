@@ -49,6 +49,7 @@ def test_explicit_single_docking_replaces_previous_preflight(tmp_path, monkeypat
 
 @pytest.mark.parametrize("text", [
     "请预检配体 CCO、CCN，与 PDB 6SAM 对接。",
+    "请预检配体 CCO、CCN，与受体 PDB 6SAM 对接。",
     "Preflight ligands CCO and CCN against PDB 6SAM.",
     "Preflight ligands CCO and CCN against PDB 6SAM ; please check.",
 ])
@@ -57,6 +58,21 @@ def test_preflight_accepts_receptor_after_complete_list(text):
 
     batch = read_turn(text, "owner", None, 100)
     assert (batch.inputs, batch.pdb) == (("CCO", "CCN"), "6SAM")
+
+
+@pytest.mark.parametrize('text', [
+    '请将配体 CCO 与 BuChE 进行分子对接，给我结合能。',
+    '请将配体 CCN 和受体白蛋白进行对接，给我结合能。',
+    '用配体 CCN 与白蛋白对接，给我报告。',
+    'Dock ligand CCO against albumin, report the binding energy.',
+    'Dock ligand CCN with albumin and report the result.',
+])
+def test_single_ligand_and_named_receptor_do_not_claim_a_preflight_batch(text):
+    from src.web.docking_preflight import read_turn
+
+    previous = read_turn('PDB 6SAM，配体 CO、CCC，先预检。', 'owner', None, 100)
+    assert read_turn(text, 'owner', None, 100) is None
+    assert read_turn(text, 'owner', previous, 100) is None
 
 
 def test_preflight_separates_trailing_instructions_from_ligands():
@@ -236,11 +252,15 @@ def test_unselected_collections_signal_is_only_a_boolean_chat_hint():
         decode_legacy_frame(json.dumps(payload))
 
 
-def test_rejected_replacement_keeps_previous_report_read_only(tmp_path, monkeypatch):
+@pytest.mark.parametrize("replacement", [
+    "换一批。PDB 1CRN，配体 C、bad_smiles，先预检。",
+    "换一批。请预检配体 C、bad_smiles 和受体白蛋白。",
+])
+def test_rejected_replacement_keeps_previous_report_read_only(tmp_path, monkeypatch, replacement):
     from src.web import docking_preflight
 
     calls = []
-    policies = iter(["inspect", "explain", "previous_report", "require_all", "inspect",
+    policies = iter(["inspect", "explain", "previous_report", "require_all", "inspect", "inspect", "require_all",
                      "previous_report", "previous_report", "previous_report", "explain"])
 
     async def choose(*_):
@@ -267,20 +287,26 @@ def test_rejected_replacement_keeps_previous_report_read_only(tmp_path, monkeypa
                 last = frames(sender.websocket)[offset:][-1]
                 return last.get("content") or last["message"]
             assert "CO · 通过" in await turn("PDB 6SAM，配体 CO、CCC，先预检。")
-            assert "第 2 项" in await turn("换一批。PDB 1CRN，配体 C、bad_smiles，先预检。")
+            assert "第 2 项" in await turn(replacement)
             answer = await turn("刚换的这批，哪些通过了预检？")
             assert "第 2 项" in answer and "CCC" not in answer
             old = await turn("上一批配体，哪些通过了预检？")
             assert "上一批" in old and "6SAM" in old and "候选 2 · CCC · 通过" in old
             assert "第 2 项" in await turn("把这批都拿去对接。")
             assert not rig.calls and not c.coordinator._roots
-            assert "候选 2 · CC · 通过" in await turn("PDB 1CRN，配体 C、CC，先预检。")
+            for _ in range(2):
+                assert "候选 2 · CC · 通过" in await turn("换掉上一批的 6SAM。请预检配体 C、CC 和受体白蛋白。")
+                assert sender._ligand_preflight.pdb == ""
+            missing_pdb = await turn("把这批都拿去对接。")
+            assert "补充" in missing_pdb and "PDB" in missing_pdb
+            assert sender._ligand_preflight.pdb == "" and not rig.calls and not c.coordinator._roots
             assert await turn("请回顾上一批 PDB 6SAM 的预检结果。") == old
             missing = await turn("请回顾上一批 PDB 2XYZ 的预检结果。")
             assert "没有" in missing and "CCC" not in missing
             assert await turn("请回顾上一批的预检结果：PDB 6SAM，配体 CO、CCC。") == old
-            new = await turn("哪些通过了预检？")
+            new = await turn("这批用 PDB 1CRN，哪些通过了预检？")
             assert "候选 2 · CC · 通过" in new and "CCC" not in new
+            assert sender._ligand_preflight.pdb == "1CRN"
             assert calls == [("CO", "CCC"), ("C", "CC")]
     asyncio.run(run())
 

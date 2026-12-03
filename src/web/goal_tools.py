@@ -24,6 +24,7 @@ _CATALOG = {
                                "arguments": {"uniprot_id": "one literal user-supplied UniProt accession"}},
 }
 GOAL_TOOL_NAMES = frozenset(_CATALOG)
+WEB_TARGET_FUNCTION = "Homepage chat can retrieve public UniProt function annotations for several accessions in one lookup."
 _DELIMITERS = re.compile(r"""[\s,;，；。、！？：（）“”‘’「」`"'\u3400-\u9fff]+""")
 _ACCESSION_LABEL = re.compile(r"(?<![a-z0-9_])UniProt(?:\s+ID)?\s*[:=]", re.I)
 
@@ -120,7 +121,14 @@ class GoalTools:
         if (result.tool_name != step.tool_name or not result.success or result.status != ObservationStatus.SUCCEEDED
                 or result.quality.get("validated") is not True or not isinstance(result.data, list) or not result.data):
             if result.error:
-                receipt["message"] = f"工具未能完成本步（{result.error.code.value}）。"
+                receipt["message"] = {
+                    'tool_unavailable': '分析工具当前不可用。请恢复工具后重试本项。',
+                    'model_unavailable': '本项分析所需模型不可用。请检查模型后重试本项。',
+                    'external_tool_unavailable': '本项分析所需外部服务不可用，请稍后重试。',
+                    'tool_timeout': '本项分析超时，请稍后重试。',
+                    'invalid_input': '工具无法处理当前输入，请核对分子或靶点标识。',
+                    'invalid_output': '工具返回了无法核验的结果。',
+                }.get(result.error.code.value, '工具执行失败，本项没有取得可核验结果。')
             return receipt
         output_digest = EvidenceLedger.output_digest(result.data)
         if result.provenance and (result.provenance.tool_name != step.tool_name
@@ -130,6 +138,7 @@ class GoalTools:
         provenance = EvidenceLedger(step.key).prepare_provenance(step.key, result)
         if provenance.demo_mode or provenance.fallback_used:
             return receipt
+        complete = True
         if step.tool_name == "target_database_search":
             accession = step.arguments["uniprot_id"]
             if (len(result.data) != 1 or result.data[0].get("uniprot_id") != accession
@@ -138,11 +147,16 @@ class GoalTools:
                 return receipt
             facts, message = _target_facts(result.data[0], accession)
         else:
-            if ([row.get("smiles") for row in result.data] != step.arguments["smiles"]
-                    or any(row.get("status", "succeeded") != "succeeded" for row in result.data)):
+            from src.agent.validators.partial_observations import molecular_batch_coverage, batch_failure_message
+            coverage = molecular_batch_coverage(step.arguments["smiles"], result.data)
+            if coverage is None:
                 return receipt
-            facts, message = _molecular_facts(step.tool_name, result.data)
-        return dict(receipt, ok=True, facts=facts, message=message, provenance={
+            rows = [r for r in result.data if r.get("status", "succeeded") == "succeeded"]
+            facts, message = molecular_facts(step.tool_name, rows)
+            complete = all(r["status"] == "succeeded" for r in coverage)
+            if not complete:
+                message = (message + '\n' + batch_failure_message(coverage)).strip()
+        return dict(receipt, ok=complete, facts=facts, message=message, provenance={
             "tool_name": step.tool_name, "tool_version": step.version, "input_digest": step.key,
             "output_digest": output_digest})
 
@@ -151,17 +165,25 @@ class _GoalSuperseded(Exception):
     pass
 
 
-def _molecular_facts(name, rows):
+def molecular_facts(name, rows):
     facts, display = [], []
     for row in rows:
         smiles = row["smiles"]
         if name == "property_calculator":
             props = row["properties"]
+            from src.agent.property_constraints import finite_number
+            raw = row.get("raw_properties", {})
+            precision = {k: raw[k] for k in ("molecular_weight", "logp", "tpsa", "qed")
+                         if isinstance(raw, dict) and finite_number(raw.get(k))}
             facts.append({"smiles": smiles, **{k: props[k] for k in (
                 "molecular_weight", "logp", "tpsa", "hba", "hbd", "rotatable_bonds", "qed")},
+                **({"raw_properties": precision} if precision else {}),
+                **({"molecular_formula": props["molecular_formula"]} if props.get("molecular_formula") else {}),
                 "units": {"molecular_weight": "Da", "tpsa": "Å²"}})
             display.append(f"{smiles}：分子量 {props['molecular_weight']} Da，logP {props['logp']}，"
-                           f"TPSA {props['tpsa']} Å²，QED {props['qed']}。")
+                           f"TPSA {props['tpsa']} Å²，QED {props['qed']}，HBA {props['hba']}，"
+                           f"HBD {props['hbd']}，可旋转键 {props['rotatable_bonds']}。"
+                           + (f"分子式 {props['molecular_formula']}。" if props.get('molecular_formula') else ''))
         else:
             assessment = row["assessment"]
             count = assessment["lipinski_rule_of_five"]["violation_count"]

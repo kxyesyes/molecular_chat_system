@@ -71,6 +71,59 @@
   outline-offset: 3px;
 }
 
+.message-box .agent-task-panel {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin: 0.75rem 0;
+  padding: 0 0.75rem;
+  box-shadow: none;
+}
+
+.message-box .agent-task-panel[open] {
+  padding-bottom: 0.75rem;
+}
+
+.message-box .decision-runtime-status {
+  margin-block: 0.5rem;
+  color: var(--theme-primary-text, #334155);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.molecule-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  border-top: 1px solid var(--theme-primary-border, #d8dee8);
+}
+
+.molecule-card-actions button {
+  min-height: 44px;
+}
+
+.molecule-selection-button {
+  flex: 1;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #fff;
+  color: #475569;
+  cursor: pointer;
+}
+
+.molecule-selection-button[aria-pressed="true"] {
+  background: #ecfdf5;
+  border-color: #10b981;
+  color: #047857;
+  font-weight: 600;
+}
+
+.molecule-selection-button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .home-comparison-table-scroll th,
 .home-comparison-table-scroll td {
   min-width: 5rem;

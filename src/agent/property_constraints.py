@@ -9,6 +9,7 @@ import re
 _METRIC = re.compile(r"(?<![A-Za-z0-9_])(?:molecular\s+weight|MW|分子量|logP|TPSA|QED|HBA|HBD)(?![A-Za-z0-9_])", re.I)
 _UNITS = {"molecular_weight": "Da", "logp": "dimensionless", "tpsa": "Å²",
           "qed": "dimensionless", "hba": "count", "hbd": "count"}
+_DISPLAY_DIGITS = {'molecular_weight': 2, 'logp': 3, 'tpsa': 2, 'qed': 3}
 _EXPLICIT_UNITS = {
     "molecular_weight": re.compile(r"\s*(?:Da|g/mol|g·mol-1)(?![A-Za-z0-9_/])", re.I),
     "tpsa": re.compile(r"\s*(?:Å²|A²|A2)(?![A-Za-z0-9_/])", re.I),
@@ -90,14 +91,28 @@ def requested_property_bounds(query):
     return bounds, list(dict.fromkeys(unknown))
 
 
-def check_property_bounds(bounds, properties, *, rounded=False):
+def display_descriptor(metric, value):
+    """Round a reported descriptor only when preparing its visible value."""
+    digits = _DISPLAY_DIGITS.get(metric)
+    return round(value, digits) if digits is not None and value is not None else value
+
+
+def check_reported_property_bounds(bounds, row):
+    """Old records contain only rounded descriptors. New records retain RDKit precision."""
+    row = row or {}
+    return check_property_bounds(bounds, row.get('properties'), rounded=True, raw_properties=row.get('raw_properties'))
+
+
+def check_property_bounds(bounds, properties, *, rounded=False, raw_properties=None):
     properties = properties if isinstance(properties, dict) else {}
     checks = []
     half_steps = {"molecular_weight": .005, "logp": .0005, "tpsa": .005, "qed": .0005}
     for bound in bounds:
-        value = properties.get(bound["metric"])
+        metric = bound["metric"]
+        raw = raw_properties.get(metric) if isinstance(raw_properties, dict) else None
+        value = properties.get(metric) if raw is None else raw
         passed = None
-        uncertain = (rounded and finite_number(value) and bound['metric'] in half_steps
+        uncertain = (rounded and raw is None and finite_number(value) and metric in half_steps
                      and abs(value - bound['threshold']) <= half_steps[bound['metric']] + 1e-12)
         if finite_number(value) and not uncertain:
             threshold = bound["threshold"]

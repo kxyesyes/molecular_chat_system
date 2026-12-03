@@ -12,6 +12,8 @@ class Element {
   constructor(tag, doc) { this.tagName = tag; this.ownerDocument = doc; this.children = [];
     this.listeners = {}; this.attributes = {}; this.open = false; this._text = ""; }
   appendChild(child) { child.remove(); this.children.push(child); child.parentNode = this; return child; }
+  append(...children) { children.forEach(child => this.appendChild(child)); }
+  get childElementCount() {return this.children.length;}
   remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(c => c !== this);
     this.parentNode = null; }
   replaceChildren(...children) { this.children.slice().forEach(c => c.remove()); this._text = "";
@@ -612,6 +614,24 @@ async function run() {
     await open(container); await showEverything(container);
     for (const text of ["活性预测", "失败", "unknown-item", "unknown-status"]) assert(container.textContent.includes(text), text);
     api.dispose(container);
+  });
+  await test("history keeps delivered events and retries only the failed detail lookup", async () => {
+    const container = host(), calls = [];
+    const workspace = fs.readFileSync(path.join(__dirname, "../src/web/static/js/home/workspace.js"), "utf8")
+      .replace("return {init,", "return {showTestRun(container) {items=container; actions=node('fieldset'); status=node('p'); recordRow('run','abc','analysis','',false);}, init,");
+    const ctx = vm.createContext({window, document, fetch: async url => {
+      calls.push(url);
+      if (url.endsWith("/events")) return {ok:true, json: async () => ({data:{events:[{message:"计算已完成"}]}})};
+      if (calls.filter(x => x.endsWith("/reference")).length === 1) throw Error("offline");
+      return {ok:true, json:async () => null};
+    }});
+    vm.runInContext(workspace, ctx);
+    window.HomeWorkspace.showTestRun(container);
+    await container.all().find(el => el.textContent === "查看记录").onclick();
+    assert(container.textContent.includes("计算已完成"));
+    await container.all().find(el => el.textContent === "重试结果明细").onclick();
+    assert(container.textContent.includes("未保存") && container.textContent.includes("计算已完成"));
+    assert.equal(calls.filter(x => x.endsWith("/events")).length, 1);
   });
   console.log(`${passed} result detail contracts passed`);
 }

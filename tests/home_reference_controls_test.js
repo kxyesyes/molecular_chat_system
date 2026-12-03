@@ -13,7 +13,7 @@ assert(main.includes("Object.assign(payload, scientificReferences?.outgoing({inc
 assert(main.includes("...(scientificReferences?.outgoing({includeUnselected: true}) || {})"),
   "legacy chat must forward the same collection context");
 assert(references.includes("function clear()"), "reference controller must retain programmatic cleanup");
-assert(template.replace(/<!--[\s\S]*?-->/g, "").includes('<script src="/static/js/home/main.js?v=20261130-preflight-selection"></script>'),
+assert(template.replace(/<!--[\s\S]*?-->/g, "").includes('<script src="/static/js/home/main.js?v=20261203-preflight"></script>'),
   "homepage main script cache must be invalidated after removing controls");
 
 console.log("Homepage reference-control removal checks passed");

@@ -9,6 +9,10 @@ for (const file of ["shared/safe_render.js", "home/formatters.js"]) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../src/web/static/js", file), "utf8"), sandbox);
 }
 const render = sandbox.window.HomeFormatters.formatContent;
+const routes = render("合成路线\n**路线 3**\n步骤 1: `CCO` → `CC=O`\n置信度：42%");
+assert(routes.includes("<h4") && routes.includes("路线 3") && routes.includes("置信度：42%"),
+  "default dispatch must preserve the route marker, identifier and reported confidence");
+assert(!routes.includes("已知反应先例"), "rendering alone cannot verify a reaction precedent");
 
 const prose = render("pIC50 ≥ 6（即 IC50 ≤ 1 μM），pIC50预测与IC50有关。");
 assert(prose.includes("pIC<sub>50</sub> ≥ 6"));

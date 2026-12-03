@@ -246,7 +246,8 @@ def test_predict_preserves_partial_scientific_data_and_digests(monkeypatch):
     assert response.json()["provenance"]["output_digest"] == "sha256-scientific-digest"
 
 
-def test_invalid_smiles_is_rejected_before_predictor_or_backend(monkeypatch):
+@pytest.mark.parametrize("smiles", ["CC(C)((", "CCO\nCCN", "SMILES: CCO", "CCO 的 ADMET 风险"])
+def test_invalid_smiles_is_rejected_before_predictor_or_backend(monkeypatch, smiles):
     constructed = []
 
     def forbidden_build():
@@ -258,7 +259,7 @@ def test_invalid_smiles_is_rejected_before_predictor_or_backend(monkeypatch):
     _setup_test_routes(app, monkeypatch)
 
     with TestClient(app) as client:
-        response = client.post("/api/admet/predict", json={"smiles": "CC(C)(("})
+        response = client.post("/api/admet/predict", json={"smiles": smiles})
 
     assert response.status_code == 422
     assert constructed == []

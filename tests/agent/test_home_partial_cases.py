@@ -141,10 +141,11 @@ def test_repeat_rejects_mismatched_tool_for_valid_step_before_dispatch(
         handler.agent_system.tool_registry.close()
 
 
-@pytest.mark.parametrize(('http_status', 'reason'), [
-    (401, 'model_authentication_failed'), (503, 'model_service_unavailable'),
+@pytest.mark.parametrize(('http_status', 'reason', 'user_message'), [
+    (401, 'model_authentication_failed', '401'), (503, 'model_service_unavailable', '503'),
+    (None, 'task_deadline_exceeded', '超时'),
 ])
-def test_provider_failure_after_properties_publishes_verified_row_and_stop_reason(tmp_path, http_status, reason):
+def test_provider_failure_after_properties_publishes_verified_row_and_stop_reason(tmp_path, http_status, reason, user_message):
     from pi_web_support import PlannedWebModel, make_web_handler, run_web_turn
     from src.agent.contracts import AgentErrorCode, AgentExecutionError
     from src.agent.decision_transport import DecisionResponse
@@ -156,8 +157,10 @@ def test_provider_failure_after_properties_publishes_verified_row_and_stop_reaso
     class ProviderFailureAfterProperties(PlannedWebModel):
         async def decide(self, messages, **kwargs):
             if self.messages:
+                details = ({'reason': 'decision_http_error', 'http_status': http_status} if http_status is not None
+                           else {'reason': 'decision_timeout'})
                 return DecisionResponse(None, AgentExecutionError(AgentErrorCode.PROVIDER_ERROR,
-                    'Provider request failed', {'reason': 'decision_http_error', 'http_status': http_status}),
+                    'Provider request failed', details),
                     None, {'request_attempts': 1})
             return await super().decide(messages, **kwargs)
 
@@ -172,7 +175,8 @@ def test_provider_failure_after_properties_publishes_verified_row_and_stop_reaso
         frame = next(f for f in frames if f['type'] == 'agent_result')
         assert complete['status'] == frame['status'] == 'partial'
         assert frame['metadata']['stop_reason'] == reason
-        assert str(http_status) in frame['error']['message']
+        assert user_message in frame['error']['message'] and user_message in frame['display_answer']
+        assert '未完成' in frame['display_answer'] and '继续' in frame['display_answer']
         assert frame['details_state'] == 'available'
         step, = store.get_tool_executions(frame['trace_id'])
         assert step['tool_name'] == 'property_calculator'
@@ -184,6 +188,7 @@ def test_provider_failure_after_properties_publishes_verified_row_and_stop_reaso
         row, = step['output']['data']
         props = row['properties']
         assert f"| `{row['smiles']}` | {props['molecular_formula']} | {props['molecular_weight']} |" in frame['display_answer']
+        assert frame['display_answer'].index(str(props['molecular_weight'])) < frame['display_answer'].index(user_message)
     finally:
         handler.agent_system.tool_registry.close()
 

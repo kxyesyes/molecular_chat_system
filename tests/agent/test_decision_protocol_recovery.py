@@ -163,7 +163,7 @@ def test_second_schema_failure_stops_without_tool_or_fallback(setup_loop):
     assert not result.success
     assert result.metadata['model_requests'] == 2
     assert result.metadata['protocol_repairs'] == 1
-    assert result.metadata['stop_reason'] == 'model_decision_unavailable'
+    assert result.metadata['stop_reason'] == 'invalid_decision_schema'
     assert not b.tools[0].inputs
 
 

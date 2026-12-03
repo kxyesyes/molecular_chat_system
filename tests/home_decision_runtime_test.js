@@ -191,6 +191,52 @@ async function test(name, fn) {
   catch (error) {failed++; console.error("FAIL " + name, error.stack);}
 }
 async function run() {
+  await test("a delivered answer precedes the original expandable execution events", () => {
+    const h = loadHome(); h.ready("pi"); start(h);
+    h.socket.emit({type:"agent_event", turn_id:turn, event:{trace_id:trace, event:"tool_started", tool:"property_calculator"}});
+    const panel = h.chat.querySelector(".agent-task-panel");
+    h.socket.emit(result("completed")); h.socket.emit(complete("completed"));
+    const box = h.chat.querySelector(".assistant-wrapper .message-box");
+    assert.strictEqual(panel.parentNode, box);
+    assert(box.children.indexOf(panel) > box.children.indexOf(box.querySelector(".message-content")));
+    assert(panel.textContent.includes("属性计算"));
+  });
+  await test("partial scientific results show an otherwise hidden stop reason exactly once", () => {
+    const h = loadHome(); h.ready("pi"); start(h);
+    h.socket.emit({...result("partial"), display_answer:"CCO 分子量 46.07 Da。",
+      error:{message:"活性模型超时。"}, metadata:{stop_reason:"model_timeout"}});
+    h.socket.emit(complete("partial"));
+    const answer = h.chat.querySelector(".message-content").textContent;
+    assert(answer.includes("46.07") && answer.split("活性模型超时。").length === 2);
+  });
+  await test("a reconnect asks for the last verified result without replaying chat or tools", () => {
+    const h = loadHome();
+    h.ready("pi"); start(h); h.socket.emit(result("completed"));
+    h.socket.emit({...complete("completed"), metadata: {research_context: nonce}});
+    h.reconnect();
+    const socket = h.sockets.at(-1);
+    socket.open();
+    socket.emit({type:"connection_ready", normal_chat_mode:"pi", capabilities:{research_readback:true}});
+    assert.deepEqual(socket.sent.filter(f => f.type !== "ping"), [{type:"restore_research_context", pointer:nonce}]);
+    socket.emit({type:"research_context_restored", available:true});
+    assert(h.chat.textContent.includes("已恢复上一轮可核验的研究结果"));
+    assert(!socket.sent.some(f => f.type === "chat" || f.type === "resume"));
+  });
+  await test("a default chat can revise a server-selected scientific plan", () => {
+    const h = loadHome(); h.ready("pi", false, false, true);
+    h.input.value = "比较两个结构，只检查较轻的那个"; h.send();
+    assert.equal(h.socket.sent.at(-1).type, "chat");
+    h.socket.emit(accepted());
+    const planning = {type: "goal_progress", turn_id: turn, trace_id: trace, revision: 1,
+      phase: "planning", message: "正在比较", from_chat: true};
+    h.socket.emit({...planning, trace_id: nonce});
+    assert(!h.chat.textContent.includes("正在比较"));
+    h.socket.emit(planning);
+    assert(h.chat.textContent.includes("正在比较"));
+    h.input.value = "只比较，不再检查规则"; h.send();
+    assert.deepEqual(h.socket.sent.at(-1), {type: "goal_update", turn_id: turn, trace_id: trace,
+      revision: 1, message: "只比较，不再检查规则"});
+  });
   await test("goal revisions update one live analysis and preserve a newer draft", () => {
     const h = loadHome(); h.ready("pi", false, false, true);
     const mode = h.button("按目标分析"), send = h.render.elements.sendBtn;
@@ -1374,8 +1420,8 @@ async function run() {
     const template = fs.readFileSync(path.join(root, "src/web/templates/index.html"), "utf8");
     const scripts = [...template.matchAll(/<script\s+src="([^"]*\/home\/(?:main|scientific_references)\.js[^"]*)"/g)].map(m => m[1]);
     assert.deepEqual(scripts, [
-      "/static/js/home/scientific_references.js?v=20261130-preflight-selection",
-      "/static/js/home/main.js?v=20261130-preflight-selection",
+      "/static/js/home/scientific_references.js?v=20261203-preflight",
+      "/static/js/home/main.js?v=20261203-preflight",
     ]);
   });
   await test("WebSocket transport follows the page protocol", () => {
@@ -1437,6 +1483,23 @@ async function run() {
     assert.equal(buttons[0].getAttribute("aria-pressed"), "false");
     assert.equal(buttons[1].textContent, "已选择");
     assert.equal(buttons[1].getAttribute("aria-pressed"), "true");
+  });
+  await test("a failed candidate confirmation can be retried and selected on the original card", async () => {
+    let confirms = 0;
+    const h = loadHome({request: async url => {
+      assert(url.endsWith("/confirm"));
+      if (++confirms === 1) throw Error("connection lost");
+      return {confirmed:true};
+    }});
+    h.ready("pi"); start(h); h.socket.emit(result("completed"));
+    const e = candidateEvent(); h.socket.emit(e); h.socket.emit(complete("completed")); await tick();
+    const cards = h.chat.querySelectorAll(".molecule-card");
+    const button = cards[1].querySelector(".molecule-selection-button");
+    assert.equal(button.textContent, "重试确认");
+    button.click(); button.click(); await tick();
+    assert.strictEqual(h.chat.querySelectorAll(".molecule-card")[1], cards[1]);
+    assert.equal(confirms, 2); assert.equal(h.socket.sent.filter(f => f.type === "chat").length, 1);
+    button.click(); assert.equal(h.refs.outgoing().selection.candidate_id, e.reference.ordered_keys[1][1]);
   });
   await test("only cards from a confirmed current presentation are selectable", async () => {
     let resolveAck;

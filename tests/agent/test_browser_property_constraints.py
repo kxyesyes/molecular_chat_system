@@ -113,26 +113,31 @@ def test_descriptor_reference_matches_the_rendered_table_when_tool_rows_are_reor
     assert selected['history_update']['property_evidence']['canonical_smiles'] == 'CCN'
 
 
-def test_batch_property_followup_reuses_evidence_after_lipinski():
+@pytest.mark.parametrize('has_raw', [True, False])
+def test_batch_property_followup_reuses_evidence_after_lipinski(has_raw):
     from src.web.web_business import WebTurnProjection
     evidence = {'session_id': 's', 'trace_id': 't', 'evidence_id': 'e',
                 'rows': [{'smiles': 'CCO', 'molecular_weight': 46.07, 'logp': 1.31, 'hba': 1, 'hbd': 1},
                          {'smiles': 'CCN', 'molecular_weight': 45.08, 'logp': 3.073, 'hba': 1, 'hbd': 1}]}
     prior = [{'agent_used': True, 'batch_property_evidence': evidence}]
+    if has_raw:
+        for row, value in zip(evidence['rows'], [1.3101, 3.0734]):
+            row['raw_properties'] = {'logp': value}
     turn = WebTurnProjection('根据刚才的结果，分别判断这两个分子是否符合 Lipinski 五规则。', 's', prior)
     assert turn.followup(enable_tools=True)['status'] == 'completed'
     query = '刚才比较的两个分子，哪个 LogP 更高？差值是多少？'
     followup = WebTurnProjection(query, 's', [turn.entry]).followup(enable_tools=True)
-    assert followup['status'] == 'completed'
-    assert all(value in followup['content'] for value in ('CCO', 'CCN', '1.763'))
+    expected_status, expected_text = ('completed', '1.7633') if has_raw else ('partial', '缺少计算差值所需的原始 logP')
+    assert followup['status'] == expected_status
+    assert all(value in followup['content'] for value in ('CCO', 'CCN', expected_text))
     assert WebTurnProjection(query, 'other', [turn.entry]).followup(enable_tools=True)['status'] == 'not_calculated'
     assert WebTurnProjection(query + '再预测活性。', 's', [turn.entry]).followup(enable_tools=True) is None
     new_calculation = query + '再计算 CCC 的分子量。'
     assert WebTurnProjection(new_calculation, 's', [turn.entry]).followup(enable_tools=True) is None
     natural = '刚才这两个分子哪个 LogP 更高，差值是多少？仅根据刚才的计算回答。'
     answer = WebTurnProjection(natural, 's', [turn.entry]).followup(enable_tools=True)
-    assert answer['status'] == 'completed'
-    assert all(value in answer['content'] for value in ('CCO', 'CCN', '1.763'))
+    assert answer['status'] == expected_status
+    assert all(value in answer['content'] for value in ('CCO', 'CCN', expected_text))
     assert WebTurnProjection(natural + '再预测活性。', 's', [turn.entry]).followup(enable_tools=True) is None
 
 

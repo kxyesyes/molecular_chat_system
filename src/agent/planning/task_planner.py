@@ -20,6 +20,7 @@ from src.agent.property_constraints import requested_property_bounds
 
 from . import request_parsing, step_templates, workflow_selection
 from src.target_search.exact_pdb import has_pdb_constraint, parse_gene_structure_lookup
+from src.target_identifiers import MAX_TARGET_LOOKUPS
 
 
 @dataclass
@@ -92,7 +93,7 @@ class TaskPlanner:
             ):
                 # TargetDatabaseTool searches at most five distinct queries.
                 # Reject the whole comparison rather than silently omit a target.
-                if len(target_request.targets) > 5:
+                if len(target_request.targets) > MAX_TARGET_LOOKUPS:
                     plan = self._target_clarification_plan(skill, target_request.targets)
                     plan.metadata["message"] = "每次最多比较 5 个靶点，请缩小比较范围后重试。"
                     return plan

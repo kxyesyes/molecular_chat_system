@@ -1,7 +1,7 @@
 """Visible threshold checks from accepted, identity-aligned descriptor evidence."""
 import re
 
-from src.agent.property_constraints import requested_property_bounds, check_property_bounds
+from src.agent.property_constraints import requested_property_bounds, check_reported_property_bounds, display_descriptor
 
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 
@@ -75,7 +75,7 @@ def property_constraint_report(query, rows):
         lines.extend(['', '| SMILES | 约束 | 结果 |', '|---|---|---|'])
     incomplete = bool(unknown) or not rows
     for row in rows:
-        for check in check_property_bounds(bounds, row.get('properties'), rounded=True):
+        for check in check_reported_property_bounds(bounds, row):
             value = check['value']
             uncertain = check['satisfied'] is None
             incomplete |= uncertain
@@ -132,17 +132,24 @@ def generation_constraint_report(result, query):
                     or type(row.get("properties")) is not dict):
                 valid = False
                 break
-            by_id[row["candidate_id"]] = row["properties"]
+            by_id[row["candidate_id"]] = row
     labels = {'molecular_weight': '分子量', 'logp': 'logP', 'tpsa': 'TPSA',
               'qed': 'QED', 'hba': 'HBA', 'hbd': 'HBD'}
     lines = ["## 用户约束逐项检查", "", "| 候选 | 约束 | 计算值 | 结果 |", "|---|---|---|---|"]
+    rounded_at_threshold = False
     for index, identity in enumerate(expected, 1):
-        for check in check_property_bounds(bounds, by_id.get(identity) if valid else None, rounded=True):
+        for check in check_reported_property_bounds(bounds, by_id.get(identity) if valid else None):
             state = ("未验证（舍入精度不足）" if check["satisfied"] is None and check["value"] is not None
                      else "未验证" if check["satisfied"] is None else "满足" if check["satisfied"] else "不满足")
-            value = check["value"] if check["value"] is not None else "不可用"
+            value = display_descriptor(check['metric'], check['value'])
+            if value == check['threshold'] and value != check['value']:
+                rounded_at_threshold = True
+            if value is None:
+                value = "不可用"
             unit = '' if check['unit'] in ('dimensionless', 'count') else ' ' + check['unit']
             lines.append(f"| 候选 {index} `{expected[identity]}` | {labels[check['metric']]} {check['operator']} {check['threshold']}{unit} | {value} | {state} |")
+    if rounded_at_threshold:
+        lines.append("显示值舍入后与阈值相同，检查采用未舍入的计算值。")
     if unknown:
         lines.append("未验证的约束语法：" + ", ".join(unknown))
     if valid:

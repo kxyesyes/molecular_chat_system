@@ -639,7 +639,7 @@ def test_shutdown_cannot_restore_socket_waiting_or_history(actual_app, monkeypat
     from starlette.websockets import WebSocket
     from test_decision_loop import clarify
     async def run():
-        entered, release, shutdown_checked = (asyncio.Event() for _ in range(3))
+        entered, release, draining = (asyncio.Event() for _ in range(3))
         count = 0
         async def respond(payload):
             nonlocal count
@@ -653,6 +653,12 @@ def test_shutdown_cannot_restore_socket_waiting_or_history(actual_app, monkeypat
             await send_text(self, text)
         async with actual_app(mode='decision_a2', respond=respond) as b:
             monkeypatch.setattr(WebSocket, 'send_text', block_complete)
+            runtime = b.app.decision_runtime
+            observe_drain = runtime._observe_docking_shutdown
+            async def observe_after_socket_cleanup():
+                draining.set()
+                await observe_drain()
+            monkeypatch.setattr(runtime, '_observe_docking_shutdown', observe_after_socket_cleanup)
             async with ActualSocket(b.app, await cookie_for(b.app)) as socket:
                 await socket.ready()
                 result_of(await socket.turn({'message': 'Explain logP'}))
@@ -666,15 +672,9 @@ def test_shutdown_cannot_restore_socket_waiting_or_history(actual_app, monkeypat
                     else:
                         assert result_of(await socket.turn({'message': '计算 logP'}))['status'] == 'waiting_for_input'
                         assert sender.waiting is not None
-                    async def stop():
-                        operation = asyncio.create_task(b.app.shutdown())
-                        # FIFO scheduling checkpoint after shutdown starts;
-                        # no elapsed-time assumption or provider stub.
-                        asyncio.get_running_loop().call_soon(shutdown_checked.set)
-                        await operation
-                    shutdown = asyncio.create_task(stop())
-                    await asyncio.wait_for(shutdown_checked.wait(), 3)
-                    assert b.app.decision_runtime.closing
+                    shutdown = asyncio.create_task(b.app.shutdown())
+                    await asyncio.wait_for(draining.wait(), 3)
+                    assert runtime.closing
                     assert not sender.memory and sender.waiting is None
                     release.set()
                     await asyncio.wait_for(asyncio.shield(shutdown), 3)

@@ -554,6 +554,10 @@ OPTIMIZATION_INTERPRETATION = re.compile(
     r'[，,]\s*并(?:指出|解释)结果对后续优化的意义(?=[。.!！?？]\s*$|\s*$)'
 )
 _BBB_REQUEST = re.compile(r'(?:血脑屏障|(?<![A-Za-z0-9_])BBB(?![A-Za-z0-9_]))\s*(?:通透性|渗透性|透过性|permeability|penetration)', re.I)
+_COLLOQUIAL_BBB = re.compile(
+    r'(?:'
+    r'(?:穿过|穿越|跨越|透过|通过)\s*(?:血脑屏障|BBB\b)|(?:能否|能|可以|会不会)\s*(?:进脑|入脑)|'
+    r'\b(?:cross|penetrate)\s+(?:the\s+)?(?:blood[ -]brain barrier|BBB)\b)', re.I)
 _CYP3A4_INHIBITION = re.compile(r'(?<![A-Za-z0-9_])CYP3A4\s*(?:抑制(?:风险|端点|预测)?|inhibition)(?![A-Za-z0-9_])', re.I)
 _CYP3A4_SUBSTRATE = re.compile(r'(?<![A-Za-z0-9_])CYP3A4\s*(?:的\s*)?(?:底物|substrate)(?![A-Za-z0-9_])', re.I)
 _SOLUBILITY_ENDPOINT = re.compile(r'水?溶解度|\baqueous\s+solubility\b|\bsolubility\b', re.I)
@@ -635,7 +639,8 @@ def requested_descriptor_metrics(query: str) -> tuple[Metric, ...]:
     if _metric_list_is_explicit(query):
         return ()
     if (_PROPERTY_REQUEST.search(query) or re.search(
-            r'\bSMILES\s*[:：=]?\s*[^\s,，；;。]+\s*的\s*(?:性质|属性)', query, re.I)):
+            r'(?:\bSMILES\s*[:：=]?\s*[^\s,，；;。]+|[A-Za-z0-9)@\]]\s*)的\s*(?:性质|属性)'
+            r'|(?:计算|评估)\s*(?:性质|属性)', re.sub(r'\bADMET?\s*的\s*(?:性质|属性)', 'ADMET', query, flags=re.I), re.I)):
         return _STANDARD_METRICS
     return ()
 
@@ -645,8 +650,9 @@ def _unreviewed_metric_capabilities(query: str) -> tuple[str, ...]:
     query = without_comparison_presentation(positive_intent_text(query))
     # A separate, reviewed assessment action is not another descriptor name.
     # Keep surrounding words so unknown metrics remain subject to validation.
-    query = re.sub(r'(?:并且?|以及)\s*(?:评估|评价|分析)\s*(?:(?:它|该分子|这个分子)的|其)?\s*'
-                   r'(?:类药性|成药性|药物相似性)',
+    query = re.sub(r'(?:并且?|以及)?\s*(?:评估|评价|分析|检查|核对|判断是否符合)\s*'
+                   r'(?:(?:它|该分子|这个分子)的|其)?\s*(?:' + _DRUG_LIKENESS_REQUEST.pattern
+                   + r')(?:\s*(?:五规则|规则))?',
                    ' ', query, flags=re.I)
     # The original query still reaches whole-field SMILES validation.  Remove
     # labeled structure text only from this metric-name scan so atom and
@@ -663,6 +669,13 @@ def _unreviewed_metric_capabilities(query: str) -> tuple[str, ...]:
         query = re.sub(r'给出预测结果', ' ', query)
     query = re.sub(r'(?:并\s*(?:预测|评估)\s*)?(?:其\s*)?' + _BBB_REQUEST.pattern,
                    ' ', query, flags=re.I)
+    if _COLLOQUIAL_BBB.search(query):
+        from src.agent.contracts.displayed_row import _PREDICTION_ROW
+        # This question can reach the default selector. Its ordinal and BBB
+        # phrasing do not request an unsupported descriptor named “第二个”.
+        query = _PREDICTION_ROW.sub(' ', query)
+        query = re.sub(r'(?:(?:预测|评估)\s*)?' + _COLLOQUIAL_BBB.pattern,
+                       ' ', query, flags=re.I)
     # A focused ADMET list is interpreted by the ADMET endpoint renderer,
     # not as a request for an unimplemented RDKit property. Only remove a
     # complete list of known endpoints; other clauses remain subject to review.
@@ -1065,31 +1078,15 @@ class ScientificObligationCompiler:
             # property-only compiler must not reject it or drop target lookup.
             return False
         from src.agent.planning.request_parsing import looks_like_design
-        if looks_like_design(query) and _explicit_admet_request(query):
-            from src.agent.contracts.target_request import analyze_target_request
-            target_request = analyze_target_request(query)
-            combined_ranking = re.fullmatch(
-                r'\s*(?:请\s*)?针对\s*[A-Za-z][A-Za-z0-9_-]*\s*设计\s*'
-                r'[1-9][0-9]?\s*个候选(?:小)?分子\s*[,，]\s*计算分子性质[、，,]\s*'
-                r'预测活性和\s*ADMET\s*[,，]\s*并按这些证据排序[；;]\s*'
-                r'注明预测不是实验结果[。.!！]?\s*', query, re.I)
-            if (target_request.explicit and not target_request.needs_clarification
-                    and ((combined_ranking and not (set(_unreviewed_metric_capabilities(query)) - {'metric:activity'})
-                          and not (set(_unsupported_capabilities(query)) - {'generation', 'admet', 'ranking'}))
-                         or (not _unreviewed_metric_capabilities(query)
-                             and not (set(_unsupported_capabilities(query)) - {'generation', 'admet'})))):
-                # Generated candidates are inputs to the target-design workflow;
-                # the single-structure compiler cannot own this request.
-                return False
+        from src.agent.contracts.property_ranking_request import design_analysis_tools
+        if design_analysis_tools(query):
+            return False
         from src.agent.contracts.generation_request import requests_structural_modification
         if (looks_like_design(query)
                 and (requests_structural_modification(query) or
                      re.search(r"优化|optimi[sz]e|lead\s+optimization|降低|提高|改善", query, re.I))):
             # Lead optimization already has a typed multi-step workflow. Do
             # not let the property-only compiler reject its generation bound.
-            return False
-        from src.agent.contracts.property_ranking_request import property_only_design_request
-        if property_only_design_request(query):
             return False
         positive = positive_intent_text(query)
         from src.agent.utils.validators import InputValidator
@@ -1325,6 +1322,18 @@ class ScientificObligationCompiler:
                 return self._plan(status='clarification', original_query=original_query,
                                   missing_fields=('smiles',),
                                   message='请为比较中的每个分子提供有效 SMILES，然后重新提交；本次未进行计算。')
+        if parsed_values:
+            from src.agent.contracts.displayed_row import has_prediction_row, prediction_list_indices, prediction_operation_text
+            if has_prediction_row(original_query) and (
+                    'admet_predictor' in required_tools or prediction_operation_text(original_query) != original_query):
+                try:
+                    indexes = prediction_list_indices(original_query, [value.smiles for value in parsed_values])
+                    if len(required_tools) != 1:
+                        raise ValueError('prediction_row_clarification_required')
+                except ValueError:
+                    return self._plan(status='rejected', original_query=original_query,
+                                      message='请明确要预测的分子序号，或直接提交所选分子的 SMILES。')
+                parsed_values = tuple(parsed_values[i] for i in indexes)
         batch = len(parsed_values) > 1
         if batch and (len(parsed_values) > 16 or required_tools not in (('property_calculator',), ('drug_likeness_assessment',), ('property_calculator', 'drug_likeness_assessment'), ('admet_predictor',), ('property_calculator', 'admet_predictor'))):
             return self._plan(status="rejected", original_query=original_query,

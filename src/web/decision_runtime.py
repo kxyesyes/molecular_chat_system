@@ -11,6 +11,7 @@ import html
 import json
 import logging
 import re
+import sqlite3
 import time
 from types import SimpleNamespace
 from uuid import uuid4
@@ -59,7 +60,7 @@ from .decision_chat import (
 )
 from .decision_request import (
     prepare_decision_request, DecisionAdmissionError, validate_request_envelope,
-    assess_whole_request, prepare_with_intent, ASSESSMENT_REVISION,
+    assess_whole_request, prepare_with_intent, ASSESSMENT_REVISION, SOCIAL_TURN,
 )
 from .ordinary_capabilities import ORIGINAL_FOUR
 from . import docking_consent as _docking
@@ -80,26 +81,6 @@ def _should_compile_scientific_plan(envelope):
         and envelope.selection is None
         and ScientificObligationCompiler.is_profile_candidate(envelope.query)
     )
-
-
-def _batch_property_rows_match(plan, rows):
-    from rdkit import Chem
-    expected = plan.canonical_smiles.split('\n')
-    if not isinstance(rows, list) or len(rows) != len(expected):
-        return False
-    identities = []
-    for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get('smiles'), str):
-            return False
-        molecule = Chem.MolFromSmiles(row['smiles'])
-        if molecule is None:
-            return False
-        identities.append(Chem.MolToSmiles(molecule))
-    # A single descriptor table carries its own SMILES per row. Multi-tool
-    # workflows still require positional alignment across their observations.
-    if plan.required_tools == ('property_calculator',) and len(set(expected)) == len(expected):
-        return set(identities) == set(expected)
-    return identities == expected
 
 
 def _oral_explanation_has_candidate_claim(text):
@@ -123,6 +104,8 @@ def _resumable_scientific_clarification(plan):
 
 def terminal_message_for_reason(reason):
     """Return a user-facing terminal message without exposing internal codes."""
+    if reason == 'subject_identifier_ambiguous':
+        return '这个标识既符合 SMILES 也符合 UniProt 编号格式。请注明 SMILES 或 UniProt 后重试。'
     if reason == 'repeat_model_changed':
         return '模型配置已变更，已停止比较。请重新提交以使用当前配置。'
     if reason == 'cancelled':
@@ -138,6 +121,18 @@ def terminal_message_for_reason(reason):
         return '请提供有效 SMILES，并将完整请求和 SMILES 一起重新提交。当前未调用模型或科学工具。'
     if reason == 'target_clarification_required':
         return '请明确本次使用的单一靶点标识后重试。'
+    if reason == 'correction_operation_required':
+        return '请把更正后的 SMILES 和要执行的计算一起发来。'
+    if reason == 'descriptor_row_out_of_range':
+        return '所选序号超出了当前分子表的范围。请按表中的编号重新选择。'
+    if reason == 'prediction_row_clarification_required':
+        return '请明确要预测的分子序号，或直接提交所选分子的 SMILES。'
+    if reason == 'prediction_options_clarification_required':
+        return ('当前预测无法按这条消息中的全部要求执行。'
+                '请核对模型、物种和筛选条件，将附加操作拆开后重新提交。')
+    if reason == 'activity_training_page_required':
+        from .agent_result_presentation import ACTIVITY_TRAINING_PAGE_MESSAGE
+        return ACTIVITY_TRAINING_PAGE_MESSAGE
     if reason == 'activity_target_conflict_or_unknown':
         return '活性预测的靶点或物种不受支持、存在冲突或不明确；本次未进行活性预测。'
     if reason == 'invalid_molecular_input':
@@ -156,7 +151,12 @@ def terminal_message_for_reason(reason):
     if reason == 'request_clarification_required':
         return ('请明确要处理的对象和具体问题；如包含多个任务，请拆分后重试。'
                 '当前请求未执行科学工具。')
-    return '请求未执行或未完成。'
+    if reason == 'unsupported_scientific_request':
+        return '首页暂时无法执行这项分析。请说明需要的具体计算或检索，以便核对可用工具。'
+    if reason == 'scientific_tools_disabled':
+        return '本次分析需要科学工具，请在首页启用工具后重新提交。'
+    from src.agent.scientific_session.decision_clarification import DECISION_FAILURE_MESSAGES
+    return DECISION_FAILURE_MESSAGES.get(reason, '请求未执行或未完成。')
 
 
 def _enabled_docking_controller(handler, runtime=None):
@@ -294,6 +294,7 @@ class _Turn:
     expected_model_generation: str | None = None
     model_generation: str | None = None
     tool_free_consultation: bool = False
+    default_selection_requested: bool = False
     scientific_update: list | None = None
     reference_claim: dict | None = None
     result_format: str | None = None
@@ -1098,7 +1099,7 @@ class WebDecisionRuntime:
         except (DecisionAdmissionError, DecisionBoundaryError, ValueError, TypeError):
             raise DecisionAdmissionError('continuation_rejected') from None
 
-    async def _terminal(self, handler, sender, turn, outcome, reason):
+    async def _terminal(self, handler, sender, turn, outcome, reason, *, question=None):
         if turn.allocation_timed_out:
             return
         if outcome in {RunOutcome.CANCELLED, RunOutcome.FAILED}:
@@ -1107,7 +1108,7 @@ class WebDecisionRuntime:
             # waiting audit and bad-resume REJECTED retry behavior unchanged.
             sender.waiting = None
             turn.next_waiting = None
-        message = terminal_message_for_reason(reason)
+        message = question or terminal_message_for_reason(reason)
         if self.full_web and reason == 'molecular_input_required':
             from .web_business import named_admet_request
             if named_admet_request(turn.payload.get('message', '')):
@@ -1126,6 +1127,8 @@ class WebDecisionRuntime:
             if reason in {'input_budget_exceeded', 'molecular_input_required'}:
                 result.error = AgentExecutionError(AgentErrorCode.INVALID_INPUT, message, {'reason': reason})
             turn.scientific_update = [{'user': turn.payload.get('message', ''), 'agent_used': False}]
+            if reason == 'descriptor_row_out_of_range':
+                turn.scientific_update = [turn.scientific_projection.entry]
         if self.semantic:
             record = (turn.intent_journal.snapshot() if turn.intent_journal is not None else
                       turn.admission_carry.intent_record() if turn.admission_carry is not None else None)
@@ -1263,96 +1266,67 @@ class WebDecisionRuntime:
         from src.agent.orchestrators.workflow import WorkflowOrchestrator
         from src.agent.scientific_session.decision_execution import settle_owned_call
 
+        from src.agent.validators.partial_observations import verified_mixed_admet
+
         if plan.status != "ready":
             result = self._compiled_terminal_result(context, plan)
         else:
             tools = {}
-            unavailable = []
             for tool_name in plan.required_tools:
                 try:
                     tools[tool_name] = self.registry.resolve(
                         tool_name, require_available=False
                     )
                 except (KeyError, PermissionError, RuntimeError):
-                    unavailable.append(tool_name)
+                    # The workflow records the missing tool and runs independent steps.
+                    continue
 
-            if unavailable:
-                observations = [
-                    ToolResult.error_result(
-                        tool_name,
-                        AgentErrorCode.TOOL_UNAVAILABLE,
-                        "Reviewed scientific tool is unavailable",
-                        details={"reason": "tool_unavailable"},
-                    )
-                    for tool_name in unavailable
-                ]
-                result = AgentResult.from_tool_results(
-                    trace_id=context.trace_id,
-                    skill_name=context.active_skill,
-                    tool_results=observations,
-                    message="科学工具当前不可用；未产生可验证结果。",
-                    metadata={},
-                )
-            else:
-                buffer = _EventBuffer()
-                bus = AgentEventBus(on_event=lambda event: buffer.publish(
-                    lambda: _event_frame(handler, event, getattr(websocket, 'result_format', None))), state_store=self.store)
-                orchestrator = WorkflowOrchestrator(
-                    event_bus=bus, state_store=self.store, workflow_version=plan.workflow_version)
-                worker = _create_owned_task(settle_owned_call(
-                    lambda: orchestrator.run(context, list(plan.steps), tools,
-                        idempotency_key="web-property:" + context.trace_id, cancel_event=cancel_event),
-                    worker_owner=worker_owner))
-                worker.add_done_callback(lambda _: buffer.finish())
-                try:
-                    while (event := await buffer.get()) is not None:
-                        # Drain an in-flight progress frame before cancellation uses the same socket.
-                        delivery = _create_owned_task(
-                            await_with_deadline(websocket.send_text(event[0]), timeout=SEND_TIMEOUT_SECONDS))
-                        await retain_until_done(delivery, on_cancel=cancel_event.set)
-                    result = await worker
-                except (WorkerCleanupError, ConnectionError, WebSocketDisconnect, asyncio.TimeoutError, asyncio.CancelledError):
-                    raise
-                except Exception:
-                    result = AgentResult(
-                        trace_id=context.trace_id,
-                        success=False,
-                        message="科学工具执行未完成；未发布未经验证的结果。",
-                        skill_name=context.active_skill,
-                        final_answer="",
-                        outcome=RunOutcome.FAILED,
-                        error=AgentExecutionError(
-                            AgentErrorCode.INTERNAL_ERROR,
-                            "Scientific execution failed",
-                        ),
-                        metadata={"stop_reason": "scientific_execution_failed"},
-                    )
-                finally:
-                    buffer.close()
-                    if not worker.done():
-                        await _settle(worker)
-
-            if (plan.workflow_version in {'web-property-batch-v1', 'web-admet-batch-v1', 'web-property-admet-batch-v1'}
-                    and (result.success or result.partial) and result.tool_results
-                    and ((result.success and [item.tool_name for item in result.tool_results] != list(plan.required_tools))
-                         or any(item.success and not _batch_property_rows_match(plan, item.data)
-                                for item in result.tool_results))):
+            buffer = _EventBuffer()
+            bus = AgentEventBus(on_event=lambda event: buffer.publish(
+                lambda: _event_frame(handler, event, getattr(websocket, 'result_format', None))), state_store=self.store)
+            orchestrator = WorkflowOrchestrator(
+                event_bus=bus, state_store=self.store, workflow_version=plan.workflow_version,
+                independent_molecule_inputs=plan.canonical_smiles)
+            worker = _create_owned_task(settle_owned_call(
+                lambda: orchestrator.run(context, list(plan.steps), tools,
+                    idempotency_key="web-property:" + context.trace_id, cancel_event=cancel_event),
+                worker_owner=worker_owner))
+            worker.add_done_callback(lambda _: buffer.finish())
+            try:
+                while (event := await buffer.get()) is not None:
+                    # Drain an in-flight progress frame before cancellation uses the same socket.
+                    delivery = _create_owned_task(
+                        await_with_deadline(websocket.send_text(event[0]), timeout=SEND_TIMEOUT_SECONDS))
+                    await retain_until_done(delivery, on_cancel=cancel_event.set)
+                result = await worker
+            except (WorkerCleanupError, ConnectionError, WebSocketDisconnect, asyncio.TimeoutError, asyncio.CancelledError):
+                raise
+            except Exception:
                 result = AgentResult(
-                    trace_id=context.trace_id, success=False,
-                    message='部分分子的计算结果缺失或无法与输入对应，请重试。',
-                    final_answer='部分分子的计算结果缺失或无法与输入对应，请重试。',
-                    skill_name=context.active_skill, outcome=RunOutcome.FAILED,
-                    error=AgentExecutionError(AgentErrorCode.INTERNAL_ERROR,
-                                              'Batch property result does not match input'),
-                    metadata={'stop_reason': 'scientific_execution_failed'},
+                    trace_id=context.trace_id,
+                    success=False,
+                    message="科学工具执行未完成；未发布未经验证的结果。",
+                    skill_name=context.active_skill,
+                    final_answer="",
+                    outcome=RunOutcome.FAILED,
+                    error=AgentExecutionError(
+                        AgentErrorCode.INTERNAL_ERROR,
+                        "Scientific execution failed",
+                    ),
+                    metadata={"stop_reason": "scientific_execution_failed"},
                 )
+            finally:
+                buffer.close()
+                if not worker.done():
+                    await _settle(worker)
+
             if (plan.workflow_version == 'web-admet-batch-v1'
                     and not result.success and len(result.tool_results) == 1):
                 item = result.tool_results[0]
                 if (item.tool_name == 'admet_predictor'
-                        and _batch_property_rows_match(plan, item.data)):
+                        and verified_mixed_admet(item, plan.smiles)):
                     failed = [row['smiles'] for row in item.data
-                              if row.get('status') in {'failed', 'invalid_input', 'unavailable'}]
+                              if isinstance(row, dict) and row.get('status') in {'failed', 'invalid_input', 'unavailable'}]
                     if failed:
                         result.final_answer = (
                             '以下分子的 ADMET 预测失败：' + '、'.join(failed)
@@ -1476,6 +1450,140 @@ class WebDecisionRuntime:
         )
         return result
 
+    async def _serve_compiled_turn(self, handler, sender, turn, destination, envelope, *, model_selected=False):
+        plan = turn.scientific_plan
+        context = self._compiled_context(sender, turn, envelope, plan)
+        if model_selected:
+            context.metadata['model_selected_tool'] = plan.required_tools[0]
+        turn.dispatching = True
+        result = await self._execute_compiled_scientific_plan(handler, destination,
+            context=context, plan=plan, worker_owner=turn.worker_owner, cancel_event=turn.cancel_event,
+            web_projection=turn.scientific_projection)
+        if not turn.allocation_timed_out:
+            self._finish_compiled_turn(sender, turn, context, result)
+
+    async def _apply_default_selection(self, handler, sender, turn, destination, envelope, prepared, options,
+                                       *, conditional, only_prediction=None):
+        """Return the admitted Pi request, or deliver the explicitly selected read here."""
+        from src.agent.contracts.decision import ToolDecision, ClarifyDecision
+        from .default_tool_selection import chat_tool_catalog, eligible_default_question, propose_default_tool, selection_subjects
+        from src.agent.scientific_session.web_requirements import PREDICTION_SKILLS
+        from .goal_tools import GoalTools
+        from src.agent.contracts.displayed_row import bind_descriptor_ordinals, descriptor_positions, prediction_operation_text
+        from .property_comparison import descriptor_context, descriptor_difference, is_bare_structure_correction
+        from .web_request import prepare_web_request
+
+        query = envelope.query
+        projection = turn.scientific_projection
+        if projection.acknowledgement or SOCIAL_TURN.fullmatch(query) or not eligible_default_question(query):
+            if prediction_operation_text(query) is None:
+                raise DecisionAdmissionError('prediction_row_clarification_required')
+            if only_prediction:
+                raise DecisionAdmissionError('request_clarification_required')
+            return prepared
+        prior = descriptor_context(projection.history, envelope.session_id)
+        explicit = selection_subjects(query)
+        stated_smiles = [s for key, s in explicit.items() if key.startswith('smiles:')]
+        if len(stated_smiles) == 1 and is_bare_structure_correction(query, stated_smiles[0]):
+            # Corrections with a resumable operation were resolved before default selection.
+            raise DecisionAdmissionError('correction_operation_required')
+        batch = prior.get('batch_property_evidence')
+        rows = batch['rows'] if batch else []
+        # A complete new list owns its own numbering. Never add a molecule from
+        # the previous table because its ordinal also appears in this request.
+        new_list = len(stated_smiles) > 1
+        row_count = len(stated_smiles) if new_list else len(rows)
+        positions = descriptor_positions(query, row_count) if row_count else []
+        if any(not 1 <= i <= row_count for i in positions):
+            if not new_list:
+                projection.entry['descriptor_carry'] = prior
+                raise DecisionAdmissionError('descriptor_row_out_of_range')
+            raise DecisionAdmissionError('request_clarification_required')
+        if new_list:
+            if positions and prediction_operation_text(query) != query:
+                allowed_slots = {f'smiles:{i}' for i in positions}
+                explicit = {key: value for key, value in explicit.items()
+                            if not key.startswith('smiles:') or key in allowed_slots}
+            positions = []
+        row = rows[positions[0] - 1] if len(positions) == 1 else None
+        row_smiles = {str(i): rows[i - 1]['smiles'] for i in positions}
+        subjects = selection_subjects(bind_descriptor_ordinals(query, row_smiles, row_count)) if positions else explicit
+        table = None
+        row_by_smiles = {r['smiles']: i for i, r in enumerate(rows, 1)}
+        if not only_prediction and batch and (not explicit or positions and set(explicit.values()) <= row_by_smiles.keys()):
+            table = {'rows': [{k: r[k] for k in ('smiles', 'molecular_weight', 'logp')} for r in batch['rows']],
+                     'selected_smiles': row['smiles'] if row else prior.get('property_evidence', {}).get('canonical_smiles')}
+        catalog = chat_tool_catalog(self.registry) if subjects else {}
+        if only_prediction:
+            catalog = {name: entry for name, entry in catalog.items() if name == only_prediction}
+        if not catalog and not table:
+            if conditional or only_prediction:
+                raise DecisionAdmissionError('request_clarification_required')
+            return prepared
+        turn.default_selection_requested = True
+        proposal = await propose_default_tool(self.application.model, mode=self.wire_mode, query=query, subjects=subjects,
+            catalog=catalog, descriptor_table=table, input_limit=handler._input_limit(), timeout_seconds=self.timeout_seconds,
+            max_tokens=handler._model_max_tokens(self.application.model), rank_then_check=conditional)
+        if turn.cancel_event.is_set():
+            raise asyncio.CancelledError()
+        if isinstance(proposal, ClarifyDecision):
+            from src.agent.scientific_session.decision_clarification import checked_clarification_question
+            raise DecisionAdmissionError('request_clarification_required',
+                question=checked_clarification_question(proposal.question))
+        if not isinstance(proposal, ToolDecision):
+            if only_prediction or conditional:
+                raise DecisionAdmissionError('request_clarification_required')
+            return prepared
+        if only_prediction and proposal.tool_name != only_prediction:
+            raise DecisionAdmissionError('request_clarification_required')
+        if conditional and (proposal.tool_name != 'plan_goal' or not proposal.arguments.get('dependency')):
+            raise DecisionAdmissionError('request_clarification_required')
+        if proposal.tool_name == 'plan_goal':
+            from .goal_delivery import execute_chat_goal
+            bound_row = (row['smiles'],) if row and list(subjects.values()) == [row['smiles']] else ()
+            await execute_chat_goal(self, handler, sender, turn, destination,
+                referenced_smiles=bound_row, dependency=proposal.arguments.get('dependency'))
+            return None
+        if proposal.tool_name == 'compare_recorded_values':
+            required_rows = set(positions) | {row_by_smiles[s] for s in explicit.values()}
+            if re.search(r'(?:它|这个分子|该分子)\s*(?:和|与|比|跟|相较)', query):
+                current = prior.get('property_evidence', {}).get('canonical_smiles')
+                if current not in row_by_smiles:
+                    raise DecisionAdmissionError('request_clarification_required')
+                required_rows.add(row_by_smiles[current])
+            if not required_rows.issubset(proposal.arguments['rows']):
+                raise DecisionAdmissionError('request_clarification_required')
+            answer, complete = descriptor_difference(batch, proposal.arguments, query)
+            projection.entry.update(prior)
+            turn.scientific_update = [projection.entry]
+            result = AgentResult(turn.trace_id, complete, answer, final_answer=answer, partial=not complete,
+                outcome=RunOutcome.COMPLETED if complete else RunOutcome.PARTIAL,
+                metadata={'binding_profile': 'medchat-web-v1'})
+            for frame in await _prepare_result_frames(handler, result, False, websocket=destination, store=self.store):
+                await destination.send_text(frame)
+            return None
+        if proposal.tool_name in PREDICTION_SKILLS:
+            return prepare_web_request(turn.payload, prediction_tool=proposal.tool_name,
+                prediction_smiles=tuple(proposal.arguments['smiles']), prediction_rows=row_smiles,
+                prediction_row_count=row_count, **options)
+        if proposal.tool_name == 'target_database_search':
+            return prepare_web_request(turn.payload, target_accessions=proposal.arguments['uniprot_ids'], **options)
+        bound = GoalTools(self.registry).bind(proposal.tool_name, proposal.arguments, user_texts=tuple(subjects.values()))
+        smiles = bound.arguments['smiles']
+        if smiles != [value for key, value in subjects.items() if key.startswith('smiles:')]:
+            raise DecisionAdmissionError('request_clarification_required')
+        structures = '、'.join(smiles)
+        prompt = (f"计算 {structures} 的分子量、logP、TPSA、HBA、HBD、可旋转键数和 QED。"
+                  if bound.tool_name == 'property_calculator' else f"只检查 {structures} 的 Lipinski 规则。")
+        plan = ScientificObligationCompiler().compile(prompt)
+        if plan.status != 'ready' or plan.required_tools != (bound.tool_name,):
+            raise DecisionAdmissionError('request_clarification_required')
+        if row and smiles == [row['smiles']]:
+            projection.repeated_batch = batch
+        turn.scientific_plan = plan
+        await self._serve_compiled_turn(handler, sender, turn, destination, envelope, model_selected=True)
+        return None
+
     def _compiled_context(self, sender, turn, envelope, plan: ScientificPlan) -> AgentContext:
         """Bind the validated plan to the authenticated Web session."""
         model_name = getattr(self.application.model, "model_name", None)
@@ -1566,6 +1674,8 @@ class WebDecisionRuntime:
         execution_payload = turn.payload
         if self.full_web and turn.waiting is not None and tool_free_consultation_requested(turn.payload['message']):
             raise DecisionAdmissionError('consultation_requires_clarification')
+        conditional_selection = False
+        used_displayed_row = False
         if self.full_web and turn.waiting is None:
             from .web_business import WebTurnProjection
             from src.agent.scientific_session.decision_execution import settle_owned_call
@@ -1627,7 +1737,7 @@ class WebDecisionRuntime:
                     if search_query:
                         attempts = []
                         interpretations = []
-                        unavailable = False
+                        search_issue = ''
                         type_filter = (' AND PUB_TYPE:research-article NOT PUB_TYPE:review'
                                        if followup['primary_only'] else '')
                         title_abstract_query = re.sub(r'(?:TITLE:)?("[^"]+")',
@@ -1635,19 +1745,22 @@ class WebDecisionRuntime:
                         queries = [search_query + type_filter,
                                    title_abstract_query + type_filter + ' sort_cited:y']
                         for candidate_query in queries:
+                            if len(candidate_query) > EuropePMCClient.MAX_QUERY_LENGTH:
+                                search_issue = (f'加入字段和筛选条件后的检索式超过 {EuropePMCClient.MAX_QUERY_LENGTH} 个字符，'
+                                                '这次检索未发送。可减少关键词后重试。')
+                                continue
                             def retrieve_literature():
-                                try:
-                                    with BoundedJsonClient(operation_timeout=20, timeout=(3, 7), max_attempts=2) as http:
-                                        return EuropePMCClient(http).search(candidate_query, limit=10)
-                                except RemoteSourceError:
-                                    return None
-                            literature = await settle_owned_call(retrieve_literature, worker_owner=turn.worker_owner)
+                                with BoundedJsonClient(operation_timeout=20, timeout=(3, 7), max_attempts=2) as http:
+                                    return EuropePMCClient(http).search(candidate_query, limit=10)
+                            try:
+                                literature = await settle_owned_call(retrieve_literature, worker_owner=turn.worker_owner)
+                            except RemoteSourceError as exc:
+                                search_issue = ('检索参数无效，请精简关键词后重试。' if exc.code == 'invalid_request'
+                                                else '文献服务暂不可用，请稍后重试。')
+                                break
                             self._credit(turn)
                             if turn.cancel_event.is_set():
                                 raise asyncio.CancelledError()
-                            if literature is None:
-                                unavailable = True
-                                break
                             sources = select_research_sources(literature['articles'], primary_only=followup['primary_only'])
                             source_ids = {source['pmid'] for source in sources}
                             candidates = [{'pmid': article['pmid'], 'title': article['title'], 'year': article.get('year')}
@@ -1670,8 +1783,7 @@ class WebDecisionRuntime:
                                         f"条匹配记录；本次检查其中 {len(attempt['sources'])} 篇可用摘要。")
                         if followup['primary_only'] and attempts:
                             heading += '依据数据库发表类型筛选；未被标记不等于不是原始研究。'
-                        if unavailable:
-                            heading += '文献服务暂不可用。'
+                        heading += search_issue
                         if interpretations:
                             followup['content'] = heading + '\n\n' + '\n\n'.join(interpretations)
                         else:
@@ -1911,14 +2023,37 @@ class WebDecisionRuntime:
                 # This compiler is intentionally consulted only for an
                 # explicit property/drug-likeness profile. Conceptual chat
                 # such as "解释 LogP 是什么" remains ordinary Pi chat.
-                turn.scientific_plan = ScientificObligationCompiler().compile(
-                    compile_query
-                )
+                compiler = ScientificObligationCompiler()
+                turn.scientific_plan = compiler.compile(compile_query)
+                if (turn.scientific_plan.missing_fields == ('smiles',) and envelope.reference is None
+                        and envelope.selection is None):
+                    from .property_comparison import descriptor_context, referenced_descriptor_row
+                    prior = descriptor_context(projection.history, envelope.session_id)
+                    try:
+                        row = referenced_descriptor_row(envelope.query, prior)
+                    except ValueError:
+                        raise DecisionAdmissionError('prediction_row_clarification_required') from None
+                    if row:
+                        bound = compiler.compile(f"{compile_query}\nSMILES: {row['smiles']}")
+                        if (bound.status == 'ready' and bound.canonical_smiles == row['smiles']
+                                and set(bound.required_tools) <= {'property_calculator', 'drug_likeness_assessment'}):
+                            turn.scientific_plan = bound
+                            projection.repeated_batch = prior['batch_property_evidence']
+                            used_displayed_row = True
             execution_payload = turn.payload if turn.tool_free_consultation else {**turn.payload, 'message': (
                 projection.query if (projection.property_explanation is not None
                                      or projection.mixed_execution_query is not None)
                 and not projection.mixed_activity_discussion
                 and turn.scientific_plan is None else projection.execution_query())}
+            # A flat workflow cannot bind a later check to the winner of an earlier comparison.
+            from .default_tool_selection import requests_ranked_rule_check, selection_subjects
+            if (not turn.tool_free_consultation and envelope.enable_tools and envelope.reference is None
+                    and envelope.selection is None
+                    and requests_ranked_rule_check(envelope.query)
+                    and (turn.scientific_plan is None or turn.scientific_plan.missing_fields == ('smiles',)
+                         or turn.scientific_plan.status == 'ready' and
+                         set(turn.scientific_plan.required_tools) <= {'property_calculator', 'drug_likeness_assessment'})):
+                conditional_selection = len(selection_subjects(envelope.query)) > 1
         await self.application._refresh_llm_config_from_env()
         self._credit(turn)
         async with self._model_request(turn):
@@ -1982,24 +2117,12 @@ class WebDecisionRuntime:
                     self.full_web
                     and turn.waiting is None
                     and turn.scientific_plan is not None
+                    and not conditional_selection
                     and not _resumable_scientific_clarification(turn.scientific_plan)
                 ):
-                    context = self._compiled_context(
-                        sender, turn, envelope, turn.scientific_plan
-                    )
-                    turn.dispatching = True
-                    result = await self._execute_compiled_scientific_plan(
-                        handler,
-                        allocation_sender or _TurnSender(sender, turn),
-                        context=context,
-                        plan=turn.scientific_plan,
-                        worker_owner=turn.worker_owner,
-                        cancel_event=turn.cancel_event,
-                        web_projection=turn.scientific_projection,
-                    )
-                    if turn.allocation_timed_out:
-                        return
-                    self._finish_compiled_turn(sender, turn, context, result)
+                    await self._serve_compiled_turn(handler, sender, turn,
+                        allocation_sender or _TurnSender(sender, turn), envelope,
+                        model_selected=used_displayed_row and turn.scientific_plan.required_tools == ('drug_likeness_assessment',))
                     return
                 if turn.waiting is None:
                     if self.semantic:
@@ -2024,27 +2147,42 @@ class WebDecisionRuntime:
                                     handler.config, bool(getattr(handler.model, 'provider_name', None))),
                                 'history_max_chars': character_limit(handler.config, section='history')}
                                if self.full_web else {}))
+                        from src.agent.scientific_session.web_requirements import UnroutedPrediction
+                        only_prediction = None
                         try:
                             prepared = prepare(execution_payload, **options)
                         except DecisionAdmissionError as exc:
                             # Review the unchanged inferential question, never a browser selection.
                             # The classifier cannot authorize computation or resolve a candidate.
-                            reviewable = self.full_web and (
-                                exc.code == 'activity_target_conflict_or_unknown' and mentions_assay_concentration(envelope.query)
-                                or exc.code == 'scientific_reference_unavailable' and asks_about_given_information(
-                                    envelope.query, prior_candidate_context=projection.readback_contexts.get('prior_candidate_context'))
-                                or exc.code == 'molecular_input_required' and projection.readback_contexts.get(
-                                    'prior_candidate_context', {}).get('scope') == 'selected_descriptor')
-                            if not (reviewable
-                                    and turn.scientific_plan is None and not turn.tool_free_consultation
-                                    and envelope.reference is None and envelope.selection is None
-                                    and execution_payload['message'] == envelope.query):
+                            if (not self.full_web or turn.scientific_plan is not None or turn.tool_free_consultation
+                                    or envelope.reference is not None or envelope.selection is not None
+                                    or execution_payload['message'] != envelope.query):
                                 raise
-                            turn.tool_free_consultation = True
-                            await self._classify_tool_free_consultation(sender, turn, model, generation,
-                                handler._input_limit(), rejection=exc.code)
-                            options['tool_free_consultation'] = True
-                            prepared = prepare(execution_payload, **options)
+                            if envelope.enable_tools and isinstance(exc.__cause__, UnroutedPrediction):
+                                only_prediction = exc.__cause__.tool_name
+                                prepared = None
+                            elif (exc.code == 'activity_target_conflict_or_unknown' and mentions_assay_concentration(envelope.query)
+                                  or exc.code == 'scientific_reference_unavailable' and asks_about_given_information(
+                                      envelope.query, prior_candidate_context=projection.readback_contexts.get('prior_candidate_context'))
+                                  or exc.code == 'molecular_input_required' and projection.readback_contexts.get(
+                                      'prior_candidate_context', {}).get('scope') == 'selected_descriptor'):
+                                turn.tool_free_consultation = True
+                                await self._classify_tool_free_consultation(sender, turn, model, generation,
+                                    handler._input_limit(), rejection=exc.code)
+                                options['tool_free_consultation'] = True
+                                prepared = prepare(execution_payload, **options)
+                            else:
+                                raise
+                        if (self.full_web and (only_prediction or prepared.request_kind == 'chat' and turn.scientific_plan is None
+                                or conditional_selection and prepared.required_tools <= {'property_calculator', 'drug_likeness_assessment'})
+                                and envelope.enable_tools and not turn.tool_free_consultation
+                                and envelope.reference is None and envelope.selection is None
+                                and envelope.query == execution_payload['message']):
+                            prepared = await self._apply_default_selection(handler, sender, turn,
+                                allocation_sender or _TurnSender(sender, turn), envelope, prepared, options,
+                                conditional=conditional_selection, only_prediction=only_prediction)
+                            if prepared is None:
+                                return
                         context = prepared.context
                         context.memory = history_pairs(sender.memory)
                         if (self.full_web and turn.scientific_projection is not None
@@ -2074,8 +2212,8 @@ class WebDecisionRuntime:
                     mode=self.wire_mode, config_generation=generation,
                     binding_profile=getattr(prepared, 'binding_profile', None),
                     **({'timeout_seconds': self.timeout_seconds,
-                        'max_model_requests': self.max_model_requests - int(consultation_loop)}
-                       if self.semantic or consultation_loop else {}))
+                         'max_model_requests': self.max_model_requests - int(consultation_loop or turn.default_selection_requested)}
+                       if self.semantic or consultation_loop or turn.default_selection_requested else {}))
                 if self.full_web and context.resolved_molecule is not None:
                     from .reference_retry import request_identity, frozen_admission, restore_admission
                     if turn.waiting is None:
@@ -2241,7 +2379,12 @@ class WebDecisionRuntime:
                 return
             self._check_retry_authority(sender, turn)
             if sender.writable:
-                await self._terminal(handler, sender, turn, RunOutcome.REJECTED, exc.code)
+                outcome = RunOutcome.FAILED if exc.code in {
+                    'model_budget_exhausted', 'task_deadline_exceeded', 'invalid_decision_schema',
+                    'model_decision_unavailable', 'model_authentication_failed', 'model_service_unavailable',
+                    'selection_capability_unavailable',
+                } else RunOutcome.REJECTED
+                await self._terminal(handler, sender, turn, outcome, exc.code, question=exc.question)
         except asyncio.CancelledError:
             if turn.allocation_timed_out:
                 return
@@ -2292,7 +2435,25 @@ class WebDecisionRuntime:
                                          'history_evicted_pairs': turn.history_update.evicted_pairs}
                 if handoff:
                     frame.setdefault('metadata', {})['structure_handoff_pending'] = True
-                if turn.history_update is not None or handoff:
+                if (self.full_web and turn.result_format == 'summary_details_v1' and turn.scientific_update
+                        and terminal_status in {'completed', 'partial'}):
+                    from .web_business import WebTurnProjection
+                    from src.agent.scientific_session.decision_execution import settle_owned_call
+                    owner = sender.scope['agent_session_id']
+                    facts = WebTurnProjection.readback_facts(turn.scientific_update, owner)
+                    source = turn.scientific_update[-1]
+                    for name in ('reverse_target_evidence', 'generated_candidate_evidence', 'literature_evidence',
+                                 'literature_research', 'literature_fulltext', 'model_source_evidence'):
+                        record = source.get(name)
+                        if isinstance(record, dict) and record.get('session_id') == owner:
+                            facts[name] = record
+                    if facts:
+                        try:
+                            pointer = await settle_owned_call(lambda: self.store.save_research_readback(owner, facts))
+                        except (OSError, ValueError, TypeError, sqlite3.Error):
+                            pointer = None
+                        frame.setdefault('metadata', {})['research_context'] = pointer
+                if frame.get('metadata'):
                     turn.pending_complete = json.dumps(frame, ensure_ascii=False, allow_nan=False)
                 def completed():
                     nonlocal capture_delivered
@@ -2300,7 +2461,7 @@ class WebDecisionRuntime:
                     # disconnect cleared this socket's server-only state.
                     if sender.writable and not self.closing:
                         capture_delivered = terminal_status == 'completed'
-                        if capture_delivered and turn.goal is not None:
+                        if terminal_status in {'completed', 'partial'} and turn.goal is not None:
                             sender.completed_goal = turn.goal.completed_observations
                         elif terminal_status == 'waiting_for_input' and turn.goal is not None and turn.goal.next_candidate_question:
                             sender.completed_goal = turn.goal.completed_observations
@@ -2380,6 +2541,7 @@ class WebDecisionRuntime:
                 'run_snapshot_api': True,
                 'capabilities': {'cancel': True, 'rag_retrieval': self.full_web and 'rag_search' in registered,
                                  **({'goal_steering': True} if goals else {}),
+                                 **({'research_readback': True} if self.full_web else {}),
                                  'scientific_tools': sorted(registered & scientific_tools),
                                  **({'result_formats': ['summary_details_v1']} if self.full_web else {}),
                                  **({'chat_docking': {'preparation_available': True,
@@ -2422,6 +2584,34 @@ class WebDecisionRuntime:
                         await sender.send({'type': 'pong', 'timestamp': payload.get('timestamp', 0)})
                     else:
                         await sender.send({'type': 'error', 'code': 'invalid_control'})
+                    continue
+                if kind == 'restore_research_context' and self.full_web:
+                    pointer = payload.get('pointer')
+                    if (turn is not None or sender.scientific_memory or set(payload) != {'type', 'pointer'}
+                            or type(pointer) is not str or not re.fullmatch(r'[a-f0-9]{32}', pointer)):
+                        await sender.send({'type': 'error', 'code': 'invalid_control'})
+                        continue
+                    from src.agent.scientific_session.decision_execution import settle_owned_call
+                    try:
+                        facts = await settle_owned_call(lambda: self.store.read_research_readback(
+                            sender.scope['agent_session_id'], pointer))
+                    except (OSError, sqlite3.Error):
+                        await sender.send({'type': 'research_context_restored', 'available': False, 'retryable': True})
+                        continue
+                    except (ValueError, TypeError):
+                        facts = None
+                    if facts:
+                        sender.scientific_memory = [{'user': '', 'agent_used': False, **facts}]
+                    scopes = [label for label, keys in (
+                        ('分子性质', ('descriptor_carry',)), ('活性预测', ('activity_evidence',)),
+                        ('候选分子', ('candidate_evidence', 'generated_candidate_evidence')),
+                        ('靶点检索', ('target_batch_evidence', 'target_structure_evidence', 'target_function_evidence')),
+                        ('反向寻靶', ('reverse_target_evidence',)), ('文献', ('literature_evidence', 'literature_research',
+                                                                          'literature_fulltext')),
+                        ('模型来源', ('model_source_evidence',)),
+                    ) if facts and any(key in facts for key in keys)]
+                    await sender.send({'type': 'research_context_restored', 'available': bool(facts),
+                                       **({'scopes': scopes} if scopes else {})})
                     continue
                 if kind == 'cancel':
                     if (set(payload) == {'type', 'turn_id'} and turn is not None
@@ -2528,11 +2718,21 @@ class WebDecisionRuntime:
                         await sender.send({'type': 'continuation_abandoned', 'trace_id': waiting.context.trace_id})
                         continue
                     sender.waiting = waiting
-                turn = (_Turn(payload, trace_id=waiting.context.trace_id, waiting=waiting)
-                        if waiting is not None else _Turn(payload))
+                from .goal_delivery import is_pending_chat_choice
+                pending_choice = kind == 'chat' and is_pending_chat_choice(sender, payload)
+                next_turn = (_Turn(payload, trace_id=waiting.context.trace_id, waiting=waiting)
+                             if waiting is not None else _Turn(payload))
+                if pending_choice:
+                    try:
+                        validate_request_envelope(payload, session_id=sender.scope['agent_session_id'],
+                                                  trace_id=next_turn.trace_id)
+                    except DecisionAdmissionError:
+                        await sender.send({'type': 'error', 'code': 'invalid_frame'})
+                        continue
+                turn = next_turn
                 turn.result_format = result_format
                 turn.expected_model_generation = expected_generation
-                if kind == 'goal_start':
+                if kind == 'goal_start' or pending_choice:
                     from .goal_planning import GoalState
                     turn.goal = GoalState(payload['message'], sender.completed_goal, sender.pending_goal_candidate)
                 await sender.send({'type': 'request_accepted', 'turn_id': turn.turn_id,

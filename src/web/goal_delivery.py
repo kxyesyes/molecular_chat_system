@@ -1,5 +1,6 @@
 """Homepage transport for a revision-bound goal and its verified result."""
 import asyncio
+from contextlib import nullcontext
 import json
 import time
 
@@ -23,13 +24,36 @@ def valid_goal_text(value, limit):
     return True
 
 
-async def execute_goal(runtime, handler, sender, turn, destination):
+async def execute_chat_goal(runtime, handler, sender, turn, destination, *, referenced_smiles=(), dependency=None):
+    """Continue a normal chat under the model lease that selected the planner."""
+    from .goal_planning import GoalState
+    turn.goal = GoalState(turn.payload['message'], referenced_smiles=referenced_smiles)
+    turn.goal.rule_dependency = dependency
+    await execute_goal(runtime, handler, sender, turn, destination, model_held=True)
+
+
+def is_pending_chat_choice(sender, payload):
+    from .goal_planning import _candidate_position
+    if not (sender.pending_goal_candidate and sender.scientific_memory
+            and sender.scientific_memory[-1].get('chat_goal_waiting')
+            and isinstance(payload.get('message'), str) and payload.get('enable_tools', True) is True
+            and not (payload.get('reference') or payload.get('selection'))):
+        return False
+    key, _ = sender.pending_goal_candidate
+    rows = sender.completed_goal[key]['arguments']['smiles']
+    reply = payload['message'].strip()
+    return (reply.rstrip('。.!！').casefold() in ('取消', '取消选择', '取消这次选择', 'cancel')
+            or _candidate_position(reply.removeprefix('我选').strip(), rows) is not None)
+
+
+async def execute_goal(runtime, handler, sender, turn, destination, *, model_held=False):
     from .goal_planning import run_goal
     from .goal_tools import GoalTools
 
     state = turn.goal
     trace = turn.trace_id
     owner = sender.scope['agent_session_id']
+    from_chat = turn.payload.get('type', 'chat') == 'chat'
     deadline = time.monotonic() + runtime.timeout_seconds
     async def write(method, *args, **kwargs):
         return await finish_on_cancel(asyncio.to_thread(method, *args, **kwargs))
@@ -41,18 +65,20 @@ async def execute_goal(runtime, handler, sender, turn, destination):
             if state.revision != revision or turn.cancel_event.is_set() or turn.result_started:
                 return None
             return json.dumps(dict(type='goal_progress', turn_id=turn.turn_id, trace_id=trace,
-                       revision=revision, phase=phase, message=message, tool=tool), ensure_ascii=False)
+                       revision=revision, phase=phase, message=message, tool=tool,
+                       **({'from_chat': True} if from_chat and phase == 'planning' else {})), ensure_ascii=False)
         await sender.send_text(None, capture=capture)
 
     await write(runtime.store.start_run, dict(trace_id=trace, session_id=owner, user_id=owner,
                 skill_name='goal_analysis', status='running'), exclusive=True)
     status = 'failed'
     try:
-        await runtime.application._refresh_llm_config_from_env()
-        async with runtime._model_request(turn):
+        if not model_held:
+            await runtime.application._refresh_llm_config_from_env()
+        async with (nullcontext() if model_held else runtime._model_request(turn)):
             answer = await run_goal(state, model=runtime.application.model, mode=runtime.wire_mode,
                 tools=GoalTools(runtime.registry), progress=progress, cancelled=turn.cancel_event.is_set,
-                input_limit=handler._input_limit(), max_model_requests=runtime.max_model_requests,
+                input_limit=handler._input_limit(), max_model_requests=runtime.max_model_requests - int(model_held),
                 max_tool_attempts=12, worker_owner=turn.worker_owner, deadline=deadline)
             # Seal the revision before releasing the lease or queueing delivery.
             if turn.cancel_event.is_set():
@@ -61,6 +87,18 @@ async def execute_goal(runtime, handler, sender, turn, destination):
             revision = state.revision
             status = answer['status']
         turn.scientific_update = [{'user': state.goal, 'agent_used': True}]
+        if from_chat and status in {'completed', 'partial'}:
+            # Publish only the unique property table from the delivered report. Later
+            # ordinary turns can resolve row numbers without interpreting chat prose.
+            batches = [record for record in state.completed_observations.values()
+                       if record['tool_name'] == 'property_calculator' and len(record['facts']) > 1
+                       and record['revision'] > 0]
+            if len(batches) == 1:
+                batch = batches[0]
+                turn.scientific_update[0]['batch_property_evidence'] = dict(
+                    session_id=owner, trace_id=trace, evidence_id=batch['id'], rows=batch['facts'])
+        if from_chat and state.next_candidate_question:
+            turn.scientific_update[0]['chat_goal_waiting'] = True
         for frame in (dict(type='agent_result', final_answer=answer['text'], display_answer=answer['text'], metadata={}),
                       dict(type='complete', content=answer['text'])):
             frame.update(status=status, trace_id=trace, goal_revision=revision)

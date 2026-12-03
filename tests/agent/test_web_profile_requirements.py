@@ -1,4 +1,5 @@
 """Closed Web plans preserve existing domain semantics without executing tools."""
+import asyncio
 import importlib
 import importlib.util
 import json
@@ -10,12 +11,106 @@ from src.agent.contracts import AgentContext
 from src.agent.planning.compiler import PlanCompiler
 from src.agent.planning.task_planner import TaskPlanner
 from src.agent.workflows import WorkflowCatalog
+from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, cookie_for, result_of
 
 
 def api():
     name = 'src.agent.contracts.web_requirements'
     assert importlib.util.find_spec(name) is not None, 'Web requirements contract is not implemented'
     return importlib.import_module(name), importlib.import_module('src.agent.scientific_session.web_requirements')
+
+
+@pytest.mark.parametrize('query', [
+    '请训练一个活性分类模型。',
+    '请用我上传的 CSV 训练一个活性分类模型。',
+    '我想训练一个活性分类模型。',
+    '请用这份 CSV 训练一个活性分类器。',
+    '请重新训练我的活性预测模型。',
+    'Please train an activity classifier using my CSV.',
+    'Train an activity classification model using my CSV.',
+    '训练一个活性分类模型需要多少数据？请训练一个活性分类模型。',
+])
+def test_model_training_routes_to_the_training_page_without_prediction(query):
+    from src.web.decision_request import DecisionAdmissionError
+    from src.web.decision_runtime import terminal_message_for_reason
+    from src.web.web_request import prepare_web_request
+
+    with pytest.raises(DecisionAdmissionError) as error:
+        prepare_web_request({'message': query}, session_id='owner', trace_id='training')
+    assert error.value.code == 'activity_training_page_required'
+    assert '活性预测' in terminal_message_for_reason(error.value.code)
+
+
+def test_excluding_training_still_allows_requested_prediction():
+    from src.web.web_request import prepare_web_request
+
+    prepared = prepare_web_request({'message': '只预测 CCO 的活性，不要训练模型。'},
+                                   session_id='owner', trace_id='predict')
+    assert prepared.required_tools == {'activity_predictor'}
+
+
+def test_referring_to_a_trained_model_does_not_start_training():
+    from src.agent.tools.activity_input import requests_activity_training
+
+    assert not requests_activity_training('请用之前用来训练活性分类模型的参数来解释这个概率。')
+
+
+@pytest.mark.parametrize('query', [
+    '训练一个活性分类模型需要多少数据？',
+    'How much data do I need to train an activity classification model?',
+    'How many samples are needed to train an activity regression model?',
+    '训练一个活性分类模型需要哪些列？',
+    'CCO 的活性模型怎么训练？',
+    '如何训练一个活性分类器？',
+    'Which columns do I need to train an activity classifier?',
+])
+def test_activity_training_data_questions_are_tool_free(query):
+    from src.web.web_request import prepare_web_request
+
+    prepared = prepare_web_request({'message': query}, session_id='owner', trace_id='training-data')
+    assert prepared.request_kind == 'chat'
+    assert not prepared.allowed_tools
+
+
+def test_training_data_question_preserves_separate_activity_request():
+    from src.web.web_request import prepare_web_request
+
+    query = '训练一个活性分类模型需要多少数据？再预测 CCO 对人 BuChE 的活性。'
+    prepared = prepare_web_request({'message': query}, session_id='owner', trace_id='predict')
+    assert prepared.required_tools == {'activity_predictor'}
+
+
+def test_home_summary_delivers_training_page_directions(actual_app):
+    async def run():
+        async with actual_app(ordinary_policy=None) as browser:
+            async with ActualSocket(browser.app, await cookie_for(browser.app)) as socket:
+                await socket.ready()
+                frames = await socket.turn({'type': 'chat', 'message': '请训练一个活性分类模型。',
+                                            'result_format': 'summary_details_v1'})
+            result = result_of(frames)
+            assert result['result_format'] == 'summary_details_v1'
+            assert result['status'] == 'rejected'
+            assert not browser.calls
+            for answer in (result['display_answer'], frames[-1]['content']):
+                assert '“活性预测”页的“模型训练”' in answer
+                assert '上传训练文件' in answer
+    asyncio.run(run())
+
+
+def test_training_data_questions_complete_as_home_chat(actual_app):
+    async def run():
+        async with actual_app(ordinary_policy=None) as browser:
+            async with ActualSocket(browser.app, await cookie_for(browser.app)) as socket:
+                await socket.ready()
+                for question in ('训练一个活性分类模型需要多少数据？',
+                                 'How much data do I need to train an activity classification model?'):
+                    frames = await socket.turn({'type': 'chat', 'message': question,
+                                                'enable_rag': False, 'result_format': 'summary_details_v1'})
+                    result = result_of(frames)
+                    assert result['status'] == 'completed'
+                    assert result['display_answer'] == 'Protocol-only explanation'
+                    assert not browser.app.agent_state_store.get_tool_executions(result['trace_id'])
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize('query', [
@@ -107,6 +202,26 @@ def test_target_design_with_activity_admet_and_ranking_preserves_all_obligations
         assert ScientificObligationCompiler().compile(altered).status == 'rejected'
 
 
+@pytest.mark.parametrize("query", [
+    "针对 BuChE 生成 2 个候选分子；评估 ADMET 和活性，计算理化性质，然后按这些证据排序。",
+    "请针对 BuChE 设计 2 个候选小分子。计算分子性质，预测 ADMET 及活性。按上述结果排名。",
+    "先预测活性与 ADMET，计算理化性质，再按这些证据排序。针对 BuChE 设计 2 个候选分子。",
+    "Generate 2 candidate molecules for BuChE, predict activity and ADMET, calculate molecular properties, then rank by these results.",
+])
+def test_target_design_composes_analysis_clauses_in_either_order(query):
+    from src.web.scientific_obligations import ScientificObligationCompiler
+    c, a = api()
+    assert not ScientificObligationCompiler.is_profile_candidate(query)
+    req = a.compile_web_requirements(AgentContext(query, 'equivalent-design'), allowed_tools=c.WEB_TOOLS)
+    assert {s.tool_name for s in req.steps} == {
+        'target_database_search', 'llm_molecular_generator', 'property_calculator',
+        'admet_predictor', 'activity_predictor', 'candidate_ranker'}
+    assert set(req.steps[-1].metadata['required_evidence']) == {'properties', 'activity', 'admet'}
+    altered = query.replace('性质', '性质和 FooMetric').replace('properties', 'properties and FooMetric')
+    assert ScientificObligationCompiler.is_profile_candidate(altered)
+    assert ScientificObligationCompiler().compile(altered).status == 'rejected'
+
+
 @pytest.mark.parametrize('suffix', ['', '不要将预测结果当作实验事实。'])
 def test_target_design_with_admet_reaches_generated_candidate_workflow(suffix):
     from src.web.scientific_obligations import ScientificObligationCompiler
@@ -124,6 +239,18 @@ def test_target_design_with_unknown_metric_is_not_silently_forwarded():
     query = '请针对人源 EGFR 设计 2 个候选小分子，计算 logD，并预测 ADMET。'
     assert ScientificObligationCompiler.is_profile_candidate(query)
     assert ScientificObligationCompiler().compile(query).status == 'rejected'
+
+
+@pytest.mark.parametrize('endpoint,required', [('活性', 'activity'), ('ADMET', 'admet')])
+def test_rank_explicit_evidence_across_all_candidates(endpoint, required):
+    c, a = api()
+    query = f'针对 BuChE 生成 8 个候选分子；评估{endpoint}，计算理化性质，然后按这些证据排序。'
+    req = a.compile_web_requirements(AgentContext(query, 'partial-catalog'), allowed_tools=c.WEB_TOOLS)
+    rank = req.steps[-1]
+    assert rank.tool_name == 'candidate_ranker'
+    assert tuple(rank.metadata['workflow_output_keys']) == ('molecules', 'properties', required)
+    assert set(rank.metadata['required_evidence']) == {'properties', required}
+    assert rank.metadata['docking_top_n'] == 8
 
 
 def context(query='生成 3 个候选分子', skill='molecular_design', **kwargs):

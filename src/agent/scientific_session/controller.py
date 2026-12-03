@@ -48,7 +48,9 @@ from .decision_inputs import (
     resolve_decision_input, active_results, verify_observation_integrity, decision_input_digest, seal_observation,
     activity_input_target, effective_molecule, has_explicit_molecule, MOLECULAR_INPUT_TOOLS, require_current_reference,
 )
-from .decision_clarification import scientific_clarification, has_valid_molecular_input
+from .decision_clarification import (
+    DECISION_FAILURE_MESSAGES, GENERIC, checked_clarification_question, scientific_clarification, has_valid_molecular_input,
+)
 from .decision_bounds import context_value, configuration_generation, validate_json
 from .decision_history import history_pairs, history_prefix
 from .decision_requirements import prepare_requirements, evaluate_requirements
@@ -60,6 +62,7 @@ from src.agent.contracts.decision_bindings import B1_PROFILE_REVISION
 from src.agent.contracts.binding_requirements import required_binding_tools
 from .decision_bindings import B1BindingResolver, prepare_binding_requirements, _tool_names
 from .decision_binding_inputs import BindingInputJournal
+from .web_acceptance import allows_interrupted_evidence
 from .decision_binding_acceptance import evaluate_binding_acceptance, render_binding_scientific_answer
 from .binding_policy import get_binding_policy
 
@@ -116,42 +119,6 @@ def web_result_step_ref(result, records):
                     return ref
     ref = quality.get('web_step_ref')
     return ref if isinstance(ref, str) else None
-
-
-def _decision_failure_message(reason: str) -> str:
-    """Expose only safe, actionable guidance for model-loop failures."""
-    messages = {
-        'answer_length_mismatch': '模型未能按要求的句数完成回答，请重试。',
-        'content_review_requires_chat_finish': '模型在复核时没有返回修订后的回答，请重试。',
-        'unsupported_split_claim': '现有信息不足以断定训练与测试样本的重叠或新骨架的覆盖情况，本次解释未通过核对。',
-        'decision_runtime_failed': (
-            '智能体决策未完成；请先在模型设置中运行连接测试，并确认模型支持工具调用或结构化输出。'
-        ),
-        'model_decision_unavailable': (
-            '模型未能完成 Agent 决策；请先在模型设置中运行连接测试，并确认模型支持工具调用或结构化输出。'
-        ),
-        'model_authentication_failed': '模型服务返回 HTTP 401。请在模型设置中核对凭据并运行连接测试。',
-        'model_service_unavailable': '模型服务返回 HTTP 503，暂时不可用，请稍后重试。',
-        'invalid_decision_schema': (
-            '模型返回的决策格式不符合 MedChat 协议；请更换支持工具调用或结构化输出的模型。'
-        ),
-        'pi_terminal_missing': (
-            '模型未返回可验证的终止决策；请在模型设置中确认 Agent 协议兼容性。'
-        ),
-        'decision_request_failed': (
-            '智能体决策接口不可用；请检查模型服务是否运行，以及模型地址和名称是否正确。'
-        ),
-        'model_budget_exhausted': (
-            '模型未在请求预算内完成智能体决策；请缩短请求或调整模型上下文设置。'
-        ),
-        'task_deadline_exceeded': (
-            '模型决策超时；请检查本地模型服务是否运行，或稍后重试。'
-        ),
-        'activity_target_conflict_or_unknown': (
-            '活性预测的靶点或物种不受支持、存在冲突或不明确；本次未进行活性预测。'
-        ),
-    }
-    return messages.get(reason, 'Decision run did not complete')
 
 
 class _AdmissionTool(SingleAttemptTool):
@@ -928,22 +895,15 @@ class ScientificSession:
                 await boundary()
             if not response.success:
                 error = response.error
-                details = (error.details or {}) if error else {}
-                if (error and error.code == AgentErrorCode.PROVIDER_ERROR
-                        and details.get('reason') == 'decision_http_error'):
-                    if details.get('http_status') == 401:
-                        raise DecisionBoundaryError('model_authentication_failed')
-                    if details.get('http_status') == 503 and binding and any(map(usable, session.results)):
-                        raise DecisionBoundaryError('model_service_unavailable')
-                if (self.runtime.binding_profile == 'medchat-web-v1' and error
-                        and error.code == AgentErrorCode.INVALID_INPUT
-                        and details.get('reason') == 'decision_input_budget_exceeded'):
-                    raise DecisionBoundaryError('decision_input_budget_exceeded')
+                from src.agent.decision_transport import model_failure_reason
+                reason = model_failure_reason(error)
+                if reason != 'invalid_decision_schema':
+                    raise DecisionBoundaryError(reason)
                 feedback = schema_correction(response)
                 if matched_step is not None and state.protocol_repairs:
                     raise DecisionBoundaryError('tool_not_authorized')
                 if feedback is None or state.protocol_repairs:
-                    raise DecisionBoundaryError('model_decision_unavailable')
+                    raise DecisionBoundaryError(reason)
                 if matched_step is not None:
                     # Give only the retry the exact server-owned pairing. Its
                     # new proposal still goes through the usual dispatch checks.
@@ -1132,6 +1092,8 @@ class ScientificSession:
                 # Free scientific prose must not smuggle fabricated results into clarify.
                 state.answer = (decision.question if request_kind == 'chat'
                                 else scientific_clarification(context.query, required_tools))
+                if state.answer == GENERIC and 'smiles' not in {f.casefold() for f in decision.missing_fields}:
+                    state.answer = checked_clarification_question(decision.question) or state.answer
                 if (binding and policy.is_web and decision.missing_fields == ['target']
                         and 'activity_predictor' in required_tools):
                     state.answer = '请补充活性预测靶点（PDE 或 BuChE），以继续本次任务。'
@@ -1373,7 +1335,7 @@ class ScientificSession:
                 state.waiting_for_input = False
                 state.outcome = RunOutcome.FAILED
             error = AgentExecutionError(AgentErrorCode.VALIDATION_ERROR,
-                                        _decision_failure_message(state.stop_reason),
+                                        DECISION_FAILURE_MESSAGES.get(state.stop_reason, 'Decision run did not complete'),
                                         {'reason': state.stop_reason})
             if not binding and state.stop_reason == 'task_requirements_unfulfilled':
                 if any(map(family_review_observation, active_results(session))):
@@ -1468,11 +1430,10 @@ class ScientificSession:
                 and request_kind == 'scientific' else None)
             if (self.runtime.binding_profile == 'medchat-web-v1' and request_kind == 'scientific'
                     and state.outcome in (RunOutcome.PARTIAL, RunOutcome.FAILED)
-                    and (state.stop_reason in ('decision_input_budget_exceeded', 'web_dependency_unusable',
-                                               'reverse_target_no_matches', 'activity_target_conflict_or_unknown')
-                         or (state.outcome == RunOutcome.PARTIAL
-                             and state.stop_reason in ('tool_not_authorized', 'model_authentication_failed',
-                                                       'model_service_unavailable')))):
+                    and allows_interrupted_evidence(state.stop_reason)
+                    and (state.outcome == RunOutcome.PARTIAL or state.stop_reason in (
+                        'decision_input_budget_exceeded', 'web_dependency_unusable', 'reverse_target_no_matches',
+                        'activity_target_conflict_or_unknown'))):
                 state.answer = await owned(lambda: render_bound(resolver,
                     required_tools=required_tools, evidence_ids=None,
                     interruption_reason=state.stop_reason))
@@ -1579,7 +1540,7 @@ class ScientificSession:
                 session.fail_runtime('action_journal_incomplete')
             state.outcome = RunOutcome.FAILED
         if not state.answer:
-            state.answer = '本次任务未完成，未生成未经验证的科研结论。'
+            state.answer = DECISION_FAILURE_MESSAGES.get(state.stop_reason, '本次任务未完成，未生成未经验证的科研结论。')
         if state.waiting_for_input and context.user_id and context.session_id:
             try:
                 checkpoint_created_at = clock()

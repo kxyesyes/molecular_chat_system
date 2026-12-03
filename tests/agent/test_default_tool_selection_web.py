@@ -1,0 +1,287 @@
+"""Default homepage chat, real domain adapters, with an injected model transport."""
+import asyncio
+import json
+import pytest
+
+from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, chat_decision, cookie_for, result_of
+
+
+@pytest.mark.parametrize('question,retained', [
+    ('你想比较分子量还是亲脂性？', True),
+    ('CCO 的分子量是 99999 Da，请确认？', False),
+])
+def test_selection_clarification_shows_only_the_checked_question(actual_app, question, retained):
+    async def run():
+        async def respond(payload):
+            return dict(version='1', action='clarify', question=question, missing_fields=['comparison_metric'])
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message': 'CCO、CCN 这两种哪个更有意思？',
+                                                      'result_format': 'summary_details_v1'}))
+            assert result['metadata']['stop_reason'] == 'request_clarification_required'
+            assert (question in result['display_answer']) is retained
+            assert not bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(('followup', 'expected_smiles'), [
+    ('上面第二个和 OCCO 比起来，谁更重？差多少？', ['CCO', 'OCCO']),
+    ('第99项和第一项每摩尔相差多少？', []),
+    ('第三项与第二项每摩尔相差多少？', []),
+    ('它与第一项每摩尔相差多少？', []),
+])
+def test_cached_comparison_cannot_substitute_different_rows(actual_app, followup, expected_smiles):
+    async def run():
+        async def respond(payload):
+            prompt = json.loads(payload['messages'][-1]['content'])
+            if 'descriptor_table' in prompt:
+                return dict(version='1', action='tool', tool_name='compare_recorded_values', purpose='读取已有差值',
+                            arguments={'field': 'molecular_weight', 'rows': [1, 2], 'unit': 'g/mol'})
+            return dict(version='1', action='tool', tool_name='property_calculator', purpose='比较指定分子',
+                        arguments={'subject_ids': list(prompt['subjects'])})
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                first = result_of(await socket.turn({'message': 'CCCO、CCO、CCN，这三种里面哪个的块头最小？'}))
+                assert first['status'] == 'completed', first['final_answer']
+                result = result_of(await socket.turn({'message': followup}))
+                if expected_smiles:
+                    assert result['status'] == 'completed', result['final_answer']
+                    observations = result['tool_result_sequence']
+                    assert len(observations) == 1, result['final_answer']
+                    assert [row['smiles'] for row in observations[0]['data']] == expected_smiles
+                else:
+                    assert result['status'] == 'rejected', result['final_answer']
+                    assert not bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+                assert '14.03' not in result['final_answer']
+    asyncio.run(run())
+
+
+def test_ordinary_chat_ordinal_without_any_displayed_table(actual_app):
+    async def run():
+        async with actual_app(ordinary_policy=None) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message': '给刚入职的同事写第一项日常工作建议。'}))
+                assert result['status'] == 'completed', result['final_answer']
+                assert not bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+    asyncio.run(run())
+
+
+def test_new_list_has_its_own_numbering(actual_app):
+    async def run():
+        async def respond(payload):
+            prompt = json.loads(payload['messages'][-1]['content'])
+            if 'descriptor_table' in prompt:
+                return dict(version='1', action='tool', tool_name='compare_recorded_values', purpose='比较表内质量',
+                            arguments={'field': 'molecular_weight', 'rows': [2, 1], 'unit': 'g/mol'})
+            return dict(version='1', action='tool', tool_name='property_calculator', purpose='比较当前清单',
+                        arguments={'subject_ids': list(prompt['subjects'])})
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                old = result_of(await socket.turn({'message': 'CO、C，谁更重？'}))
+                assert old['status'] == 'completed', old['final_answer']
+                new = result_of(await socket.turn({'message': '这次看 CCCC、CCN，第二个比另一个每摩尔差多少？'}))
+                assert new['status'] == 'completed', new['final_answer']
+                observation, = new['tool_result_sequence']
+                assert [r['smiles'] for r in observation['data']] == ['CCCC', 'CCN']
+    asyncio.run(run())
+
+
+def test_default_chat_selects_only_the_missing_real_check_and_keeps_the_batch(actual_app):
+    async def run():
+        proposals = []
+
+        async def respond(payload):
+            content = json.dumps(payload["messages"][-1], ensure_ascii=False)
+            if "descriptor_table" in content and "轻多少" in content:
+                return dict(version="1", action="tool", tool_name="compare_recorded_values",
+                            arguments={"field": "molecular_weight", "rows": [2, 1], "unit": "Da"},
+                            purpose="读取现有的质量差值")
+            if "smiles:1" not in content:
+                return chat_decision("这轮只聊天。")
+            rule = "规则" in content
+            name = "drug_likeness_assessment" if rule else "property_calculator"
+            proposals.append(name)
+            ids = ["smiles:1"] if rule else ["smiles:1", "smiles:2", "smiles:3"]
+            return dict(version="1", action="tool", tool_name=name,
+                        arguments={"subject_ids": ids}, purpose="回答当前问题")
+
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            store = bundle.app.agent_state_store
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                async def ask(message, **options):
+                    result = result_of(await socket.turn({"type": "chat", "message": message, **options}))
+                    return result, [r["tool_name"] for r in store.get_tool_executions(result["trace_id"])]
+
+                query = "CCO、CCN、CO，这三种里面哪个的块头最小？"
+                result, calls = await ask(query, enable_tools=False)
+                assert not calls and not proposals
+                result, calls = await ask(query)
+                assert result["status"] == "completed" and calls == ["property_calculator"], result["final_answer"]
+                assert all(smiles in result["final_answer"] for smiles in ("CCO", "CCN", "CO"))
+                result, calls = await ask("只对上面第二个看看，它违反了几条 Lipinski 规则？")
+                assert calls == ["drug_likeness_assessment"], result["final_answer"]
+                rows = result["tool_result_sequence"][0]["data"]
+                assert [r["smiles"] for r in rows] == ["CCN"]
+                result, calls = await ask("它比最重的轻多少？")
+                assert not calls and "0.99 Da" in result["final_answer"], result["final_answer"]
+                assert proposals == ["property_calculator"]
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as other:
+                await other.ready()
+                result = result_of(await other.turn({"message": "它比最重的轻多少？"}))
+                assert "0.99" not in result["final_answer"] and not store.get_tool_executions(result["trace_id"])
+
+    asyncio.run(run())
+
+
+def test_colloquial_comparison_displays_units_then_reads_the_recorded_difference(actual_app):
+    async def run():
+        async def respond(payload):
+            prompt = json.loads(payload['messages'][-1]['content'])
+            if 'descriptor_table' in prompt:
+                return dict(version='1', action='tool', tool_name='compare_recorded_values', purpose='比较旧记录',
+                            arguments={'field': 'molecular_weight', 'rows': [1, 2], 'unit': 'Da'})
+            return dict(version='1', action='tool', tool_name='property_calculator', purpose='比较质量与亲油性',
+                        arguments={'subject_ids': ['smiles:1', 'smiles:2']})
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message': '这里有两种醇，CCCO 和 CCO。谁更重，谁更亲油？请把两者的数值列出来，质量用 g/mol。'}))
+                text = result['final_answer']
+                assert all(word in text for word in ('CCCO', 'CCO', 'g/mol', 'logP', 'CCCO计算分子量最大', 'CCCO计算 logP 最高')), text
+                assert '名称与所给结构' not in result['display_answer']
+                answer = result_of(await socket.turn({'message': '沿用上面的数值，这两种醇每摩尔的质量相差多少？'}))
+                assert '14.03 g/mol' in answer['final_answer'] and 'CCCO' in answer['final_answer']
+                assert not bundle.app.agent_state_store.get_tool_executions(answer['trace_id'])
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('question', ['第二个和第一个的 logP 差多少？', '沿用上面的数值，这两种结构的 logP 相差多少？'])
+def test_logp_difference_reuses_unrounded_measurements(actual_app, question):
+    async def run():
+        async def respond(payload):
+            prompt = json.loads(payload['messages'][-1]['content'])
+            if 'descriptor_table' in prompt:
+                return dict(version='1', action='tool', tool_name='compare_recorded_values', purpose='比较记录',
+                            arguments={'field': 'logp', 'rows': [2, 1], 'unit': 'logP'})
+            return dict(version='1', action='tool', tool_name='property_calculator', purpose='计算性质',
+                        arguments={'subject_ids': ['smiles:1', 'smiles:2']})
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                first = result_of(await socket.turn({'message': 'CCO 和 CCN 谁更亲油？请列出数值。'}))
+                assert [r['tool_name'] for r in first['tool_result_sequence']] == ['property_calculator']
+                answer = result_of(await socket.turn({'message': question}))
+                assert answer['status'] == 'completed' and '0.0336' in answer['final_answer'], answer
+                assert not bundle.app.agent_state_store.get_tool_executions(answer['trace_id'])
+    asyncio.run(run())
+
+
+def test_display_only_rows_cannot_supply_an_exact_logp_difference():
+    from src.web.property_comparison import descriptor_difference
+    batch = {'rows': [dict(smiles='CCO', logp=-.001), dict(smiles='CCN', logp=-.035)]}
+    answer, complete = descriptor_difference(batch, dict(field='logp', rows=[1, 2], unit='logP'), '')
+    assert not complete and '原始 logP' in answer and '0.034' not in answer
+
+
+def test_selected_property_tool_preserves_an_unfinished_interpretation(actual_app):
+    async def run():
+        async def respond(payload):
+            return dict(version='1', action='tool', tool_name='property_calculator', purpose='比较质量',
+                        arguments={'subject_ids': ['smiles:1', 'smiles:2']})
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message': 'CCCO、CCO，谁的块头更大？再解释这些数值。'}))
+                assert [r['tool_name'] for r in result['tool_result_sequence']] == ['property_calculator']
+                assert result['status'] == 'partial', result['final_answer']
+                assert any('解释' in warning or '说明' in warning for warning in result['warnings'])
+    asyncio.run(run())
+
+
+def test_colloquial_uniprot_function_question_reaches_the_scoped_target_service(actual_app, monkeypatch):
+    from src.agent.tools.target_database_tool import TargetDatabaseTool
+
+    lookups = []
+    class Service:
+        def search_targets(self, accession, **kwargs):
+            lookups.append((accession, kwargs))
+            return dict(status='not_found', results=[], warnings=[], lookup_path=[])
+    monkeypatch.setattr(TargetDatabaseTool, '_get_service', lambda self, organism=None: Service())
+
+    async def run():
+        async def respond(payload):
+            if 'uniprot:1' in payload['messages'][-1]['content']:
+                return dict(version='1', action='tool', tool_name='target_database_search',
+                            arguments={'subject_ids': ['P02768']}, purpose='查阅功能注释')
+            if not lookups:
+                return dict(version='1', action='tool', tool_name='target_database_search',
+                            arguments={'step_ref': 'target_database_search'}, purpose='读取 UniProt 数据')
+            return dict(version='1', action='clarify', question='没有检索到记录。', missing_fields=['target'])
+        async with actual_app(ordinary_policy=None, optional_tools=True, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message': '人血清白蛋白 P02768 在体内忙些什么？请查一下它公开记录的作用。'}))
+            assert lookups == [('P02768', {'include_function': True})], result['final_answer']
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(('accessions', 'selected_slots'), [
+    (('P02768', 'P01308'), ['uniprot:1', 'uniprot:2']),
+    (('P01308', 'P02768'), ['uniprot:1', 'uniprot:2']),
+    (('P02768', 'P01308'), ['uniprot:1']),
+], ids=['complete', 'reversed-question', 'incomplete-selection'])
+def test_colloquial_uniprot_batch_requires_all_named_targets(actual_app, monkeypatch, accessions, selected_slots):
+    from src.agent.tools.target_database_tool import TargetDatabaseTool
+    from tests.agent.test_pi_web_business import compiled_decision
+
+    annotations = {'P02768': 'Recorded function A.', 'P01308': 'Recorded function B.'}
+    lookups = []
+    offered = []
+
+    class Service:
+        def search_targets(self, accession, **kwargs):
+            lookups.append((accession, kwargs))
+            record = dict(uniprot_id=accession, source='UniProt', source_record_id=accession,
+                          source_url=f'https://www.uniprot.org/uniprotkb/{accession}/entry',
+                          function=annotations[accession], recommended_structures=[])
+            return dict(status='resolved', results=[record])
+
+    monkeypatch.setattr(TargetDatabaseTool, '_get_service', lambda self, organism=None: Service())
+
+    async def run():
+        async def respond(payload):
+            message = payload['messages'][-1]
+            if message['role'] == 'user' and '"subjects"' in message['content']:
+                offered.append(json.loads(message['content'])['subjects'])
+                return dict(version='1', action='tool', tool_name='target_database_search',
+                            arguments={'subject_ids': selected_slots}, purpose='查阅所指蛋白的功能')
+            return await compiled_decision(payload)
+
+        async with actual_app(ordinary_policy=None, optional_tools=True, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                query = f'{accessions[0]} 和 {accessions[1]} 在体内各自忙些什么？'
+                result = result_of(await socket.turn({'message': query, 'result_format': 'summary_details_v1'}))
+            assert not bundle.protocol_errors, bundle.protocol_errors
+            assert offered == [{'uniprot:1': accessions[0], 'uniprot:2': accessions[1]}]
+            executions = bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+            if len(selected_slots) < len(accessions):
+                assert not lookups and not executions
+                assert result['metadata']['stop_reason'] == 'request_clarification_required'
+                return
+            assert lookups == [(accession, {'include_function': True}) for accession in accessions]
+            assert [entry['tool_name'] for entry in executions] == ['target_database_search']
+            answer = result['display_answer']
+            assert result['status'] == 'completed', answer
+            first, second = accessions
+            first_section, marker, remaining = answer.partition(annotations[first])
+            assert marker and first_section.rfind(first) > first_section.rfind(second), answer
+            second_section, marker, _ = remaining.partition(annotations[second])
+            assert marker and second_section.rfind(second) > second_section.rfind(first), answer
+
+    asyncio.run(run())

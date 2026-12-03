@@ -1,0 +1,88 @@
+"""A plain homepage message may require a second check chosen from the first result."""
+import asyncio
+import json
+import pytest
+
+from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, cookie_for, result_of
+
+
+def test_goal_receives_only_the_single_row_bound_by_chat():
+    from src.web.goal_planning import GoalState, _GoalRun
+    state = GoalState('对选中的那个先看性质，再看规则。', referenced_smiles=('CCO',))
+    run = _GoalRun(state, None, 'json', None, None, None, 16000, 6, 4, None, 0)
+    assert run.binding_inputs == (state.goal, 'CCO')
+    assert state.user_texts == (state.goal,)
+
+
+@pytest.mark.parametrize('question', [
+    'CCCO、CCO，先弄清谁更重，再只看较轻那个能不能通过类药规则。',
+    '比较 CCCO、CCO，只对较轻的那个看类药性。',
+    '先比较 CCCO 和 CCO 的分子量，再对较轻的那个进行 Lipinski 规则检查。',
+    '先比较 CCCO 和 CCO 的分子量，较轻的那个做 Lipinski 规则检查。',
+])
+def test_default_chat_runs_only_the_conditional_readonly_steps(actual_app, question):
+    async def scenario():
+        async def decide(payload):
+            current = json.loads(payload['messages'][-1]['content'])
+            def tool(name, arguments):
+                return dict(version='1', action='tool', tool_name=name, arguments=arguments, purpose='分析此问题')
+            if 'subjects' in current:
+                assert current['required_decision'] == 'rank_then_check', 'The first lookup alone cannot answer this goal'
+                return tool('plan_goal', {'dependency': {
+                    'field': 'molecular_weight', 'order': 'min', 'subject_ids': ['smiles:1', 'smiles:2']}})
+            assert 'observations' in current
+            facts = current['observations']
+            steps = [dict(tool_name='property_calculator', arguments=dict(smiles=['CCCO', 'CCO']))]
+            if facts:
+                lighter = min(facts[0]['facts'], key=lambda row: row['molecular_weight'])
+                steps.append(dict(tool_name='drug_likeness_assessment', arguments=dict(smiles=[lighter['smiles']])))
+            if len(facts) < len(steps):
+                return tool('plan_goal', dict(steps=steps))
+            return dict(version='1', action='finish', response_kind='scientific', text='完成',
+                        evidence_ids=[item['id'] for item in facts])
+
+        async with actual_app(ordinary_policy=None, respond=decide) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as ws:
+                await ws.ready()
+                frames = await ws.turn(dict(type='chat', message=question))
+                result = result_of(frames)
+                assert result['status'] == 'completed', result['final_answer']
+                assert [f['tool'] for f in frames if f.get('phase') == 'running'] == [
+                    'property_calculator', 'drug_likeness_assessment']
+                assert any(f.get('phase') == 'planning' and f.get('from_chat') is True for f in frames)
+                text = result['final_answer']
+                assert 'CCCO' in text and 'CCO：Lipinski' in text and 'CCCO：Lipinski' not in text
+                run = bundle.app.agent_state_store.get_run(result['trace_id'])
+                assert run['status'] == 'completed' and len(run['metadata']['goal_receipts']) == 2
+
+    asyncio.run(scenario())
+
+
+def test_conditional_chat_requires_a_bound_observation_before_planning(actual_app):
+    async def scenario():
+        async def decide(payload):
+            return dict(version='1', action='tool', tool_name='plan_goal', arguments={}, purpose='按条件决定')
+        async with actual_app(ordinary_policy=None, respond=decide) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as ws:
+                await ws.ready()
+                frames = await ws.turn(dict(message='比较 CCCO、CCO，只对较轻的那个看类药性。'))
+                assert len(bundle.calls) == 1 and not any(f.get('from_chat') for f in frames)
+                result = result_of(frames)
+                assert result['status'] != 'completed' and not bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+    asyncio.run(scenario())
+
+
+def test_comparing_weight_then_checking_both_runs_rules_on_both_in_order(actual_app):
+    async def scenario():
+        async with actual_app(ordinary_policy=None) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as ws:
+                await ws.ready()
+                result = result_of(await ws.turn(dict(
+                    message='先比较 CCO 和 CCCO 的分子量，再对两者分别做 Lipinski 规则检查。')))
+                assert result['status'] == 'completed', result['final_answer']
+                assert [(step['tool_name'], [row['smiles'] for row in step['data']])
+                        for step in result['tool_result_sequence']] == [
+                    ('property_calculator', ['CCO', 'CCCO']),
+                    ('drug_likeness_assessment', ['CCO', 'CCCO']),
+                ]
+    asyncio.run(scenario())

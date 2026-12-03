@@ -103,7 +103,8 @@ def test_rejected_property_correction_cannot_resume_without_explicit_socket_cont
     history = []
     context = context_for(mode, history)
     turn(handler, "计算 SMILES C1CC 的性质。", **context)
-    turn(handler, f"更正为 {ASPIRIN}，请继续。", **context)
+    answer = turn(handler, f"更正为 {ASPIRIN}，请继续。", **context)
+    assert "要执行的计算" in answer
     assert properties.calls == []
 
 

@@ -15,6 +15,7 @@ from src.agent.persistence.redaction import redact_sensitive, sanitize_bounded
 from src.agent.runtime.event_bus import AgentEventBus
 from src.agent.runtime.worker_ownership import WorkerCleanupError
 from .model_lifecycle import finish_on_cancel
+from src.agent.property_constraints import display_descriptor
 from src.agent.tools.target_observation import resolution_preview, target_resolution_limit
 
 
@@ -72,6 +73,18 @@ def scientific_display_answer(results, *, concise=False, metrics=None):
             versions.append(version)
     if not rows:
         return None
+    lines = [property_table(rows, metrics)]
+    if not concise:
+        lines.extend(['', '来源：property_calculator（结构化工具结果）。'])
+        if versions:
+            lines.append('工具版本：' + ', '.join(dict.fromkeys(versions)) + '。')
+        if evidence_ids:
+            lines.append('证据 ID：' + '、'.join(dict.fromkeys(evidence_ids)) + '。')
+    return '\n'.join(lines)
+
+
+def property_table(rows, metrics):
+    """Display verified (SMILES, properties) rows in their supplied order."""
     columns = (
         ('formula', '分子式', 'molecular_formula'),
         ('mw', '分子量 (Da)', 'molecular_weight'),
@@ -93,18 +106,12 @@ def scientific_display_answer(results, *, concise=False, metrics=None):
         structure = f'`{_display_cell(smiles)}`'
         lines.append('| ' + ' | '.join((structure, *(_display_cell(props.get(column[2]))
             for column in selected))) + ' |')
-    if not concise:
-        lines.extend(['', '来源：property_calculator（结构化工具结果）。'])
-        if versions:
-            lines.append('工具版本：' + ', '.join(dict.fromkeys(versions)) + '。')
-        if evidence_ids:
-            lines.append('证据 ID：' + '、'.join(dict.fromkeys(evidence_ids)) + '。')
     return '\n'.join(lines)
 
 
 def _requested_admet_endpoints(query):
     from src.agent.planning.request_parsing import positive_intent_text
-    from .scientific_obligations import (_BBB_REQUEST, _CYP3A4_INHIBITION,
+    from .scientific_obligations import (_BBB_REQUEST, _COLLOQUIAL_BBB, _CYP3A4_INHIBITION,
                                          _CYP3A4_SUBSTRATE, _FOCUSED_ADMET_ENDPOINTS,
                                          _ADMET_ENDPOINT_PREDICTION, solubility_prediction_requested)
     if not isinstance(query, str):
@@ -150,7 +157,7 @@ def _requested_admet_endpoints(query):
     names.extend(name for match in comparisons
                  for name in re.findall(r'[A-Za-z][A-Za-z0-9_-]{0,63}', match.group(1))
                  if name.casefold() not in {'adme', 'admet', 'and'})
-    if _BBB_REQUEST.search(positive):
+    if _BBB_REQUEST.search(positive) or _COLLOQUIAL_BBB.search(positive):
         names.append('BBB_Martins')
     if _CYP3A4_INHIBITION.search(positive):
         names.append('CYP3A4_Veith')
@@ -411,7 +418,7 @@ def _activity_display_answer(data, *, concise=False):
 
 
 def _target_display_answer(data, evidence_id=None, *, concise=False, experimental_only=False, include_function=True,
-                           resolution_limit=None):
+                           resolution_limit=None, accession_functions=()):
     """Render the bounded target lookup rows without exposing audit JSON."""
     if not isinstance(data, list):
         return ''
@@ -424,7 +431,7 @@ def _target_display_answer(data, evidence_id=None, *, concise=False, experimenta
         return '未知'
 
     rows = [row for row in data[:20] if isinstance(row, dict)]
-    if not rows:
+    if not rows and not accession_functions:
         return ''
 
     lines = [
@@ -433,6 +440,8 @@ def _target_display_answer(data, evidence_id=None, *, concise=False, experimenta
         '| 靶点 | 蛋白名称 | 物种 | UniProt | 结构记录数 | 实验结构 | AlphaFold |',
         '|---|---|---|---|---:|---|---|',
     ]
+    if not rows:
+        lines = lines[:1]
     for row in rows:
         structure_status = row.get('structure_evidence_status')
         structure_count = (
@@ -453,18 +462,36 @@ def _target_display_answer(data, evidence_id=None, *, concise=False, experimenta
             ),
         )) + ' |')
 
-    for row in rows:
-        function = row.get('function')
-        if include_function and isinstance(function, str) and function.strip():
-            target = _display_cell(row.get('gene_symbol', row.get('target_name', '靶点')))
-            description = re.sub(r'\s*\(PubMed:\d+(?:,\s*PubMed:\d+)*\)', '', function.strip())
-            lines.extend(['', f'**{target} 功能**', '', escape(description)])
+    def annotation(row):
+        return escape(re.sub(r'\s*\(PubMed:\d+(?:,\s*PubMed:\d+)*\)', '', row['function'].strip()))
+
+    if accession_functions:
+        from src.agent.target_structure_followup import FUNCTION_LOOKUP_LIMITATIONS
+        by_accession = {row['uniprot_id']: row for row in rows}
+        functions = []
+        for item in accession_functions:
+            accession = item['accession']
+            row = by_accession.get(accession)
+            if item['status'] == 'annotated' and row and row.get('function'):
+                gene = _display_cell(row.get('gene_symbol', '靶点'))
+                functions.extend(['', f'**{_display_cell(accession)}（{gene}）功能**', '', annotation(row)])
+            else:
+                detail = FUNCTION_LOOKUP_LIMITATIONS.get(item['status'], '本次未取得可展示的功能注释')
+                functions.extend(['', f'{_display_cell(accession)}：{detail}。'])
+        lines[1:1] = functions
+    elif include_function:
+        for row in rows:
+            if isinstance(row.get('function'), str) and row['function'].strip():
+                target = _display_cell(row.get('gene_symbol', row.get('target_name', '靶点')))
+                lines.extend(['', f'**{target} 功能**', '', annotation(row)])
 
     for row in rows:
         structures = row.get('recommended_structures')
         if not isinstance(structures, list):
             structures = []
         if not structures and not experimental_only and resolution_limit is None:
+            if accession_functions and row.get('structure_evidence_status') == 'unavailable':
+                lines.extend(['', f"{_display_cell(row['uniprot_id'])} 的实验结构查询暂时不可用。"])
             continue
         target = _display_cell(row.get('gene_symbol', row.get('target_name', '靶点')))
         lines.extend(['', f'**{target} 检索到的结构记录**'])
@@ -480,7 +507,10 @@ def _target_display_answer(data, evidence_id=None, *, concise=False, experimenta
             structures = [structure for structure in structures if isinstance(structure, dict)
                           and structure.get('structure_type') == 'experimental']
             if not structures:
-                lines.append('已返回的记录中未返回实验结构记录。')
+                if accession_functions and row.get('structure_evidence_status') == 'unavailable':
+                    lines.append(f"{_display_cell(row['uniprot_id'])} 的实验结构查询暂时不可用。")
+                else:
+                    lines.append('已返回的记录中未返回实验结构记录。')
                 continue
         for structure in structures[:20]:
             if not isinstance(structure, dict):
@@ -534,7 +564,8 @@ def _compiled_display_observations(result):
             or any(type(name) is not str or name not in allowed for name in required)
             or not ((metadata.get('workflow_version') in {'web-admet-v1', 'web-admet-batch-v1', 'web-property-admet-batch-v1'} and 'admet_predictor' in required)
                     or (metadata.get('workflow_version') in {'web-property-v1', 'web-property-batch-v1'}
-                        and 'drug_likeness_assessment' in required and 'admet_predictor' not in required))
+                        and ('drug_likeness_assessment' in required or result.partial)
+                        and 'admet_predictor' not in required))
             or any(type(item) is not ToolResult or item.tool_name not in required
                    for item in result.tool_results)):
         return None
@@ -581,16 +612,15 @@ def _bound_activity_display_observations(result):
     return blocks or None
 
 
-def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(), experimental_only=False,
-                           focused_admet_only=False, include_target_function=True):
-    """Project cited answers or reviewed compiled records, never raw tool prose."""
+def web_display_observations(result, *, concise=False):
+    """Read the structured observations eligible for display on this turn."""
     if (result.metadata.get('binding_profile') != 'medchat-web-v1'
             or result.metadata.get('waiting_for_input')
             or result.outcome.value not in {'completed', 'partial'}):
         return None
     try:
         payload = json.loads(result.final_answer)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         payload = None
     if (type(payload) is dict and type(payload.get('acceptance')) is dict
             and payload['acceptance'].get('profile') == 'medchat-web-v1'
@@ -601,6 +631,13 @@ def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(
         observations = _compiled_display_observations(result) if concise else None
         if observations is None:
             observations = _bound_activity_display_observations(result)
+    return observations
+
+
+def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(), experimental_only=False,
+                           focused_admet_only=False, include_target_function=True):
+    """Project cited answers or reviewed compiled records, never raw tool prose."""
+    observations = web_display_observations(result, concise=concise)
     if observations is None:
         return None
     from types import SimpleNamespace
@@ -682,6 +719,7 @@ def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(
             section = ['## 优化目标检查', '',
                        f"基线结构：`{_display_cell(data.get('baseline_smiles'))}`", '',
                        '| 候选 SMILES | 指标 | 基线 | 候选 | 检查结果 |', '|---|---|---:|---:|---|']
+            rounded_tie = False
             for candidate in candidates:
                 if not isinstance(candidate, dict):
                     continue
@@ -696,11 +734,17 @@ def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(
                     status = '满足比较目标' if comparison['satisfied'] else '未满足比较目标'
                     if candidate.get('status') == 'unverified':
                         status += '；其他要求未验证'
+                    baseline_shown = display_descriptor(metric, baseline)
+                    value_shown = display_descriptor(metric, value)
+                    if baseline_shown == value_shown and baseline != value:
+                        rounded_tie = True
                     section.append('| ' + ' | '.join(_display_cell(item) for item in (
                         candidate.get('smiles'), 'logP' if metric == 'logp' else metric,
-                        baseline, value, status)) + ' |')
+                        baseline_shown, value_shown, status)) + ' |')
                 if not comparisons:
                     section.append(f"| {_display_cell(candidate.get('smiles'))} | 未验证 | — | — | 缺少可比较的证据 |")
+            if rounded_tie:
+                section.append('基线与候选的显示值舍入后相同，比较采用未舍入的计算值。')
             section.append('比较基于计算或预测结果，不代表实验验证。')
             lines.append('\n'.join(section))
         elif name == 'candidate_ranker' and any(reason in block.get('reason_codes', []) for reason in
@@ -730,12 +774,13 @@ def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(
                        and e.get('admet_score') is None and e.get('activity_score') is None for e in evidence):
                     section.append('排序依据：0.5 ×（0.7 × QED + 0.3 × LogP 区间评分）；仅使用分子性质。')
                 lines.append('\n'.join(section))
-        elif name == 'target_database_search' and data:
+        elif name == 'target_database_search' and (data or block.get('accession_functions')):
             query = result.metadata.get('task_requirements', {}).get('request', {}).get('query', '')
             lines.append(_target_display_answer(data, block.get('evidence_id'), concise=concise,
                                                 experimental_only=experimental_only,
                                                 include_function=include_target_function,
-                                                resolution_limit=target_resolution_limit(query)))
+                                                resolution_limit=target_resolution_limit(query),
+                                                accession_functions=block.get('accession_functions', ())))
         elif (name == 'target_database_search' and (data is None or data == [])
               and block.get('lookup_status') == 'not_found'
               and block.get('status') == 'succeeded'

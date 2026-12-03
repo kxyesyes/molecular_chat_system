@@ -398,6 +398,31 @@ def test_primary_search_filters_before_limit_and_does_not_stop_at_first_candidat
     assert '未逐篇核验' in complete['content']
 
 
+@pytest.mark.parametrize('width,expected_calls', [(66, 1), (77, 0)])
+def test_final_query_budget_accounts_for_filters_and_field_prefixes(monkeypatch, tmp_path, width, expected_calls):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.literature.europe_pmc import EuropePMCClient
+    from src.literature import research
+    from pi_web_support import make_web_handler, run_web_turn
+
+    terms = ["EGFR", "ATP"] + [str(i) * width for i in range(6)]
+    # The proposal has eight terms, the assembled searches include publication filters.
+    proposal = {"terms": terms, "title_terms": []}
+    async def propose(model, mode, question, **kwargs):
+        return research.build_search_query(question, proposal)
+    calls = []
+    def search(self, query, **kwargs):
+        calls.append(query)
+        return {"hit_count": 0, "articles": []}
+    monkeypatch.setattr(research, "request_search_query", propose)
+    monkeypatch.setattr(EuropePMCClient, "search", search)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / "query-budget.sqlite"))
+    complete, _ = run_web_turn(handler, "请检索原始研究文献，分析 EGFR 对 ATP 竞争的影响。")
+    assert len(calls) == expected_calls and all(len(query) <= 512 for query in calls)
+    assert '512' in complete['content'] and '暂不可用' not in complete['content']
+    assert complete['status'] != 'completed'
+
+
 def test_web_runtime_research_reports_remote_failure_without_fabricated_claim(monkeypatch, tmp_path):
     from src.agent.contracts.decision import FinishDecision
     from src.agent.decision_transport import DecisionResponse

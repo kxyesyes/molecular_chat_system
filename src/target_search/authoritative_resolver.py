@@ -146,7 +146,7 @@ class AuthoritativeTargetResolver:
         try:
             structures = self._rcsb.search(accession, **({"pdb_id": pdb_id} if pdb_id is not None else {}))
         except RemoteSourceError as exc:
-            return self._failure(exc, lookup_path)
+            return self._failure(exc, lookup_path, target=target if pdb_id is None else None)
         if structures:
             return TargetResolution(
                 status="resolved",
@@ -172,11 +172,12 @@ class AuthoritativeTargetResolver:
 
     @staticmethod
     def _failure(
-        error: RemoteSourceError, lookup_path: list[str]
+        error: RemoteSourceError, lookup_path: list[str], *, target: Optional[Mapping[str, Any]] = None
     ) -> TargetResolution:
         status = "ambiguous" if error.code == "ambiguous_match" else "unavailable"
         return TargetResolution(
             status=status,
+            target=target,
             warnings=(f"{error.source}:{error.code}",),
             lookup_path=tuple(lookup_path),
             retryable=error.retryable,

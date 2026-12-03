@@ -430,13 +430,13 @@ def test_oral_explanation_with_ambiguous_bound_is_not_reported_complete(web_hand
     assert result_of(frames)['status'] != 'completed'
 
 
-def test_oral_explanation_reports_rounding_uncertainty_for_bound(web_handler):
+def test_oral_explanation_uses_unrounded_logp_for_bound(web_handler):
     query = ('比较 CCO 和 CCN 的 logP 与 TPSA，并判断 logP < -0.001，'
              '并解释这些差异对口服吸收的意义。')
     _, frames = run_web_turn(web_handler, query)
     result = result_of(frames)
-    assert result['status'] == 'partial', result
-    assert '舍入精度不足' in result['display_answer']
+    assert result['status'] == 'completed', result
+    assert '| `CCO` | logP < -0.001 | 满足 |' in result['display_answer']
     assert '口服吸收' in result['display_answer']
 
 
@@ -519,8 +519,47 @@ def test_batch_lipinski_does_not_accept_missing_result_row(tmp_path):
     handler = make_web_handler([IncompleteAssessment()],
         SQLiteAgentStateStore(tmp_path / 'missing-batch-lipinski.sqlite'), model=PlannedWebModel())
     try:
-        _, frames = run_web_turn(handler, '请分别判断 CCO 和 CCN 是否符合 Lipinski 五规则。')
-        assert result_of(frames)['status'] != 'completed'
+        _, frames = run_web_turn(handler, '请分别判断 CCO 和 CCN 是否符合 Lipinski 五规则。',
+                                 result_format='summary_details_v1')
+        result = result_of(frames)
+        assert result['status'] == 'partial'
+        assert handler.agent_system.state_store.get_run(result['trace_id'])['status'] == 'partial'
+        assert all(text in result['display_answer'] for text in ('CCO', '符合', 'CCN', '未返回'))
+    finally:
+        handler.agent_system.tool_registry.close()
+
+
+def test_missing_property_tool_does_not_skip_independent_lipinski(tmp_path):
+    from src.agent.tools.drug_likeness_assessment import DrugLikenessAssessment
+    handler = make_web_handler([DrugLikenessAssessment()],
+        SQLiteAgentStateStore(tmp_path / 'independent.sqlite'), model=PlannedWebModel())
+    try:
+        _, frames = run_web_turn(handler, '计算 CCO 和 CCN 的分子量、logP，并判断是否符合 Lipinski 五规则。',
+                                 result_format='summary_details_v1')
+        result = result_of(frames)
+        assert result['status'] == 'partial'
+        assert all(text in result['display_answer'] for text in ('性质', '不可用', 'CCO', 'CCN', 'Lipinski'))
+        assert handler.agent_system.state_store.get_run(result['trace_id'])['status'] == 'partial'
+    finally:
+        handler.agent_system.tool_registry.close()
+
+
+def test_failed_descriptor_row_keeps_original_position_and_only_succeeded_values(tmp_path):
+    class RowFailure(PropertyCalculator):
+        def execute(self, query):
+            result = super().execute(query)
+            result['data'][0] = {'smiles': 'CCO', 'properties': {}, 'status': 'failed'}
+            return result
+    handler = make_web_handler([RowFailure()],
+        SQLiteAgentStateStore(tmp_path / 'row-status.sqlite'), model=PlannedWebModel())
+    try:
+        _, frames = run_web_turn(handler, '比较 CCO 和 CCN 的分子性质。', result_format='summary_details_v1')
+        result = result_of(frames)
+        assert result['status'] == 'partial'
+        assert all(text in result['display_answer'] for text in ('第 1 项 CCO', '失败', 'CCN', '45.08'))
+        record, = handler.agent_system.state_store.get_tool_executions(result['trace_id'])
+        assert [row['smiles'] for row in record['output']['data']] == ['CCN']
+        assert [row['status'] for row in record['output']['quality']['batch_rows']] == ['failed', 'succeeded']
     finally:
         handler.agent_system.tool_registry.close()
 
@@ -564,23 +603,22 @@ def test_name_structure_warning_ignores_smiles_branches(web_handler, query, warn
     assert any('名称与所给结构的对应关系未核验' in item for item in result_of(frames)['warnings']) is warning
 
 
-def test_property_threshold_checks_report_rounding_uncertainty(web_handler):
+def test_property_threshold_checks_compare_full_precision(web_handler):
     _, frames = run_web_turn(web_handler,
         '比较 CCO 和 CCN 的分子量与 logP，判断它们是否满足分子量不大于 45.08 Da。')
     complete = next(frame for frame in frames if frame['type'] == 'complete')
-    assert complete['status'] == 'partial'
+    assert complete['status'] == 'completed'
     assert 'CCO' in complete['content'] and '不满足' in complete['content']
-    assert 'CCN' in complete['content'] and '未验证' in complete['content']
-    assert '舍入' in complete['content'], result_of(frames)
+    assert '| `CCN` | 分子量 <= 45.08 Da | 不满足 |' in complete['content'], result_of(frames)
 
 
-def test_two_molecule_natural_threshold_question_keeps_boundary_uncertainty(web_handler):
+def test_two_molecule_natural_threshold_question_uses_full_precision(web_handler):
     query = '比较 CCO 和 CCN 的分子量和 logP，判断两者是否都不超过分子量 45.08 Da。'
     _, frames = run_web_turn(web_handler, query)
     complete = next(frame for frame in frames if frame['type'] == 'complete')
-    assert complete['status'] == 'partial'
+    assert complete['status'] == 'completed'
     assert 'CCO' in complete['content'] and '不满足' in complete['content']
-    assert 'CCN' in complete['content'] and '舍入精度不足' in complete['content']
+    assert '| `CCN` | 分子量 <= 45.08 Da | 不满足 |' in complete['content']
 
 
 def test_unrecognized_constraint_never_displays_an_empty_markdown_table(web_handler):
@@ -1139,8 +1177,9 @@ def test_equal_rounded_logp_does_not_claim_equal_exact_values(web_handler):
     _, frames = run_web_turn(web_handler, '刚才两个分子中哪个 LogP 更高？',
                              history=history, session='rounding-followup')
     complete = next(frame for frame in frames if frame['type'] == 'complete')
-    assert complete['status'] == 'partial'
-    assert '1.840' in complete['content'] and '舍入' in complete['content']
+    assert complete['status'] == 'completed'
+    assert '1.840' in complete['content'] and '原始' in complete['content']
+    assert '`CCc1cc(N)cc(OC)c1` 的计算LogP更高' in complete['content']
     assert '两者的计算LogP相同' not in complete['content']
 
 
@@ -1148,8 +1187,9 @@ def test_equal_rounded_logp_does_not_claim_equal_lipophilicity(web_handler):
     structures = 'Cc1cc(O)cc(F)c1 和 CCc1cc(N)cc(OC)c1'
     _, frames = run_web_turn(web_handler, f'比较 {structures} 的 logP，指出哪个更亲脂。')
     complete = next(frame for frame in frames if frame['type'] == 'complete')
-    assert complete['status'] == 'partial'
-    assert '舍入' in complete['content']
+    assert complete['status'] == 'completed'
+    assert '显示值相同，按原始数值比较' in complete['content']
+    assert '第二个结构更亲脂' in complete['content']
     assert '亲脂性相同' not in complete['content']
 
 
@@ -1934,7 +1974,7 @@ def test_batch_property_and_admet_tool_failure_is_not_complete(tmp_path):
 
 @pytest.mark.parametrize(('threshold', 'status', 'expected'), [
     ('0', 'completed', '满足'),
-    ('-0.001', 'partial', '舍入精度不足'),
+    ('-0.001', 'completed', '满足'),
 ])
 def test_batch_property_admet_checks_requested_bounds(admet_web_handler, threshold, status, expected):
     query = f'比较 CCO 和 CCN 的分子量、logP 和 ADMET，并判断哪些分子满足 logP < {threshold}。'
@@ -1954,7 +1994,7 @@ def test_batch_property_admet_reports_both_missing_endpoint_and_bound(admet_web_
 
 @pytest.mark.parametrize(('threshold', 'status', 'expected'), [
     ('0', 'completed', '满足'),
-    ('-0.001', 'partial', '舍入精度不足'),
+    ('-0.001', 'completed', '满足'),
 ])
 def test_single_property_admet_checks_requested_bound(admet_web_handler, threshold, status, expected):
     query = f'请计算 CCO 的 logP 并预测 ADMET，判断 logP 是否小于 {threshold}。'

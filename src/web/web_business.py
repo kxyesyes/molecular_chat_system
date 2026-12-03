@@ -84,17 +84,19 @@ def _has_unverified_molecule_name(query, tool_results):
     observed = [row['smiles'] for item in tool_results
         if item.tool_name in {'property_calculator', 'admet_predictor'} and isinstance(item.data, list)
         for row in item.data if isinstance(row, dict) and isinstance(row.get('smiles'), str) and row['smiles']]
-    spans = [match.span() for smiles in observed for match in re.finditer(re.escape(smiles), query)]
+    # Match the whole longer row first (e.g. CCCO followed by CCO). An atom
+    # inside one displayed structure is not a name for the next structure.
+    pattern = '|'.join(re.escape(s) for s in sorted(set(observed), key=len, reverse=True))
+    spans = [match.span() for match in re.finditer(pattern, query)] if pattern else []
     names = re.finditer(
         r'(?:计算|分析|预测|评估|比较|对比|和|与|、)\s*([\u4e00-\u9fffA-Za-z0-9_-]{2,32})\s*[（(][^）)]+[）)]', query)
     labels = []
-    for smiles in observed:
-        if smiles not in query:
-            continue
-        segments = re.split(r'和|与|、|，|,', query.split(smiles, 1)[0])
-        label = property_comparison._adjacent_molecule_label(query, smiles)
+    for start, _ in spans:
+        prefix = query[:start]
+        segments = re.split(r'和|与|、|，|,', prefix)
+        label = property_comparison._preceding_molecule_label(prefix)
         if not label and len(segments) > 1:
-            label = property_comparison._adjacent_molecule_label('计算 ' + segments[-1] + smiles, smiles)
+            label = property_comparison._preceding_molecule_label('计算 ' + segments[-1])
         labels.append(label)
     return (any(label and label not in {'分子', '化合物', '结构'}
                 and not re.fullmatch(r'[A-Z]\s*的\s*SMILES\s*(?:是|为|[:：=])', label)
@@ -845,7 +847,7 @@ class WebTurnProjection:
         if _bioavailability_comparison(positive):
             return {'content': _BIOAVAILABILITY_UNAVAILABLE, 'status': 'not_calculated'}
         literature_keywords = re.fullmatch(
-            r'\s*(?:请)?(?:检索|搜索|查询)文献\s*[:：]\s*([A-Za-z0-9][A-Za-z0-9 ._+()"-]{0,255})\s*',
+            r'\s*(?:请)?(?:检索|搜索|查询)文献\s*[:：]\s*([A-Za-z0-9][A-Za-z0-9 ._+()"-]*)\s*',
             self.query, re.I)
         if literature_keywords:
             if not enable_tools:
@@ -855,7 +857,10 @@ class WebTurnProjection:
             try:
                 with BoundedJsonClient(operation_timeout=15, timeout=(3, 7), max_attempts=2) as http:
                     result = EuropePMCClient(http).search(literature_keywords[1].strip())
-            except RemoteSourceError:
+            except RemoteSourceError as exc:
+                if exc.code == 'invalid_request':
+                    return {'content': f'检索式无效，请将关键词缩短到 {EuropePMCClient.MAX_QUERY_LENGTH} 个字符以内再试。',
+                            'status': 'not_calculated'}
                 return {'content': '文献检索暂不可用，请稍后重试。', 'status': 'partial'}
             from src.system.scientific_public_data import public_scientific_data
             from src.literature.summary_evidence import prepare_abstract
@@ -1355,7 +1360,7 @@ class WebTurnProjection:
                 filter_pattern, self.history[-1].get('user', '').strip(), re.I)):
             return {'content': '无法确认上一轮筛选结果，请先按明确条件筛选候选。', 'status': 'not_calculated'}
         if filter_request or filter_followup or explicit_filter:
-            from src.agent.property_constraints import requested_property_bounds, check_property_bounds
+            from src.agent.property_constraints import requested_property_bounds, check_reported_property_bounds
             evidence, rows = self._prior_candidate_rows()
             bounds, unknown = requested_property_bounds(
                 self.query if explicit_filter else evidence.get('query', ''))
@@ -1373,7 +1378,7 @@ class WebTurnProjection:
             incomplete = False
             matched = 0
             for row in rows:
-                checks = check_property_bounds(bounds, row.get('properties'), rounded=True)
+                checks = check_reported_property_bounds(bounds, row)
                 states = [check['satisfied'] for check in checks]
                 status = '不满足' if False in states else '未验证' if None in states else '满足'
                 incomplete |= status == '未验证'
@@ -1711,16 +1716,23 @@ class WebTurnProjection:
                     return None
                 return answer
             values = [row['properties'][key] for row in rows]
+            raw = property_comparison.raw_descriptor_values(rows, key)
+            ordering = raw or values
             precision = 3 if is_logp else 2
             direction = '高' if candidate_lipophilicity else comparison.group('direction')
             higher = direction in ('高', '大')
-            chosen = 0 if (values[0] > values[1]) == higher else 1
-            conclusion = (f'两者显示的计算{label}相同；舍入精度不足以判断差异。' if values[0] == values[1] else
-                          f"`{rows[chosen]['canonical_smiles']}` 的计算{label}更{direction}。")
+            ambiguous = raw is None and values[0] == values[1]
+            if ordering[0] == ordering[1]:
+                conclusion = (f'两者显示的计算{label}相同；舍入精度不足以判断差异。' if ambiguous
+                              else f'两者的计算{label}相同。')
+            else:
+                chosen = 0 if (ordering[0] > ordering[1]) == higher else 1
+                basis = '按原始值比较，' if values[0] == values[1] else ''
+                conclusion = f"{basis}`{rows[chosen]['canonical_smiles']}` 的计算{label}更{direction}。"
             self.entry['candidate_evidence'] = deepcopy(evidence)
             answer = {'content': (f"`{rows[0]['canonical_smiles']}`：{values[0]:.{precision}f}{unit}；"
                                   f"`{rows[1]['canonical_smiles']}`：{values[1]:.{precision}f}{unit}。{conclusion}"),
-                      'status': 'partial' if values[0] == values[1] else 'completed'}
+                      'status': 'partial' if ambiguous else 'completed'}
             if candidate_oral:
                 answer['content'] += ('不能仅凭计算 LogP 证明哪一个的口服吸收更好；'
                                       '还需结合溶解度、溶出、离子化状态、渗透性及转运等证据。')
@@ -2087,7 +2099,14 @@ class WebTurnProjection:
             return {'content': view['final_answer'],
                     'summary_content': view.get('summary_answer', view['final_answer']),
                     'status': view['status']}
-        return None
+        from src.agent.target_structure_followup import target_batch_followup
+        batch_reply = target_batch_followup(self.query, self.history, self.session_id)
+        if batch_reply is not None:
+            if 'batch' in batch_reply:
+                self.entry['target_batch_evidence'] = batch_reply.pop('batch')
+            else:
+                self.entry['needs_target_list'] = self.session_id
+        return batch_reply
 
     def _retain_activity_selection(self):
         previous = self.history[-1]
@@ -2095,40 +2114,80 @@ class WebTurnProjection:
             if key in previous:
                 self.entry[key] = previous[key]
 
-    def _retain_target_lookup(self):
+    @staticmethod
+    def _target_facts(previous, session_id):
         # The structure and function are two views of the same lookup. An
         # explanation can carry both records, but cannot resume a pending action.
+        facts = {}
         for key, fields in (
+            ('target_batch_evidence', ('session_id', 'evidence_id', 'rows', 'topic')),
             ('target_function_evidence', ('session_id', 'uniprot_id', 'gene_symbol', 'function', 'source_url')),
             ('target_structure_evidence', ('session_id', 'trace_id', 'structures', 'selected_structure_id',
                                            'component', 'mechanism', 'binding_sites')),
         ):
-            record = self.history[-1].get(key)
-            if isinstance(record, dict) and record.get('session_id') == self.session_id:
-                self.entry[key] = {field: record[field] for field in fields if field in record}
+            record = previous.get(key)
+            if isinstance(record, dict) and record.get('session_id') == session_id:
+                facts[key] = {field: record[field] for field in fields if field in record}
+        return facts
+
+    def _retain_target_lookup(self):
+        self.entry.update(self._target_facts(self.history[-1], self.session_id))
 
     def _retain_acknowledged_results(self):
         """Keep accepted facts from this connection; pending actions belong to their original turn."""
-        if not self.session_id or not self.history:
-            return
-        previous = self.history[-1]
-        descriptors = property_comparison.descriptor_context(self.history, self.session_id)
+        self.entry.update(self.readback_facts(self.history, self.session_id))
+
+    @staticmethod
+    def readback_facts(history, session_id):
+        """Project published facts and selection state, excluding pending decisions and permissions."""
+        if not session_id or not history:
+            return {}
+        previous = history[-1]
+        facts = WebTurnProjection._target_facts(previous, session_id)
+        descriptors = property_comparison.descriptor_context(history, session_id)
         if descriptors:
-            self.entry['descriptor_carry'] = descriptors
-        self._retain_target_lookup()
+            facts['descriptor_carry'] = descriptors
         for key, fields in (
             ('activity_evidence', ('session_id', 'trace_id', 'query', 'smiles', 'observations')),
             ('candidate_evidence', ('session_id', 'trace_id', 'query', 'candidates')),
         ):
             record = previous.get(key)
-            if isinstance(record, dict) and record.get('session_id') == self.session_id:
-                self.entry[key] = {field: record[field] for field in fields if field in record}
-        if 'activity_evidence' in self.entry:
-            self._retain_activity_selection()
+            if isinstance(record, dict) and record.get('session_id') == session_id:
+                facts[key] = {field: record[field] for field in fields if field in record}
+        if 'activity_evidence' in facts:
+            facts.update({key: previous[key] for key in (
+                'activity_position', 'activity_display_order', 'activity_conversion', 'activity_brief') if key in previous})
+        return facts
 
     def capture(self, result, *, context, reverse_count=10, reverse_restricted=False):
         view = self._capture(result, context=context, reverse_count=reverse_count,
                              reverse_restricted=reverse_restricted)
+        selected_tool = getattr(context, 'metadata', {}).get('model_selected_tool')
+        if (selected_tool and result.success and len(result.tool_results) == 1
+                and (not view or selected_tool == 'drug_likeness_assessment'
+                     and view.get('status') == 'completed' and not view.get('warnings'))):
+            observation = result.tool_results[0]
+            if observation.tool_name == selected_tool and observation.quality.get('evidence_id'):
+                if selected_tool == 'drug_likeness_assessment':
+                    from .goal_tools import molecular_facts
+                    _, answer = molecular_facts(selected_tool, observation.data)
+                else:
+                    from .decision_chat import scientific_display_answer
+                    from .scientific_obligations import requested_descriptor_metrics
+                    metrics = requested_descriptor_metrics(self.query)
+                    answer = scientific_display_answer([observation], concise=True, metrics=metrics or None)
+                    if answer and re.search(r'g\s*/\s*mol|每摩尔|摩尔质量', self.query, re.I):
+                        answer = answer.replace('分子量 (Da)', '摩尔质量 (g/mol)')
+                    if answer and len(observation.data) > 1:
+                        for metric, field, conclusion in (('mw', 'molecular_weight', '计算分子量最大'),
+                                ('logp', 'logp', '计算 logP 最高，亲油性最强')):
+                            if metrics and metric not in metrics:
+                                continue
+                            values = [r['properties'][field] for r in observation.data]
+                            leaders = [r['smiles'] for r, value in zip(observation.data, values) if value == max(values)]
+                            answer += '\n\n' + '、'.join(leaders) + ('并列' if len(leaders) > 1 else '') + conclusion + '。'
+                if answer:
+                    view = dict(final_answer=answer, summary_answer=answer, status='completed', suppress_raw_answer=True)
         if self.repeated_batch and result.outcome == RunOutcome.COMPLETED and 'property_evidence' in self.entry:
             current = self.entry['property_evidence']
             if any(row['smiles'] == current['canonical_smiles'] for row in self.repeated_batch['rows']):
@@ -2446,6 +2505,28 @@ class WebTurnProjection:
         target_evidence = accepted_target_evidence(candidate_snapshot, self.session_id)
         if target_evidence is not None:
             self.entry['target_structure_evidence'] = target_evidence
+        if (len(result.tool_results) == 1 and result.tool_results[0].tool_name == 'target_database_search'
+                and result.tool_results[0].quality.get('accession_functions')):
+            from src.agent.target_structure_followup import displayed_target_batch
+            from src.agent.tools.target_observation import target_resolution_limit
+            from .decision_chat import _target_display_answer, web_display_observations
+            blocks = web_display_observations(result, concise=True)
+            if (not blocks or len(blocks) != 1 or not blocks[0].get('accession_functions')
+                    or blocks[0]['evidence_id'] != result.tool_results[0].quality.get('evidence_id')):
+                return None
+            block = blocks[0]
+            experimental = bool(re.search(r'实验(?:蛋白(?:质)?)?结构', self.query))
+            answer = _target_display_answer(block['data'], concise=True, experimental_only=experimental,
+                resolution_limit=target_resolution_limit(query), accession_functions=block['accession_functions'])
+            if answer:
+                self.entry['target_batch_evidence'] = displayed_target_batch(block, self.session_id)
+                incomplete = result.outcome != RunOutcome.COMPLETED or (experimental and any(
+                    not any(structure.get('structure_type') == 'experimental'
+                            for structure in row.get('recommended_structures', []))
+                    for row in result.tool_results[0].data or []))
+                return {'final_answer': answer, 'summary_answer': answer,
+                        'status': 'partial' if incomplete else 'completed',
+                        'partial': incomplete, 'success': not incomplete}
         target_function = accepted_target_function_evidence(candidate_snapshot, self.session_id)
         if target_function is not None:
             self.entry['target_function_evidence'] = target_function

@@ -35,12 +35,13 @@ def _plain_text(value, limit):
 
 class EuropePMCClient:
     URL = 'https://www.ebi.ac.uk/europepmc/webservices/rest/search'
+    MAX_QUERY_LENGTH = 512
 
     def __init__(self, http):
         self._http = http
 
     def search(self, query, *, limit=5):
-        if (not isinstance(query, str) or not query.strip() or len(query) > 512
+        if (not isinstance(query, str) or not query.strip() or len(query) > self.MAX_QUERY_LENGTH
                 or type(limit) is not int or not 1 <= limit <= 10):
             raise RemoteSourceError('EuropePMC', 'invalid_request', retryable=False)
         payload = self._http.request_json('EuropePMC', 'GET', self.URL, params={

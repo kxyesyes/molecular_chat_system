@@ -4,9 +4,11 @@ from collections.abc import Mapping
 
 from src.activity.family_contract import resolve_activity_family
 from src.agent.contracts.comparison_presentation import without_comparison_presentation
-from src.agent.contracts.target_request import _TARGET_ROLE, analyze_target_request
+from src.agent.contracts.activity_training_request import requests_activity_training
+from src.agent.contracts.concept_request import is_concept_explanation
+from src.agent.contracts.target_request import _TARGET_ROLE, UNSUPPORTED_TARGET_SPECIES, analyze_target_request
 from src.system.molecular_input_parser import LABELED_ACTIVITY_COMPARISON
-from src.target_identifiers import TARGET_PATTERN
+from src.target_identifiers import TARGET_PATTERN, canonical_target_identifier, target_mentions
 from .molecular_input import (
     _FIELD_END, _MARKER, _looks_like_structure, _unquote, parse_molecular_smiles,
 )
@@ -92,12 +94,21 @@ def _canonical_endpoint(value):
         raise ValueError("不支持的活性端点") from None
 
 
+def activity_prediction_query(text):
+    """Bind an explicitly subsequent prediction separately from a complete explanation."""
+    boundary = re.search(r'(?<=[。.!！?？])\s*(?:再|然后)\s*(?=(?:请)?预测)', text)
+    if boundary and is_concept_explanation(text[:boundary.start()]):
+        return text[boundary.end():]
+    return text
+
+
 def requested_activity_endpoint(payload):
     """Extract one exact endpoint without silently converting units."""
     data = payload if isinstance(payload, Mapping) else {}
     text = data.get("query", "") if isinstance(payload, Mapping) else payload
     if not isinstance(text, str):
         return None
+    text = activity_prediction_query(text)
     detected = [_canonical_endpoint(match.group()) for match in _ACTIVITY_ENDPOINTS.finditer(text)]
     structured = _canonical_endpoint(data["endpoint"]) if "endpoint" in data and data["endpoint"] is not None else None
     unique = list(dict.fromkeys(detected))
@@ -113,6 +124,7 @@ def requested_activity_species(payload):
     text = payload.get('query', '') if isinstance(payload, Mapping) else payload
     if not isinstance(text, str):
         return None
+    text = activity_prediction_query(text)
     if re.search(r'(?<!小)(?<!大)鼠源|非人源', text):
         raise ValueError('物种限定不明确，请明确指定物种。')
     for match in re.finditer(r'的([\u4e00-\u9fff]{1,8})源(?:活性|抑制)', text):
@@ -121,10 +133,17 @@ def requested_activity_species(payload):
     patterns = {
         'human': r'人源|人类|人(?:的)?(?:BuChE|丁酰胆碱酯酶)|\bhuman\b|\bHomo\s+sapiens\b',
         'mouse': r'小鼠|\bmouse\b|\bMus\s+musculus\b',
-        'rat': r'大鼠|\brat\b|\bRattus\s+norvegicus\b',
+        'rat': r'大鼠源?|\brat\b|\bRattus\s+norvegicus\b',
         'dog': r'犬源|狗源|\bdog\b|\bcanine\b|\bCanis\s+lupus\s+familiaris\b',
         'pig': r'猪源|\bpig\b|\bporcine\b|\bSus\s+scrofa\b',
     }
+    # The target vocabulary also names species without an activity model.
+    # A recognized unsupported organism must not become an unscoped request.
+    for mention in re.finditer(rf'(?<![A-Za-z])(?:{UNSUPPORTED_TARGET_SPECIES})(?![A-Za-z])', text, re.I):
+        if len(mention[0]) == 1 and not re.match(r'中|的|模型|\s*[A-Za-z]', text[mention.end():]):
+            continue
+        if not any(re.fullmatch(pattern, mention[0], re.I) for pattern in patterns.values()):
+            raise ValueError('暂不支持识别该物种名称，未进行预测。')
     found = {species for species, pattern in patterns.items() if re.search(pattern, text, re.I)}
     aliases = {'人': 'human', '人类': 'human', '人源': 'human',
                '小鼠': 'mouse', '大鼠': 'rat', '犬': 'dog', '狗': 'dog', '猪': 'pig'}
@@ -200,8 +219,14 @@ def _context_clauses(text):
         yield context
 
 
+def requested_activity_targets(text):
+    """Return distinct target identities in the same scope as the predictor."""
+    return target_mentions('；'.join(_context_clauses(text)))
+
+
 def activity_target(text, validate_smiles):
     """Resolve bounded target positions; never infer arbitrary biomedical intent."""
+    text = activity_prediction_query(text)
     if _SPECIES_DECLARATION.search(text):
         requested_activity_species(text)
         text = _SPECIES_DECLARATION.sub('', text)
@@ -302,6 +327,8 @@ def activity_target(text, validate_smiles):
         try:
             _strict_family(token)
         except ValueError:
+            if canonical_target_identifier(token) is not None:
+                raise
             continue
         matches.append(token)
     if matches:
@@ -363,6 +390,7 @@ def parse_activity_input(payload, tool):
     text = data.get("query", "") if isinstance(payload, Mapping) else payload
     if not isinstance(text, str) or len(text) > 65536:
         raise ValueError(_INVALID)
+    text = activity_prediction_query(text)
     try:
         query_target = activity_target(text, tool.validate_smiles)
         target = data["target"] if "target" in data else query_target

@@ -146,8 +146,8 @@ def web_observation_reasons(result, record, step, *, request_query):
                     or any(row.get('missing_required_evidence') or
                         required & set(row.get('missing_evidence', [])) for row in data['top_candidates'])):
                 reasons.append('required_ranking_evidence_missing')
-            from src.agent.contracts.property_ranking_request import property_only_design_request
-            if property_only_design_request(request_query) or required == {'properties', 'admet', 'activity'}:
+            from src.agent.contracts.property_ranking_request import design_analysis_tools
+            if 'candidate_ranker' in design_analysis_tools(request_query) or required == {'properties', 'admet', 'activity'}:
                 # Recompute only this fixed, deterministic heuristic from the
                 # already bound inputs; type/identity checks alone do not prove
                 # that a producer's scores, weights or ordering are correct.
@@ -186,7 +186,7 @@ def _generation_constraints(requirements, steps, by_step, observations, reasons_
     Lead optimization keeps its existing baseline/candidate verifier semantics;
     in particular its baseline is not required to meet the candidate bounds.
     """
-    from src.agent.property_constraints import requested_property_bounds, check_property_bounds
+    from src.agent.property_constraints import requested_property_bounds, check_reported_property_bounds
     from .decision_requirements import _canonical
     if requirements.workflow_name not in ('molecular_design', 'target_driven_design'):
         return None
@@ -212,12 +212,12 @@ def _generation_constraints(requirements, steps, by_step, observations, reasons_
             property_id = by_step.get(property_ref)
             if property_id not in scope or reasons_by_id.get(property_id, ['missing']):
                 continue
-            properties = {_canonical(row['smiles']): row['properties']
+            properties = {_canonical(row['smiles']): row
                 for row in observations[property_id].data}
             source_id = property_id
         for candidate in generated.data['candidates']:
             smiles = candidate['canonical_smiles']
-            checks = check_property_bounds(bounds, properties.get(_canonical(smiles)), rounded=True)
+            checks = check_reported_property_bounds(bounds, properties.get(_canonical(smiles)))
             if any(check['satisfied'] is False for check in checks):
                 failures.add('property_bounds_not_satisfied')
             if any(check['satisfied'] is None for check in checks):
@@ -423,16 +423,22 @@ def _scientific_data(result):
     return b1_data(result)
 
 
+def allows_interrupted_evidence(reason):
+    return reason in ('decision_input_budget_exceeded', 'web_dependency_unusable', 'reverse_target_no_matches',
+                      'activity_target_conflict_or_unknown', 'tool_not_authorized', 'model_authentication_failed',
+                      'model_service_unavailable', 'task_deadline_exceeded', 'model_budget_exhausted',
+                      'tool_budget_exhausted', 'invalid_decision_schema', 'model_decision_unavailable',
+                      'pi_terminal_missing', 'decision_request_failed')
+
+
 def render_web_scientific_answer(resolver, *, required_tools=(), evidence_ids, interruption_reason=None):
     # After an interruption, publish only the observations authenticated by the resolver.
-    interrupted = interruption_reason in ('decision_input_budget_exceeded', 'web_dependency_unusable', 'reverse_target_no_matches',
-                                         'activity_target_conflict_or_unknown', 'tool_not_authorized',
-                                         'model_authentication_failed', 'model_service_unavailable')
+    interrupted = allows_interrupted_evidence(interruption_reason)
     if ((interruption_reason is not None and not interrupted)
             or (interrupted and evidence_ids is not None)
             or (evidence_ids is None and not interrupted)):
         raise DecisionBoundaryError(_ERROR)
-    from .decision_binding_acceptance import _warnings, _provenance, _artifacts
+    from .decision_binding_acceptance import _warnings, _provenance, _artifacts, _pick
     from src.agent.persistence.redaction import redact_sensitive
     report, results, reasons = _evaluate(resolver, required_tools, evidence_ids)
     if report['request_kind'] != 'scientific':
@@ -466,6 +472,9 @@ def render_web_scientific_answer(resolver, *, required_tools=(), evidence_ids, i
             block['data'] = _scientific_data(result)
         if result.tool_name == 'target_database_search' and identity in cited:
             block['lookup_status'] = result.quality.get('lookup_status')
+            if display and result.quality.get('accession_functions'):
+                block['accession_functions'] = [_pick(item, ('accession', 'status'))
+                    for item in result.quality['accession_functions']]
         blocks.append(block)
     payload = dict(acceptance=report, observations=blocks,
         limitations=['Computed/predicted/retrieved evidence is not experimental validation.',

@@ -254,6 +254,12 @@ class _AnalysisRawOutput(_View):
             _fields(row, {slot: _DICT})
             if status not in {"failed", "invalid_input", "unavailable"}:
                 validate(row[slot])
+                if name == "property_calculator" and "raw_properties" in row:
+                    raw = row["raw_properties"]
+                    _fields(raw, dict(molecular_weight=_NUMBER, logp=_NUMBER, tpsa=_NUMBER, qed=_UNIT))
+                    for key, digits in (("molecular_weight", 2), ("logp", 3), ("tpsa", 2), ("qed", 3)):
+                        if round(raw[key], digits) != row[slot][key]:
+                            raise ValueError("Raw and displayed property disagree")
         if self.success:
             if (not self.data or self.error is not None or self.status not in
                     {None, ObservationStatus.SUCCEEDED, ObservationStatus.PARTIAL}):

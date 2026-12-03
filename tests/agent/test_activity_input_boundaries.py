@@ -413,8 +413,8 @@ def test_parenthesized_alias_does_not_hide_an_attached_unknown_target(boundary):
 
 
 def test_activity_target_rejection_mentions_species_scope():
-    from src.agent.scientific_session.controller import _decision_failure_message
-    assert '物种' in _decision_failure_message('activity_target_conflict_or_unknown')
+    from src.agent.scientific_session.decision_clarification import DECISION_FAILURE_MESSAGES
+    assert '物种' in DECISION_FAILURE_MESSAGES['activity_target_conflict_or_unknown']
 
 
 def test_explicit_new_activity_prediction_accepts_reprediction_verb():

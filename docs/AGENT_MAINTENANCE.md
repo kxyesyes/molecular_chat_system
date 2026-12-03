@@ -1,7 +1,7 @@
 # Agent 当前架构与维护入口
 
 Pi 入口核对日期：2026-10-23。当前分支的网页通用 Agent 唯一运行时为官方 Pi SDK **1.4.0**；Python 保留领域授权、科学执行和结果校验，Supervisor 的确定性工作流直接调用执行器。安装与配置见 [Pi 运行手册](PI_RUNTIME.md)。
-本文记录本分支源码维护入口，不表示已合并或生产部署；云端与本地真实模型/科学工具端到端验收均为 **PENDING（待验收）**，不能宣称替换已完整验证。此前领域拆分与隔离验收仅作历史证据，见[领域 API 交接](handoff/domain-api-separation.md)与[集成验收记录](handoff/main-integration-acceptance.md)。
+本文记录本分支的源码维护入口。云端、本地模型和实际部署分别核验，验收结论限于所用模型、可用依赖及已运行的场景。此前领域拆分与隔离验收见[领域 API 交接](handoff/domain-api-separation.md)与[集成验收记录](handoff/main-integration-acceptance.md)。
 
 协作约束见 [AGENTS.md](../AGENTS.md) 和 [项目规范](PROJECT_STANDARDS.md)。[旧问题清单](issues_and_improvement_plan.md) 仅供历史追溯。
 
@@ -16,7 +16,27 @@ Pi 入口核对日期：2026-10-23。当前分支的网页通用 Agent 唯一运
 
 `MEDCHAT_CHAT_PROFILE` 默认 `pi`；`semantic_v1` 在同一 Pi 上启用语义准入，`decision_a2` 仅为临时迁移别名，`legacy` 被拒绝。科学入口仍需路由、计划、验证、任务运行时和恢复保护，Pi 不可用时不自动回退。
 
+### 首页和各功能页能处理哪些任务
+
+下表中的“目标分析”指首页允许根据实算结果调整后续步骤的规划模式。普通聊天中的工具选择使用本次部署已注册且可用的能力。[Web 工具清单](../src/agent/contracts/web_requirements.py) · [普通聊天选择器](../src/web/default_tool_selection.py) · [目标分析目录](../src/web/goal_tools.py)
+
+| 用户任务 | 操作入口 | 数据来源与执行条件 |
+|---|---|---|
+| 算性质、检查类药规则、比较一批分子 | 首页普通聊天和目标分析 | RDKit 描述符与规则检查绑定到完整 SMILES。已展示的数值可按同一会话的编号读回。 |
+| 查蛋白、功能注释与实验结构 | 首页普通聊天可查功能与结构；目标分析按 UniProt 编号核对结构；靶点搜索页可查看详情、下载或交接受体 | 检索结果来自靶点库和配置的远程数据源，按返回的结构和实际量测分辨率展示。[靶点 API](../src/target_search/routes.py) |
+| 评估 ADMET、预测靶点活性、从分子反查靶点 | 首页普通聊天可以直接提问，也可在性质表后问“第二个能不能穿过血脑屏障”。对应功能页另提供文件批量输入等操作。 | 模型提出工具和候选编号，服务端用当前会话的展示顺序、原问题和工具支持的参数编译执行步骤。指定模型、物种或筛选条件时，只有能满足这些要求的结果才可交付。[Web 编译器](../src/agent/scientific_session/web_requirements.py) · [多轮回归](../tests/agent/test_chat_prediction_rows.py) |
+| 生成、核验及排序候选；在画布上做片段取代 | 首页生成与优化工作流；分子设计页提供片段库、位点识别、取代、推荐、保存及导出 | 分子生成使用独立的生成模型，排序与核验使用本批实际候选。画布编辑和文件保存由专页接收用户操作。[生成工具](../src/agent/tools/llm_molecular_generator.py) · [设计 API](../src/web/routes/design_routes.py) |
+| 检索本地类似分子；检索论文、核对摘要和开放全文 | 首页开启 RAG 后可检索本地分子知识库；文献请求使用首页的公开文献检索流程 | RAG 校验已加载索引的来源。论文检索使用 Europe PMC 返回的条目、摘要或可取的正文，数据缺失时保留未核实状态。[RAG 工具](../src/agent/tools/rag_search_tool.py) · [文献来源](../src/literature/europe_pmc.py) |
+| 预检、确认并查询对接任务，查看构象、下载报告 | 首页对接确认单或分子对接页；报告在对接页按任务导出 | 首页按所选受体、配体、对接盒准备任务，提交受用户确认和会话归属约束。报告读取实际任务结果。[确认入口](../src/web/docking_chat_controller.py) · [报告 API](../src/web/routes/docking_report_routes.py) |
+| 训练活性模型、切换或管理已有模型 | 首页可指引到活性预测页的“模型训练”；训练及模型管理在专页完成 | 训练使用用户选定的原文件、列和训练参数，返回后台任务，可恢复查看状态。[训练与模型 API](../src/web/routes/activity_model_routes.py) |
+| 上传和阅读文档、对原文提问、整理项目与历史 | 首页“上传文档”“我的项目”“分析记录”；选择文档后由当前主模型回答 | 模型读取所选文档的来源段和该文档最近的问答。原件和问答按项目及浏览器会话保存，查看或归档后台记录时再次核对所有者。[工作区 API](../src/web/routes/workspace_routes.py) |
+| 查看和取消任务、回看科学明细、调整模型设置、浏览知识图 | 首页分析记录、结果明细和设置；知识图为可浏览的独立页面 | 任务状态、事件和结果按后端记录读取；引用恢复使用服务端核对的标识。主模型设置与生成模型独立。[任务接口](../src/task_runtime/routes.py) · [结果明细](../src/web/routes/agent_run_routes.py) · [页面入口](../src/web/routes/main_routes.py) |
+
 ## 2. 意图到证据的定位顺序
+
+排查“为什么没调用”时，先看显式工作流或历史结果是否已经接管，再看 `selection_subjects` 是否从本轮输入或本会话已展示的候选绑定了结构或 UniProt 编号。普通聊天的 `chat_tool_catalog` 同时检查目标分析目录及已注册的 Web 预测工具。判断某轮有无实际执行，应核对该轮的工具执行记录。[默认工具选择](../src/web/default_tool_selection.py) · [能力目录](../src/web/goal_tools.py)
+
+例如，问两个分子“谁更重”会得到一张性质表，追问“相差多少”可以直接从表中取数。若要求再检查较轻者的类药规则，目标规划器先取得整批性质结果，再根据实算值校验下一步的分子。浏览器中的训练指令引导到活性预测页确认训练参数，对接任务沿用已有确认单。[目标规划](../src/web/goal_planning.py) · [普通聊天回归](../tests/agent/test_default_tool_selection_web.py) · [条件规划回归](../tests/agent/test_default_chat_planning.py)
 
 接手首页时，可以从以下用户操作追踪输入和结果的去向。
 
@@ -174,7 +194,8 @@ python -m pytest -q tests/agent/test_scientific_reference_execution.py::test_hom
 
 - 权威对象：[scientific_references.py](../src/agent/contracts/scientific_references.py)；专用原子存储：[persistence/scientific_references.py](../src/agent/persistence/scientific_references.py)。确认的展示顺序、来源观察、修订和归属共同定位候选，固定24小时，不随恢复/重放续期。
 - Web投影及解析：[web/scientific_references.py](../src/web/scientific_references.py)；确认/恢复路由：[scientific_reference_routes.py](../src/web/routes/scientific_reference_routes.py)。来源版本变化、失效、跨会话、协议损坏失败关闭，不从客户端SMILES或聊天历史重建事实。
-- 首页：[scientific_references.js](../src/web/static/js/home/scientific_references.js) 只在标签页保存不透明指针；实际挂载与严格顺序ACK之后才可引用。刷新恢复有效数据时需先进入可见聊天模式，多集合需明确选择，清除选择不删除科研历史。
+- 首页候选实际挂载并确认展示顺序后可供追问。标签页只保存各集合的指针和已选位置。重连时服务端按会话、修订和有效期核对每个集合，页面按原顺序恢复卡片及选择。展示确认失败可以在原卡上重试。[候选引用控制器](../src/web/static/js/home/scientific_references.js)
+- 普通科研追问通过已交付结果的只读快照恢复分子性质、候选、活性、靶点或文献记录。SQLite 启动时增建 `web_research_readbacks` 表，按会话和不透明指针回读，有效期为 24 小时。页面显示实际恢复的类别。对接授权仍由原确认流程管理。服务重启或切换 worker 后需要相同的会话身份和状态数据库。[WebSocket 协调器](../src/web/decision_runtime.py) · [恢复回归](../tests/agent/test_web_decision_runtime_recovery.py)
 - 网页追问由 [prepare_web_request](../src/web/web_request.py) 把已解析的分子放入 `AgentContext.resolved_molecule`。[Web 工具参数绑定](../src/agent/scientific_session/web_bindings.py) 重新核对会话内的来源后取出 `canonical_smiles`。从页面确认到工具执行之间，来源可能已经失效。[WebSocket 回归](../tests/agent/test_web_decision_runtime_references.py) 中的 `test_actual_route_reference_sources_cannot_authorize_wrong_calculation` 覆盖确认后撤销来源、换会话和错误修订，断言服务端拒绝追问且没有工具执行记录。
 - 直接调用 [SupervisorAgent.execute](../src/agent/supervisor.py) 的确定性工作流也接受同一[分子引用契约](../src/agent/contracts/resolved_molecule.py)。修改网页追问时从上一条的 Web 路径入手。新 SMILES 优先；改靶点时只继承结构，旧靶点的分数仍归原记录。
 - 验收入口：`tests/agent/test_scientific_reference_*.py`、`tests/home_scientific_references_test.js`；显式离线浏览器夹具 `python -B -m tests.scientific_reference_browser_lab --state-dir <本任务临时目录> --port 6017`。夹具不是生产启动方式，不读取用户模型配置；生成是合成候选，性质调用真实RDKit。
