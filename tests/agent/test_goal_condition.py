@@ -238,6 +238,46 @@ def test_revised_condition_can_propose_only_the_remaining_rule_check():
     assert tools.calls == [rules]
 
 
+@pytest.mark.parametrize('already_checked', [True, False])
+def test_finish_review_cites_only_matching_receipts_and_waits_for_missing_rule(already_checked):
+    import asyncio
+    from src.web.goal_planning import GoalState
+    from tests.agent.test_goal_planning import Model, Tools, finish, plan, run
+
+    tools = Tools()
+    subjects = ['CCO', 'CCN']
+    props = ('property_calculator', {'smiles': subjects})
+    rules = ('drug_likeness_assessment', {'smiles': ['CCO']})
+    def record(step, facts):
+        return dict(tool_name=step[0], arguments=step[1], facts=facts, ok=True, message='checked')
+    obsolete = ('drug_likeness_assessment', {'smiles': ['CCN']})
+    known = [(props, [dict(smiles='CCO', molecular_weight=46.069), dict(smiles='CCN', molecular_weight=45.085)]),
+             (obsolete, [dict(smiles='CCN')])]
+    if already_checked:
+        known.append((rules, [dict(smiles='CCO')]))
+    previous = {tools.bind(*step, user_texts=subjects).key: record(step, facts) for step, facts in known}
+    state = GoalState('分子量大于 46 Da 才查 Lipinski。', previous,
+                      previous_condition=GoalCondition(**condition(smiles=tuple(subjects))))
+    tools.execute_hook = lambda step: dict(ok=True, message='checked', facts=[dict(smiles='CCO')])
+    async def decide(request, n):
+        if n == 1:
+            assert 'verified_plan_evidence_ids' not in request
+            # The planner can begin with the measurement table alone, even if the
+            # requested check on its selected rows already has a reusable receipt.
+            proposal = plan(props)
+            proposal.arguments['condition'] = condition(threshold=46, smiles=subjects)
+            return proposal
+        if not already_checked and n == 2:
+            assert 'verified_plan_evidence_ids' not in request
+            return plan(rules)
+        assert request['verified_plan_evidence_ids'] == ['p1', 'p3' if already_checked else 'r1']
+        return finish(*request['verified_plan_evidence_ids'])
+    model = Model(decide)
+    assert asyncio.run(run(state, model, tools))['status'] == 'completed'
+    assert len(model.inputs) == (2 if already_checked else 3)
+    assert tools.calls == ([] if already_checked else [rules])
+
+
 def test_conditional_plan_does_not_dispatch_an_unrequested_catalog_tool():
     import asyncio
     from src.web.goal_planning import GoalState

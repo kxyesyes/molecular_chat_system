@@ -127,6 +127,9 @@ An ok=false attempt has no scientific evidence. Do not retry it unchanged. If it
 if independent work remains, plan it and preserve awareness of what could not be established.
 When ALL steps of the current plan have valid results, submit action "finish", response_kind "scientific",
 text "完成", and evidence_ids containing every actual receipt id from that plan, with no obsolete receipts.
+If verified_plan_evidence_ids is supplied, the current plan already has verified results and satisfies its
+bound checks. Compare it with the user's whole goal. If it covers the goal, finish now with exactly those
+IDs. If the goal needs more work, propose only the missing work or clarify what is unresolved.
 For an ordered property view cite every listed evidence_ids entry; the view itself is not a receipt.
 Adding or reordering SMILES can reuse verified descriptor rows. Only for an explicit request to calculate
 again, include refresh_request in the property step arguments with the user's exact words asking for a fresh run.
@@ -514,6 +517,17 @@ class _GoalRun:
                 valid.append(step)
         return valid
 
+    def _plan_evidence_ids(self, steps):
+        if not steps or len(steps) != len(self.steps):
+            return None
+        ids = []
+        for step in steps:
+            record = self.observations.get(step.key)
+            if not record or not record['ok']:
+                return None
+            ids.extend(record['evidence_ids'] if record.get('view_id') else [record['id']])
+        return list(dict.fromkeys(ids))
+
     def _source_current(self, record):
         if record.get('row_sources'):
             from .property_rows import current_rows
@@ -687,6 +701,12 @@ class _GoalRun:
             if selected is None:
                 raise ValueError('现有性质记录缺失或精度不足，无法核验筛选条件。')
             expected = selected if condition.action == 'drug_likeness_assessment' else []
+            if expected and not rules and not finishing:
+                # Reattach only an already successful check on exactly these rows.
+                # A missing check remains a planning decision after viewing the measurement.
+                prior = self.tools.bind('drug_likeness_assessment', {'smiles': expected}, user_texts=self.binding_inputs)
+                if self.observations.get(prior.key, {}).get('ok'):
+                    return [*steps, prior]
             if (rules or finishing and expected) and (
                     len(rules) != 1 or not expected or rules[0].arguments['smiles'] != expected):
                 raise ValueError('类药检查的候选与本轮筛选结果或请求的操作不一致。')
@@ -875,11 +895,20 @@ class _GoalRun:
             if self.state.previous_condition:
                 request['previous_condition'] = vars(self.state.previous_condition)
             if self.state.condition:
-                for step in self._current_steps():
+                steps = self._current_steps()
+                for step in steps:
                     if step.tool_name == 'property_calculator' and (record := self.observations.get(step.key)):
                         if record['ok']:
                             request['verified_selection'] = self.state.condition.selected(record['facts'])
                         break
+                ids = self._plan_evidence_ids(steps)
+                if ids and not self._missing_requirements(steps, self.difference) and not self._review_rule_scope():
+                    try:
+                        self._bind_ranked_rules(steps, finishing=True)
+                    except ValueError:
+                        pass  # Measurement can be complete while the selected rows still need checking.
+                    else:
+                        request['verified_plan_evidence_ids'] = ids
         if self._review_rule_scope():
             from .default_tool_selection import selection_subjects
             previous_rows = (self.rule_dependency['smiles'] if self.rule_dependency else
@@ -1087,13 +1116,11 @@ class _GoalRun:
                 self._bind_ranked_rules(steps, finishing=True)
             except ValueError as exc:
                 return self._stop(str(exc))
-            checked = [self.observations[s.key] for s in steps if self.observations.get(s.key, {}).get('ok')]
-            ids = list(dict.fromkeys(i for record in checked for i in
-                       (record['evidence_ids'] if record.get('view_id') else [record['id']])))
+            ids = self._plan_evidence_ids(steps)
             missing = self._missing_requirements(steps, self.difference)
             if missing:
                 self.feedback = 'Finish rejected. Cover the original request: ' + ', '.join(key for key, _ in missing)
-            elif steps and len(checked) == len(self.steps):
+            elif ids is not None:
                 if set(ids) == set(decision.evidence_ids):
                     return self._stop(completed=True)
                 self.feedback = 'Finish rejected. Cite exactly the verified results of this plan: ' + ', '.join(ids)
