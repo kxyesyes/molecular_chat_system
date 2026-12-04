@@ -320,7 +320,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
         return {'content': '\n\n'.join(reports), 'status': status, 'reused_evidence': evidence}
 
     lines, missing = [], False
-    absent_cells = 0
+    confirmed_missing = 0
     scores = {key: [] for key in endpoints}
     explanations = {}
     explain = operation == 'explain' or include_explanation
@@ -346,7 +346,9 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                 missing = True
             elif value is None:
                 lines.append(f'{key} 未返回可核对的预测值。')
-                absent_cells += 1
+                # A summary-only receipt does not say which endpoints were calculated.
+                if isinstance(prediction.get('endpoints'), dict):
+                    confirmed_missing += 1
                 missing = True
             else:
                 kind, unit = detail['task_type'], detail['unit']
@@ -454,6 +456,6 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
             lines.append(f'若按{criteria}，模型指标支持的初筛顺序为 ' + ' → '.join(order)
                          + '。实际表现还需实测验证。')
     status = 'partial' if missing else 'completed'
-    if operation == 'value' and absent_cells == len(positions) * len(endpoints):
+    if operation == 'value' and confirmed_missing == len(positions) * len(endpoints):
         status = 'not_calculated'
     return {'content': '\n'.join(lines), 'status': status, 'reused_evidence': evidence}

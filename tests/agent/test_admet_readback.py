@@ -1205,3 +1205,11 @@ def test_explaining_two_columns_does_not_select_a_molecule(evidence):
     evidence['read_focus'] = {'positions': [1], 'endpoints': ['DILI']}
     focused = WebTurnProjection(question, 'owner', history).admet_read_result(read)
     assert 'CCO' in focused['content'] and 'CCN' not in focused['content']
+
+
+def test_summary_only_receipt_cannot_establish_whether_a_prediction_was_calculated(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    evidence['candidates'][1]['admet'] = {'risk_count': 1, 'risk_names': ['saved marker']}
+    answer = read_admet_evidence(evidence, 'owner', operation='value', endpoints=['DILI'], positions=[2])
+    assert answer['status'] == 'partial' and 'DILI 未返回可核对的预测值' in answer['content']
+    assert '0.40008' not in answer['content']
