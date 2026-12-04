@@ -50,7 +50,7 @@ def scientific_intent(query):
             or bool(re.search(r"对接|活性|性质|反向寻靶|体检|\b(?:dock(?:ing)?|admet|logp|qed)\b", query, re.I)))
 
 
-def explicit_ordinal(query):
+def explicit_ordinal(query, *, count=None):
     # Only small, explicit singular ordinals; never guess a range or a list.
     noun = r"(?:candidates?|molecules?)"
     word = (
@@ -78,10 +78,12 @@ def explicit_ordinal(query):
         numbers[name] = i
     # Detect the complete ordinal phrase before parsing it. A spaced list or
     # unsupported form is an invalid reference, not an absent reference.
-    phrases = re.findall(r"第([^，。；;\r\n]*?)(个|候选|分子)", query)
-    if any(suffix != "个" for _, suffix in phrases):
+    phrases = re.findall(r"(倒数)?第([^，。；;\r\n]*?)(个|候选|分子)", query)
+    if any(suffix != "个" for _, _, suffix in phrases):
         raise ValueError(REFERENCE_CLARIFICATION)
-    matches = [value.strip() for value, _ in phrases]
+    matches = [str(count + 1 - numbers[value.strip()])
+               if reverse and count is not None and value.strip() in numbers else value.strip()
+               for reverse, value, _ in phrases]
     english_tokens = re.findall(
         r"\b(?:candidate|molecule)\s*(?:#\s*([\w.+-]*)|([+-]?\d[\w.+-]*))",
         query, re.I)
@@ -418,7 +420,30 @@ class ScientificReferenceService:
         refers = prior or bool(re.search(r"候选|\b(?:candidate|molecule)\b", query, re.I))
         if pointer is None and selection is None and ordinal is None and not refers:
             return None
+        return self._resolve_row(self.get(pointer, session_id=session_id), pointer, selection, ordinal)
+
+    def read_row(self, query, pointer, selection, *, session_id):
+        """Bind a card to its acknowledged presentation and owning session."""
+        from src.agent.contracts.displayed_row import readback_positions
         view = self.get(pointer, session_id=session_id)
+        if not view:
+            raise ValueError(REFERENCE_CLARIFICATION)
+        if query is None:
+            # The ordinal has already been bound to the named property table.
+            if selection is None:
+                return None
+            return self._resolve_row(view, pointer, selection, None)
+        count = len(view['ordered_candidates'])
+        positions = readback_positions(query, count)
+        ordinal = explicit_ordinal(query, count=count)
+        if ordinal is not None:
+            positions.add(ordinal)
+        if len(positions) > 1:
+            raise ValueError(REFERENCE_CLARIFICATION)
+        return self._resolve_row(view, pointer, selection, next(iter(positions), None))
+
+    @staticmethod
+    def _resolve_row(view, pointer, selection, ordinal):
         if not view:
             raise ValueError(REFERENCE_CLARIFICATION)
         rows = view["ordered_candidates"]

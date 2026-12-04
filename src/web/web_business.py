@@ -713,7 +713,7 @@ class WebTurnProjection:
             self.entry['candidate_evidence'] = record
         return answer
 
-    def followup(self, *, enable_tools, enable_rag=False, resolve_selection=None, activity_history=None):
+    def followup(self, *, enable_tools, enable_rag=False, read_selection=None, activity_history=None):
         if self.mixed_activity_discussion:
             return None
         from src.literature.model_sources import model_source_followup
@@ -762,12 +762,10 @@ class WebTurnProjection:
             if isinstance(prior, dict) and self.session_id and prior.get('session_id') == self.session_id:
                 self.entry['ic50_ki_consultation'] = deepcopy(prior)
                 return {'content': _IC50_KI_CONDITIONS, 'status': 'completed'}
-        if resolve_selection is not None:
+        if read_selection is not None:
             question = property_comparison.DescriptorQuestion.parse(self.query)
             if question and question.unnamed:
-                metric = 'LogP' if question.metric == 'logp' else '分子量'
-                operation = f'只计算所选分子的{metric}。'
-                selected = resolve_selection(operation)
+                selected = read_selection(self.query)
                 if selected is not None:
                     descriptor = property_comparison.recorded_descriptor(self.query, self.history, self.session_id,
                         selected_smiles=selected.canonical_smiles)
@@ -776,7 +774,8 @@ class WebTurnProjection:
                         return descriptor
                 if question.read_only or not enable_tools:
                     return {'content': '当前选中的候选需要核对性质。请允许计算后再查询。', 'status': 'not_calculated'}
-                self.property_calculation_query = operation
+                metric = 'LogP' if question.metric == 'logp' else '分子量'
+                self.property_calculation_query = f'只计算所选分子的{metric}。'
                 return None
         else:
             descriptor = property_comparison.recorded_descriptor(self.query, self.history, self.session_id)
@@ -794,7 +793,7 @@ class WebTurnProjection:
                 self.repeated_batch = prior.get('batch_property_evidence')
                 fields = metric or ' 和 '.join('分子量' if key == 'mw' else 'LogP'
                                               for key in evidence['requested_metrics'])
-                if resolve_selection is None:
+                if read_selection is None:
                     self.contextual_property = True
                     self.property_calculation_query = f"计算 {evidence['canonical_smiles']} 的{fields}。"
                 else:
@@ -2054,15 +2053,15 @@ class WebTurnProjection:
                 self.entry['needs_target_list'] = self.session_id
         return batch_reply
 
-    def property_origin(self, resolve_selection=None, *, input_structure=False):
+    def property_origin(self, selected=None, *, input_structure=False):
         context = property_comparison.descriptor_context(self.history, self.session_id)
         evidence = context.get('property_evidence')
-        selected = resolve_selection('只计算所选分子的 LogP。') if resolve_selection else None
-        if (not evidence or (resolve_selection and
-                             (not selected or selected.canonical_smiles != evidence.get('canonical_smiles')))
-                or any(type(evidence.get(key)) not in (int, float)
-                       or not math.isfinite(evidence[key]) for key in ('molecular_weight', 'logp'))):
+        if not evidence or any(type(evidence.get(key)) not in (int, float)
+                               or not math.isfinite(evidence[key]) for key in ('molecular_weight', 'logp')):
             return {'content': '无法核对上一轮的性质计算记录，请重新计算后查看来源。', 'status': 'partial'}
+        if selected is not None and selected.canonical_smiles != evidence.get('canonical_smiles'):
+            self.entry['descriptor_carry'] = context
+            return {'content': '当前卡片与这份性质记录的输入结构不一致，请核对所选卡片。', 'status': 'partial'}
         if input_structure:
             from rdkit import Chem
             smiles = evidence.get('canonical_smiles')

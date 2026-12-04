@@ -42,6 +42,10 @@ def has_row_reference(question):
     return bool(_ORDINAL.search(question) or has_prediction_row(question))
 
 
+def named_row_tables(question):
+    return [key for key, pattern in _SOURCE.items() if re.search(pattern, question, re.I)]
+
+
 def pending_table_catalog(question, pending, owner):
     """Offer only the row and table names awaiting clarification, never new actions."""
     from src.agent.scientific_session.web_requirements import external_operation_requested
@@ -90,7 +94,7 @@ def read_molecular_row(projection, preflight, references, pointer, *, selected_t
         return {'status': 'completed', 'content': '已取消这次序号选择。'}
     pointer = pointer or (pending and pending['pointer'])
     rows, batches = owned_tables(projection, preflight, references, pointer)
-    named = [key for key, pattern in _SOURCE.items() if re.search(pattern, question, re.I)]
+    named = named_row_tables(question)
     ordinal = _ORDINAL.search(question)
     if len(_ORDINAL.findall(question)) > 1:
         return {'status': 'partial', 'content': '请指定一个要读取的原表编号。'}

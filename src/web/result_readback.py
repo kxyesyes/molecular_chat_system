@@ -3,7 +3,7 @@ import json
 import re
 
 from src.agent.contracts.decision import DecisionProtocolError, FinishDecision, ToolDecision, decode_protocol_json
-from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, ordinal_number
+from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, readback_positions
 from src.agent.pi_runtime.provider import ModelProviderAdapter
 from src.agent.routing.reverse_request import _fresh_molecule_reverse_request
 from src.system.redaction import contains_secret_material
@@ -138,9 +138,8 @@ def available_reads(projection, *, separate_action=False):
         record = {'fields': ['origin', 'input_structure'], 'positions': 1, 'smiles': descriptor.get('canonical_smiles')}
         if 'descriptors' in catalog:
             rows = catalog['descriptors']['rows']
-            if len(rows) > 1:
-                record['table_size'] = len(rows)
-                record['table_positions'] = displayed_science.descriptor_matches(record['smiles'], rows)
+            record['table_size'] = len(rows)
+            record['table_positions'] = displayed_science.descriptor_matches(record['smiles'], rows)
             catalog['descriptors']['selected_property_record'] = record
         else:
             catalog['properties'] = record
@@ -464,22 +463,26 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     ordinals = source.get('ordinals')
     if ordinals is not None and read['position'] not in ordinals:
         return None
-    positions = []
-    table_size = source.get('table_size', source['positions'])
-    for ordinal in re.finditer(r'(?P<back>倒数)?第\s*(?P<n>' + ORDINAL + r')', read_part):
-        position = ordinal_number(ordinal['n'])
-        if ordinal['back']:
-            position = (ordinals[-position] if ordinals is not None and 0 < position <= len(ordinals)
-                        else table_size + 1 - position)
-        positions.append(position)
-    try:
-        positions.extend(descriptor_positions(read_part, table_size, ordinals=ordinals))
-    except ValueError:
-        return None
-    # A selected record has one readable item. User ordinals still refer to the original table.
-    expected_positions = source.get('table_positions', [read['position']])
-    if positions and (len(expected_positions) != 1 or set(positions) != set(expected_positions)):
-        return None
+    # Card ordinals bind against the acknowledged presentation when the selected
+    # row is read. The one property record can belong to any row in that view.
+    card_ordinals = read['source'] == 'properties' and source.get('ordinal_table') == 'cards'
+    if card_ordinals:
+        from .molecular_row_readback import has_row_reference, named_row_tables
+        tables = named_row_tables(read_part) if has_row_reference(read_part) else []
+        if tables == ['properties'] and 'table_positions' in source:
+            read['ordinal_table'] = 'properties'
+        elif tables and tables != ['cards']:
+            return {'source': 'unresolved_read', 'remaining': ''}
+    if not card_ordinals or read.get('ordinal_table') == 'properties':
+        try:
+            positions = readback_positions(read_part, source.get('table_size', source['positions']), ordinals=ordinals)
+        except ValueError:
+            return None
+        expected = source.get('table_positions', [read['position']])
+        if positions and (len(expected) != 1 or positions != set(expected)):
+            if card_ordinals:
+                return {'source': 'unresolved_read', 'remaining': ''}
+            return None
     if _EXISTING.search(read_part):
         read['scope'] = 'existing'
     elif read['scope'] == 'refresh' and not re.search(r'重新|刷新|重查|再查|最新|refresh|again|latest', read_part, re.I):
@@ -534,7 +537,7 @@ def clarify_paper_reference(question, catalog):
             'status': 'partial'}
 
 
-def read_result(projection, read, *, enable_tools, resolve_selection=None):
+def read_result(projection, read, *, enable_tools, read_selection=None):
     source = read['source']
     if source == 'missing_descriptor_inputs':
         projection._retain_acknowledged_results()
@@ -565,7 +568,9 @@ def read_result(projection, read, *, enable_tools, resolve_selection=None):
     if position != 1:
         return {'content': '当前记录没有该序号，请核对原列表。', 'status': 'partial'}
     if source == 'properties':
-        return projection.property_origin(resolve_selection, input_structure=read['field'] == 'input_structure')
+        clause = None if read.get('ordinal_table') == 'properties' else projection.query.removesuffix(read['remaining'])
+        selected = read_selection(clause) if read_selection else None
+        return projection.property_origin(selected, input_structure=read['field'] == 'input_structure')
     from src.target_search.remote_clients import _is_uniprot_accession
     from src.agent.contracts.target_request import UNSUPPORTED_TARGET_SPECIES
     query, _ = independent_read_clause(projection.query)

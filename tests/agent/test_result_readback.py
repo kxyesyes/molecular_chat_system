@@ -216,6 +216,38 @@ def test_property_read_requires_the_stored_structure_and_a_read_request(question
     assert proposal == (read('properties', 'origin') if accepted else None)
 
 
+def published_cards(tmp_path, *, confirm=True):
+    from src.web.scientific_references import view_reference
+    from tests.agent.test_scientific_reference_store import acknowledge, publish, seed
+
+    store = SQLiteAgentStateStore(tmp_path / 'selected-property.sqlite')
+    keys = seed(store)
+    view = publish(store, keys)
+    if confirm:
+        assert acknowledge(store, view)
+    pointer = view_reference(view)
+    pointer.pop('ordered_keys')
+    return store, keys, pointer
+
+
+@pytest.mark.parametrize('field', ['origin', 'input_structure'])
+@pytest.mark.parametrize('tools_enabled', [False, True])
+def test_confirmed_card_reads_saved_properties_independently_of_tools(tmp_path, field, tools_enabled):
+    store, keys, pointer = published_cards(tmp_path)
+    history = descriptor_history()
+    history[0]['property_evidence']['session_id'] = 'session'
+    model = ReadModel(*(read('properties', field) for _ in range(3)))
+    handler = make_web_handler([], store, model)
+    question = '这张卡片的 logP 是实测还是计算的？' if field == 'origin' else '这张卡片当时用的完整输入结构是什么？'
+    for selection, matches in [(keys[0], True), ({'ordinal': 2}, False), ({'ordinal': 1}, True)]:
+        result, frames = run_web_turn(handler, question, history, 'session', reference=pointer,
+                                      selection=selection, enable_tools=tools_enabled)
+        assert result['status'] == ('completed' if matches else 'partial'), (selection, result['content'])
+        assert ('RDKit' in result['content']) == matches
+        assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+        assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
 @pytest.mark.parametrize('field', ['origin', 'input_structure'])
 def test_explicit_current_card_cannot_read_logp_origin_of_another_card(field):
     from types import SimpleNamespace
@@ -224,8 +256,84 @@ def test_explicit_current_card_cannot_read_logp_origin_of_another_card(field):
     projection = WebTurnProjection('刚才的 LogP 是实验测得的吗？这两个数值是怎么得到的？',
                                    'owner', descriptor_history())
     answer = read_result(projection, read('properties', field), enable_tools=True,
-                         resolve_selection=lambda q: SimpleNamespace(canonical_smiles='CCN'))
+                         read_selection=lambda q: SimpleNamespace(canonical_smiles='CCN'))
     assert answer['status'] == 'partial' and '46.07' not in answer['content']
+
+
+@pytest.mark.parametrize('case', ['foreign', 'unconfirmed', 'revision', 'unknown_row'])
+def test_read_only_card_requires_an_owned_confirmed_row(tmp_path, case):
+    store, _, pointer = published_cards(tmp_path, confirm=case != 'unconfirmed')
+    if case == 'revision':
+        pointer['revision'] = '0' * 64
+    session = 'other' if case == 'foreign' else 'session'
+    history = descriptor_history()
+    history[0]['property_evidence']['session_id'] = session
+    handler = make_web_handler([], store, ReadModel(read('properties', 'origin')))
+    result, _ = run_web_turn(handler, '刚才的 logP 是怎么算出来的？', history, session,
+        reference=pointer, selection={'ordinal': 3 if case == 'unknown_row' else 1}, enable_tools=False)
+    assert result['status'] != 'completed' and '46.07' not in result['content'] and 'RDKit' not in result['content']
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+@pytest.mark.parametrize('selection', [{'ordinal': 2}, None])
+def test_property_read_uses_original_card_ordinal_for_the_single_saved_record(tmp_path, selection):
+    store, _, pointer = published_cards(tmp_path)
+    history = descriptor_history()
+    history[0]['property_evidence'].update(session_id='session', canonical_smiles='CCN', molecular_weight=45.085,
+                                           logp=-0.0348)
+    handler = make_web_handler([], store, ReadModel(read('properties', 'origin')))
+    result, _ = run_web_turn(handler, '第2个候选的 logP 是测的还是算的？', history, 'session',
+                             reference=pointer, selection=selection, enable_tools=False)
+    assert result['status'] == 'completed' and 'RDKit' in result['content'], result['content']
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+@pytest.mark.parametrize('question,expected', [
+    ('倒数第一个候选的原始记录', 'CCN'), ('candidate #2', 'CCN'),
+    ('第一项也就是 candidate #2', None), ('第3条记录', None),
+])
+def test_read_row_checks_all_ordinal_references_in_the_same_view(tmp_path, question, expected):
+    from src.web.scientific_references import ScientificReferenceService
+    store, _, pointer = published_cards(tmp_path)
+    records = ScientificReferenceService(store)
+    if expected is None:
+        with pytest.raises(ValueError):
+            records.read_row(question, pointer, {'ordinal': 1}, session_id='session')
+    else:
+        assert records.read_row(question, pointer, None, session_id='session').canonical_smiles == expected
+
+
+def test_selected_card_binds_only_the_current_read_clause():
+    from types import SimpleNamespace
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+
+    current = '解释所选卡片的 logP 来源。'
+    remaining = '然后查询第2个候选的结构。'
+    question = WebTurnProjection(current + remaining, 'owner', descriptor_history())
+    bound = []
+    def read_card(clause):
+        bound.append(clause)
+        return SimpleNamespace(canonical_smiles='CCO')
+    reply = read_result(question, read('properties', 'origin', remaining=remaining),
+                        enable_tools=False, read_selection=read_card)
+    assert bound == [current] and 'RDKit' in reply['content']
+
+
+@pytest.mark.parametrize('position, matches', [(2, True), (1, False)])
+@pytest.mark.parametrize('selection', [{'ordinal': 1}, None])
+def test_named_property_table_uses_its_own_order_with_a_card_view(tmp_path, position, matches, selection):
+    store, _, pointer = published_cards(tmp_path)
+    history = descriptor_history()
+    history[0]['property_evidence']['session_id'] = 'session'
+    history[0]['batch_property_evidence'] = dict(trace_id='batch', evidence_id='list', session_id='session',
+        rows=[{'smiles': 'CCN', 'logp': -0.0348}, {'smiles': 'CCO', 'logp': -0.0014}])
+    handler = make_web_handler([], store, ReadModel(read('properties', 'origin')))
+    result, _ = run_web_turn(handler, f'性质表第{position}项的 logP 是算出来的吗？', history, 'session',
+        reference=pointer, selection=selection, enable_tools=False)
+    assert (result['status'] == 'completed') == matches, result['content']
+    assert ('RDKit' in result['content']) == matches
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
 
 
 @pytest.mark.parametrize('ordinal,accepted', [('一', False), ('二', True)])

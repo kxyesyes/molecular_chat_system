@@ -1810,12 +1810,21 @@ class WebDecisionRuntime:
 
         if self.full_web and turn.waiting is None and not turn.repeat_evaluation:
 
-            def resolve_selection(query, **options):
+            def resolve_goal_selection():
                 if self.references is None:
                     raise DecisionAdmissionError('scientific_reference_unavailable')
                 try:
-                    return self.references.resolve(query, envelope.reference, envelope.selection,
-                        session_id=envelope.session_id, enable_tools=envelope.enable_tools, **options)
+                    return self.references.resolve(envelope.query, envelope.reference, envelope.selection,
+                        session_id=envelope.session_id, enable_tools=envelope.enable_tools, conditional_goal=True)
+                except ValueError:
+                    raise DecisionAdmissionError('scientific_reference_unavailable') from None
+
+            def read_selection(question):
+                if self.references is None:
+                    raise DecisionAdmissionError('scientific_reference_unavailable')
+                try:
+                    return self.references.read_row(question, envelope.reference, envelope.selection,
+                                                    session_id=envelope.session_id)
                 except ValueError:
                     raise DecisionAdmissionError('scientific_reference_unavailable') from None
 
@@ -1854,8 +1863,7 @@ class WebDecisionRuntime:
                 from .goal_delivery import execute_goal
                 refs = ()
                 if envelope.reference is not None or envelope.selection is not None:
-                    selected = await settle_owned_call(lambda: resolve_selection(envelope.query, conditional_goal=True),
-                                                       worker_owner=turn.worker_owner)
+                    selected = await settle_owned_call(resolve_goal_selection, worker_owner=turn.worker_owner)
                     if selected is not None:
                         refs = (selected.canonical_smiles,)
                         if reply and prior and not numeric_filter and refs != prior.smiles:
@@ -1974,7 +1982,7 @@ class WebDecisionRuntime:
                 followup = await settle_owned_call(
                     lambda: projection.followup(enable_tools=envelope.enable_tools, enable_rag=envelope.enable_rag,
                         activity_history=activity_history,
-                        resolve_selection=resolve_selection if envelope.selection is not None else None),
+                        read_selection=read_selection if envelope.selection is not None else None),
                     worker_owner=turn.worker_owner)
             if followup and followup.get('research_question') and 'papers' in initial_catalog:
                 # A new search and a read of a published article can use the same vocabulary.
@@ -1995,7 +2003,7 @@ class WebDecisionRuntime:
                     catalog = {**catalog, 'bound_previous_table': True}
                 if card:
                     record = catalog.get('properties') or catalog.get('descriptors', {}).get('selected_property_record')
-                    catalog = {'properties': record} if record else {}
+                    catalog = {'properties': {**record, 'ordinal_table': 'cards'}} if record else {}
                 elif previous_tables and not historical:
                     catalog = {**catalog, 'previous_tables': previous_tables}
                 if identities and not historical:
@@ -2104,7 +2112,7 @@ class WebDecisionRuntime:
                                 worker_owner=turn.worker_owner)
                         else:
                             followup = await settle_owned_call(lambda: read_result(read_projection, read,
-                                resolve_selection=resolve_selection if card else None,
+                                read_selection=read_selection if card else None,
                                 enable_tools=envelope.enable_tools and not historical and not turn.tool_free_consultation),
                                 worker_owner=turn.worker_owner)
                         # A remaining clause can be another read from the same displayed data.
