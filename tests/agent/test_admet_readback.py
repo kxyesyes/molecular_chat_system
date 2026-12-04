@@ -1090,3 +1090,75 @@ def test_home_semantic_read_and_ellipsis_share_candidate_and_endpoint(evidence, 
         assert all(term in answer['content'] for term in expected)
         assert not any(frame.get('tool_result_sequence') for frame in frames)
     assert len(model.calls) == 3
+
+
+def test_home_reads_unavailable_endpoints_from_each_selected_row(evidence, tmp_path):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    rows = evidence['candidates']
+    rows[1]['admet']['invalid_endpoints'] = []
+    rows.append(dict(deepcopy(rows[1]), canonical_smiles='CO'))
+    del rows[2]['admet']['invalid_endpoints']  # Older receipt without a validity inventory.
+    evidence['read_focus'] = {'positions': [2], 'endpoints': ['DILI']}
+    read = dict(source='admet', field='unavailable', positions=[], endpoints=[], scope='existing', remaining='')
+    model = ReadModel({**read, 'row_ref': {'quote': '每个候选', 'selector': 'all'}}, read)
+    store = SQLiteAgentStateStore(tmp_path / 'availability.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [{'candidate_evidence': evidence}]
+    try:
+        result, _ = run_web_turn(handler, '把每个候选没法采用的那几项分别说说。', history, 'owner')
+        assert result['status'] == 'partial', result
+        blocks = result['content'].split('候选 ')[1:]
+        assert len(blocks) == 3
+        assert 'CCO' in blocks[0] and 'Half_Life_Obach' in blocks[0] and '超出物理范围' in blocks[0]
+        assert 'CCN' in blocks[1] and '未记录' in blocks[1] and 'Half_Life_Obach' not in blocks[1]
+        assert 'CO' in blocks[2] and '缺少' in blocks[2]
+        assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+        result, _ = run_web_turn(handler, '基于刚才的结果，哪些预测不可用？请分别列出 CCN 和 CCO 的端点，不要补造数值。', history, 'owner')
+        assert result['status'] == 'completed' and result['content'].index('CCN') < result['content'].index('CCO')
+        assert len(model.calls) == 2
+        assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    finally:
+        handler.agent_system.tool_registry.close()
+
+
+def test_unavailable_distinguishes_rejected_outputs_from_missing_measurements():
+    from src.agent.admet_readback import admet_read_catalog, read_admet_evidence
+    raw = dict(smiles='CCO', admet=dict(total_endpoints=2, risk_count=0, risk_endpoint_ids=[], endpoints={
+        'DILI': dict(source='admet_ai_model', value=None, task_type='classification', unit='-'),
+        'Half_Life_Obach': dict(source='admet_ai_model', validity='out_of_range')}))
+    evidence = accepted_candidate_evidence(dict(trace_id='t', tool_result_sequence=[
+        observation('admet_predictor', [raw], 'a')]), 'ADMET', 'owner')
+    assert set(admet_read_catalog(evidence, 'owner')['endpoints']) == {'DILI', 'Half_Life_Obach'}
+    def read(columns, owner='owner'):
+        return read_admet_evidence(evidence, owner, operation='unavailable', positions=[1], endpoints=columns)
+    assert 'DILI' in read([])['content'] and 'Half_Life_Obach' in read([])['content']
+    assert '未返回' in read(['DILI'])['content'] and '超出物理范围' not in read(['DILI'])['content']
+    assert '超出物理范围' in read(['Half_Life_Obach'])['content']
+    assert read([], 'another')['status'] == 'not_calculated'
+
+
+def test_availability_uses_only_the_latest_batch_and_its_recorded_inventory(evidence):
+    from src.agent.admet_readback import admet_read_catalog
+    from src.web.web_business import WebTurnProjection
+
+    latest = deepcopy(evidence)
+    latest['trace_id'] = 'new-batch'
+    latest['candidates'] = [latest['candidates'][1]]
+    row = latest['candidates'][0]
+    row['admet'] = {'endpoints': {}, 'invalid_endpoints': []}
+    read = dict(source='admet', field='unavailable', endpoints=[], positions=[], scope='existing', remaining='')
+    history = [{'candidate_evidence': record} for record in (evidence, latest)]
+    view = WebTurnProjection('这次有哪些结果要跳过？', 'owner', history)
+    assert admet_read_catalog(latest, 'owner')['endpoints'] == []
+    answer = view.admet_read_result(read)
+    assert answer['status'] == 'completed'
+    assert 'CCN' in answer['content'] and '未记录' in answer['content'] and 'Half_Life_Obach' not in answer['content']
+    row['admet'] = {'missing_endpoints': ['DILI']}
+    view = WebTurnProjection(view.query, 'owner', history)
+    projected = view.model_candidate_context(implicit=True)['candidates'][0]['admet']
+    assert projected['missing_endpoints'] == ['DILI'] and 'invalid_endpoints' not in projected
+    row['sources'] = []
+    assert WebTurnProjection(view.query, 'owner', history).admet_read_result(read)['status'] == 'not_calculated'

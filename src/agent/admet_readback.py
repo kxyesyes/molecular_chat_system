@@ -15,7 +15,7 @@ _MODEL_SOURCE = re.compile(r'版本|来源|出处|模型(?:名|信息)|(?:哪[�
 PAIR_DIFFERENCES = ('subtract', 'absolute_difference')
 PRIORITY_READS = ('assess_priority', 'assess_priority_basis')
 ASSESSMENTS = ('assess_outcome', *PRIORITY_READS)
-READ_FIELDS = ('value', 'compare', 'explain', *PAIR_DIFFERENCES, *ASSESSMENTS, 'threshold')
+READ_FIELDS = ('value', 'compare', 'explain', *PAIR_DIFFERENCES, *ASSESSMENTS, 'threshold', 'unavailable')
 ENDPOINT_ALIASES = {'herg': 'hERG', 'dili': 'DILI', 'bbb': 'BBB_Martins', '水溶解度': 'Solubility_AqSolDB',
                     '溶解度': 'Solubility_AqSolDB', '水溶性': 'Solubility_AqSolDB',
                     'solubility': 'Solubility_AqSolDB', 'aqueous solubility': 'Solubility_AqSolDB',
@@ -29,6 +29,8 @@ READ_INSTRUCTION = (
     'identified by the arithmetic roles or by the only two rows. '
     'Choose the field from the current question: value for numbers, explain for meanings, '
     'compare for extrema or ordering, absolute_difference for how far apart two scores are. '
+    'Use unavailable to report which predictions could not be used. Leave endpoints empty to inspect '
+    'all entries of each selected row; include endpoint IDs only for a question restricted to those endpoints. '
     'A question asking what decision the evidence supports is an ADMET read, even if every value is known. '
     'Use threshold for the recorded screening cutoff or whether the score crossed it. This includes the score. '
     'If asked what a hit establishes, include_explanation must be true. '
@@ -62,7 +64,7 @@ READ_INSTRUCTION = (
     'uses the same two roles; leave them null if the requested directions differ across endpoints. '
     'Use focus to resolve omitted subjects and endpoints. previous_operation is historical: reuse it only '
     'when the current question also omits the action. An explicit new request replaces that operation. '
-    'For a value read of multiple candidates, preserve explicit row numbers and SMILES. '
+    'For value and unavailable reads of multiple candidates, preserve explicit row numbers and SMILES. '
     'If the user selects by relative position or asks for all rows, include row_ref with the exact '
     'subject phrase from this question in quote and selector first, last, middle, or all. '
     'Listing several endpoints does not select any row. Use positions=[] and omit row_ref when no row is specified. '
@@ -125,7 +127,7 @@ def quoted_scores(query, refs):
 def valid_admet_read(read):
     if 'row_ref' in read:
         ref = read['row_ref']
-        if (read.get('field') != 'value' or not isinstance(ref, dict) or set(ref) != {'quote', 'selector'}
+        if (read.get('field') not in ('value', 'unavailable') or not isinstance(ref, dict) or set(ref) != {'quote', 'selector'}
                 or not isinstance(ref['quote'], str) or not 0 < len(ref['quote'].strip()) <= 180
                 or ref['selector'] not in ('first', 'last', 'middle', 'all')):
             return False
@@ -189,9 +191,10 @@ def admet_read_catalog(evidence, session_id):
         prediction = _prediction(row)
         endpoints.update(prediction.get('endpoints', {}))
         endpoints.update(prediction.get('invalid_endpoints', []))
+        endpoints.update(prediction.get('missing_endpoints', []))
         if isinstance(prediction.get('dili_risk'), dict):
             endpoints.add('DILI')
-    if not endpoints:
+    if not endpoints and not any(isinstance(_prediction(row).get('invalid_endpoints'), list) for row in rows):
         return None
     saved = evidence.get('read_focus', {})
     return {'rows': [{'position': i, 'smiles': row['canonical_smiles']} for i, row in enumerate(rows, 1)],
@@ -269,7 +272,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     rows = _rows(evidence, session_id)
     if not rows or not any(_prediction(row) for row in rows):
         return {'content': '无法核对本轮候选的 ADMET 预测记录。', 'status': 'not_calculated'}
-    if (operation not in READ_FIELDS or not isinstance(endpoints, list) or not endpoints
+    if (operation not in READ_FIELDS or not isinstance(endpoints, list) or (not endpoints and operation != 'unavailable')
             or any(not isinstance(key, str) or not _ENDPOINT.fullmatch(key) for key in endpoints)):
         return {'content': '请指定要查看的 ADMET 端点。', 'status': 'needs_clarification'}
     if positions == []:
@@ -290,6 +293,31 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
         return {'content': '引用的数值与当前指定的候选或端点不对应，请核对。', 'status': 'needs_clarification'}
     if operation in ('compare', *PRIORITY_READS) and len(positions) < 2:
         return {'content': '比较需要至少两个候选。', 'status': 'needs_clarification'}
+
+    if operation == 'unavailable':
+        reports, verified = [], 0
+        for position in positions:
+            row = rows[position - 1]
+            prediction = _prediction(row)
+            invalid = prediction.get('invalid_endpoints')
+            details = prediction.get('endpoints', {})
+            messages = []
+            if not isinstance(invalid, list):
+                messages.append('记录缺少不可用端点明细。')
+                invalid = []
+            else:
+                verified += 1
+            keys = endpoints or dict.fromkeys([*invalid, *prediction.get('missing_endpoints', []), *details])
+            for key in keys:
+                if key in invalid:
+                    messages.append(f'{key}：模型输出超出物理范围。')
+                elif _endpoint_value(key, details.get(key)) is None:
+                    messages.append(f'{key}：未返回可核对的预测值。')
+                elif endpoints:
+                    messages.append(f'{key}：有可核对的预测值。')
+            reports.append(f"候选 {position} `{row['canonical_smiles']}`：" + (' '.join(messages) or '未记录不可用端点。'))
+        status = 'completed' if verified == len(positions) else 'partial' if verified else 'not_calculated'
+        return {'content': '\n\n'.join(reports), 'status': status, 'reused_evidence': evidence}
 
     lines, missing = [], False
     scores = {key: [] for key in endpoints}

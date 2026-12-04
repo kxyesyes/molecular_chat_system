@@ -1568,9 +1568,10 @@ def test_unavailable_admet_followup_reuses_only_matching_session_evidence():
         observation('admet_predictor', records, 'a')]}, '比较 CCO 和 CCN 的 ADMET', SESSION)
     history = [{'candidate_evidence': evidence}]
     query = '基于刚才的结果，哪些预测不可用？请分别列出 CCO 和 CCN 的端点，不要补造数值。'
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    read = dict(source='admet', field='unavailable', endpoints=[], positions=[], scope='existing', remaining='')
+    answer = WebTurnProjection(query, SESSION, history).admet_read_result(read)
     assert answer['status'] == 'completed'
     assert all(value in answer['content'] for value in ('CCO', 'CCN', 'Clearance_Microsome_AZ', 'PPBR_AZ', 'Clearance_Hepatocyte_AZ'))
-    assert WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)['status'] == 'not_calculated'
-    assert WebTurnProjection(query.replace('CCN', 'CCC'), SESSION, history).followup(enable_tools=True)['status'] == 'not_calculated'
+    assert WebTurnProjection(query, 'foreign', history).admet_read_result(read)['status'] == 'not_calculated'
+    assert WebTurnProjection(query.replace('CCN', 'CCC'), SESSION, history).admet_read_result(read)['status'] == 'not_calculated'
     assert WebTurnProjection(query + '再预测毒性。', SESSION, history).followup(enable_tools=True) is None

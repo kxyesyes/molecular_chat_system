@@ -510,9 +510,10 @@ class WebTurnProjection:
                 admet = candidate['admet']
                 row['admet'] = {
                     'endpoints': {name: deepcopy(value) for name, value in admet.get('endpoints', {}).items()
-                                  if not requested or name.casefold() in requested},
-                    'invalid_endpoints': [name for name in admet.get('invalid_endpoints', [])
-                                          if not requested or name.casefold() in requested]}
+                                  if not requested or name.casefold() in requested}}
+                for field in ('invalid_endpoints', 'missing_endpoints'):
+                    if isinstance(admet.get(field), list):
+                        row['admet'][field] = [name for name in admet[field] if not requested or name.casefold() in requested]
             rows.append(row)
         context = {'scope': 'last_candidate_observations', 'candidates': rows}
         from src.agent.admet_readback import admet_read_catalog
@@ -596,7 +597,7 @@ class WebTurnProjection:
         except ValueError as exc:
             return self._clarify_admet_read(str(exc))
         positions = read['positions']
-        if read['field'] == 'value':
+        if read['field'] in ('value', 'unavailable'):
             # Bind an indirect selection to the original table rather than a
             # row number invented by the model. Literal subjects bind below.
             from .pending_candidate import relative_candidate
@@ -698,7 +699,7 @@ class WebTurnProjection:
             chosen = {ENDPOINT_ALIASES.get(name.casefold(), name).casefold() for name in endpoints or ()}
             if not explicit or chosen != {name.casefold() for name in explicit}:
                 return self._clarify_admet_read('请确认用于判断实际效果的预测指标。')
-        if not endpoints:
+        if not endpoints and operation != 'unavailable':
             endpoints = focus.get('endpoints', [])
         if catalog:
             endpoints, unresolved, directions = bind_admet_endpoints(
