@@ -1057,17 +1057,21 @@ def script_property_rank(web_handler, monkeypatch, field):
     monkeypatch.setattr(web_handler.model, 'decide', reader.decide)
 
 
-def test_batch_property_followup_reuses_verified_values(web_handler, monkeypatch):
+@pytest.mark.parametrize('question', [
+    '刚才这两个分子中哪个的分子量更高？各是多少？',
+    '刚才两个分子中哪个分子量更大？再见。',
+])
+def test_batch_property_followup_reuses_verified_values(web_handler, monkeypatch, question):
     history = []
     session = 'property-followup'
     _, first_frames = run_web_turn(web_handler, '比较 CCO 和 CCN 的分子量和 logP。',
                                    history=history, session=session)
     assert result_of(first_frames)['status'] == 'completed'
     script_property_rank(web_handler, monkeypatch, 'molecular_weight')
-    _, frames = run_web_turn(web_handler, '刚才这两个分子中哪个的分子量更高？各是多少？',
-                             history=history, session=session)
+    _, frames = run_web_turn(web_handler, question, history=history, session=session)
     complete = next(frame for frame in frames if frame['type'] == 'complete')
     assert complete['status'] == 'completed'
+    assert not result_of(frames)['tool_result_sequence']
     assert all(value in complete['content'] for value in ('CCO', 'CCN', '46.07', '45.08'))
     assert 'CCO` 的计算分子量最高' in complete['content']
 

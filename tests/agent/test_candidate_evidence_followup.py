@@ -1380,6 +1380,19 @@ def test_mixed_liver_followup_without_history_is_partial(query):
     assert 'new result' in view['summary_answer']
 
 
+@pytest.mark.parametrize('question', [
+    '刚才两个分子中哪个分子量更大？再见。',
+    '刚才两个分子中哪个分子量更小？再只给它查 Lipinski 规则。',
+    '刚才两个分子中哪个分子量更小？然后检查它的类药性。',
+    '这说明这个分子一定没有肝毒性吗？再见。',
+])
+def test_followup_keeps_context_when_there_is_no_independent_subject(question):
+    from src.web.web_business import WebTurnProjection
+    projection = WebTurnProjection(question, SESSION, [])
+    assert projection.mixed_execution_query is None
+    assert projection.execution_query() == question
+
+
 def test_mixed_followup_preserves_both_history_and_new_request():
     from src.agent.contracts import AgentContext, AgentResult, RunOutcome
     from src.web.web_business import WebTurnProjection

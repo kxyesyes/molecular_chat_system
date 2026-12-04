@@ -139,6 +139,19 @@ def _bioavailability_comparison(query):
         query, re.I) is not None
 
 
+def _has_supplied_structure(action):
+    from src.agent.tools.base_tool import BaseMolecularTool
+    from src.agent.tools.molecular_input import parse_molecular_smiles
+    from src.system.molecular_input_parser import MolecularInputInvalid
+    try:
+        return bool(parse_molecular_smiles(action, BaseMolecularTool('compound-request', '')))
+    except MolecularInputInvalid:
+        # The new task must report its own invalid input alongside the prior result.
+        return True
+    except ValueError:
+        return False
+
+
 def named_admet_request(query):
     return re.fullmatch(
         r'\s*(?:请\s*)?预测\s*(?P<name>[\u4e00-\u9fffA-Za-z0-9_-]{2,32})的\s*ADMET'
@@ -189,21 +202,23 @@ class WebTurnProjection:
         self.reverse_boundary = reverse_boundary
         self.concept_history = split_concept_prior_value(query)
         self.concept_calculation = None
-        mixed = re.fullmatch(rf'(?P<prior>{_PROPERTY_FOLLOWUP})[？?。；;，,]\s*'
-                             r'(?:再|然后|并且?)\s*(?P<new>.+)', query.strip(), re.I | re.S)
+        from .result_readback import independent_read_clause
+        prior, action = independent_read_clause(query.strip())
+        mixed = None
         self.mixed_property_read = None
-        if mixed:
-            metric = re.sub(r'\s+', '', mixed['metric']).casefold()
-            self.mixed_property_read = {
-                'source': 'descriptors', 'operation': 'highest' if mixed['direction'] in ('高', '大') else 'lowest',
-                'field': 'molecular_weight' if metric == '分子量' else 'logp', 'detail': 'values',
-                'positions': [], 'scope': 'existing', 'remaining': mixed['new']}
-        if mixed is None:
-            for pattern in (_LIVER_FOLLOWUP, _NEGATIVE_LIVER_FOLLOWUP):
-                mixed = re.fullmatch(rf'(?P<prior>{pattern})[？?。；;，,]\s*'
-                                     r'(?:再|然后|并且?)\s*(?P<new>.+)', query.strip(), re.I | re.S)
-                if mixed:
-                    break
+        # Only detach a new calculation with its own supplied structure. If it
+        # refers to the first answer, Pi needs both clauses to bind the subject.
+        rank = re.fullmatch(_PROPERTY_FOLLOWUP, prior, re.I) if action else None
+        liver = action and any(re.fullmatch(pattern, prior, re.I)
+                               for pattern in (_LIVER_FOLLOWUP, _NEGATIVE_LIVER_FOLLOWUP))
+        if (rank or liver) and _has_supplied_structure(action):
+            mixed = prior, action
+            if rank:
+                metric = re.sub(r'\s+', '', rank['metric']).casefold()
+                self.mixed_property_read = {
+                    'source': 'descriptors', 'operation': 'highest' if rank['direction'] in ('高', '大') else 'lowest',
+                    'field': 'molecular_weight' if metric == '分子量' else 'logp', 'detail': 'values',
+                    'positions': [], 'scope': 'existing', 'remaining': action}
         bioavailability_mixed = False
         docking_preparation_mixed = False
         self.mixed_activity_discussion = False
@@ -219,13 +234,12 @@ class WebTurnProjection:
                     and re.search(r'pIC50|活性|分类分数', candidate['prior'], re.I)
                     and (is_concept_explanation(candidate['prior'])
                          or isinstance(inspection, dict))):
-                mixed = candidate
+                mixed = candidate['prior'], candidate['new']
                 self.mixed_activity_discussion = True
                 if isinstance(inspection, dict):
                     inspected = evidence_followup.followup_answer(candidate['prior'], self.history, self.session_id)
                     activity_inspection_view = {'content': inspected.get('summary_answer', inspected['final_answer']),
                                                 'status': inspected['status']}
-        corrected_mixed_query = None
         if mixed is None:
             from src.agent.contracts.docking_intent import docking_preparation_consultation
             candidate = re.fullmatch(
@@ -236,13 +250,13 @@ class WebTurnProjection:
                 r'(?:\s*(?:和|与|及|、|[,，])\s*(?:log\s*p|TPSA|分子量|MW|QED|HBA|HBD))*'
                 r'[。.!！?？]?)\s*', query.strip(), re.I | re.S)
             if candidate and docking_preparation_consultation(candidate.group('prior')):
-                mixed = candidate
+                mixed = candidate['prior'], candidate['new']
                 docking_preparation_mixed = True
         if mixed is None:
             candidate = re.fullmatch(r'(?P<prior>.+?[？?])\s*(?:再|然后)\s*(?P<new>计算\s+.+)',
                                      query.strip(), re.I | re.S)
             if candidate and _bioavailability_comparison(candidate.group('prior')):
-                mixed = candidate
+                mixed = candidate['prior'], candidate['new']
                 bioavailability_mixed = True
         if mixed is None and self.history and self.history[-1].get('agent_used') is False:
             previous = re.fullmatch(r'(?P<prior>.+?[？?])\s*(?:再|然后)\s*(?P<new>计算\s+.+)',
@@ -251,11 +265,9 @@ class WebTurnProjection:
                 corrected = property_comparison.corrected_property_query(
                     query, [{'user': previous.group('new'), 'agent_used': False}])
                 if corrected != query:
-                    mixed = previous
-                    corrected_mixed_query = corrected
+                    mixed = previous['prior'], corrected
                     bioavailability_mixed = True
-        self.mixed_history_query = mixed.group('prior') if mixed else None
-        self.mixed_execution_query = (corrected_mixed_query or mixed.group('new')) if mixed else None
+        self.mixed_history_query, self.mixed_execution_query = mixed or (None, None)
         self.mixed_history_view = (
             {'content': _DOCKING_PREPARATION_ADVICE, 'status': 'completed'} if docking_preparation_mixed
             else {'content': _BIOAVAILABILITY_UNAVAILABLE, 'status': 'not_calculated'} if bioavailability_mixed
