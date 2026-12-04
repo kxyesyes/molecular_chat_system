@@ -11,8 +11,8 @@ from src.agent.candidate_evidence_followup import accepted_candidate_evidence
 from src.web.web_business import WebTurnProjection
 
 
-def after_acknowledgement(path, record, query, *, owner=SESSION):
-    handler, sender = local_case(path, scientific=[record], owner=owner)
+def after_acknowledgement(path, record, query, *, owner=SESSION, model=None):
+    handler, sender = local_case(path, scientific=[record], owner=owner, model=model)
 
     async def run():
         for thanks in ('谢谢！', 'Thanks!'):
@@ -61,7 +61,11 @@ def test_admet_readback_keeps_original_endpoint_units_after_acknowledgement(tmp_
         'risk_threshold': .5, 'risk_endpoint_ids': ['DILI'], 'endpoints': endpoints}}], 'e1')
     evidence = accepted_candidate_evidence({'trace_id': 't', 'tool_result_sequence': [item]}, '预测 CCO 的 ADMET。', SESSION)
     question = '刚才的水溶解度和肝毒性分别代表什么？这些能当作实验值或人体发生肝损伤的概率吗？'
-    result, _ = after_acknowledgement(tmp_path, {'candidate_evidence': evidence}, question)
+    from tests.agent.test_result_readback import ReadModel
+    read = dict(source='admet', field='explain', endpoints=['Solubility_AqSolDB', 'DILI'],
+                positions=[1], scope='existing', remaining='')
+    result, _ = after_acknowledgement(tmp_path, {'candidate_evidence': evidence}, question,
+                                      model=ReadModel('谢谢', 'Thanks', read))
     assert all(s in result['content'] for s in ('-1.419', 'log(mol/L)', '0.8548'))
 
 

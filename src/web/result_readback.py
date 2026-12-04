@@ -105,7 +105,7 @@ def available_reads(projection, *, separate_action=False):
         # Reading an old row would retain the wrong molecule for the next turn.
         return {}
     catalog = displayed_science.catalog(projection)
-    from src.agent.admet_readback import READ_FIELDS, admet_read_catalog
+    from src.agent.admet_readback import READ_FIELDS, admet_read_catalog, bind_admet_endpoints
     candidate = previous.get('candidate_evidence')
     admet = admet_read_catalog(candidate, projection.session_id)
     # Established consultation turns already call Pi with the accepted facts.
@@ -114,13 +114,15 @@ def available_reads(projection, *, separate_action=False):
         from src.agent.planning.request_parsing import positive_intent_text, without_past_result_actions
         from .decision_chat import ADMET_PREVIEW_ENDPOINTS
         from .molecular_row_readback import table_action_requested
+        explicit, _, _ = bind_admet_endpoints(admet['endpoints'], [], question, question, {}, None, None)
+        named_columns = set(explicit).intersection(admet['endpoints'])
         try:
             multiple_rows = len(descriptor_positions(question, len(admet['rows']))) > 1
         except ValueError:
             multiple_rows = False
         # When descriptors also have numbered rows, offer both tables in the same read decision.
         needs_table = ('descriptors' in catalog or separate_action or previous_batch_requested(question)
-                       or multiple_rows or bool(admet['focus']))
+                       or multiple_rows or bool(admet['focus']) or len(named_columns) > 1)
         previous_context = projection.readback_contexts.get('prior_candidate_context')
         if previous_context and not needs_table:
             # A named row from this endpoint table uses the same cancellable

@@ -203,13 +203,17 @@ def test_dili_score_probability_question_uses_only_matching_previous_evidence():
         observation('admet_predictor', data, 'a')]}, '预测 CCO 的 ADMET。', SESSION)
     history = [{'candidate_evidence': evidence}]
     question = '刚才 DILI 的预测值 0.8548 是否意味着服用后有 85.48% 的概率发生药物性肝损伤？'
-    answer = WebTurnProjection(question, SESSION, history).followup(enable_tools=True)
+    def ask(text, score, owner=SESSION):
+        read = dict(field='threshold', positions=[1], endpoints=['DILI'], include_explanation=True,
+                    number_refs=[dict(position=1, endpoint='DILI', literal=score)])
+        return WebTurnProjection(text, owner, history).admet_read_result(read)
+    answer = ask(question, '0.8548')
     assert answer['status'] == 'completed'
     assert all(term in answer['content'] for term in ('0.8548', '0.5', '不能', '概率', '校准'))
     assert '把握越高' not in answer['content']
-    mismatch = WebTurnProjection(question.replace('0.8548', '0.9'), SESSION, history).followup(enable_tools=True)
+    mismatch = ask(question.replace('0.8548', '0.9'), '0.9')
     assert mismatch['status'] != 'completed' and '不一致' in mismatch['content']
-    assert WebTurnProjection(question, 'foreign', history).followup(enable_tools=True)['status'] != 'completed'
+    assert ask(question, '0.8548', 'foreign')['status'] != 'completed'
     assert WebTurnProjection(question + '预测 CCN 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 
@@ -1021,19 +1025,24 @@ def test_prior_solubility_and_dili_explanation_uses_validated_evidence():
     evidence = accepted_candidate_evidence(result, '预测 CCO 的 ADMET。', SESSION)
     query = '刚才的水溶解度 -1.419 log(mol/L) 和肝毒性 0.8548 分别代表什么？能否将它们当作实验值或人体发生肝损伤的概率？'
     history = [{'candidate_evidence': evidence}]
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    def ask(text, quotes=(), owner=SESSION, records=history):
+        endpoints = ['Solubility_AqSolDB', 'DILI']
+        read = dict(field='explain', positions=[1], endpoints=endpoints, number_refs=[
+            dict(position=1, endpoint=key, literal=number) for key, number in zip(endpoints, quotes)])
+        return WebTurnProjection(text, owner, records).admet_read_result(read)
+    answer = ask(query, ('-1.419', '0.8548'))
     assert answer['status'] == 'completed'
     assert all(term in answer['content'] for term in ('-1.419', 'log(mol/L)', '0.8548', '分类', '实验', '概率', '不能'))
     natural = '刚才的水溶解度和肝毒性分别代表什么？这些能当作实验值或人体发生肝损伤的概率吗？'
-    assert WebTurnProjection(natural, SESSION, history).followup(enable_tools=True)['status'] == 'completed'
-    mismatch = WebTurnProjection(query.replace('0.8548', '0.2'), SESSION, history).followup(enable_tools=True)
+    assert ask(natural)['status'] == 'completed'
+    mismatch = ask(query.replace('0.8548', '0.2'), ('-1.419', '0.2'))
     assert mismatch['status'] == 'partial' and '不一致' in mismatch['content']
-    foreign = WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)
+    foreign = ask(query, ('-1.419', '0.8548'), owner='foreign')
     assert foreign['status'] == 'not_calculated' and '0.8548' not in foreign['content']
     assert WebTurnProjection(query + '再预测 CCN 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
     endpoints.pop('DILI')
     evidence = accepted_candidate_evidence(result, '预测 CCO 的 ADMET。', SESSION)
-    missing = WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    missing = ask(query, ('-1.419', '0.8548'), records=[{'candidate_evidence': evidence}])
     assert missing['status'] == 'partial' and 'DILI' in missing['content'] and '未返回' in missing['content']
 
 
@@ -1233,13 +1242,17 @@ def test_herg_probability_followup_checks_recorded_score_and_structure():
     evidence = accepted_candidate_evidence(result, '预测 CCO 的 ADMET，列出 hERG。', SESSION)
     history = [{'candidate_evidence': evidence}]
     query = 'hERG 预测值 0.01059 是否意味着 CCO 有 1.059% 的概率出现心脏毒性？'
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    def ask(text, score, owner=SESSION):
+        read = dict(field='explain', positions=[1], endpoints=['hERG'],
+                    number_refs=[dict(literal=score, position=1, endpoint='hERG')])
+        return WebTurnProjection(text, owner, history).admet_read_result(read)
+    answer = ask(query, '0.01059')
     assert answer['status'] == 'completed'
     assert all(term in answer['content'] for term in ('CCO', '0.01059', '分类', '不能', '概率'))
     assert '1.059%' not in answer['content']
-    assert WebTurnProjection(query.replace('0.01059', '0.5'), SESSION, history).followup(enable_tools=True)['status'] == 'not_calculated'
-    assert WebTurnProjection(query.replace('CCO', 'CCN'), SESSION, history).followup(enable_tools=True)['status'] == 'not_calculated'
-    assert WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)['status'] == 'not_calculated'
+    assert ask(query.replace('0.01059', '0.5'), '0.5')['status'] == 'partial'
+    assert ask(query.replace('CCO', 'CCN'), '0.01059')['status'] == 'not_calculated'
+    assert ask(query, '0.01059', 'foreign')['status'] == 'not_calculated'
     assert WebTurnProjection(query + '再预测 CCN 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 

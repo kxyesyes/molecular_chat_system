@@ -211,9 +211,15 @@ def test_correcting_mixed_invalid_structure_resumes_only_requested_calculation(w
     assert 'logP' not in complete['content']
 
 
-def test_herg_score_mismatch_is_explained_in_page_summary(admet_web_handler):
+def test_herg_score_mismatch_is_explained_in_page_summary(tmp_path):
     from src.agent.candidate_evidence_followup import accepted_candidate_evidence
     from test_candidate_evidence_followup import observation
+    from tests.agent.test_result_readback import ReadModel
+    model = ReadModel(*(dict(source='admet', field='explain', positions=[1], endpoints=['hERG'],
+                             scope='existing', remaining='',
+                             number_refs=[dict(position=1, endpoint='hERG', literal=score)])
+                        for score in ('0.5', '0.01059')))
+    admet_web_handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'quotes.sqlite'), model)
     session = 'herg-mismatch-summary'
     raw = {'trace_id': 'herg-trace', 'tool_result_sequence': [
         observation('admet_predictor', [{'smiles': 'CCO', 'admet': {
@@ -224,15 +230,16 @@ def test_herg_score_mismatch_is_explained_in_page_summary(admet_web_handler):
     evidence = accepted_candidate_evidence(raw, '预测 CCO 的 ADMET，列出 hERG。', session)
     history = [{'candidate_evidence': evidence}]
     query = 'hERG 预测值 0.5 是否意味着 CCO 有 50% 的概率出现心脏毒性？'
-    complete, _ = run_web_turn(admet_web_handler, query, history=history, session=session,
-                               result_format='summary_details_v1')
-    assert complete['status'] == 'not_calculated'
-    assert '不一致' in complete['content'] and '核对' in complete['content']
+    complete, first_frames = run_web_turn(admet_web_handler, query, history=history, session=session,
+                                          result_format='summary_details_v1')
+    assert complete['status'] == 'partial'
+    assert '不一致' in complete['content'] and '0.01059' in complete['content']
     corrected = 'hERG 预测值 0.01059 是否意味着 CCO 有 1.059% 的概率出现心脏毒性？'
-    complete, _ = run_web_turn(admet_web_handler, corrected, history=history, session=session,
-                               result_format='summary_details_v1')
+    complete, next_frames = run_web_turn(admet_web_handler, corrected, history=history, session=session,
+                                         result_format='summary_details_v1')
     assert complete['status'] == 'completed'
     assert all(term in complete['content'] for term in ('0.01059', '分类', '不能', '概率'))
+    assert len(model.calls) == 2 and not any(frame.get('tool_result_sequence') for frame in first_frames + next_frames)
 
 
 @pytest.mark.parametrize('invalid_first', [False, True])
