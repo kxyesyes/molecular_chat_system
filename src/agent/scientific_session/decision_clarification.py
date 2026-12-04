@@ -1,6 +1,7 @@
 """User-facing clarification and bounded failure messages for scientific decisions."""
 import re
 
+from src.agent.contracts.decision import ClarifyDecision
 from src.agent.persistence.redaction import contains_sensitive_text
 from src.agent.utils.validators import InputValidator
 
@@ -14,12 +15,12 @@ UNAVAILABLE = 'SMILES 校验暂不可用，无法判断当前结构是否有效�
 MAX_EXPLANATION_INPUT_BYTES = 256
 
 
-def checked_clarification_question(value):
-    """Only publish an input/scope question after checking its original contents."""
+def checked_clarification_question(decision: ClarifyDecision):
+    """Check the text Pi wants displayed when it requests missing input."""
     from .ordinary_chat_policy import scan_claim_risks
-    if (type(value) is not str or not 0 < len(value) <= 1000 or contains_sensitive_text(value)
-            or scan_claim_risks(value) or re.search(r'https?://|凭据|密钥|密码|password|api[ _-]?key', value, re.I)
-            or not re.search(r'[？?]|请(?:说明|确认|选择|提供|补充)', value)):
+    value = decision.question
+    if (contains_sensitive_text(value) or scan_claim_risks(value)
+            or re.search(r'https?://|凭据|密钥|密码|password|api[ _-]?key', value, re.I)):
         return None
     return value.strip()
 

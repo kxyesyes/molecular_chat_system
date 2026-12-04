@@ -1577,7 +1577,7 @@ class WebDecisionRuntime:
         if isinstance(proposal, ClarifyDecision):
             from src.agent.scientific_session.decision_clarification import checked_clarification_question
             raise DecisionAdmissionError('request_clarification_required',
-                question=checked_clarification_question(proposal.question))
+                question=checked_clarification_question(proposal))
         if not isinstance(proposal, ToolDecision):
             if only_prediction or conditional:
                 raise DecisionAdmissionError('request_clarification_required')
