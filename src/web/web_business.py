@@ -589,12 +589,37 @@ class WebTurnProjection:
     def admet_read_result(self, read, *, query=None):
         if 'field' not in read:
             return self._clarify_admet_read('请说明要查看的候选、ADMET 端点和所需结果。')
-        from src.agent.admet_readback import quoted_scores
+        from src.agent.admet_readback import ENDPOINT_ALIASES, admet_read_catalog, quoted_scores
+        question = self.query if query is None else query
         try:
-            quotes = quoted_scores(self.query if query is None else query, read.get('number_refs', []))
+            quotes = quoted_scores(question, read.get('number_refs', []))
         except ValueError as exc:
             return self._clarify_admet_read(str(exc))
-        return self.read_admet(read['field'], read['endpoints'], read['positions'], query=query, quoted_values=quotes,
+        positions = read['positions']
+        if read['field'] == 'value':
+            # Bind an indirect selection to the original table rather than a
+            # row number invented by the model. Literal subjects bind below.
+            from .pending_candidate import relative_candidate
+            from src.agent.planning.request_parsing import positive_intent_text
+            evidence, rows = self._prior_candidate_rows()
+            ref = read.get('row_ref')
+            if ref:
+                catalog = admet_read_catalog(evidence, self.session_id)
+                quote = ref['quote'].strip()
+                if (not catalog or quote not in positive_intent_text(question) or not any(c.isalnum() for c in quote)
+                        or quote.casefold() in ENDPOINT_ALIASES
+                        or any(key.casefold() == quote.casefold() for key in catalog['endpoints'])):
+                    return self._clarify_admet_read('请核对要读取的候选。')
+                if ref['selector'] == 'all':
+                    positions = list(range(1, len(rows) + 1))
+                else:
+                    selected = relative_candidate(ref['selector'], len(rows))
+                    if selected.action != 'select':
+                        return self._clarify_admet_read(selected.notice or '请核对要读取的候选。')
+                    positions = [selected.position]
+            elif len(rows) > 1 and all(1 <= p <= len(rows) for p in positions):
+                positions = []
+        return self.read_admet(read['field'], read['endpoints'], positions, query=query, quoted_values=quotes,
                                minuend=read.get('minuend'), subtrahend=read.get('subtrahend'),
                                include_explanation=read.get('include_explanation', False),
                                model_source_ref=read.get('model_source_ref'),
@@ -704,7 +729,10 @@ class WebTurnProjection:
                                      include_model_source=requests_model_source(model_source_ref, positive),
                                      judgment=judgment, directions=directions)
         if answer['status'] == 'needs_clarification':
-            return self._clarify_admet_read(answer['content'])
+            reply = self._clarify_admet_read(answer['content'])
+            if operation == 'value' and endpoints and not positions and len(rows) > 1 and not unresolved:
+                self.entry['candidate_evidence']['read_focus'] = {'endpoints': endpoints, 'positions': []}
+            return reply
         if unresolved:
             answer['content'] += '\n请核对是否还要使用这些指标：' + '、'.join(unresolved) + '。'
             answer['status'] = 'partial'
@@ -1321,18 +1349,6 @@ class WebTurnProjection:
                          '预测值不是实验结论，未重新运行工具。')
             self.entry['candidate_evidence'] = deepcopy(evidence)
             return {'content': '\n'.join(lines), 'status': 'partial'}
-        endpoint_question = re.fullmatch(
-            r'(?:上一轮|刚才|上次)(?:的)?(?:ADMET\s*)?结果中\s*'
-            r'(?P<names>(?:水?溶解度|肝毒性|DILI|hERG)'
-            r'(?:\s*(?:、|，|,|和|与|及)\s*(?:水?溶解度|肝毒性|DILI|hERG))*)'
-            r'\s*分别是多少[？?](?:\s*哪些指标缺失[？?])?'
-            r'(?:\s*(?:不要|无需|不用)重新预测[。.!！]?)?\s*', self.query, re.I)
-        if endpoint_question:
-            aliases = {'溶解度': 'Solubility_AqSolDB', '水溶解度': 'Solubility_AqSolDB',
-                       '肝毒性': 'DILI', 'dili': 'DILI', 'herg': 'hERG'}
-            requested = [aliases[token.casefold()] for token in
-                         re.findall(r'水?溶解度|肝毒性|DILI|hERG', endpoint_question.group('names'), re.I)]
-            return self.read_admet('value', requested, [])
         optimization_followup = re.fullmatch(
             r'(?:基于|根据)(?:刚才|上一轮)的结果[，,]\s*(?:这个|该)分子'
             r'(?:在)?(?:后续)?优化中(?:应|应该)?优先关注哪些性质[？?]'

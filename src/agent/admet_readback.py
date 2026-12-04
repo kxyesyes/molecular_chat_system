@@ -62,7 +62,10 @@ READ_INSTRUCTION = (
     'uses the same two roles; leave them null if the requested directions differ across endpoints. '
     'Use focus to resolve omitted subjects and endpoints. previous_operation is historical: reuse it only '
     'when the current question also omits the action. An explicit new request replaces that operation. '
-    'Include all positions for the whole batch. '
+    'For a value read of multiple candidates, preserve explicit row numbers and SMILES. '
+    'If the user selects by relative position or asks for all rows, include row_ref with the exact '
+    'subject phrase from this question in quote and selector first, last, middle, or all. '
+    'Listing several endpoints does not select any row. Use positions=[] and omit row_ref when no row is specified. '
     'Leave ambiguous singular references empty. Never turn a rerun or a new molecule into a read.')
 
 
@@ -120,7 +123,13 @@ def quoted_scores(query, refs):
 
 
 def valid_admet_read(read):
-    return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'model_source_ref', 'judgment', 'directions', 'endpoint_refs', 'number_refs'}
+    if 'row_ref' in read:
+        ref = read['row_ref']
+        if (read.get('field') != 'value' or not isinstance(ref, dict) or set(ref) != {'quote', 'selector'}
+                or not isinstance(ref['quote'], str) or not 0 < len(ref['quote'].strip()) <= 180
+                or ref['selector'] not in ('first', 'last', 'middle', 'all')):
+            return False
+    return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'model_source_ref', 'judgment', 'directions', 'endpoint_refs', 'number_refs', 'row_ref'}
             == {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'}
             and read['source'] == 'admet' and read['field'] in READ_FIELDS
             and ('number_refs' not in read or isinstance(read['number_refs'], list)
@@ -216,7 +225,10 @@ def bind_admet_endpoints(catalog, proposed, query, positive, refs, judgment, dir
                 unresolved.append(key)
         else:
             bound.append(key)
-    selected = list(dict.fromkeys([*bound, *explicit]))
+    # Preserve the user's column order when every field was named directly.
+    # Directional priorities and judgments keep the order of their bound criteria.
+    fields = explicit if not directions and not judgment and set(bound) <= set(explicit) else [*bound, *explicit]
+    selected = list(dict.fromkeys(fields))
     return selected, unresolved, directions if selected == proposed else None
 
 

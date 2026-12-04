@@ -806,17 +806,48 @@ def test_no_implicit_singleton_in_batch(evidence):
     assert '0.400' not in result['content']
 
 
-def test_home_shortcut_clarifies_with_the_original_table_for_a_followup_selection(evidence, tmp_path):
+@pytest.mark.parametrize('question', [
+    '上一轮结果中溶解度、肝毒性和 hERG 分别是多少？哪些指标缺失？不要重新预测。',
+    '请从现有表里读出水溶解度、DILI 和 hERG，把空缺也列出来。',
+])
+def test_model_reads_requested_columns_including_missing_ones(evidence, tmp_path, question):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    evidence['candidates'] = evidence['candidates'][:1]
+    del evidence['candidates'][0]['admet']['endpoints']['DILI']
+    read = dict(source='admet', field='value', endpoints=['hERG', 'DILI', 'Solubility_AqSolDB'],
+                positions=[], scope='existing', remaining='')
+    model = ReadModel(read)
+    store = SQLiteAgentStateStore(tmp_path / 'columns.sqlite')
+    handler = make_web_handler([], store, model)
+    result, _ = run_web_turn(handler, question, [{'candidate_evidence': evidence}], 'owner')
+    assert len(model.calls) == 1
+    assert result['status'] == 'partial'
+    assert all(value in result['content'] for value in ('CCO', '-1.234', 'log(mol/L)', 'DILI', 'hERG', '未返回'))
+    assert result['content'].index('-1.234') < result['content'].index('DILI') < result['content'].index('hERG')
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+@pytest.mark.parametrize('reply,columns', [
+    ('请读第二个候选的 DILI。', ['DILI']),
+    ('第二个', []),
+])
+def test_home_model_read_clarifies_with_the_original_table_for_a_followup_selection(evidence, tmp_path, reply, columns):
     from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
     from tests.agent.pi_web_support import make_web_handler, run_web_turn
     from tests.agent.test_result_readback import ReadModel
     read = dict(source='admet', field='value', endpoints=['DILI'], positions=[2], scope='existing', remaining='')
-    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'short-read.sqlite'), ReadModel(read))
+    model = ReadModel(read, {**read, 'endpoints': columns})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'short-read.sqlite'), model)
     history = [{'candidate_evidence': evidence}]
     first, _ = run_web_turn(handler, '上一轮结果中溶解度、肝毒性分别是多少？哪些指标缺失？', history, 'owner')
     assert first['status'] == 'partial' and '哪个候选' in first['content']
-    second, frames = run_web_turn(handler, '请读第二个候选的 DILI。', history, 'owner')
+    second, frames = run_web_turn(handler, reply, history, 'owner')
     assert second['status'] == 'completed' and '0.40007' in second['content']
+    assert len(model.calls) == 2 and '0.40008' not in second['content']
+    assert ('-1.234' in second['content']) is (not columns)
     assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
@@ -825,9 +856,31 @@ def test_home_value_read_skips_out_of_range_legacy_classification(evidence):
     evidence['candidates'] = evidence['candidates'][:1]
     evidence['candidates'][0]['admet']['endpoints']['DILI']['value'] = 1.317
     question = '上一轮结果中溶解度、肝毒性分别是多少？哪些指标缺失？'
-    result = WebTurnProjection(question, 'owner', [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    result = WebTurnProjection(question, 'owner', [{'candidate_evidence': evidence}]).read_admet(
+        'value', ['Solubility_AqSolDB', 'DILI'], [])
     assert result['status'] == 'partial'
     assert '-1.234' in result['content'] and '1.317' not in result['content']
+
+
+@pytest.mark.parametrize('question,selector,quote,expected', [
+    ('把每一行的 DILI 都读出来', 'all', '每一行', ['0.40008', '0.40007']),
+    ('读一下排头那条的 DILI', 'first', '排头那条', ['0.40008']),
+    ('读一下中间那条的 DILI', 'middle', '中间那条', []),
+    ('告诉我 DILI 的读数', 'last', '列表最后一条', []),
+    ('告诉我 DILI 的读数', 'last', 'DILI', []),
+])
+def test_model_row_selection_binds_to_the_question_and_table(evidence, question, selector, quote, expected):
+    from src.web.result_readback import available_reads, read_result
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_readback_binding import propose
+
+    view = WebTurnProjection(question, 'owner', [{'candidate_evidence': evidence}])
+    catalog = available_reads(view, separate_action=True)
+    read = propose(question, dict(source='admet', field='value', endpoints=['DILI'], positions=[2],
+                                  row_ref=dict(selector=selector, quote=quote)), catalog)
+    answer = read_result(view, read, enable_tools=False)
+    assert answer['status'] == ('completed' if expected else 'partial')
+    assert [v for v in ('0.40008', '0.40007') if v in answer['content']] == expected
 
 
 def test_why_keeps_the_previous_endpoint_and_candidate_only_in_this_batch(evidence):
@@ -1006,7 +1059,8 @@ def test_home_semantic_read_and_ellipsis_share_candidate_and_endpoint(evidence, 
 
     def proposal(field, endpoints, positions):
         return dict(source='admet', field=field, positions=positions, endpoints=endpoints, scope='existing', remaining='')
-    model = ReadModel(proposal('value', ['DILI'], [2]), proposal('explain', [], []),
+    model = ReadModel({**proposal('value', ['DILI'], [1]), 'row_ref': {'quote': '列表后面那个', 'selector': 'last'}},
+                      proposal('explain', [], []),
                       proposal('compare', ['DILI'], [2, 1]))
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'reads.sqlite'), model)
     history = [{'candidate_evidence': evidence}]
