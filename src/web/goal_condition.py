@@ -3,7 +3,7 @@ import json
 import re
 from dataclasses import dataclass
 
-from src.agent.contracts.decision import FinishDecision, ToolDecision, decode_protocol_json
+from src.agent.pi_runtime.provider import review_arguments
 from src.agent.planning.request_parsing import positive_intent_text
 from src.agent.property_constraints import check_reported_property_bounds, finite_number
 
@@ -54,15 +54,7 @@ async def read_direction(provider, query, timeout, input_limit):
     response = await provider.request([{'role': 'user', 'content': json.dumps({'query': query}, ensure_ascii=False)}],
         timeout, system_message={'role': 'system', 'content': instruction}, temperature=0, max_tokens=250,
         input_budget={'max_chars': input_limit, 'history_max_chars': 0, 'history': []})
-    decision = response.decision
-    if response.success and isinstance(decision, ToolDecision) and decision.tool_name == 'read_direction':
-        return decision.arguments
-    if response.success and isinstance(decision, FinishDecision) and decision.response_kind == 'chat' and not decision.evidence_ids:
-        try:
-            return decode_protocol_json(decision.text, max_bytes=2048, max_depth=2)
-        except ValueError:
-            pass
-    return None
+    return review_arguments(response, 'read_direction', max_bytes=2048, max_depth=2)
 
 
 def preview_requested(query):

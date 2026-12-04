@@ -20,9 +20,27 @@ def test_choice_cannot_consume_an_unknown_scientific_obligation(query):
         candidate_workflow_clauses(query)
 
 
-def test_an_unattributed_independent_instruction_is_not_a_candidate_confirmation():
-    from src.web.pending_candidate import candidate_workflow_clauses
-    assert candidate_workflow_clauses('请比较 CCO、CCN、CO 的分子量，另测轨道能量，再对我选中的一个做 Lipinski 检查。') is None
+@pytest.mark.parametrize('middle,roles,expected', [
+    ('名单摆出来便停笔，等回音', ['table', 'await_user', 'await_user', 'check'], True),
+    ('另测轨道能量', ['table', 'other', 'check'], False),
+    ('名单摆出来便停笔，另测轨道能量', ['table', 'await_user', 'check'], False),
+])
+def test_choice_requires_the_model_to_account_for_every_control_clause(middle, roles, expected):
+    from src.agent.contracts.decision import FinishDecision
+    from src.web.pending_candidate import candidate_workflow_clauses, propose_candidate_workflow
+    from tests.agent.test_goal_planning import Model
+
+    query = f'请比较 CCO、CCN、CO 的分子量，{middle}，再对我点名的一个做 Lipinski 检查。'
+    clauses, table = candidate_workflow_clauses(query)
+    assert ''.join(clauses) == query and table.smiles.splitlines() == ['CCO', 'CCN', 'CO']
+
+    async def review(payload, _):
+        assert list(payload['candidate_workflow_clauses'].values()) == clauses
+        return FinishDecision(version='1', action='finish', response_kind='chat', evidence_ids=[],
+                              text=json.dumps({'choice_by': 'user', 'roles': roles}))
+    accepted = asyncio.run(propose_candidate_workflow(Model(review), 'native', clauses, timeout_seconds=5,
+        max_tokens=160, input_budget={'max_chars': 20000, 'history_max_chars': 0, 'history': []}))
+    assert accepted is expected
 
 
 def test_unfamiliar_human_choice_wording_preserves_both_original_operands():
@@ -54,6 +72,8 @@ def test_seed_request_with_an_unknown_metric_never_dispatches_partial_measuremen
     ("我想挑第十二项", {"quote": "二"}, 0),
     ("就照 CCN 那一行来", {"quote": "C"}, 0),
     ("就照 CCN 那一行来", {"quote": "CCN"}, 3),
+    ("请用倒数第一个", {"quote": "倒数第一个"}, 3),
+    ("请用倒数第一个", {"quote": "第一个"}, 0),
     ("那就用开头那一个", "first", 1),
     ("把最末一行拿来继续", "last", 3),
 ])
@@ -63,6 +83,29 @@ def test_semantic_selection_binds_the_original_literal_or_a_display_relation(tex
     result = bind_reply(proposal, text, ["CO", "C", "CCN"])
     assert result.position == position
     assert result.action == ("select" if position else "clarify")
+
+
+@pytest.mark.parametrize('proposal,action', [
+    ({'operation': 'execute', 'quote': '请用'}, 'select'),
+    ({'operation': 'execute', 'quote': '第二个'}, 'clarify'),
+    ({'operation': 'execute', 'quote': '开始执行'}, 'clarify'),
+    ({'operation': 'inspect'}, 'inspect'),
+])
+def test_candidate_execution_review_binds_present_permission_separately_from_the_row(proposal, action):
+    from src.agent.contracts.decision import ToolDecision
+    from src.web.pending_candidate import CandidateReply, review_candidate_execution
+    from tests.agent.test_goal_planning import Model
+
+    async def review(request, _):
+        assert set(request) == {'candidate_execution_request', 'deferred_operation'}
+        return ToolDecision(version='1', action='tool', tool_name='review_candidate_execution',
+                            purpose='判断本轮要交付什么', arguments=proposal)
+
+    result = asyncio.run(review_candidate_execution(Model(review), 'native', '请用第二个继续', ['CCO', 'CCN'],
+        '对选中的一项做规则检查', CandidateReply('select', 2), timeout_seconds=5, max_tokens=220,
+        input_budget={'max_chars': 20000, 'history_max_chars': 0, 'history': []}))
+    assert result.action == action
+    assert result.position == (2 if action == 'select' else 0)
 
 
 @pytest.mark.parametrize('rows,expected', [(['CCO', 'CCN', 'CO'], 'CCN'), (['CCO', 'CCN', 'CO', 'C'], None)])
@@ -78,11 +121,17 @@ def test_spoken_middle_choice_binds_only_a_unique_displayed_row(actual_app, rows
             msg = json.loads(payload['messages'][-1]['content'])
             if 'candidate_workflow_clauses' in msg:
                 return dict(version='1', action='finish', response_kind='chat', evidence_ids=[],
-                            text=json.dumps(dict(table=1, choice_by='user', check=3)))
+                            text=json.dumps(dict(choice_by='user', roles=['table', 'await_user', 'check'])))
             if 'pending_candidate_reply' in msg:
                 assert msg['pending_candidate_reply'] == reply and 'choices' not in msg
+                if expected and 'protocol_feedback' not in msg:
+                    return dict(version='1', action='finish', response_kind='chat', evidence_ids=[])
                 return dict(version='1', action='finish', response_kind='chat', evidence_ids=[],
                             text=json.dumps(dict(action='select', selector='middle', request_ref=reply)))
+            if 'candidate_execution_request' in msg:
+                assert msg['candidate_execution_request'] == reply
+                return dict(version='1', action='tool', tool_name='review_candidate_execution', purpose='确认点名',
+                            arguments={'operation': 'execute', 'quote': '请用'})
             if 'subjects' in msg:
                 return dict(version='1', action='tool', tool_name='plan_goal', arguments={}, purpose='分步检查')
             if choice := msg.get('candidate_selection'):
@@ -124,6 +173,23 @@ def test_spoken_middle_choice_binds_only_a_unique_displayed_row(actual_app, rows
                     ['drug_likeness_assessment', receipt['tool_version'], {'query':'CCN'}])
                 assert not followup_proposals
                 assert 'Lipinski' in result['display_answer'] and 'Veber' not in result['display_answer']
+    asyncio.run(scenario())
+
+
+def test_workflow_model_failure_never_becomes_an_unsupported_metric(actual_app):
+    import httpx
+
+    async def scenario():
+        async def unavailable(payload):
+            return httpx.Response(402, json={})
+        async with actual_app(ordinary_policy=None, respond=unavailable) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as ws:
+                await ws.ready()
+                frames = await ws.turn({'message': '请比较 CCO、CCN、CO 的分子量，名单摆出来便停笔，'
+                                                   '等回音，再对我点名的一个做 Lipinski 检查。'})
+                result = result_of(frames)
+                assert result['status'] == 'failed' and '模型' in result['final_answer']
+                assert not [f for f in frames if f.get('phase') == 'running']
     asyncio.run(scenario())
 
 

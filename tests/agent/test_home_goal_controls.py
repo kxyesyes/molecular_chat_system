@@ -64,14 +64,29 @@ def test_candidate_question_is_consumed_only_by_a_selection_on_its_socket(actual
             current = json.loads(payload["messages"][-1]["content"])
             if reply := current.get("pending_candidate_reply"):
                 replacing = reply.startswith(("换一批", "先不选了，请用"))
+                if reply == "看看第二个呢？":
+                    return dict(version="1", action="tool", tool_name="interpret_candidate_reply", purpose="定位行",
+                                arguments=dict(action="select", request_ref=reply, selector={"quote": "第二个"}))
+                if reply == "取消":
+                    return dict(version="1", action="finish", response_kind="chat", evidence_ids=[],
+                                text=json.dumps(dict(action="cancel", request_ref=reply)))
                 return dict(version="1", action="finish", response_kind="chat", evidence_ids=[],
                             text=json.dumps(dict(action="replace" if replacing else "inspect", request_ref=reply)))
+            if "candidate_execution_request" in current:
+                assert current["candidate_execution_request"] == "看看第二个呢？"
+                return dict(version="1", action="tool", tool_name="review_candidate_execution", purpose="只看已有行",
+                            arguments={"operation": "inspect"})
             goal = current["goal"]
             if current.get("review_descriptor_refresh"):
                 assert current["verified_smiles"] == ["CO", "CCO"] and "重新计算分子量" in goal
                 return dict(version="1", action="finish", response_kind="chat", text="refresh", evidence_ids=[])
             observations = current["observations"]
             selection = current.get("candidate_selection")
+            if goal == "看看第二个呢？":
+                assert not selection
+                return dict(version="1", action="tool", tool_name="plan_goal", purpose="展示第二行",
+                            arguments={"steps": [{"tool_name": "candidate_view",
+                                                  "arguments": {"field": "molecular_weight", "show": 2}}]})
             if goal == "换一批 CCCC、CCCCC，先让我选":
                 return dict(version="1", action="clarify", question="要哪个？", missing_fields=["candidate"])
             if goal == "先别选，CO 的分子量是多少？":
@@ -119,6 +134,8 @@ def test_candidate_question_is_consumed_only_by_a_selection_on_its_socket(actual
                 if frame.get("phase") == "running":
                     calls.append(frame["tool"])
                 if frame["type"] == "complete":
+                    if message == "看看第二个呢？":
+                        assert "第 2 个 CCN" in frame["content"] and "45.08 Da" in frame["content"]
                     if message in ("哪个最轻", "先别选，CO 的分子量是多少？"):
                         assert "第 3 个 CO" in frame["content"] and "32.04 Da" in frame["content"]
                     if message == "把 logP 再列一遍":
@@ -130,6 +147,7 @@ def test_candidate_question_is_consumed_only_by_a_selection_on_its_socket(actual
                 await ws.ready()
                 assert await ask(ws, "比较 CCO、CCN、CO") == ("completed", ["property_calculator"])
                 assert await ask(ws, pending_goal) == ("waiting_for_input", [])
+                assert await ask(ws, "看看第二个呢？") == ("waiting_for_input", [])
                 assert await ask(ws, "哪个最轻") == ("waiting_for_input", [])
                 assert await ask(ws, "先别选，CO 的分子量是多少？") == ("waiting_for_input", [])
                 assert await ask(ws, "把 logP 再列一遍") == ("waiting_for_input", [])
