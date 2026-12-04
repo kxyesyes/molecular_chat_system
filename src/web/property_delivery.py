@@ -1,14 +1,33 @@
 """Bind descriptor calculations, missing measurements and result provenance to the user's request."""
 import re
+from dataclasses import dataclass
 
 from src.agent.contracts.comparison_presentation import without_comparison_presentation
+from src.agent.property_constraints import requested_property_bounds
 from src.agent.planning.request_parsing import positive_intent_text, request_clauses
 from src.agent.scientific_session.web_requirements import external_operation_requested, named_analysis_tools
 from src.system.redaction import contains_secret_material
 from .decision_request import DecisionAdmissionError
 from .default_tool_selection import selection_subjects
+from .displayed_science import FRESH
 from .result_readback import _read_decision
-from .scientific_obligations import ScientificObligationCompiler, is_descriptor_label, requested_descriptor_metrics
+from .scientific_obligations import (ScientificObligationCompiler, ScientificPlan, explicit_descriptor_metrics,
+                                     is_descriptor_label, requested_descriptor_metrics)
+
+
+_INTERPRETATIONS = ('descriptor_significance', 'efficacy_limit', 'oral_significance', 'oral_comparison',
+                    'oral_screening_choice')
+_DESCRIPTOR_TOPICS = {'property_calculator', 'drug_likeness_assessment', 'candidate_ranker', 'admet_predictor'}
+
+
+@dataclass(frozen=True)
+class ReviewedDelivery:
+    plan: ScientificPlan
+    missing: tuple[str, ...] = ()
+    origin: bool = False
+    interpretation: str | None = None
+    question: str | None = None
+    bound: bool = False
 
 
 # Vocabulary identifies quantities to offer for review, not whether they were requested.
@@ -21,23 +40,27 @@ _QUANTITIES = {
 def delivery_candidates(query, plan):
     """Return available missing fields, or None when the compiled request needs no review."""
     if plan.status == 'ready':
-        if plan.required_tools != ('property_calculator',):
+        if ('property_calculator' not in plan.required_tools or set(plan.required_tools) - _DESCRIPTOR_TOPICS):
             return None
     elif (not plan.missing_capabilities or
-          set(plan.missing_capabilities) - {'metric:ionization_fraction', 'metric:unreviewed'}):
+          set(plan.missing_capabilities) - {'metric:ionization_fraction', 'metric:unreviewed', 'ranking', 'generation'}):
         return None
     mentioned = {key: value for key, value in _QUANTITIES.items() if value[0].search(query)}
+    topics = set(named_analysis_tools(query))
     if (not requested_descriptor_metrics(query) or contains_secret_material(query)
-            or external_operation_requested(query) or named_analysis_tools(query) != ('property_calculator',)):
+            or external_operation_requested(query) or 'property_calculator' not in topics or topics - _DESCRIPTOR_TOPICS):
         return None
     if not mentioned:
         clauses = [clause.strip(' ，,；;。.!！?？\n') for clause in request_clauses(without_comparison_presentation(query))]
         clauses = [clause for clause in clauses if clause and not is_descriptor_label(clause)]
         # An input correction and its operation can span clauses but still specify
         # a single calculation. Offer review only alongside an independently bound calculation.
-        if len(clauses) < 2 or not any(requested_descriptor_metrics(clause) and selection_subjects(clause)
-                                       for clause in clauses):
+        if len(clauses) < 2:
             return None
+        if not any(requested_descriptor_metrics(clause) and selection_subjects(clause) for clause in clauses):
+            prefix = '，'.join(clauses[:-1])
+            if not (requested_descriptor_metrics(prefix) and ScientificObligationCompiler().compile(prefix).canonical_smiles):
+                return None
     positive = positive_intent_text(query)
     return {field: label for field, (pattern, label) in mentioned.items() if pattern.search(positive)}
 
@@ -45,14 +68,20 @@ def delivery_candidates(query, plan):
 async def review_property_delivery(model, mode, query, offered, original_plan, **limits):
     clauses = request_clauses(query)
     payload = {'clauses': dict(enumerate(clauses, 1)), 'rdkit_metrics': requested_descriptor_metrics(query),
-               'quantities_outside_calculator': offered, 'available_record_fields': ['origin']}
+               'quantities_outside_calculator': offered, 'available_record_fields': ['origin'],
+               'interpretation_purposes': _INTERPRETATIONS}
     instruction = (
         'Review the complete descriptor request, including restrictions and questions in separate sentences. '
         'Return tool property_delivery, or a finish/chat decision with empty evidence_ids and JSON text, '
         'with {work:[original clause numbers], fields:{every offered field: '
         '"requested" or "context"}}. For a separate question about where the reported values came from '
         'or whether they were measured, add origin:the original number of that question clause. '
-        'Omit origin otherwise. An experimental reference, '
+        'Omit origin otherwise. If the user also asks to interpret calculated results, return interpret (one '
+        'listed purpose) and question (all original clause numbers for the interpretation and its qualifications). '
+        'Use descriptor_significance for general use in screening, efficacy_limit for evidentiary limits on efficacy, '
+        'oral_significance for general oral drug research, oral_comparison for interpreting absorption differences, '
+        'oral_screening_choice for selecting an oral lead. Keep every condition and every numeric bound in work. '
+        'An interpretation is not a calculation, an additional tool action, or an experimental prediction. An experimental reference, '
         'an exclusion or a request only for values does not request origin. Work is the contiguous independent RDKit calculation including its '
         'constraints. Requested means the user wants a value that the calculator does not provide. '
         'Context includes exclusions, supplied values and background information. If no quantities were '
@@ -63,8 +92,9 @@ async def review_property_delivery(model, mode, query, offered, original_plan, *
     proposal = await _read_decision(model, mode, instruction, payload, review_tool='property_delivery', **limits)
     error = 'request_clarification_required'
     if proposal == {'route': 'compiled'} and not offered:
-        return original_plan, (), False
-    if not isinstance(proposal, dict) or proposal.keys() not in ({'work', 'fields'}, {'work', 'fields', 'origin'}):
+        return ReviewedDelivery(original_plan)
+    if (not isinstance(proposal, dict) or not {'work', 'fields'} <= proposal.keys()
+            or proposal.keys() - {'work', 'fields', 'origin', 'interpret', 'question'}):
         raise DecisionAdmissionError(error)
     origin = proposal.get('origin')
     positions, fields = proposal['work'], proposal['fields']
@@ -76,24 +106,46 @@ async def review_property_delivery(model, mode, query, offered, original_plan, *
         raise DecisionAdmissionError(error)
     if 'origin' in proposal and (type(origin) is not int or not 1 <= origin <= len(clauses) or origin in positions):
         raise DecisionAdmissionError(error)
+    interpretation = proposal.get('interpret')
+    questions = proposal.get('question', [])
+    if 'interpret' in proposal or 'question' in proposal:
+        if (interpretation not in _INTERPRETATIONS or not isinstance(questions, list) or not questions
+                or any(type(i) is not int or not 1 <= i <= len(clauses) or i in positions or i == origin for i in questions)
+                or questions != sorted(set(questions))):
+            raise DecisionAdmissionError(error)
+    question = ''.join(clauses[i - 1] for i in questions)
     missing = tuple(label for field, label in offered.items() if fields[field] == 'requested')
     if original_plan.status == 'ready' and len(positions) == len(clauses):
-        return original_plan, missing, False
+        return ReviewedDelivery(original_plan, missing)
 
     # A proposed subset must keep the original molecules and every executable step.
     work = ''.join(clauses[positions[0] - 1:positions[-1]])
-    rest = ''.join(clause for i, clause in enumerate(clauses, 1) if i not in positions and i != origin)
+    rest = ''.join(clause for i, clause in enumerate(clauses, 1) if i not in positions and i != origin and i not in questions)
     compiler = ScientificObligationCompiler()
     subjects = selection_subjects(query)
-    if (not subjects or subjects != selection_subjects(work)
+    if ((not subjects and not interpretation) or (subjects and subjects != selection_subjects(work))
+            or (interpretation and rest.strip() and not offered)
             or not compiler.is_profile_candidate(work) or named_analysis_tools(rest)
             or external_operation_requested(rest) or requested_descriptor_metrics(rest)):
         raise DecisionAdmissionError(error)
-    plan = compiler.compile(work)
+    from .web_business import bound_property_calculation
+    bound = bound_property_calculation(work.rstrip('，,；; ')) if interpretation else None
+    plan = compiler.compile(bound or work)
     if plan.status != 'ready' or plan.required_tools != ('property_calculator',):
         raise DecisionAdmissionError(error)
+    if interpretation:
+        for position in questions:
+            clause = clauses[position - 1]
+            positive = positive_intent_text(clause)
+            question_plan = compiler.compile(clause)
+            if (set(named_analysis_tools(positive)) - _DESCRIPTOR_TOPICS
+                    or question_plan.status == 'ready' or external_operation_requested(clause)
+                    or (question_plan.missing_fields == ('smiles',) and compiler.is_profile_candidate(clause))
+                    or FRESH.search(positive) or any(requested_property_bounds(clause))
+                    or set(explicit_descriptor_metrics(clause)) - set(plan.metrics)
+                    or (not subjects and selection_subjects(clause))):
+                raise DecisionAdmissionError(error)
     if origin:
-        from .displayed_science import FRESH
         source_question = clauses[origin - 1]
         if (external_operation_requested(source_question) or FRESH.search(positive_intent_text(source_question))
                 or set(named_analysis_tools(source_question)) - {'property_calculator'}
@@ -102,10 +154,11 @@ async def review_property_delivery(model, mode, query, offered, original_plan, *
     if original_plan.status == 'ready':
         if (original_plan.canonical_smiles != plan.canonical_smiles or original_plan.metrics != plan.metrics):
             raise DecisionAdmissionError(error)
-        return original_plan, missing, bool(origin)
-    if not (missing or origin):
+        if not interpretation:
+            plan = original_plan
+    elif not (missing or origin or interpretation):
         raise DecisionAdmissionError(error)
-    return plan, missing, bool(origin)
+    return ReviewedDelivery(plan, missing, bool(origin), interpretation, question or None, bool(bound))
 
 
 def finish_property_delivery(result, view, metrics, *, origin, missing):

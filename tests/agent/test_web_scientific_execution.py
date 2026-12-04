@@ -361,6 +361,7 @@ def test_target_resolution_ranking_does_not_claim_complete_corpus(tmp_path, trun
 
 
 def test_property_comparison_explains_oral_absorption_limits(web_handler):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'oral_comparison', 'question': [2]}
     query = ('比较阿司匹林（CC(=O)Oc1ccccc1C(=O)O）和布洛芬（CC(C)Cc1ccc(C(C)C(=O)O)cc1）'
              '的 logP 与 TPSA，并解释这些差异对口服吸收的意义。')
     _, frames = run_web_turn(web_handler, query)
@@ -370,6 +371,18 @@ def test_property_comparison_explains_oral_absorption_limits(web_handler):
     answer = result['display_answer']
     assert all(value in answer for value in ('1.31', '3.073', '63.6', '37.3', 'LogP', 'TPSA'))
     assert all(value in answer for value in ('不能', '口服吸收', '溶解', '离子'))
+
+
+def test_oral_comparison_only_interprets_the_displayed_metric(web_handler, monkeypatch):
+    from unittest.mock import AsyncMock
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'oral_comparison', 'question': [2]}
+    explain = AsyncMock(return_value='计算的分子量可辅助初筛，单凭它无法判断口服吸收。')
+    monkeypatch.setattr('src.web.models.generate_for_chat', explain)
+    complete, _ = run_web_turn(web_handler, '比较 CCO 和 CCN 的分子量。这样的差异对口服吸收意味着什么？',
+                               result_format='summary_details_v1')
+    assert complete['status'] == 'completed' and '单凭它无法判断' in complete['content']
+    assert 'TPSA' not in complete['content'] and 'logp' not in complete['content'].lower()
+    explain.assert_awaited_once()
 
 
 def test_optimization_interpretation_is_reported_incomplete_after_calculation(web_handler, monkeypatch):
@@ -421,6 +434,7 @@ def test_oral_explanation_does_not_discard_a_later_operation():
 
 
 def test_oral_explanation_keeps_an_explicit_property_bound(web_handler):
+    web_handler.model.property_delivery = {'work': [1, 2], 'fields': {}, 'interpret': 'oral_comparison', 'question': [3]}
     query = ('比较 CCO 和 CCN 的 logP 与 TPSA，并判断 logP < 1，'
              '并解释这些差异对口服吸收的意义。')
     _, frames = run_web_turn(web_handler, query)
@@ -432,6 +446,7 @@ def test_oral_explanation_keeps_an_explicit_property_bound(web_handler):
 
 
 def test_oral_explanation_with_ambiguous_bound_is_not_reported_complete(web_handler):
+    web_handler.model.property_delivery = {'work': [1, 2], 'fields': {}, 'interpret': 'oral_comparison', 'question': [3]}
     query = ('比较 CCO 和 CCN 的 logP 与 TPSA，并判断 logP = 1，'
              '并解释这些差异对口服吸收的意义。')
     _, frames = run_web_turn(web_handler, query)
@@ -439,6 +454,7 @@ def test_oral_explanation_with_ambiguous_bound_is_not_reported_complete(web_hand
 
 
 def test_oral_explanation_uses_unrounded_logp_for_bound(web_handler):
+    web_handler.model.property_delivery = {'work': [1, 2], 'fields': {}, 'interpret': 'oral_comparison', 'question': [3]}
     query = ('比较 CCO 和 CCN 的 logP 与 TPSA，并判断 logP < -0.001，'
              '并解释这些差异对口服吸收的意义。')
     _, frames = run_web_turn(web_handler, query)
@@ -868,6 +884,7 @@ def test_named_structure_discloses_that_name_was_not_verified(web_handler):
 
 
 def test_name_warning_does_not_mark_completed_explanation_as_partial(web_handler, monkeypatch):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'oral_significance', 'question': [2]}
     async def explanation(*args, **kwargs):
         return '分子量和 logP 可用于初步描述分子的理化特征。'
 
@@ -881,6 +898,7 @@ def test_name_warning_does_not_mark_completed_explanation_as_partial(web_handler
 
 
 def test_descriptor_significance_keeps_calculation_and_explanation(web_handler, monkeypatch):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'descriptor_significance', 'question': [2]}
     async def explanation(*args, **kwargs):
         return 'logP 描述分子的亲脂性，可用于药物设计中的初步筛选。'
 
@@ -890,6 +908,48 @@ def test_descriptor_significance_keeps_calculation_and_explanation(web_handler, 
     assert result['status'] == 'completed'
     assert result['tool_result_sequence'][0]['tool_name'] == 'property_calculator'
     assert 'CCO' in result['display_answer'] and '结果解释' in result['display_answer']
+
+
+@pytest.mark.parametrize('question,positions', [
+    ('做初筛时，这个数究竟能告诉我什么？', [2, 3]),
+    ('How should I use this number in an initial screen?', [2]),
+    ('做 ADMET 初筛时，这个数能告诉我什么？', [2, 3]),
+])
+def test_property_interpretation_uses_the_original_question_and_one_result(web_handler, monkeypatch, question, positions):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'descriptor_significance', 'question': positions}
+    seen = []
+    async def explain(model, prompt, **kwargs):
+        seen.append(prompt)
+        return '计算的亲脂性可以辅助初筛，但不能确定药效。'
+    monkeypatch.setattr('src.web.models.generate_for_chat', explain)
+    complete, _ = run_web_turn(web_handler, '计算 CCO 的 logP。' + question, result_format='summary_details_v1')
+    assert complete['status'] == 'completed' and '可以辅助初筛' in complete['content']
+    assert len(seen) == 1 and question in seen[0] and 'logp' in seen[0]
+    runs = web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
+    assert [run['tool_name'] for run in runs] == ['property_calculator']
+
+
+def test_requested_origin_cannot_complete_a_missing_interpretation(web_handler, monkeypatch):
+    from unittest.mock import AsyncMock
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'origin': 2,
+        'interpret': 'descriptor_significance', 'question': [3]}
+    explain = AsyncMock(side_effect=RuntimeError('unavailable'))
+    monkeypatch.setattr('src.web.models.generate_for_chat', explain)
+    complete, _ = run_web_turn(web_handler, '计算 CCO 的 logP。这个数怎么来的？它对初筛有什么参考价值？',
+                               result_format='summary_details_v1')
+    assert complete['status'] == 'partial' and '非实测' in complete['content']
+    assert '说明未生成' in complete['content']
+    explain.assert_awaited_once()
+    assert len(web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)) == 1
+
+
+@pytest.mark.parametrize('additional', ['请预测 CCO 的口服吸收。', '请检查 Lipinski 规则。', '请重新计算 CCN 的 logP。'])
+def test_interpretation_cannot_hide_an_additional_operation(web_handler, additional):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {},
+        'interpret': 'oral_significance', 'question': [2, 3]}
+    complete, _ = run_web_turn(web_handler, '计算 CCO 的 logP。这对初筛有什么参考价值？' + additional)
+    assert complete['status'] != 'completed'
+    assert not web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
 
 
 def test_descriptor_significance_does_not_hide_unknown_metric(web_handler):
@@ -1553,6 +1613,7 @@ def test_comparison_clause_cannot_hide_unknown_metrics(web_handler):
 
 
 def test_labeled_oral_lead_comparison_has_no_drug_name_warning(web_handler, monkeypatch):
+    web_handler.model.property_delivery = {'work': [1, 2, 3], 'fields': {}, 'interpret': 'oral_screening_choice', 'question': [4, 5]}
     async def explanation(*args, **kwargs):
         return '分子量和 logP 可用于描述分子的理化特征，不能单独决定口服表现。'
 
@@ -1567,6 +1628,7 @@ def test_labeled_oral_lead_comparison_has_no_drug_name_warning(web_handler, monk
 
 
 def test_oral_screening_keeps_calculated_results_and_partial_status(web_handler, monkeypatch):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'oral_screening_choice', 'question': [2]}
     async def explanation(*args, **kwargs):
         return '分子量、logP 和 TPSA 可用于初步描述分子的理化特征。'
 

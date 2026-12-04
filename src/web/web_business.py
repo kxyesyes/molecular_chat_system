@@ -178,6 +178,22 @@ def activity_explanation_text(answer, query):
                   + r')(?![A-Za-z0-9_-])', lambda match: labels[match[0]], answer) if labels else answer
 
 
+def bound_property_calculation(query):
+    bound_pattern = (
+        r'(.+?)[，,]\s*(?:并|并且)?\s*判断\s*(?:其|该分子的|这个分子的)?\s*'
+        r'(?:分子量|MW|logP|TPSA|QED|HBA|HBD)\s*(?:是否)?\s*'
+        r'(?:不超过|不大于|不低于|不小于|小于|低于|大于|高于|<=|>=|≤|≥|<|>)\s*'
+        r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*'
+        r'(?:Da|g/mol|g·mol-1|Å²|A²|A2)?\s*[。.!！?？]?\s*')
+    bound_question = re.fullmatch(bound_pattern, query, re.I)
+    if bound_question:
+        from src.agent.property_constraints import requested_property_bounds
+        bounds, unknown = requested_property_bounds(query)
+        if len(bounds) == 1 and not unknown:
+            return bound_question.group(1)
+    return None
+
+
 class WebTurnProjection:
     def __init__(self, query, session_id, history, *, reverse_boundary=None):
         from src.agent.activity_evidence_inspection import split_concept_prior_value
@@ -258,25 +274,12 @@ class WebTurnProjection:
             else {'content': _BIOAVAILABILITY_UNAVAILABLE, 'status': 'not_calculated'} if bioavailability_mixed
             else activity_inspection_view)
         self.property_explanation = None
-        self.property_calculation_query = None
         self.descriptor_repeat_of = None
         self.repeated_batch = None
         self.display_extrema = ()
-        self.property_bound_question = False
         self.missing_property_outputs = ()
-        bound_pattern = (
-            r'(.+?)[，,]\s*(?:并|并且)?\s*判断\s*(?:其|该分子的|这个分子的)?\s*'
-            r'(?:分子量|MW|logP|TPSA|QED|HBA|HBD)\s*(?:是否)?\s*'
-            r'(?:不超过|不大于|不低于|不小于|小于|低于|大于|高于|<=|>=|≤|≥|<|>)\s*'
-            r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*'
-            r'(?:Da|g/mol|g·mol-1|Å²|A²|A2)?\s*[。.!！?？]?\s*')
-        bound_question = re.fullmatch(bound_pattern, query, re.I)
-        if bound_question:
-            from src.agent.property_constraints import requested_property_bounds
-            bounds, unknown = requested_property_bounds(query)
-            if len(bounds) == 1 and not unknown:
-                self.property_calculation_query = bound_question.group(1)
-                self.property_bound_question = True
+        self.property_calculation_query = bound_property_calculation(query)
+        self.property_bound_question = self.property_calculation_query is not None
         comparison_request = re.fullmatch(
             r'(.+?)[，,]\s*(?:并|并且|以及)\s*(?:比较|对比)(?:这些)?结果[。.!！?？]?\s*',
             query.strip())
@@ -301,49 +304,7 @@ class WebTurnProjection:
                 self.property_calculation_query = f'计算 {weights[1]} 和 {weights[2]} 的分子量。'
                 self.property_comparison_requested = True
         self.property_origin_requested = False
-        significance = re.fullmatch(
-            r'(.+?)[，,]\s*(?:并|以及)?\s*(?:说明|解释)(?:这个|该|这些)?'
-            r'(?:数值|结果|指标|描述符)对药物设计的意义[。.!！?？]?\s*', query.strip())
-        if significance:
-            self.property_explanation = 'descriptor_significance'
-            self.property_calculation_query = significance.group(1)
-        efficacy = re.fullmatch(
-            r'(.+?)[，,]\s*(?:并|以及)?\s*(?:说明|解释)(?:这些|上述)(?:计算)?(?:性质|指标|描述符)'
-            r'能否直接证明(?:它们|哪个分子|哪一种)(?:具有)?(?:更好|更强)的?药效[。.!！?？]?\s*',
-            query.strip())
-        if efficacy:
-            self.property_explanation = 'efficacy_limit'
-            self.property_calculation_query = efficacy.group(1)
-        oral = re.fullmatch(
-            r'(.+?)[，,]\s*(?:并|以及)?\s*(?:(?:说明|解释)(?:这些|上述|该)?(?:结果|指标|描述符)对口服成药性的意义|'
-            r'根据(?:这些|上述|该)(?:结果|指标|描述符)分析口服成药性(?:差异)?)'
-            r'(?:[；;]\s*不要编造实验数据)?[。.!！?？]?\s*',
-            query.strip(), re.I)
-        if oral:
-            self.property_explanation = 'oral_significance'
-            self.property_calculation_query = oral.group(1)
-        else:
-            oral_comparison = re.fullmatch(
-                r'(.+?)[，,]\s*(?:并|以及)?\s*(?:说明|解释)(?:这些|上述|两者的)?差异'
-                r'对口服吸收的意义[。.!！?？]?\s*', query.strip(), re.I)
-            if oral_comparison:
-                self.property_explanation = 'oral_comparison'
-                self.property_calculation_query = oral_comparison.group(1)
-                bound = re.fullmatch(bound_pattern, self.property_calculation_query, re.I)
-                if bound:
-                    from src.agent.property_constraints import requested_property_bounds
-                    bounds, unknown = requested_property_bounds(self.property_calculation_query)
-                    if len(bounds) == 1 and not unknown:
-                        self.property_calculation_query = bound.group(1)
-                        self.property_bound_question = True
-            oral_choice = re.fullmatch(
-                r'(.+?)[，,]\s*(?:并|以及)?\s*(?:说明|解释)(?:哪一个|哪个)更适合'
-                r'(?:口服筛选|(?:作为)?口服(?:药物)?先导物)'
-                r'(?:[，,；;]\s*(?:并)?(?:说明|解释)(?:判断的)?局限(?:性)?)?[。.!！?？]?\s*',
-                query.strip(), re.I)
-            if oral_choice:
-                self.property_explanation = 'oral_screening_choice'
-                self.property_calculation_query = oral_choice.group(1)
+        self.property_explanation_question = None
         from src.agent.contracts.concept_request import is_concept_explanation
         parts = re.split(r'(?:[，,]\s*(?:并且?|然后)|[？?。]\s*(?:再|然后)?)\s*(?=计算)', query, maxsplit=1)
         if not self.mixed_activity_discussion and len(parts) == 2 and is_concept_explanation(parts[0]):
@@ -2719,6 +2680,7 @@ class WebTurnProjection:
                         view.update(status='partial', success=False, partial=True)
                 oral_explained = (self.property_explanation == 'oral_comparison'
                     and result.success and len(rows) == 2
+                    and {'logp', 'tpsa'} <= set(result.metadata.get('metrics') or ())
                     and all(isinstance(row, dict) and isinstance(row.get('properties'), dict)
                             and all(type(row['properties'].get(key)) in (int, float)
                                     and math.isfinite(row['properties'][key]) for key in ('logp', 'tpsa'))
@@ -2752,12 +2714,11 @@ class WebTurnProjection:
                             view[field] = view.get(field, answer) + '\n\n' + explanation
                     else:
                         efficacy_explained = False
-                if not self.mixed_activity_discussion and (self.concept_calculation is not None or self.property_explanation is not None
-                        or OPTIMIZATION_INTERPRETATION.search(self.query) or re.search(
-                        r'(?:解释|说明)(?:(?:该|这个)指标的含义|(?:这些|上述|相关|该|其)?(?:数值|结果|性质|含义))', self.query)) and not (oral_explained or efficacy_explained or self.property_origin_requested):
-                    # The reviewed calculation path does not currently call
-                    # the model for interpretation. Never report the user's
-                    # separate explanation obligation as completed.
+                needs_explanation = (self.property_explanation or self.concept_calculation
+                    or OPTIMIZATION_INTERPRETATION.search(self.query) or (not self.property_origin_requested and re.search(
+                        r'(?:解释|说明)(?:(?:该|这个)指标的含义|(?:这些|上述|相关|该|其)?(?:数值|结果|性质|含义))', self.query)))
+                if needs_explanation and not (self.mixed_activity_discussion or oral_explained or efficacy_explained):
+                    # Keep the calculation visible while the interpretation is pending.
                     if view is None:
                         from .decision_chat import scientific_display_answer
                         answer = scientific_display_answer(result.tool_results, concise=True,
@@ -2776,6 +2737,7 @@ class WebTurnProjection:
                         view['concept_question'] = self.concept_calculation[0]
                     if self.property_explanation is not None:
                         view['property_explanation'] = self.property_explanation
+                        view['property_explanation_question'] = self.property_explanation_question
                     view.update(status='partial', success=False, partial=True)
                 return view
             from src.agent.planning.request_parsing import positive_intent_text

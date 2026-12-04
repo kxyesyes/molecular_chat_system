@@ -433,50 +433,62 @@ def test_a_collective_subject_count_checks_the_complete_structure_list(subjects,
     assert (plan.smiles.splitlines() if plan.status == 'ready' else []) == expected
 
 
+def review_interpretation(query, purpose, work, question):
+    import asyncio
+    from unittest.mock import patch
+    from src.web.property_delivery import delivery_candidates, review_property_delivery
+
+    plan = ScientificObligationCompiler().compile(query)
+    offered = delivery_candidates(query, plan)
+    assert offered == {}
+    proposal = {'work': work, 'fields': {}, 'interpret': purpose, 'question': question}
+    with patch('src.web.property_delivery._read_decision', return_value=proposal):
+        return asyncio.run(review_property_delivery(None, None, query, offered, plan))
+
+
 def test_oral_significance_explanation_retains_both_calculation_and_explanation():
-    from src.web.web_business import WebTurnProjection
     query = ('比较阿司匹林（CC(=O)Oc1ccccc1C(=O)O）和布洛芬（CC(C)Cc1ccc(C(C)C(=O)O)cc1）'
              '的分子量、LogP 和氢键供受体，并说明结果对口服成药性的意义。')
-    projection = WebTurnProjection(query, 'test-session', [])
-    assert projection.property_explanation == 'oral_significance'
-    plan = ScientificObligationCompiler().compile(projection.execution_query())
+    delivery = review_interpretation(query, 'oral_significance', [1], [2])
+    assert delivery.interpretation == 'oral_significance'
+    plan = delivery.plan
     assert plan.status == 'ready'
     assert plan.required_tools == ('property_calculator',)
     assert len(plan.smiles.split('\n')) == 2
 
 
 def test_property_comparison_with_efficacy_limit_preserves_both_obligations():
-    from src.web.web_business import WebTurnProjection
+    from src.web.property_delivery import delivery_candidates
+    from src.web.decision_request import DecisionAdmissionError
     query = ('请比较阿司匹林 CC(=O)Oc1ccccc1C(=O)O 和对乙酰氨基酚 CC(=O)Nc1ccc(O)cc1'
              ' 的分子量、LogP、TPSA、氢键供受体数，并说明这些计算性质能否直接证明它们具有更好的药效。')
-    projection = WebTurnProjection(query, 'test-session', [])
-    assert projection.property_explanation == 'efficacy_limit'
-    plan = ScientificObligationCompiler().compile(projection.execution_query())
+    delivery = review_interpretation(query, 'efficacy_limit', [1], [2])
+    assert delivery.interpretation == 'efficacy_limit'
+    plan = delivery.plan
     assert plan.status == 'ready' and plan.required_tools == ('property_calculator',)
     assert len(plan.smiles.split('\n')) == 2
     assert set(plan.metrics) == {'mw', 'logp', 'tpsa', 'hba', 'hbd'}
     bad = query.replace('LogP、TPSA', 'LogP、FooMetric、TPSA')
-    assert ScientificObligationCompiler().compile(WebTurnProjection(bad, 'test-session', []).execution_query()).status == 'rejected'
+    with pytest.raises(DecisionAdmissionError):
+        review_interpretation(bad, 'efficacy_limit', [1], [2])
     extra = query + '请预测 CCO 的活性。'
-    assert WebTurnProjection(extra, 'test-session', []).property_explanation != 'efficacy_limit'
+    assert delivery_candidates(extra, ScientificObligationCompiler().compile(extra)) is None
 
 
 def test_oral_significance_understands_descriptor_wording():
-    from src.web.web_business import WebTurnProjection
     query = '比较 CCO 和 CCN 的分子量和 LogP，并解释这些指标对口服成药性的意义。'
-    projection = WebTurnProjection(query, 'test-session', [])
-    assert projection.property_explanation == 'oral_significance'
-    assert ScientificObligationCompiler().compile(projection.execution_query()).status == 'ready'
+    delivery = review_interpretation(query, 'oral_significance', [1], [2])
+    assert delivery.interpretation == 'oral_significance'
+    assert delivery.plan.status == 'ready'
 
 
 def test_oral_comparison_from_calculated_results_preserves_user_request():
-    from src.web.web_business import WebTurnProjection
     query = ('请比较阿司匹林（SMILES: CC(=O)Oc1ccccc1C(=O)O）和'
              '布洛芬（SMILES: CC(C)Cc1ccc(cc1)C(C)C(=O)O）的分子量、LogP、'
              '氢键供体和受体数，并根据这些结果分析口服成药性差异；不要编造实验数据。')
-    projection = WebTurnProjection(query, 'test-session', [])
-    assert projection.property_explanation == 'oral_significance'
-    plan = ScientificObligationCompiler().compile(projection.execution_query())
+    delivery = review_interpretation(query, 'oral_significance', [1], [2, 3])
+    assert delivery.interpretation == 'oral_significance'
+    plan = delivery.plan
     assert plan.status == 'ready'
     assert len(plan.smiles.split('\n')) == 2
     assert set(plan.metrics) == {'mw', 'logp', 'hba', 'hbd'}
@@ -491,23 +503,21 @@ def test_oral_comparison_does_not_hide_unknown_metric():
 
 
 def test_oral_screening_question_preserves_supported_calculation_and_unresolved_choice():
-    from src.web.web_business import WebTurnProjection
     query = '比较 CCO 和 CCN 的分子量、logP 和 TPSA，并说明哪一个更适合口服筛选。'
-    projection = WebTurnProjection(query, 'test-session', [])
-    assert projection.property_explanation == 'oral_screening_choice'
-    plan = ScientificObligationCompiler().compile(projection.execution_query())
+    delivery = review_interpretation(query, 'oral_screening_choice', [1], [2])
+    assert delivery.interpretation == 'oral_screening_choice'
+    plan = delivery.plan
     assert plan.status == 'ready'
     assert set(plan.metrics) == {'mw', 'logp', 'tpsa'}
 
 
 def test_oral_lead_choice_keeps_explicit_structures_and_requested_descriptors():
-    from src.web.web_business import WebTurnProjection
     query = ('比较两个候选分子：A 的 SMILES 是 CC(=O)Oc1ccccc1C(=O)O，'
              'B 的 SMILES 是 CC(C)Cc1ccc(cc1)[C@@H](C)C(=O)O。'
              '请计算它们的分子量和 LogP，说明哪个更适合作为口服药物先导物，并说明判断的局限。')
-    projection = WebTurnProjection(query, 'test-session', [])
-    assert projection.property_explanation == 'oral_screening_choice'
-    plan = ScientificObligationCompiler().compile(projection.execution_query())
+    delivery = review_interpretation(query, 'oral_screening_choice', [1, 2, 3], [4, 5])
+    assert delivery.interpretation == 'oral_screening_choice'
+    plan = delivery.plan
     assert plan.status == 'ready'
     assert plan.smiles.split('\n') == ['CC(=O)Oc1ccccc1C(=O)O',
                                        'CC(C)Cc1ccc(cc1)[C@@H](C)C(=O)O']
