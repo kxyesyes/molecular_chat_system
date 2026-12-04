@@ -109,7 +109,9 @@ verified observation arrives, propose drug_likeness_assessment for the single ro
 selected by its field and min/max order. Compare raw_properties when available; only a tie at the available
 precision requires asking which molecule to use. Send just steps
 while this dependency remains bound. If you repeat dependency, keep its field, order and ordered subjects unchanged.
-If review_rule_subjects is present, bind the user's current ranking request to those verified subjects. In the same plan_goal
+If review_rule_subjects is present, decide from the whole request whether the rules apply to every row or to a ranked row.
+For every row include dependency:null and check the full batch in supplied order. If the scope is unclear, clarify.
+For a ranked row, bind the user's current ranking request to those verified subjects. In the same plan_goal
 arguments as steps include dependency: {"field":"molecular_weight" or "logp","order":"min" or "max",
 "subject_ids":[all offered smiles IDs in supplied order]}, or null for an independent new goal.
 Use only these subjects. After the revision is accepted, submit ordinary steps again.

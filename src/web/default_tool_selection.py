@@ -61,6 +61,16 @@ def eligible_default_question(query):
                 and not is_concept_explanation(query))
 
 
+def table_rule_operation(query):
+    """Admit a read-only rules operation without deciding which rows it applies to."""
+    from src.agent.scientific_session.web_requirements import named_analysis_tools
+    operation = positive_intent_text(query)
+    tools = set(named_analysis_tools(operation))
+    if 'drug_likeness_assessment' not in tools and not requests_ranked_rule_check(operation):
+        return False
+    return tools <= {'drug_likeness_assessment', 'property_calculator'} and eligible_default_question(query)
+
+
 def selection_subjects(query, *, referenced_smiles=(), for_read=False):
     """Explicit, whole user inputs take priority over already verified socket references."""
     if not for_read and not eligible_default_question(query):

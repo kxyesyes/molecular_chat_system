@@ -2553,22 +2553,21 @@ class WebDecisionRuntime:
                 execution_payload = {**turn.payload, 'message': (
                     quantity_prediction.prediction or quantity_prediction.pending_prediction)}
             # A flat workflow cannot bind a later check to the winner of an earlier comparison.
-            from .default_tool_selection import eligible_default_question, requests_ranked_rule_check, selection_subjects
+            from .default_tool_selection import requests_ranked_rule_check, selection_subjects, table_rule_operation
             if (not turn.tool_free_consultation and envelope.enable_tools and envelope.reference is None
-                    and envelope.selection is None
-                    and requests_ranked_rule_check(envelope.query)
+                    and envelope.selection is None and not used_displayed_row and table_rule_operation(envelope.query)
                     and (turn.scientific_plan is None or turn.scientific_plan.missing_fields == ('smiles',)
                          or turn.scientific_plan.status == 'ready' and
                          set(turn.scientific_plan.required_tools) <= {'property_calculator', 'drug_likeness_assessment'})):
                 subjects = selection_subjects(envelope.query)
-                conditional_selection = len(subjects) > 1
-                if not subjects and eligible_default_question(envelope.query):
+                conditional_selection = len(subjects) > 1 and requests_ranked_rule_check(envelope.query)
+                if not subjects and table.get('batch_property_evidence'):
                     from .goal_delivery import execute_goal, inherit_property_batch
                     from .goal_planning import GoalState
                     from .goal_tools import GoalTools
                     state = GoalState(envelope.query)
                     inherit_property_batch(state, projection.history, envelope.session_id, GoalTools(self.registry))
-                    if state.previous:
+                    if state.rank_subjects:
                         turn.goal = state
                         await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
                         return

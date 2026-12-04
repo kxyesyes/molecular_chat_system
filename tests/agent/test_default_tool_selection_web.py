@@ -212,20 +212,20 @@ def test_default_chat_selects_only_the_missing_real_check_and_keeps_the_batch(ac
     asyncio.run(run())
 
 
-def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_goal_mode(actual_app):
+@pytest.mark.parametrize('scope,followup', [
+    ('ranked', '只给较轻的那个查 Lipinski 规则。'),
+    ('ranked', '按质量从低到高排，排头那一行送去做 Lipinski。'),
+    ('all', '这张表有几行就给我做几份 Lipinski，照原顺序交回来。'),
+], ids=['lighter', 'first-ranked-row', 'every-row'])
+def test_rule_followup_uses_the_current_property_table_in_chat_and_goal_mode(actual_app, scope, followup):
     from src.agent.evidence import EvidenceLedger
 
     async def run():
-        followup = '只给较轻的那个查 Lipinski 规则。'
-        missing_dependency_repaired = False
+        reviewed_batches = []
         async def respond(payload):
-            nonlocal missing_dependency_repaired
             prompt = json.loads(payload['messages'][-1]['content'])
             if 'subjects' in prompt:
                 ids = list(prompt['subjects'])
-                if prompt['query'] == followup:
-                    return dict(version='1', action='tool', tool_name='plan_goal', purpose='按质量选择分子',
-                                arguments={'dependency': dict(field='molecular_weight', order='min', subject_ids=ids)})
                 return dict(version='1', action='tool', tool_name='property_calculator', purpose='比较质量',
                             arguments={'subject_ids': ids})
             observations = prompt.get('observations', [])
@@ -237,9 +237,10 @@ def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_go
                             evidence_ids=[row['id'] for row in observations])
             rows = properties['facts']
             winner = min(rows, key=lambda r: r['raw_properties']['molecular_weight'])['smiles']
+            chosen = [winner] if scope == 'ranked' else [r['smiles'] for r in rows]
             args = {'steps': [
                 dict(tool_name='property_calculator', arguments={'smiles': [r['smiles'] for r in rows]}),
-                dict(tool_name='drug_likeness_assessment', arguments={'smiles': [winner]}),
+                dict(tool_name='drug_likeness_assessment', arguments={'smiles': chosen}),
             ]}
             if 'review_rule_subjects' in prompt:
                 if not prompt.get('feedback'):
@@ -247,10 +248,11 @@ def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_go
                                 arguments={'steps': [args['steps'][-1]]})
                 assert 'dependency' in prompt['feedback']
                 assert all(row['tool_name'] == 'property_calculator' for row in observations)
-                missing_dependency_repaired = True
-                args['dependency'] = dict(field='molecular_weight', order='min',
-                                          subject_ids=list(prompt['review_rule_subjects']))
-            return dict(version='1', action='tool', tool_name='plan_goal', purpose='只检查较轻分子', arguments=args)
+                subjects = prompt['review_rule_subjects']
+                reviewed_batches.append(list(subjects.values()))
+                args['dependency'] = (dict(field='molecular_weight', order='min', subject_ids=list(subjects))
+                                      if scope == 'ranked' else None)
+            return dict(version='1', action='tool', tool_name='plan_goal', purpose='按本次范围检查候选', arguments=args)
 
         async with actual_app(ordinary_policy=None, respond=respond) as bundle:
             store = bundle.app.agent_state_store
@@ -266,9 +268,10 @@ def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_go
                     assert result['status'] == 'completed', result['final_answer']
                     assert [f['tool'] for f in frames if f.get('phase') == 'running'] == ['drug_likeness_assessment']
                     receipt, = store.get_run(result['trace_id'])['metadata']['goal_receipts']
+                    expected_input = winner if scope == 'ranked' else '\n'.join(batch)
                     assert receipt['provenance']['input_digest'] == EvidenceLedger.output_digest(
-                        ['drug_likeness_assessment', receipt['tool_version'], {'query': winner}])
-                assert missing_dependency_repaired
+                        ['drug_likeness_assessment', receipt['tool_version'], {'query': expected_input}])
+                assert reviewed_batches == [['CCO', 'CCN'], ['CO', 'CCC']]
             async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as fresh:
                 await fresh.ready()
                 frames = await fresh.turn({'type': 'goal_start', 'message': followup, 'enable_tools': True})

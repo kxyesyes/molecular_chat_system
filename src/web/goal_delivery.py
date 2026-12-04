@@ -26,7 +26,9 @@ def valid_goal_text(value, limit):
 
 def inherit_property_batch(state, history, owner, tools):
     """Hand the last delivered descriptor table to Pi under its producing version."""
-    from .default_tool_selection import requests_ranked_rule_check, selection_subjects
+    from .default_tool_selection import requests_ranked_rule_check, selection_subjects, table_rule_operation
+    from src.agent.contracts.displayed_row import descriptor_positions
+    from .goal_condition import threshold_request
     from .decision_chat import property_table
     from .property_comparison import descriptor_context
     if state.revision != 1 or state.previous or state.pending_candidate:
@@ -64,7 +66,10 @@ def inherit_property_batch(state, history, owner, tools):
     state.previous = {step.key: record}
     if state.filter_reply in ('preview', 'defer') and not explicit:
         state.referenced_smiles = tuple(values)
-    if not state.rule_dependency and requests_ranked_rule_check(state.goal):
+    if (len(values) >= 2 and not state.rule_dependency and not state.filter_reply
+            and (not context.get('property_evidence') or requests_ranked_rule_check(state.goal))
+            and table_rule_operation(state.goal) and not descriptor_positions(state.goal, len(values))
+            and not threshold_request(state.goal, state.previous_condition)):
         state.rank_subjects = {f'smiles:{i}': value for i, value in enumerate(values, 1)}
 
 
