@@ -304,7 +304,7 @@ def _checked_report(steps, observations, *, notice='', status='completed', diffe
                         sorted_view = False
                 paragraphs.append(property_table([(rows[i]['smiles'], rows[i]) for i in positions], metrics,
                     original_positions=[i + 1 for i in positions] if sorted_view else None))
-                if compare:
+                if compare or comparison_owner:
                     comparison = batch_descriptor_comparison(
                         [{'smiles': row['smiles'], 'properties': row, 'raw_properties': row.get('raw_properties')}
                          for row in rows], metrics)
@@ -337,11 +337,15 @@ def _checked_report(steps, observations, *, notice='', status='completed', diffe
                             table = comparison['content']
                         else:
                             complete = False
+                            table += '\n\n' + comparison['content']
                     paragraphs.append(table)
                     if not complete and status == 'completed':
                         status = 'partial'
                 else:
                     paragraphs.append(_admet_display_answer(facts, include_provenance=False))
+                    if comparison_owner:
+                        paragraphs.append('要比较这些预测，请指定 ADMET 端点。')
+                        status = 'partial'
             elif not observation['ok']:
                 name = 'Lipinski 规则检查' if lipinski and step.tool_name == 'drug_likeness_assessment' else TOOL_LABELS[step.tool_name]
                 subjects = step.arguments.get('smiles', [step.arguments.get('uniprot_id')])

@@ -88,7 +88,7 @@ def descriptor_rows(projection):
         row = single.get('descriptor_row') or single
         return context, [{**row, 'smiles': single['canonical_smiles']}]
     # A mixed scientific workflow can publish descriptor cells inside its candidate table.
-    # The view may read them, but only physical property_rows can authorize a future execution.
+    # These sources identify displayed molecules. Reusing a calculation requires its physical row receipt.
     entry = projection.history[-1] if projection.history else {}
     evidence = entry.get('descriptor_candidates', entry.get('candidate_evidence'))
     return context, candidate_descriptor_rows(evidence, projection.session_id)

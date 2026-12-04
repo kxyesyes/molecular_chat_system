@@ -15,6 +15,7 @@ from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, chat
     (['CCO', 'CCN'], '这两个分子', '请预测这两个分子的水溶解度，并比较预测值。', False),
     (['CO', 'CCN', 'CCO'], '上表每一行', '给上表每一行补一列 HIA_Hou 预测值。', True),
     (['CO', 'CCN', 'CCO'], '这整张表', '这整张表都补上 HIA_Hou 预测，顺便看看谁的值靠前。', True),
+    (['CCN', 'CO'], '表内分子', '给表内分子补全 ADMET 预测，再比较预测值。', True),
 ])
 def test_predict_on_current_descriptor_table(tmp_path, batch, scope, question, available):
     from src.admet.predictor import ADMETPredictor
@@ -78,11 +79,14 @@ def test_predict_on_current_descriptor_table(tmp_path, batch, scope, question, a
         result, frames = run_web_turn(handler, question, history, 'owner')
         assert [s for s, _ in backend.calls] == [batch], result
         assert [f['tool'] for f in frames if f.get('phase') == 'running'] == ['admet_predictor']
-        assert result['status'] == ('completed' if available else 'partial'), result
+        broad = '补全 ADMET' in question
+        assert result['status'] == ('completed' if available and not broad else 'partial'), result
         if not available:
             assert '未返回可用预测' in result['content'] and '水溶解度更高' not in result['content']
         elif '水溶解度' in question:
             assert '最高为 CCN，最低为 CCO' in result['content'] and '-1.5' in result['content']
+        elif broad:
+            assert '请指定 ADMET 端点' in result['content']
         else:
             assert 'HIA_Hou' in result['content'] and '0.91' in result['content']
             if '谁的值靠前' in question:
