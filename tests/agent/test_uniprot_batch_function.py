@@ -91,6 +91,89 @@ def read_back(handler, query, history, session='ordered'):
     return complete
 
 
+def saved_target_history():
+    rows = [dict(uniprot_id=acc, function=note, status='annotated', experimental=True, example_pdb=pdb)
+            for (acc, note), pdb in zip(FUNCTIONS.items(), ('1AO6', '4INS'))]
+    return [{'target_batch_evidence': dict(session_id='ordered', evidence_id='db1', rows=rows, topic='function')}]
+
+
+@pytest.mark.parametrize('question', [
+    '先讲第2项，再讲第1项，各自的功能是什么？',
+    '按 UniProt: P01308、UniProt: P02768 这个次序读出原功能注释。',
+    '按 UniProt: P01308、第1项的次序读出功能。',
+])
+def test_pi_batch_read_uses_requested_order_even_if_proposal_reverses_it(tmp_path, question):
+    from tests.agent.test_result_readback import ReadModel
+
+    history = saved_target_history()
+    proposal = dict(source='target_batch', operation='lookup', positions=[1, 2], fields=['function'])
+    model = ReadModel(proposal)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'order.sqlite'), model)
+    result = read_back(handler, question, history)
+    assert result['status'] == 'completed', result['content']
+    assert result['content'].index('P01308') < result['content'].index('P02768')
+    assert [row['uniprot_id'] for row in history[-1]['target_batch_evidence']['rows']] == list(FUNCTIONS)
+    assert len(model.calls) == 1
+
+
+@pytest.mark.parametrize('continuation', ['用同样两个角度讲第1项。', '上一个呢？'])
+def test_pi_batch_read_reuses_both_requested_fields_when_switching_rows(tmp_path, continuation):
+    from tests.agent.test_result_readback import ReadModel
+
+    history = saved_target_history()
+    model = ReadModel(dict(source='target_batch', operation='lookup', positions=[2], fields=['function', 'experimental']),
+                      dict(source='target_batch', operation='lookup', positions=[1]))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'continuation.sqlite'), model)
+    second = read_back(handler, '说说第二项做什么，连同有没有实测结构一起讲。', history)
+    assert all(term in second['content'] for term in ('P01308', 'Function B.', '4INS'))
+    first = read_back(handler, continuation, history)
+    assert first['status'] == 'completed', first['content']
+    assert all(term in first['content'] for term in ('P02768', 'Function A.', '1AO6'))
+    assert 'P01308' not in first['content'] and len(model.calls) == 2
+
+
+@pytest.mark.parametrize('question,order,expected', [
+    ('把刚才那份名单翻过来，从末尾一路讲到开头，每个蛋白做什么？', 'reverse', ['P01308', 'P02768']),
+    ('沿用刚才整张表的排列，每个蛋白做什么？', 'display', ['P02768', 'P01308']),
+    ('只读第2项的功能。', 'display', []),
+    ('只读 UniProt: P01308 的功能。', 'reverse', []),
+    ('只读 UniProt: P00533 的功能。', 'display', []),
+    ('另一个呢？', 'reverse', []),
+])
+def test_pi_whole_target_batch_order_must_respect_explicit_subset(tmp_path, question, order, expected):
+    from tests.agent.test_result_readback import ReadModel
+
+    history = saved_target_history()
+    model = ReadModel(dict(source='target_batch', operation='lookup', positions=[], row_order=order, fields=['function']))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'whole.sqlite'), model)
+    result = read_back(handler, question, history)
+    if expected:
+        assert result['status'] == 'completed', result['content']
+        assert result['content'].index(expected[0]) < result['content'].index(expected[1])
+    else:
+        assert result['status'] == 'partial' and not any(acc in result['content'] for acc in FUNCTIONS)
+    assert len(model.calls) == 1
+
+
+def test_reading_whole_target_table_clears_single_focus_and_keeps_original_slots():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+
+    history = saved_target_history()
+    history[-1]['target_batch_evidence']['selected_position'] = 1
+    qry = WebTurnProjection('把名单从末尾读到开头。', 'ordered', history)
+    whole = dict(source='target_batch', operation='lookup', positions=[], row_order='reverse',
+                 scope='existing', remaining='', fields=['experimental'])
+    result = read_displayed(qry, whole)
+    assert result['status'] == 'completed' and result['content'].index('4INS') < result['content'].index('1AO6')
+    table = qry.entry['target_batch_evidence']
+    assert table['selected_position'] is None and [row['uniprot_id'] for row in table['rows']] == list(FUNCTIONS)
+    relative = WebTurnProjection('另一个呢？', 'ordered', [qry.entry])
+    result = read_displayed(relative, dict(source='target_batch', operation='lookup', positions=[2],
+                                           scope='existing', remaining=''))
+    assert result['status'] == 'partial' and '4INS' not in result['content']
+
+
 @pytest.mark.parametrize('first,second', [('P02768', 'P01308'), ('P01308', 'P02768')])
 def test_batch_followups_preserve_order_through_second_then_first(monkeypatch, tmp_path, first, second):
     handler, calls = make_batch_handler(monkeypatch, tmp_path, **{second: 'structures_unavailable'})

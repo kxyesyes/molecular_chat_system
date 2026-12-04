@@ -35,6 +35,8 @@ def read_prompt(catalog, *, repair=False):
         shape('target', 'lookup', fields=['function', 'resolution'])
     if 'target_batch' in catalog:
         shape('target_batch', 'lookup', [1], fields=['function', 'experimental'])
+        shape('target_batch', 'lookup', [2])
+        shape('target_batch', 'lookup', row_order='reverse', fields=['function'])
     return ('Resolve a reference to a previously displayed result. Propose one local view with action "tool", '
             'tool_name "read_displayed_result", arguments containing the chosen object below, and a short purpose. '
             'This is a read proposal only. The server computes all values. Do not invent a value or write an answer. '
@@ -46,6 +48,10 @@ def read_prompt(catalog, *, repair=False):
                'selection changed. Use this when asked for a reason with supporting measurements. Those measurements '
                'are part of the same explanation; use an empty remaining. Use [] to explain the whole batch.'
                if 'filter' in catalog.get('descriptors', {}) else '')
+            + ('. For a target_batch continuation with the same questions about another row, omit fields '
+               'to repeat all previous_fields. For a changed question specify the new fields. '
+               'For the entire target_batch use positions [] and row_order "display" or "reverse".'
+               if 'target_batch' in catalog else '')
             + '. Set remaining to the full verbatim suffix for ANY second instruction, including a second table read, '
             'after the first clause. Otherwise use an empty string. For two requests separated by a dash read only '
             'the first and copy everything after the dash into remaining. A row identity (e.g., requested SMILES) '
@@ -148,8 +154,10 @@ def catalog(projection):
     target = projection._target_facts(previous, projection.session_id)
     batch = target.get('target_batch_evidence')
     if batch and batch.get('evidence_id') and batch.get('rows'):
+        from src.agent.target_structure_followup import target_batch_fields
         result['target_batch'] = {'rows': [row['uniprot_id'] for row in batch['rows']],
-                                  'fields': ['function', 'experimental'], 'previous_field': batch['topic']}
+                                  'fields': ['function', 'experimental'], 'previous_fields': target_batch_fields(batch),
+                                  'selected_position': batch.get('selected_position')}
     if 'target_structure_evidence' in target or 'target_function_evidence' in target:
         function = target.get('target_function_evidence', {})
         structures = target.get('target_structure_evidence', {}).get('structures', [])
@@ -181,6 +189,10 @@ def receipt_backed(projection, offered):
     return False
 
 
+def _whole_batch_positions(row_order, size):
+    return range(size, 0, -1) if row_order == 'reverse' else range(1, size + 1)
+
+
 def valid(read, offered):
     keys = {'source', 'scope', 'remaining', 'operation', 'positions'}
     if 'row_ref' in read:
@@ -207,6 +219,14 @@ def valid(read, offered):
         return (len(positions) <= 1 and (op == 'inspect' and set(read) == keys
                 or op == 'rank_consistent' and not positions and set(read) == keys
                 or op == 'conversion' and set(read) == keys | {'unit'} and read['unit'] in ('nM', 'μM')))
+    if source == 'target_batch':
+        if not positions:
+            if 'row_ref' in read or read.get('row_order') not in ('display', 'reverse'):
+                return False
+            keys.add('row_order')
+            positions = _whole_batch_positions(read['row_order'], len(offered['rows']))
+        if 'fields' not in read:
+            return op == 'lookup' and bool(positions) and set(read) == keys
     fields = read.get('fields')
     return (source in ('target', 'target_batch') and op == 'lookup' and (bool(positions) == (source == 'target_batch'))
             and set(read) == keys | {'fields'}
@@ -224,7 +244,7 @@ def read_displayed(projection, read):
     projection._retain_acknowledged_results()
     positions = read['positions']
     from .default_tool_selection import selection_subjects
-    subjects = selection_subjects(query, for_read=source in ('descriptors', 'activity'))
+    subjects = selection_subjects(query, for_read=source in ('descriptors', 'activity', 'target_batch'))
     if source in ('descriptors', 'activity') and not subjects:
         from src.system.molecular_input_parser import _MARKER
         if any(re.match(r'[`\'"A-Za-z0-9\[]', query[m.end():]) for m in _MARKER.finditer(query)):
@@ -249,6 +269,14 @@ def read_displayed(projection, read):
         return {'status': 'completed' if all(view['status'] == 'completed' for view in views) else 'partial',
                 'content': '\n\n'.join(view['content'] for view in views)}
     order = offered['rows']
+    if source == 'target_batch' and subjects:
+        # Resolve literal accessions at their place in the row expression so a
+        # mixed list of accessions and ordinals preserves its written order.
+        if any(not key.startswith('uniprot:') or value not in order for key, value in subjects.items()):
+            return {'status': 'partial', 'content': '指定对象与这批结果不一致，请核对原清单。'}
+        from .default_tool_selection import bind_accession_rows
+        query = bind_accession_rows(query, {value: order.index(value) + 1 for value in subjects.values()})
+        subjects = {}
     try:
         named = descriptor_positions(query, len(order))
     except ValueError:
@@ -268,6 +296,9 @@ def read_displayed(projection, read):
         pos = order.index(value) + 1
         if pos not in named:
             named.append(pos)
+    if not named and source == 'target_batch' and 'row_order' in read:
+        if displayed_row_position(query, offered.get('selected_position') or 0, count=len(order)) is not None:
+            return {'status': 'partial', 'content': '请核对要读的本批序号。'}
     if not named and positions:
         active = offered.get('selected_position')
         if offered.get('selected') in order:
@@ -295,13 +326,14 @@ def read_displayed(projection, read):
         return {'status': 'partial', 'content': f'请核对本批 {len(order)} 项中的原始序号。'}
     op = read['operation']
     if source == 'target_batch':
-        from src.agent.target_structure_followup import target_batch_row
-        batch = previous['target_batch_evidence']
-        views = [target_batch_row(batch, pos, 'structure' if field == 'experimental' else field)
-                 for pos in positions for field in read['fields']]
-        projection.entry['target_batch_evidence'] = views[-1]['batch']
-        return {'status': 'completed' if all(view['status'] == 'completed' for view in views) else 'partial',
-                'content': '\n\n'.join(view['content'] for view in views)}
+        from src.agent.target_structure_followup import read_target_batch
+        if 'row_order' in read:
+            positions = _whole_batch_positions(read['row_order'], len(order))
+        else:
+            positions = list(dict.fromkeys(named or positions))
+        view = read_target_batch(previous['target_batch_evidence'], positions, read.get('fields'))
+        projection.entry['target_batch_evidence'] = view.pop('batch')
+        return view
     if source == 'activity':
         from src.agent.activity_evidence_inspection import inspection_answer
         from src.agent.evidence_followup import _canonical, _converted_activity

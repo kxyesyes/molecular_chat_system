@@ -112,6 +112,15 @@ def selection_subjects(query, *, referenced_smiles=(), for_read=False):
             **{f"uniprot:{i}": value for i, value in enumerate(accessions, 1)}}
 
 
+def bind_accession_rows(query, row_numbers):
+    """Use the displayed-row grammar for accessions already bound to a table."""
+    def replace(match):
+        position = row_numbers.get(match[1].upper())
+        return match[0] if position is None else f'第{position}项'
+
+    return _IDENTIFIER.sub(replace, query)
+
+
 def requested_goal_checks(query, *, referenced_smiles=()):
     """Bind named checks to the subjects of their clauses, independent of Pi's steps."""
     from src.agent.scientific_session.web_requirements import named_analysis_tools
