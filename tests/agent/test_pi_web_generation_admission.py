@@ -45,6 +45,49 @@ def test_generation_with_no_lipinski_check_keeps_generation_only():
     assert prepare('生成两个分子，不要评估 Lipinski 五规则。').required_tools == {'llm_molecular_generator'}
 
 
+@pytest.mark.parametrize('clauses,roles', [
+    (['先计算 CCO 的分子量，', '再生成两个候选。'], ['user_molecule', 'independent_design']),
+    (['先生成两个候选，', '再计算 CCO 的分子量。'], ['independent_design', 'user_molecule']),
+])
+def test_reviewed_design_and_literal_measurement_preserve_order_and_inputs(clauses, roles):
+    from src.agent.scientific_session.web_requirements import prepare_web_requirements
+    query = ''.join(clauses)
+    prepared = prepare_web_request({'message': query}, session_id='owner', trace_id='test',
+                                   independent_step_inputs=roles)
+    req = prepared.requirements
+    assert list(req.dependencies.values()) == [(), (req.steps[0].name,)]
+    assert req.request['query'] == query
+    lookup = {s.tool_name: s for s in req.steps}
+    assert set(lookup) == {'property_calculator', 'llm_molecular_generator'}
+    assert lookup['property_calculator'].input_data == 'CCO'
+    design = lookup['llm_molecular_generator']
+    assert design.input_data['query'] == clauses[roles.index('independent_design')]
+    assert design.input_data['metadata']['requested_count'] == 2
+    assert all(step.input_binding is None for step in req.steps)
+    assert prepare_web_requirements(req, context=prepared.context, request_kind='scientific',
+        allowed_tools=prepared.allowed_tools, required_tools=prepared.required_tools) == req
+
+
+@pytest.mark.parametrize('query', [
+    '先计算 CCO 的分子量和 FooMetric，再生成两个候选。',
+    '先计算 CCO 的分子量，再生成 2.5 个候选。',
+    '先计算 CCO 的分子量。等我确认。再生成两个候选。',
+])
+def test_unbound_independent_inputs_cannot_authorize_a_design_step(query):
+    with pytest.raises(DecisionAdmissionError):
+        prepare_web_request({'message': query}, session_id='owner', trace_id='test',
+                            independent_step_inputs=['user_molecule', 'independent_design'])
+
+
+def test_generated_pronoun_cannot_bind_as_a_literal_or_be_selected_by_the_client():
+    roles = ['independent_design', 'user_molecule']
+    with pytest.raises(DecisionAdmissionError):
+        prepare_web_request({'message': '先生成两个候选，再算它们的分子量。'}, session_id='owner',
+                            trace_id='test', independent_step_inputs=roles)
+    with pytest.raises(DecisionAdmissionError):
+        prepare('先生成两个候选，再算 CCO 的分子量。', independent_step_inputs=roles)
+
+
 def test_existing_molecule_evaluation_preserves_generation_prohibition():
     prepared = prepare('不要生成分子，只评估 CCO 是否符合 Lipinski 五规则。')
     assert 'drug_likeness_assessment' in prepared.required_tools

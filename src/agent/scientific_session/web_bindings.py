@@ -210,6 +210,12 @@ class WebBindingResolver:
             return original  # Retrieval text is not an asserted molecular batch.
 
         def subject_context(context):
+            if 'independent_step_inputs' in original.metadata and context.query == original.query:
+                # This plan has a literal descriptor input and a separate design
+                # prompt. Only the sealed literal establishes the subject to
+                # compare with a later clarification.
+                literal = next(s.input_data for s in self.requirements.steps if s.tool_name == 'property_calculator')
+                return replace(context, query=literal)
             if tools == {'reverse_target_predictor'}:
                 from src.agent.routing.reverse_request import reverse_molecular_input_query
                 return replace(context, query=reverse_molecular_input_query(context.query))

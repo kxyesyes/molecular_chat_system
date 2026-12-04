@@ -283,6 +283,10 @@ def external_operation_requested(query):
         r'\b(?:email|send|delete|download|upload|export|shell|execute\s+code)\b', external_operations, re.I))
 
 
+def _explicit_design_analysis(positive, tool):
+    return re.search(r'(?:计算|评估|calculate|assess)\s*[^;；。]{0,30}(?:' + _PATTERNS[tool] + ')', positive, re.I)
+
+
 def _coverage(query, steps, workflow, *, repeated_evaluation=False):
     """Check all explicit operation families; no ignored trailing demands.
 
@@ -323,7 +327,7 @@ def _coverage(query, steps, workflow, *, repeated_evaluation=False):
             continue
         # Generation adjectives/bounds are not independent calculation calls.
         if 'llm_molecular_generator' in tools and name in {'drug_likeness_assessment', 'property_calculator'}:
-            if not re.search(r'(?:计算|评估|calculate|assess)\s*[^;；。]{0,30}(?:' + _PATTERNS[name] + ')', positive, re.I):
+            if not _explicit_design_analysis(positive, name):
                 continue
         if not tools and name in PREDICTION_SKILLS and unrouted_prediction is None:
             unrouted_prediction = name
@@ -414,6 +418,44 @@ def _prediction_plan(context, tool, selected=None):
                         {'input_type': 'molecule', 'atomic': True})
 
 
+def _independent_design_requirements(context, original, allowed):
+    """Compose two admitted requests. A sequencing dependency does not replace either step's input."""
+    from src.agent.planning.request_parsing import request_clauses
+    roles = context.metadata['independent_step_inputs']
+    clauses = request_clauses(context.query)
+    if (roles not in (['user_molecule', 'independent_design'], ['independent_design', 'user_molecule'])
+            or len(clauses) != len(roles) or context.active_skill or context.resolved_molecule
+            or context.metadata.keys() & {'selected_prediction', 'selected_target_accessions',
+                                           'repeat_evaluation', 'allow_molecular_clarification', 'tool_free_consultation'}):
+        raise ValueError(_ERROR)
+    metadata = dict(context.metadata)
+    del metadata['independent_step_inputs']
+    steps, plan_metadata = [], {}
+    for role, clause in zip(roles, clauses):
+        if role == 'user_molecule':
+            if 'property_calculator' not in allowed:
+                raise ValueError('task_requirements_not_authorized')
+            molecules = InputValidator().analyze_molecular_input(clause)
+            if molecules.blocks_execution or len(molecules.valid_smiles) != 1:
+                raise ValueError('molecular_input_required')
+            step = WorkflowStep('properties', 'property_calculator', molecules.valid_smiles[0], output_key='properties')
+        else:
+            child = compile_web_requirements(replace(context, query=clause, metadata=metadata), allowed_tools=allowed)
+            if len(child.steps) != 1:
+                raise ValueError(_ERROR)
+            step, = workflow_steps(child)
+            if step.tool_name != 'llm_molecular_generator' or step.input_binding or step.input_from:
+                raise ValueError(_ERROR)
+            plan_metadata = {**plain_json(child.metadata), 'atomic': False}
+        steps.append(step)
+    forbidden = forbidden_analysis_tools(context.query)
+    if {step.tool_name for step in steps} & forbidden:
+        raise ValueError('task_requirements_not_authorized')
+    _coverage(context.query, steps, 'molecular_design')
+    plan = WorkflowPlan('molecular_design', steps, plan_metadata)
+    return _seal_web_plan(original, plan, {steps[0].name: [], steps[1].name: [steps[0].name]}, forbidden)
+
+
 def compile_web_requirements(context, *, allowed_tools):
     """Build a sealed plan using only existing deterministic planning functions."""
     original = context_value(context)
@@ -427,6 +469,8 @@ def compile_web_requirements(context, *, allowed_tools):
         allowed &= {'rag_search'}
     if not caps.get('rag', True):
         allowed -= {'rag_search'}
+    if 'independent_step_inputs' in context.metadata:
+        return _independent_design_requirements(context, original, allowed)
     consultation = context.metadata.get('tool_free_consultation') is True
     if consultation and (context.active_skill or allowed or caps.get('scientific_tools', True)
                          or caps.get('rag', True)):
@@ -589,8 +633,7 @@ def compile_web_requirements(context, *, allowed_tools):
         if (plan.workflow_name == 'molecular_design'
                 and not any(s.tool_name == 'property_calculator' for s in plan.steps)
                 and 'property_calculator' not in forbidden
-                and re.search(r'(?:计算|评估|calculate|assess)\s*[^;；。]{0,30}(?:' + _PATTERNS['property_calculator'] + ')',
-                              positive_intent_text(context.query), re.I)):
+                and _explicit_design_analysis(positive, 'property_calculator')):
             # The legacy planner adds this exact bound step for numeric bounds.
             # Explicit calculation is the same obligation, not an opaque tool.
             from src.agent.planning.step_templates import molecular_design_steps
@@ -657,6 +700,10 @@ def compile_web_requirements(context, *, allowed_tools):
             raise ValueError('task_requirements_not_authorized')
         compiled = PlanCompiler().compile(plan, policy)
         plan, dependencies = compiled.plan, compiled.dependencies
+    return _seal_web_plan(original, plan, dependencies, forbidden)
+
+
+def _seal_web_plan(original, plan, dependencies, forbidden):
     raw = dict(version='1', profile=WEB_PROFILE_REVISION, workflow_name=plan.workflow_name,
         request=original, steps=[_step_wire(s) for s in plan.steps],
         dependencies=plain_json(dependencies), metadata=plain_json(plan.metadata),
