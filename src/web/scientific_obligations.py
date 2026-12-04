@@ -627,6 +627,10 @@ _UNSUPPORTED_CAPABILITIES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+def is_descriptor_label(text: str) -> bool:
+    return any(pattern.fullmatch(text) for _, patterns in _METRIC_PATTERNS for pattern in patterns)
+
+
 def requested_descriptor_metrics(query: str) -> tuple[Metric, ...]:
     requested = tuple(
         metric

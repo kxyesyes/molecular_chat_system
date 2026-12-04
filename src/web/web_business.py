@@ -300,14 +300,7 @@ class WebTurnProjection:
             if weights:
                 self.property_calculation_query = f'计算 {weights[1]} 和 {weights[2]} 的分子量。'
                 self.property_comparison_requested = True
-        origin = re.fullmatch(
-            r'(.+?)[，,]\s*(?:并|以及)?\s*(?:指出|说明|标明)'
-            r'(?:哪些指标是计算值|(?:这些|上述)(?:数值|结果|指标)是否(?:来自)?实验(?:测量|测定))'
-            r'[。.!！?？]?\s*',
-            query.strip())
-        self.property_origin_requested = origin is not None
-        if origin:
-            self.property_calculation_query = origin.group(1)
+        self.property_origin_requested = False
         significance = re.fullmatch(
             r'(.+?)[，,]\s*(?:并|以及)?\s*(?:说明|解释)(?:这个|该|这些)?'
             r'(?:数值|结果|指标|描述符)对药物设计的意义[。.!！?？]?\s*', query.strip())
@@ -2691,14 +2684,6 @@ class WebTurnProjection:
                                 'summary_answer': answer + ('\n\n' + comparison if comparison else ''),
                                 'status': 'partial' if incomplete else 'completed',
                                 'warnings': ['未能完成结果比较。'] if not comparison else []}
-                if self.property_origin_requested and result.success:
-                    from .decision_chat import scientific_display_answer
-                    answer = scientific_display_answer(result.tool_results, concise=True,
-                                                       metrics=result.metadata.get('metrics'))
-                    if answer:
-                        answer += '\n\n表中性质和描述符均由结构计算，非实测值。'
-                        view = {'final_answer': answer, 'summary_answer': answer,
-                                'status': 'completed', 'warnings': []}
                 if properties is not None and result.success:
                     from rdkit import Chem
                     molecule = Chem.MolFromSmiles(properties['canonical_smiles'])

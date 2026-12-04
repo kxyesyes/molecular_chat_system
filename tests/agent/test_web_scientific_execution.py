@@ -899,6 +899,7 @@ def test_descriptor_significance_does_not_hide_unknown_metric(web_handler):
 
 
 def test_property_comparison_identifies_computed_values(web_handler):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'origin': 2}
     _, frames = run_web_turn(web_handler,
         '比较 CCO 和 CCN 的理化性质，并指出哪些指标是计算值。')
     result = result_of(frames)
@@ -910,6 +911,7 @@ def test_property_comparison_identifies_computed_values(web_handler):
 
 
 def test_property_experiment_origin_and_followup_reuse_actual_evidence(web_handler):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'origin': 2}
     history = []
     session = 'property-origin-followup'
     first, _ = run_web_turn(web_handler,
@@ -920,6 +922,65 @@ def test_property_experiment_origin_and_followup_reuse_actual_evidence(web_handl
         '刚才的 LogP 是实验测得的吗？这两个数值是怎么得到的？', history=history, session=session)
     assert all(term in followup['content'] for term in ('1.31', '180.16', 'RDKit', '实验'))
     assert not result_of(frames)['tool_result_sequence']
+
+
+@pytest.mark.parametrize('question, origin', [
+    ('请计算 SMILES: CCO 的分子量和 LogP。顺带说下，这两个数是仪器量的还是结构算的？', 3),
+    ('请计算 SMILES: CCO 的分子量和 LogP。And how did you obtain those figures?', 2),
+    ('请计算 SMILES: CCO 的分子量和 LogP。表中的分子量是怎么来的？', 2),
+])
+def test_first_descriptor_calculation_delivers_requested_origin_from_one_execution(web_handler, question, origin):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'origin': origin}
+    complete, _ = run_web_turn(web_handler, question, result_format='summary_details_v1')
+    assert complete['status'] == 'completed' and '46.07' in complete['content']
+    assert '结构计算' in complete['content'] and '非实测' in complete['content']
+    run, = web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
+    assert run['tool_name'] == 'property_calculator' and run['output']['data'][0]['smiles'] == 'CCO'
+    assert sum('Review the complete descriptor request' in messages[0]['content']
+               for messages in web_handler.model.messages) == 1
+
+
+def test_known_output_format_does_not_need_a_delivery_review(web_handler):
+    complete, _ = run_web_turn(web_handler, '请计算 CCO 的分子量，并只输出工具结果。')
+    assert complete['status'] == 'completed' and '46.07' in complete['content']
+    assert '非实测' not in complete['content']
+    assert not any('Review the complete descriptor request' in messages[0]['content']
+                   for messages in web_handler.model.messages)
+
+
+@pytest.mark.parametrize('second_clause,proposal', [
+    ('它是怎么算出来的？', {}),
+    ('它是怎么算出来的？', {'work': [1], 'fields': {}, 'origin': 1}),
+    ('请对 CCN 重新计算分子量。', {'work': [1], 'fields': {}, 'origin': 2}),
+    ('请再算一次分子量。', {'work': [1], 'fields': {}, 'origin': 2}),
+])
+def test_unbound_origin_review_cannot_start_a_calculation(web_handler, second_clause, proposal):
+    web_handler.model.property_delivery = proposal
+    complete, _ = run_web_turn(web_handler, '请计算 CCO 的分子量。' + second_clause)
+    assert complete['status'] != 'completed'
+    assert not web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
+
+
+@pytest.mark.parametrize('quality_change, provenance_change', [
+    ({'evidence_id': ''}, {}), ({'validated': False}, {}),
+    ({}, {'demo_mode': True}), ({}, {'fallback_used': True}), ({}, {'output_digest': 'mismatch'}),
+])
+def test_property_origin_needs_a_valid_receipt_for_every_observation(quality_change, provenance_change):
+    from src.agent.contracts.result import AgentResult, RunOutcome
+    from src.system.scientific_contracts import ToolProvenance, ToolResult
+    from src.web.property_delivery import finish_property_delivery
+
+    receipt = ToolResult.success_result('property_calculator',
+        data=[{'smiles': 'CCO', 'properties': {'molecular_weight': 46.07}}],
+        quality={'validated': True, 'evidence_id': 'observation'},
+        provenance=ToolProvenance('property_calculator', input_digest='input'))
+    unverified = replace(receipt, quality={**receipt.quality, **quality_change},
+                         provenance=replace(receipt.provenance, **provenance_change))
+    result = AgentResult('trace', True, '', outcome=RunOutcome.COMPLETED, tool_results=[receipt, unverified])
+    view = finish_property_delivery(result, {'final_answer': '既有结果'}, ('molecular_weight',), origin=True, missing=())
+    assert result.outcome == RunOutcome.PARTIAL and view['status'] == 'partial'
+    assert '既有结果' in view['final_answer'] and '未能核实' in view['final_answer']
+    assert '非实测' not in view['final_answer']
 
 
 def test_salt_property_origin_and_followup_use_whole_input(web_handler):
@@ -1017,13 +1078,13 @@ def test_partial_property_batch_keeps_the_failed_row_and_unavailable_measurement
             return output
 
     model = PlannedWebModel()
-    model.property_delivery = {'work': [1], 'fields': {'pka': 'requested'}}
+    model.property_delivery = {'work': [1], 'fields': {'pka': 'requested'}, 'origin': 3}
     handler = make_web_handler([PartialProperties()], SQLiteAgentStateStore(tmp_path / 'partial.sqlite'), model)
     try:
-        complete, _ = run_web_turn(handler, '计算 CCO 和 CCN 的分子量。还有各自的 pKa 呢？',
+        complete, _ = run_web_turn(handler, '计算 CCO 和 CCN 的分子量。还有各自的 pKa 呢？表中的数怎么得到的？',
                                    result_format='summary_details_v1')
         assert complete['status'] == 'partial'
-        for expected in ('第 1 项 CCO', '失败', 'CCN', '45.08', '未计算 pKa'):
+        for expected in ('第 1 项 CCO', '失败', 'CCN', '45.08', '未计算 pKa', '已返回的性质均由分子结构计算'):
             assert expected in complete['content'], complete['content']
         assert len(handler.agent_system.state_store.get_tool_executions(handler.web_turns[-1].trace_id)) == 1
     finally:
@@ -1383,6 +1444,7 @@ def test_two_molecule_property_comparison_can_request_each_value(web_handler):
 
 
 def test_computed_value_explanation_does_not_hide_unknown_metric(web_handler):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'origin': 2}
     _, frames = run_web_turn(web_handler,
         '比较 CCO 和 CCN 的分子量和 FooMetric，并指出哪些指标是计算值。')
     result = result_of(frames)
