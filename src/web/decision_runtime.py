@@ -1121,7 +1121,7 @@ class WebDecisionRuntime:
         except (DecisionAdmissionError, DecisionBoundaryError, ValueError, TypeError):
             raise DecisionAdmissionError('continuation_rejected') from None
 
-    async def _terminal(self, handler, sender, turn, outcome, reason, *, question=None):
+    async def _terminal(self, handler, sender, turn, outcome, reason, *, question=None, missing_admet_structure=False):
         if turn.allocation_timed_out:
             return
         if outcome in {RunOutcome.CANCELLED, RunOutcome.FAILED}:
@@ -1131,11 +1131,13 @@ class WebDecisionRuntime:
             sender.waiting = None
             turn.next_waiting = None
         message = question or terminal_message_for_reason(reason)
-        if self.full_web and reason == 'molecular_input_required':
-            from .web_business import named_admet_request
-            if named_admet_request(turn.payload.get('message', '')):
-                message = ('请在下一条消息中提供有效结构，格式为“SMILES: 分子结构”。'
-                           '本次未调用模型或科学工具；药物名称与结构的对应关系需要核验。')
+        pending = None
+        if (self.full_web and missing_admet_structure and turn.payload.get('enable_tools', True)
+                and not (turn.payload.get('reference') or turn.payload.get('selection'))):
+            from .structure_clarification import pending_prediction
+            pending = pending_prediction(turn.payload['message'], sender.scope['agent_session_id'], turn.trace_id)
+            if pending:
+                message = '请在下一条消息提供分子的结构，可以直接粘贴，也可以写成“SMILES: 分子结构”。'
         if reason in {'request_clarification_required', 'unsupported_scientific_request'}:
             from src.agent.contracts.docking_intent import explicit_docking_action
             if explicit_docking_action(turn.payload.get('message')):
@@ -1149,6 +1151,8 @@ class WebDecisionRuntime:
             if reason in {'input_budget_exceeded', 'molecular_input_required'}:
                 result.error = AgentExecutionError(AgentErrorCode.INVALID_INPUT, message, {'reason': reason})
             turn.scientific_update = [{'user': turn.payload.get('message', ''), 'agent_used': False}]
+            if pending:
+                turn.scientific_update[0]['pending_named_admet'] = pending
             if reason == 'descriptor_row_out_of_range':
                 turn.scientific_update = [turn.scientific_projection.entry]
         if self.semantic:
@@ -1899,7 +1903,11 @@ class WebDecisionRuntime:
                 pending_table_catalog, read_molecular_row, row_read_requested)
             table_question = projection.history[-1].get('row_read_pending') if projection.history else None
             followup = None
-            if envelope.selection is None:
+            if (envelope.enable_tools and not (envelope.reference or envelope.selection or turn.tool_free_consultation)
+                    and projection.history and projection.history[-1].get('pending_named_admet')):
+                from .structure_clarification import resolve_structure_reply
+                followup = await resolve_structure_reply(self, handler, turn, projection)
+            if envelope.selection is None and followup is None:
                 def read_table(selected_table=None, selected_position=None, read_question=None):
                     return read_molecular_row(projection, getattr(sender, '_ligand_preflight', None),
                         self.references, envelope.reference, selected_table=selected_table,
@@ -2943,7 +2951,9 @@ class WebDecisionRuntime:
                     'model_decision_unavailable', 'model_authentication_failed', 'model_service_unavailable',
                     'selection_capability_unavailable',
                 } else RunOutcome.REJECTED
-                await self._terminal(handler, sender, turn, outcome, exc.code, question=exc.question)
+                from src.agent.scientific_session.web_requirements import MissingAdmetStructure
+                await self._terminal(handler, sender, turn, outcome, exc.code, question=exc.question,
+                                     missing_admet_structure=isinstance(exc.__cause__, MissingAdmetStructure))
         except asyncio.CancelledError:
             if turn.allocation_timed_out:
                 return
