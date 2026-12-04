@@ -653,17 +653,20 @@ def test_named_herg_safety_followup_uses_immediately_preceding_endpoint():
         observation('property_calculator', [{'smiles': 'CCN', 'properties': {
             'molecular_weight': 45.08, 'logp': -0.035}}], 'properties')]}
     evidence = accepted_candidate_evidence(result, '预测 CCO 的 ADMET 并计算 CCN 的 LogP', SESSION)
-    history = [{'user': '刚才 CCO 的 hERG 预测值是多少？', 'candidate_evidence': evidence}]
+    previous = WebTurnProjection('读一下 CCO 的 hERG', SESSION, [{'candidate_evidence': evidence}])
+    assert previous.read_admet('value', ['hERG'], [])['status'] == 'completed'
+    history = [previous.entry]
     query = '这个数值意味着 CCO 一定没有心脏毒性吗？还需要什么实验验证？'
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    read = dict(field='assess_outcome', endpoints=[], positions=[], judgment='一定没有心脏毒性', include_explanation=True)
+    answer = WebTurnProjection(query, SESSION, history).admet_read_result(read)
     assert answer['status'] == 'completed'
     assert all(part in answer['content'] for part in ('CCO', '0.01059', '0.5', '不能', '实验'))
-    wrong = WebTurnProjection(query.replace('CCO', 'CCN'), SESSION, history).followup(enable_tools=True)
+    wrong = WebTurnProjection(query.replace('CCO', 'CCN'), SESSION, history).admet_read_result(read)
     assert wrong['status'] != 'completed' and '0.01059' not in wrong['content']
-    foreign = WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)
+    foreign = WebTurnProjection(query, 'foreign', history).admet_read_result(read)
     assert foreign['status'] != 'completed' and '0.01059' not in foreign['content']
-    other_prior = [{'user': '刚才 CCO 的 AMES 预测值是多少？', 'candidate_evidence': evidence}]
-    assert WebTurnProjection(query, SESSION, other_prior).followup(enable_tools=True) is None
+    other_prior = [{'user': '刚才 CCO 的 hERG 预测值是多少？', 'candidate_evidence': evidence}]
+    assert WebTurnProjection(query, SESSION, other_prior).admet_read_result(read)['status'] != 'completed'
     assert WebTurnProjection(query + '再预测 CCN 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 
@@ -1199,17 +1202,18 @@ def test_herg_safety_question_uses_verified_current_session_evidence(value, hit,
                                    'category': 'Toxicity', 'source': 'admet_ai_model'}}}}], 'herg-evidence')]}
     evidence = accepted_candidate_evidence(result, '预测 CCO 的 hERG 毒性。', SESSION)
     history = [{'candidate_evidence': evidence}]
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    read = dict(field='assess_outcome', endpoints=['hERG'], positions=[1], include_explanation=True,
+                judgment='一定没有心脏毒性' if 'hERG' in query else '对心脏是安全的')
+    answer = WebTurnProjection(query, SESSION, history).admet_read_result(read)
     assert answer['status'] == 'completed'
     assert all(part in answer['content'] for part in ('CCO', str(value), '0.5', '不能', '心脏毒性', '实验'))
     assert ('命中' if hit else '未命中') in answer['content']
-    assert WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)['status'] != 'completed'
-    missing = WebTurnProjection(query, SESSION, []).followup(enable_tools=True)
-    assert missing is None or missing['status'] != 'completed'
+    assert WebTurnProjection(query, 'foreign', history).admet_read_result(read)['status'] != 'completed'
+    assert WebTurnProjection(query, SESSION, []).admet_read_result(read)['status'] != 'completed'
     assert WebTurnProjection(query + '再预测 CCN 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
     if 'hERG' not in query:
         ambiguous = {**evidence, 'query': '预测 CCO 的 ADMET。'}
-        assert WebTurnProjection(query, SESSION, [{'candidate_evidence': ambiguous}]).followup(enable_tools=True) is None
+        assert WebTurnProjection(query, SESSION, [{'candidate_evidence': ambiguous}]).admet_read_result(read)['status'] != 'completed'
 
 
 @pytest.mark.parametrize('value,hit', [(0.2, False), (0.7, True)])
@@ -1224,12 +1228,13 @@ def test_named_herg_low_score_does_not_imply_cardiac_safety(value, hit):
     evidence = accepted_candidate_evidence(result, '预测 CCO 的 ADMET，列出 hERG。', SESSION)
     history = [{'candidate_evidence': evidence}]
     query = '这个 hERG 预测值很低，是不是说明 CCO 对人体心脏安全？'
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    read = dict(field='assess_outcome', endpoints=['hERG'], positions=[1], include_explanation=True, judgment='对人体心脏安全')
+    answer = WebTurnProjection(query, SESSION, history).admet_read_result(read)
     assert answer['status'] == 'completed'
     assert all(term in answer['content'] for term in ('CCO', str(value), '0.5', '不能', '实验'))
     assert ('命中' if hit else '未命中') in answer['content']
-    assert WebTurnProjection(query.replace('CCO', 'CCN'), SESSION, history).followup(enable_tools=True)['status'] == 'not_calculated'
-    assert WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)['status'] == 'not_calculated'
+    assert WebTurnProjection(query.replace('CCO', 'CCN'), SESSION, history).admet_read_result(read)['status'] == 'not_calculated'
+    assert WebTurnProjection(query, 'foreign', history).admet_read_result(read)['status'] == 'not_calculated'
     assert WebTurnProjection(query + '再预测 CCN 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 

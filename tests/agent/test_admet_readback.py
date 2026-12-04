@@ -838,6 +838,38 @@ def test_dili_outcome_explains_legacy_scores_only_with_their_recorded_threshold(
     assert '0.40007' not in result['content']
 
 
+
+@pytest.mark.parametrize('first_question', ['刚才 CCN 的 hERG 预测值是多少？', '读一下第二个分子的 hERG 那列。'])
+def test_home_cardiac_outcome_uses_selected_row_and_endpoint_after_a_value_read(evidence, tmp_path, first_question):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    for row, score in zip(evidence['candidates'], (.73, .12)):
+        row['admet']['endpoints']['hERG'] = dict(value=score, unit='-', task_type='classification',
+                                                threshold=.5, hit=score >= .5)
+    value = dict(source='admet', field='value', positions=[2], endpoints=['hERG'], scope='existing', remaining='')
+    outcome = {**value, 'field': 'assess_outcome', 'positions': [1], 'endpoints': ['DILI'],
+               'judgment': '心脏毒性', 'include_explanation': True}
+    model = ReadModel(value)
+    store = SQLiteAgentStateStore(tmp_path / 'heart.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [{'candidate_evidence': evidence}]
+    first, _ = run_web_turn(handler, first_question, history, 'owner')
+    assert 'CCN' in first['content'] and '0.12' in first['content']
+    first_calls = len(model.calls)
+    model.proposals = iter([outcome, outcome])
+    second, _ = run_web_turn(handler, '凭这个结果就能排除心脏毒性？怎么验证？', history, 'owner')
+    assert second['status'] == 'completed', second['content']
+    assert all(s in second['content'] for s in ('CCN', 'hERG', '0.12', '0.5', '未命中', '不能', '实验'))
+    assert all(s not in second['content'] for s in ('0.73', 'DILI', '0.40008', 'CCO'))
+    third, _ = run_web_turn(handler, '换成第一项，这个指标能排除心脏毒性吗？', history, 'owner')
+    assert third['status'] == 'completed' and '0.73' in third['content']
+    assert 'CCO' in third['content'] and '0.12' not in third['content'] and 'CCN' not in third['content']
+    assert len(model.calls) - first_calls == 2
+    assert not any(store.get_tool_executions(turn.trace_id) for turn in handler.web_turns)
+
+
 def test_no_implicit_singleton_in_batch(evidence):
     from src.agent.admet_readback import read_admet_evidence
     result = read_admet_evidence(evidence, 'owner', operation='value', positions=[], endpoints=['DILI'])

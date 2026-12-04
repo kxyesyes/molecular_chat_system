@@ -666,13 +666,26 @@ class WebTurnProjection:
             positions = explicit_rows
         unresolved = []
         catalog = admet_read_catalog(evidence, self.session_id)
-        if catalog and operation == 'assess_outcome' and judgment is None:
-            explicit, _, _ = bind_admet_endpoints(catalog['endpoints'], [], query, positive, {}, '', None)
-            if not endpoints and len(explicit) == 1:
+        if catalog and operation == 'assess_outcome':
+            explicit, _, _ = bind_admet_endpoints(catalog['endpoints'], [], query, positive, {}, judgment, None)
+            if not explicit and not endpoint_refs:
+                endpoints = focus.get('endpoints', [])
+                if not endpoints:
+                    origin = evidence.get('query', '')
+                    original, _, _ = bind_admet_endpoints(catalog['endpoints'], [], origin,
+                                                           positive_intent_text(origin), {}, None, None)
+                    endpoints = original if len(original) == 1 and original[0] in catalog['endpoints'] else []
+                if not endpoints:
+                    return self._clarify_admet_read('请确认用于判断实际效果的预测指标。')
+            elif judgment is None:
+                chosen = {ENDPOINT_ALIASES.get(name.casefold(), name).casefold() for name in endpoints or explicit}
+                if not explicit or chosen != {name.casefold() for name in explicit}:
+                    return self._clarify_admet_read('请确认用于判断实际效果的预测指标。')
                 endpoints = explicit
-            chosen = {ENDPOINT_ALIASES.get(name.casefold(), name).casefold() for name in endpoints or ()}
-            if not explicit or chosen != {name.casefold() for name in explicit}:
-                return self._clarify_admet_read('请确认用于判断实际效果的预测指标。')
+            if not explicit_rows and len(rows) > 1 and len(positions) == 1:
+                positions = focus.get('positions', [])
+                if len(positions) != 1:
+                    return self._clarify_admet_read('请指定用于判断的候选编号或结构。')
         if not endpoints:
             endpoints = focus.get('endpoints', [])
         if catalog:
@@ -1767,72 +1780,6 @@ class WebTurnProjection:
                     '但不能仅凭该预测判断它在人体中更安全或更不安全；'
                     '还需结合模型适用域、hERG 实验、暴露水平及其他安全性证据。'),
                     'status': 'completed'}
-        herg_safety_question = re.fullmatch(
-            r'(?:这个|该|刚才的)\s*hERG\s*预测值(?:是否|能否)(?:说明|意味着|证明)'
-            r'(?:该|这个)分子(?:一定|必然)(?:没有|不会有)心脏毒性[？?。]?',
-            self.query.strip(), re.I)
-        natural_herg_safety = re.fullmatch(
-            r'(?:这个|该|刚才的)\s*hERG\s*(?:预测值|分数)(?:很|比较|较)?低[，,]\s*'
-            r'(?:是不是|是否|能否)(?:说明|意味着|证明)\s*(?P<smiles>[^\s，,。？?]+)\s*'
-            r'对(?:人体)?心脏(?:是)?安全(?:的)?[？?。]?', self.query.strip(), re.I)
-        previous_evidence = self.history[-1].get('candidate_evidence') if self.history else None
-        named_herg_safety = re.fullmatch(
-            r'(?:这个|该)(?:数值|预测值|结果)(?:是否|是不是|意味着|能否)(?:说明|意味着|证明)?\s*'
-            r'(?P<smiles>\S+)\s*(?:一定|必然)(?:没有|不会有)心脏毒性吗[？?]'
-            r'\s*(?:还)?需要(?:什么|哪些)实验(?:来)?验证[？?。]?', self.query.strip(), re.I)
-        prior_endpoint = re.fullmatch(
-            r'(?:刚才|上一轮|上次)\s*(?P<smiles>\S+)\s*的\s*hERG\s*预测值是多少[？?。]?',
-            self.history[-1].get('user', '').strip() if self.history else '', re.I)
-        if named_herg_safety and prior_endpoint and enable_tools:
-            from src.agent.candidate_evidence_followup import _canonical
-            requested = _canonical(named_herg_safety.group('smiles'))
-            previous = _canonical(prior_endpoint.group('smiles'))
-            rows = previous_evidence.get('candidates', []) if isinstance(previous_evidence, dict) else []
-            row = next((item for item in rows if item.get('canonical_smiles') == requested), None)
-            if (requested and requested == previous and isinstance(previous_evidence, dict)
-                    and previous_evidence.get('session_id') == self.session_id
-                    and row and any(source.get('tool_name') == 'admet_predictor' and source.get('evidence_id')
-                                    for source in row.get('sources', []))):
-                detail = row.get('admet', {}).get('endpoints', {}).get('hERG')
-                if detail and 'hit' in detail and 'threshold' in detail:
-                    self.entry['candidate_evidence'] = deepcopy(previous_evidence)
-                    state = '命中' if detail['hit'] else '未命中'
-                    return {'content': (f"不能。`{requested}` 的 hERG 分类预测值为 {detail['value']:.4g}，"
-                            f"筛查阈值为 {detail['threshold']:.4g}，{state}阈值；这不能证明没有心脏毒性。"
-                            '可用不同浓度的 hERG 电流抑制实验（如膜片钳）验证，结合暴露水平及其他离子通道、'
-                            '心肌细胞电生理等实验评估；具体方案应依据项目和风险制定。'), 'status': 'completed'}
-            return {'content': '无法确认该分子与上一轮 hERG 预测记录的对应关系，请重新提供结构并预测。',
-                    'status': 'not_calculated'}
-        if (not herg_safety_question and isinstance(previous_evidence, dict)
-                and re.search(r'\bhERG\b', previous_evidence.get('query', ''), re.I)):
-            herg_safety_question = re.fullmatch(
-                r'(?:这|这个|该)(?:个)?结果(?:是不是|是否|能否)(?:说明|意味着|证明)'
-                r'(?:它|该分子|这个分子)对心脏(?:是)?安全(?:的)?[？?。]?', self.query.strip())
-        if herg_safety_question or natural_herg_safety:
-            evidence = previous_evidence
-            rows = evidence.get('candidates') if isinstance(evidence, dict) else None
-            if (not isinstance(evidence, dict) or evidence.get('session_id') != self.session_id
-                    or not isinstance(rows, list) or len(rows) != 1
-                    or not isinstance(rows[0], dict) or not isinstance(rows[0].get('canonical_smiles'), str)
-                    or not any(source.get('tool_name') == 'admet_predictor' and source.get('evidence_id')
-                               for source in rows[0].get('sources', []))):
-                return {'content': '无法确认上一轮单个分子的 hERG 预测记录，请重新提供结构并预测。',
-                        'status': 'not_calculated'}
-            if natural_herg_safety:
-                from src.agent.candidate_evidence_followup import _canonical
-                if _canonical(natural_herg_safety['smiles']) != rows[0]['canonical_smiles']:
-                    return {'content': '所问分子与上一轮 hERG 预测记录不一致，请核对结构。',
-                            'status': 'not_calculated'}
-            detail = rows[0].get('admet', {}).get('endpoints', {}).get('hERG')
-            if not isinstance(detail, dict) or 'hit' not in detail or 'threshold' not in detail:
-                return {'content': '上一轮缺少可核对的 hERG 分类预测值或筛查阈值，无法判断。',
-                        'status': 'partial'}
-            self.entry['candidate_evidence'] = deepcopy(evidence)
-            state = '命中' if detail['hit'] else '未命中'
-            return {'content': (f"不能。上一轮 `{rows[0]['canonical_smiles']}` 的 hERG 分类预测值为 "
-                    f"{detail['value']:.4g}，筛查阈值为 {detail['threshold']:.4g}，{state}阈值。"
-                    '这是模型预测，不能证明该分子没有心脏毒性；应结合模型适用范围、'
-                    'hERG 实验及其他相关安全性证据判断。'), 'status': 'completed'}
         risk_question = re.fullmatch(
             r'(?:请)?(?:刚才|上一轮|上次)(?:的)?(?:ADMET\s*)?(?:预测|结果)'
             r'(?:里|中)?(?:有哪些风险提示|有什么风险提示|风险提示是什么)[？?。]'
@@ -1869,11 +1816,7 @@ class WebTurnProjection:
                     matches = [(key, value) for key, value in endpoints.items()
                                if key.casefold() == named_endpoint_question.group('endpoint').casefold()]
                     if len(matches) == 1:
-                        key, endpoint = matches[0]
-                        unit = '' if endpoint['unit'] in ('', '-', 'unknown') else ' ' + endpoint['unit']
-                        self.entry['candidate_evidence'] = deepcopy(evidence)
-                        return {'content': f"`{canonical}` 的 `{key}` 模型预测值为 {endpoint['value']:.4g}{unit}。",
-                                'status': 'completed'}
+                        return self.read_admet('value', [matches[0][0]], [])
             return {'content': '上一轮没有该分子可核对的端点预测记录，请提供结构并重新预测。',
                     'status': 'not_calculated'}
         endpoint_safety_question = re.fullmatch(

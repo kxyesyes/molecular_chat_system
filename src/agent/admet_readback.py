@@ -396,6 +396,8 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
         lines.append(f'不能仅凭这些 ADMET 预测判定“{judgment}”。' + missing_evidence)
         if include_explanation and scores.get('DILI'):
             lines.append('验证肝损伤风险需结合剂量与暴露，参考肝细胞毒性和代谢方面的实验数据。')
+        if include_explanation and scores.get('hERG'):
+            lines.append('可用 hERG 电流抑制实验核对通道作用，再结合暴露和其他心脏电生理数据评估心脏毒性。')
     elif operation in PRIORITY_READS:
         if missing:
             lines.append('当前证据不足以排定验证先后，需补齐各候选可直接比较的优先指标。')
