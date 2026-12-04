@@ -604,12 +604,17 @@ class WebTurnProjection:
     def admet_read_result(self, read, *, query=None):
         if 'field' not in read:
             return self._clarify_admet_read('请说明要查看的候选、ADMET 端点和所需结果。')
-        return self.read_admet(read['field'], read['endpoints'], read['positions'], query=query,
-                               minuend=read.get('minuend'), subtrahend=read.get('subtrahend'),
-                               include_explanation=read.get('include_explanation', False),
-                               model_source_ref=read.get('model_source_ref'),
-                               judgment=read.get('judgment'), directions=read.get('directions'),
-                               endpoint_refs=read.get('endpoint_refs'))
+        answer = self.read_admet(read['field'], read['endpoints'], read['positions'], query=query,
+                                 minuend=read.get('minuend'), subtrahend=read.get('subtrahend'),
+                                 include_explanation=read.get('include_explanation', False),
+                                 model_source_ref=read.get('model_source_ref'),
+                                 judgment=read.get('judgment'), directions=read.get('directions'),
+                                 endpoint_refs=read.get('endpoint_refs'), compare_batch=read.get('compare_batch', False))
+        if read['field'] == 'assess_outcome' and read.get('checks') and answer['status'] == 'completed':
+            from src.agent.contracts.outcome_evidence import suggested_checks, valid_checks
+            if valid_checks(read['checks']):
+                answer['content'] += '\n' + suggested_checks(read['checks'])
+        return answer
 
     def _clarify_admet_read(self, message):
         evidence, rows = self._prior_candidate_rows()
@@ -619,7 +624,7 @@ class WebTurnProjection:
 
     def read_admet(self, operation, endpoints, positions, *, minuend=None, subtrahend=None,
                    include_explanation=False, quoted_values=None, query=None, judgment=None, directions=None,
-                   endpoint_refs=None, model_source_ref=None):
+                   endpoint_refs=None, model_source_ref=None, compare_batch=False):
         from src.agent.admet_readback import (
             ENDPOINT_ALIASES, PAIR_DIFFERENCES, admet_read_catalog, bind_admet_endpoints, default_pair_order, read_admet_evidence,
             requests_model_source,
@@ -648,6 +653,9 @@ class WebTurnProjection:
                 return self._clarify_admet_read('请核对算式中的候选编号。')
         try:
             named_positions = descriptor_positions(display_query, len(rows))
+            comparing_batch = (compare_batch and operation == 'assess_outcome' and judgment and judgment in positive
+                               and positions == list(range(1, len(rows) + 1))
+                               and not descriptor_positions(positive.replace(judgment, ''), len(rows)))
             named = [_canonical(subject) for key, subject in selection_subjects(positive).items()
                      if key.startswith('smiles:')]
         except (ValueError, DecisionAdmissionError):
@@ -673,7 +681,10 @@ class WebTurnProjection:
             if any(position not in positions for position in explicit_rows):
                 return self._clarify_admet_read('请核对要相减的两个候选及其顺序。')
         elif explicit_rows and (named or operation != 'compare' or len(explicit_rows) > 1):
-            positions = explicit_rows
+            # The row named inside a comparative conclusion is the subject of
+            # that conclusion. A separately named row still limits the evidence.
+            if named or not comparing_batch:
+                positions = explicit_rows
         unresolved = []
         catalog = admet_read_catalog(evidence, self.session_id)
         if catalog and operation == 'assess_outcome' and judgment is None:
@@ -1126,37 +1137,7 @@ class WebTurnProjection:
         if self.concept_history is not None:
             return None  # The concept still needs an ordinary model response.
         from src.agent.candidate_evidence_followup import (endpoint_explanation_followup,
-            ranking_explanation_followup, hydrophobic_comparison)
-        solubility_followup = re.fullmatch(
-            r'\s*(?:根据|基于)(?:刚才|上一轮|之前)的(?:结果|计算|性质)[，,]\s*'
-            r'(?:能|可以|能否|是否能)?(?:判断|确定)(?:这两个分子中)?(?:哪个|哪一个)分子?'
-            r'(?:在水中|的水|的水中)?的?溶解度(?:更高|较高)吗?[？?。]'
-            r'(?:\s*(?:为什么|请说明原因|请解释原因)[？?。]?)?\s*', self.query)
-        if solubility_followup:
-            evidence = self.history[-1].get('candidate_evidence') if self.history else None
-            if hydrophobic_comparison(evidence, self.session_id) is None:
-                return {'content': '缺少当前会话中两个可核对的性质结果，请先计算分子性质。',
-                        'status': 'not_calculated'}
-            self.entry['candidate_evidence'] = deepcopy(evidence)
-            rows = evidence['candidates']
-            values = '；'.join(f"`{row['canonical_smiles']}` 的计算 logP 为 {row['properties']['logp']:.6g}"
-                              for row in rows)
-            return {'content': values + '。仅凭这些计算描述符不能确定两者的水溶解度排序；'
-                    '还需要相同 pH、温度及固态形式等条件下的实测溶解度，或可核验的预测结果。'
-                    '本次未重新计算或预测溶解度。', 'status': 'partial'}
-        hydrophobic_followup = re.fullmatch(
-            r'\s*(?:这两个分子|这两者|这两个候选|它们)(?:中)?(?:哪一个|哪个)更(?:疏水|亲脂)[？?。]'
-            r'(?:\s*(?:请)?(?:基于|根据)(?:刚才|上一轮|之前)的(?:计算结果|结果|计算)'
-            r'(?:说明|解释)(?:原因|依据)[。.!！]?)?\s*', self.query)
-        if hydrophobic_followup:
-            evidence = self.history[-1].get('candidate_evidence') if self.history else None
-            comparison = hydrophobic_comparison(evidence, self.session_id)
-            if comparison is None:
-                return {'content': '缺少当前会话中两个可核对的计算 logP，请先计算分子性质。',
-                        'status': 'not_calculated'}
-            self.entry['candidate_evidence'] = deepcopy(evidence)
-            return {'content': comparison + '本次未重新计算。',
-                    'status': 'partial' if '舍入精度不足' in comparison else 'completed'}
+            ranking_explanation_followup)
         ranking_view = ranking_explanation_followup(self.query, self.history, self.session_id)
         if ranking_view is not None:
             if ranking_view.get('reused_evidence') is not None:

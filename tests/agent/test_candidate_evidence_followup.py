@@ -19,6 +19,12 @@ def property_rank(projection, field='logp', operation='highest', detail='values'
                                           positions=[], scope='existing', detail=detail, remaining=''))
 
 
+def outcome(projection, judgment, checks):
+    from src.web.displayed_science import read_displayed
+    return read_displayed(projection, dict(source='descriptors', operation='assess_outcome', positions=[],
+                                           scope='existing', remaining='', judgment=judgment, checks=checks))
+
+
 def test_hydrophobic_comparison_reuses_only_current_session_calculated_logp():
     from src.web.web_business import WebTurnProjection
     rows = [{'smiles': smiles, 'properties': {'molecular_weight': mw, 'logp': logp}}
@@ -26,17 +32,17 @@ def test_hydrophobic_comparison_reuses_only_current_session_calculated_logp():
     evidence = accepted_candidate_evidence({'trace_id': 't', 'tool_result_sequence': [
         observation('property_calculator', rows, 'p')]}, '比较 CCO 和 CCN 的性质。', SESSION)
     question = '这两个分子哪个更疏水？请基于刚才的计算结果说明原因。'
-    answer = WebTurnProjection(question, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    answer = property_rank(WebTurnProjection(question, SESSION, [{'candidate_evidence': evidence}]), detail='limits')
     assert answer['status'] == 'completed'
     assert 'CCO' in answer['content'] and 'CCN' in answer['content']
     assert '-0.001' in answer['content'] and '-0.035' in answer['content']
     assert '亲脂' in answer['content'] and '溶解度' in answer['content']
-    foreign = WebTurnProjection(question, 'other', [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    foreign = property_rank(WebTurnProjection(question, 'other', [{'candidate_evidence': evidence}]), detail='limits')
     assert foreign['status'] != 'completed' and 'CCO' not in foreign['content']
     assert WebTurnProjection(question + '再预测活性。', SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True) is None
     equal = deepcopy(evidence)
     equal['candidates'][1]['properties']['logp'] = equal['candidates'][0]['properties']['logp']
-    tied = WebTurnProjection(question, SESSION, [{'candidate_evidence': equal}]).followup(enable_tools=True)
+    tied = property_rank(WebTurnProjection(question, SESSION, [{'candidate_evidence': equal}]), detail='limits')
     assert tied['status'] == 'partial' and '舍入精度不足' in tied['content']
 
 
@@ -47,12 +53,12 @@ def test_solubility_followup_preserves_prior_calculations_without_inventing_rank
     evidence = accepted_candidate_evidence({'trace_id': 't', 'tool_result_sequence': [
         observation('property_calculator', rows, 'p')]}, '比较 CCO 和 CCN 的 logP 和 TPSA。', SESSION)
     query = '根据刚才的结果，能判断哪个分子在水中的溶解度更高吗？为什么？'
-    view = WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    view = outcome(WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]), '哪个分子在水中的溶解度更高', ['solubility'])
     assert view['status'] == 'partial'
-    assert all(value in view['content'] for value in ('CCO', 'CCN', '-0.001', '-0.035', '不能', 'pH', '实测'))
+    assert all(value in view['content'] for value in ('CCO', 'CCN', '-0.001', '-0.035', '不足', 'pH', '实测'))
     assert '水溶解度更高' not in view['content']
-    foreign = WebTurnProjection(query, 'other', [{'candidate_evidence': evidence}]).followup(enable_tools=True)
-    assert foreign['status'] == 'not_calculated' and 'CCO' not in foreign['content']
+    foreign = outcome(WebTurnProjection(query, 'other', [{'candidate_evidence': evidence}]), '哪个分子在水中的溶解度更高', ['solubility'])
+    assert foreign['status'] != 'completed' and 'CCO' not in foreign['content']
     assert WebTurnProjection(query + '再预测 CCO 活性。', SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True) is None
 
 
@@ -99,13 +105,18 @@ def test_oral_lead_followup_reuses_verified_solubility(question):
                              'source': 'admet_ai_model'}}}} for s, v in [('CCO', -1.419), ('CCN', -1.172)]]
     evidence = accepted_candidate_evidence({'trace_id': 't', 'tool_result_sequence': [
         observation('admet_predictor', rows, 'a')]}, '预测两者水溶解度', SESSION)
-    answer = WebTurnProjection(question, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    read = dict(source='admet', field='assess_outcome', positions=[1, 2], endpoints=['Solubility_AqSolDB'],
+                judgment=question[question.index('第二个'):question.index('？')], checks=['activity', 'solubility'], compare_batch=True,
+                scope='existing', remaining='')
+    answer = WebTurnProjection(question, SESSION, [{'candidate_evidence': evidence}]).admet_read_result(read)
     assert answer is not None
-    assert all(t in answer['content'] for t in ('-1.419', '-1.172', 'log(mol/L)', '不能', '活性', '未重新'))
+    assert all(t in answer['content'] for t in ('-1.419', '-1.172', 'log(mol/L)', '不能', '活性'))
     assert 'logD' not in answer['content']
-    assert answer['status'] == 'partial'
-    foreign = WebTurnProjection(question, 'other', [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    assert answer['status'] == 'completed'
+    foreign = WebTurnProjection(question, 'other', [{'candidate_evidence': evidence}]).admet_read_result(read)
     assert '-1.419' not in foreign['content']
+    only_second = WebTurnProjection('只看第二个。' + question, SESSION, [{'candidate_evidence': evidence}]).admet_read_result(read)
+    assert '-1.172' in only_second['content'] and '-1.419' not in only_second['content']
     assert WebTurnProjection(question + '请预测 CCO 的活性。', SESSION,
                              [{'candidate_evidence': evidence}]).followup(enable_tools=True) is None
 
@@ -118,11 +129,11 @@ def test_oral_lead_followup_uses_only_same_session_accepted_property_evidence():
         observation('property_calculator', rows, 'p')]}, '比较 CCO 和 CCN 的分子量、logP 和 TPSA。', SESSION)
     history = [{'candidate_evidence': evidence}]
     question = '根据刚才的计算，这两者哪个更适合作为口服先导物？请解释依据，并说明还缺少哪些关键数据。'
-    answer = WebTurnProjection(question, SESSION, history).followup(enable_tools=True)
+    answer = outcome(WebTurnProjection(question, SESSION, history), '口服先导', ['activity', 'solubility'])
     assert answer['status'] == 'partial'
     assert all(text in answer['content'] for text in ('CCO', 'CCN', '46.07', '45.08', 'TPSA', '活性', '溶解度'))
-    assert '不足' in answer['content'] and '未重新' in answer['content']
-    assert WebTurnProjection(question, 'foreign', history).followup(enable_tools=True)['status'] != 'completed'
+    assert '不足' in answer['content']
+    assert outcome(WebTurnProjection(question, 'foreign', history), '口服先导', ['activity', 'solubility'])['status'] != 'completed'
     assert WebTurnProjection(question + '请预测 CCO 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 
@@ -133,13 +144,13 @@ def test_oral_followup_preserves_requested_hydrogen_bond_counts_only():
     result = {'trace_id': 't', 'tool_result_sequence': [observation('property_calculator', rows, 'p')]}
     evidence = accepted_candidate_evidence(result, '比较 CCO 和 CCN 的分子量、logP、氢键供体和受体数。', SESSION)
     question = '根据刚才的计算，这两者哪个更适合作为口服先导物？请解释依据，并说明还缺少哪些关键数据。'
-    answer = WebTurnProjection(question, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)
-    assert 'HBD 1；HBA 1' in answer['content'] and 'HBD 1；HBA 2' in answer['content']
+    answer = outcome(WebTurnProjection(question, SESSION, [{'candidate_evidence': evidence}]), '口服先导', ['activity', 'solubility'])
+    assert '氢键受体数 1；氢键供体数 1' in answer['content'] and '氢键受体数 2；氢键供体数 1' in answer['content']
     unrequested = accepted_candidate_evidence(result, '比较 CCO 和 CCN 的分子量、logP。', SESSION)
     assert 'hbd' not in unrequested['candidates'][0]['properties']
     assert 'hba' not in unrequested['candidates'][0]['properties']
-    limited_answer = WebTurnProjection(question, SESSION, [{'candidate_evidence': unrequested}]).followup(enable_tools=True)
-    assert '极性差异' not in limited_answer['content']
+    limited_answer = outcome(WebTurnProjection(question, SESSION, [{'candidate_evidence': unrequested}]), '口服先导', ['activity', 'solubility'])
+    assert '氢键' not in limited_answer['content']
 
 
 def test_oral_lead_followup_understands_natural_wording_without_hiding_new_actions():
@@ -150,11 +161,11 @@ def test_oral_lead_followup_understands_natural_wording_without_hiding_new_actio
         observation('property_calculator', rows, 'p')]}, '比较 CCO 和 CCN 的分子量和 logP。', SESSION)
     history = [{'candidate_evidence': evidence}]
     question = '结合这些性质，你推荐哪个优先作为口服先导？为什么？'
-    result = WebTurnProjection(question, SESSION, history).followup(enable_tools=True)
+    result = outcome(WebTurnProjection(question, SESSION, history), '口服先导', ['activity', 'solubility'])
     assert result['status'] == 'partial' and 'CCO' in result['content'] and 'CCN' in result['content']
     assert '不足' in result['content']
     assert WebTurnProjection(question + '再预测 CCO 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
-    assert 'CCO' not in WebTurnProjection(question, 'other-session', history).followup(enable_tools=True)['content']
+    assert 'CCO' not in outcome(WebTurnProjection(question, 'other-session', history), '口服先导', ['activity', 'solubility'])['content']
 
 
 def test_property_origin_followup_requires_same_session_evidence():

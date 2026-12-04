@@ -22,6 +22,87 @@ def saved(table, operation, positions=(), **options):
             'scope': 'existing', 'remaining': '', **options}
 
 
+def test_home_assesses_a_quoted_outcome_from_the_current_descriptor_table(tmp_path):
+    question = '如果做成片剂，这三行能看出哪一种在水里溶得更多吗？还需要什么证据？'
+    outcome = '哪一种在水里溶得更多'
+    model = ReadModel(saved('descriptors', 'assess_outcome', judgment=outcome, checks=['solubility']))
+    store = SQLiteAgentStateStore(tmp_path / 'scope.sqlite')
+    handler = make_web_handler([], store, model)
+    table = descriptor_table()
+    table['batch_property_evidence']['rows'].append({'smiles': 'CO', 'logp': -.391, 'molecular_weight': 32.04})
+    answer, _ = run_web_turn(handler, question, [table], 'owner')
+    assert answer['status'] == 'partial' and all(s in answer['content'] for s in (
+        outcome, '第 3 项', 'CO', '32.04', 'CCO', 'CCN', '不足', 'pH', '实测')), answer
+    assert len(model.calls) == 1 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+def test_outcome_read_requires_an_owned_table_and_a_quote_from_this_question():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    query = '第二项的这些数能支持体内暴露更好吗？'
+    read = saved('descriptors', 'assess_outcome', [2], judgment='体内暴露更好', checks=['exposure'])
+    for owner, request in [('foreign', read), ('owner', dict(read, judgment='其他未询问的结局')),
+                           ('owner', dict(read, positions=[1])), ('owner', dict(read, checks=['invented']))]:
+        reply = read_displayed(WebTurnProjection(query, owner, [descriptor_table()]), request)
+        assert '45.08' not in reply['content'] and '46.07' not in reply['content']
+    reply = read_displayed(WebTurnProjection(query, 'owner', [descriptor_table()]), read)
+    assert '45.08' in reply['content'] and '46.07' not in reply['content']
+    restricted = WebTurnProjection('只看第二项的 logP，能支持体内暴露更好吗？', 'owner', [descriptor_table()])
+    reply = read_displayed(restricted, dict(read, fields=['logp']))
+    assert '-0.035' in reply['content'] and '45.08' not in reply['content']
+    reply = read_displayed(restricted, read)
+    assert '-0.035' in reply['content'] and '45.08' not in reply['content']
+    conflict = read_displayed(restricted, dict(read, fields=['molecular_weight']))
+    assert '45.08' not in conflict['content'] and '核对' in conflict['content']
+
+
+@pytest.mark.parametrize(('question', 'read', 'status', 'term'), [
+    ('这两个分子哪个更疏水？请基于刚才的计算结果说明原因。',
+     saved('descriptors', 'highest', field='logp', detail='limits'), 'completed', '亲脂'),
+    ('根据刚才的结果，能判断哪个分子在水中的溶解度更高吗？为什么？',
+     saved('descriptors', 'assess_outcome', judgment='在水中的溶解度更高', checks=['solubility']), 'partial', 'pH'),
+    ('结合这些性质，你推荐哪个优先作为口服先导？为什么？',
+     saved('descriptors', 'assess_outcome', judgment='优先作为口服先导', checks=['activity', 'exposure']), 'partial', '活性'),
+])
+def test_original_comparison_questions_use_the_same_pi_read(tmp_path, question, read, status, term):
+    from src.agent.candidate_evidence_followup import accepted_candidate_evidence
+    from tests.agent.test_candidate_evidence_followup import observation
+    rows = [dict(smiles=r['smiles'], properties={'molecular_weight': r['molecular_weight'], 'logp': r['logp']})
+            for r in descriptor_table()['batch_property_evidence']['rows']]
+    record = accepted_candidate_evidence(dict(trace_id='test', tool_result_sequence=[
+        observation('property_calculator', rows, 'p')]), '比较 CCO 和 CCN 的性质。', 'owner')
+    model = ReadModel(read, {'extrema': [{'clause': 0, 'field': 'logp', 'order': 'max'}]})
+    store = SQLiteAgentStateStore(tmp_path / 'prior.sqlite')
+    handler = make_web_handler([], store, model)
+    answer, _ = run_web_turn(handler, question, [{'candidate_evidence': record}], 'owner')
+    assert answer['status'] == status and all(t in answer['content'] for t in ('CCO', 'CCN', term)), answer
+    assert model.calls and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+def test_home_uses_recorded_solubility_when_interpreting_a_candidate_comparison(tmp_path):
+    from src.agent.candidate_evidence_followup import accepted_candidate_evidence
+    from tests.agent.test_candidate_evidence_followup import observation
+    properties = []
+    predictions = []
+    for smiles, weight, logp, solubility in [('CCO', 46.07, -.001, -1.419), ('CCN', 45.08, -.035, -1.172)]:
+        properties.append(dict(smiles=smiles, properties=dict(molecular_weight=weight, logp=logp)))
+        predictions.append(dict(smiles=smiles, admet=dict(risk_endpoint_ids=[], endpoints={
+            'Solubility_AqSolDB': dict(value=solubility, unit='log(mol/L)', task_type='regression', source='admet_ai_model')})))
+    record = accepted_candidate_evidence(dict(trace_id='batch', tool_result_sequence=[
+        observation('property_calculator', properties, 'p'), observation('admet_predictor', predictions, 'a')]),
+        '比较两者的性质及水溶解度', 'owner')
+    outcome = '第二个更值得做成口服制剂'
+    model = ReadModel(dict(source='admet', field='assess_outcome', judgment=outcome, checks=['activity', 'exposure'],
+                           compare_batch=True, positions=[1, 2], endpoints=['Solubility_AqSolDB'], scope='existing', remaining=''))
+    store = SQLiteAgentStateStore(tmp_path / 'both.sqlite')
+    handler = make_web_handler([], store, model)
+    answer, _ = run_web_turn(handler, f'从刚才的水溶解度预测，能认定{outcome}吗？还要验证什么？',
+                             [{'candidate_evidence': record}], 'owner')
+    assert answer['status'] == 'completed', answer
+    assert all(s in answer['content'] for s in ('-1.419', '-1.172', 'log(mol/L)', '不能', '暴露'))
+    assert '46.07' not in answer['content'] and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
 def test_comparison_scope_follows_the_verified_ranking_not_the_previous_wording(tmp_path):
     table = descriptor_table()
     rows = table['batch_property_evidence']['rows']

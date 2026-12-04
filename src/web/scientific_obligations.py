@@ -627,12 +627,16 @@ _UNSUPPORTED_CAPABILITIES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def requested_descriptor_metrics(query: str) -> tuple[Metric, ...]:
-    requested = tuple(
+def explicit_descriptor_metrics(query: str) -> tuple[Metric, ...]:
+    return tuple(
         metric
         for metric, patterns in _METRIC_PATTERNS
         if any(pattern.search(query) for pattern in patterns)
     )
+
+
+def requested_descriptor_metrics(query: str) -> tuple[Metric, ...]:
+    requested = explicit_descriptor_metrics(query)
     if requested:
         return requested
     if _metric_list_is_explicit(query):

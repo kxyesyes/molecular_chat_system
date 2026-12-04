@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from src.agent.contracts.displayed_row import descriptor_positions, displayed_row_position
 from src.agent.property_constraints import finite_number
+from src.agent.contracts.outcome_evidence import CHECK_INSTRUCTION, suggested_checks, valid_checks
 from .property_comparison import descriptor_context, raw_descriptor_values, signed_descriptor_difference, subtraction_rows
 
 FIELDS = {'molecular_weight': ('分子量', ' Da'), 'logp': ('logP', ''), 'tpsa': ('TPSA', ' Å²'),
@@ -21,6 +22,7 @@ def read_prompt(catalog, *, repair=False):
         examples.append(dict(source=source, operation=operation, positions=list(positions), **keys, remaining=''))
     if 'descriptors' in catalog:
         shape('descriptors', 'identity', [1])
+        shape('descriptors', 'assess_outcome', judgment='<verbatim outcome>', checks=[])
         if 'filter' in catalog['descriptors']:
             shape('descriptors', 'selection_basis', [2])
         field = next(iter(catalog['descriptors']['fields']), 'molecular_weight')
@@ -44,6 +46,13 @@ def read_prompt(catalog, *, repair=False):
                'then copy any other requested operation into remaining. ' if repair else '')
             + 'Use one of these argument shapes, replacing example values with the ones requested: '
             + json.dumps(examples, ensure_ascii=False, separators=(',', ':'))
+            + (' For a question about what the recorded descriptors establish about a different outcome, '
+               'use assess_outcome and quote that outcome from this question in judgment. Use [] for the batch. '
+               'If the user restricts the basis, include fields listing just those descriptor IDs in requested order. '
+               'For a directly comparable descriptor use highest/lowest instead. When the requested prediction '
+               'is in the ADMET table, read its recorded endpoints. Do not substitute descriptors for that evidence. '
+               + CHECK_INSTRUCTION
+               if 'descriptors' in catalog else '')
             + ('. More lipophilic means higher logP. On highest/lowest add detail:"values" for the supporting '
               'numbers. Use detail:"limits" when asked whether the ranking proves another outcome. For that '
               'question about a previous ranking, choose comparison_scope when offered. On either read, '
@@ -211,6 +220,13 @@ def valid(read, offered):
         return False
     source, op = read['source'], read.get('operation')
     if source == 'descriptors':
+        if op == 'assess_outcome':
+            fields = read.get('fields', offered['fields'])
+            return (set(read) - {'checks', 'fields'} == keys | {'judgment'}
+                    and isinstance(fields, list) and bool(fields)
+                    and all(isinstance(key, str) and key in offered['fields'] for key in fields)
+                    and len(fields) == len(set(fields)) and isinstance(read['judgment'], str)
+                    and 0 < len(read['judgment'].strip()) <= 180 and valid_checks(read.get('checks', [])))
         if op == 'comparison_scope':
             if 'detail' in read:
                 if read['detail'] not in ('limits', 'oral_absorption'):
@@ -358,6 +374,33 @@ def read_displayed(projection, read):
             result = _converted_activity(row, read['unit'], False)
         return {'status': result['status'], 'content': result['final_answer']}
     context, rows = descriptor_rows(projection)
+    if op == 'assess_outcome':
+        from src.agent.planning.request_parsing import positive_intent_text
+        from .scientific_obligations import explicit_descriptor_metrics
+        positive = positive_intent_text(query)
+        if read['judgment'] not in positive:
+            return {'status': 'partial', 'content': '请确认希望由这些性质判断什么。'}
+        named_fields = ['molecular_weight' if metric == 'mw' else metric
+                        for metric in explicit_descriptor_metrics(positive.replace(read['judgment'], ''))]
+        fields = read.get('fields', named_fields or offered['fields'])
+        if any(key not in FIELDS for key in fields):
+            return {'status': 'partial', 'content': '本批性质表无法核对所指定的全部判断依据。'}
+        if named_fields and set(fields) != set(named_fields):
+            return {'status': 'partial', 'content': '请核对用于判断的描述符。'}
+        lines = []
+        for i in positions or range(1, len(rows) + 1):
+            row = rows[i - 1]
+            values = []
+            for key in fields:
+                label, unit = FIELDS[key]
+                if finite_number(row.get(key)):
+                    values.append(f'{label} {row[key]:.12g}{unit}')
+                elif named_fields or 'fields' in read:
+                    values.append(f'{label} 缺少记录')
+            lines.append(f"第 {i} 项 `{row['smiles']}`：" + ('；'.join(values) or '缺少可核对的描述符') + '。')
+        lines.append(f'这些计算性质不足以确定“{read["judgment"]}”，需要与该结局对应的实测证据。'
+                     + suggested_checks(read.get('checks', [])))
+        return {'status': 'partial', 'content': '\n'.join(lines)}
     interpreting = op == 'comparison_scope'
     if interpreting:
         prior = offered['last_comparison']
@@ -450,7 +493,10 @@ def read_displayed(projection, read):
             if read['detail'] == 'oral_absorption':
                 content += '仅凭该描述符不能确定哪个分子的口服吸收更好，还需溶解度、渗透性等证据。'
             elif read['detail'] == 'limits':
-                content += f'这份记录只比较计算得到的{label}，不能单凭这项排序推断其他性质或实验表现。'
+                if field == 'logp':
+                    content += '计算 logP 越高表示越亲脂。单凭它不能推断水溶解度或实验表现。'
+                else:
+                    content += f'这份记录只比较计算得到的{label}，不能单凭这项排序推断其他性质或实验表现。'
             return {'status': 'completed', 'content': content}
     else:
         cells = list(zip(row_numbers, numeric))
