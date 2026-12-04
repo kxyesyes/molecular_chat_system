@@ -120,7 +120,7 @@ def available_reads(projection, *, separate_action=False):
             multiple_rows = False
         # When descriptors also have numbered rows, offer both tables in the same read decision.
         needs_table = ('descriptors' in catalog or separate_action or previous_batch_requested(question)
-                       or multiple_rows or bool(admet['focus']))
+                       or multiple_rows or bool(admet['focus']) or not admet['endpoints'])
         previous_context = projection.readback_contexts.get('prior_candidate_context')
         if previous_context and not needs_table:
             # A named row from this endpoint table uses the same cancellable
@@ -131,7 +131,7 @@ def available_reads(projection, *, separate_action=False):
         action_text = without_past_result_actions(positive_intent_text(question))
         if (not previous_context or needs_table
                 or has_detail_table and not table_action_requested(action_text)):
-            catalog['admet'] = {**admet, 'fields': list(READ_FIELDS)}
+            catalog['admet'] = {**admet, 'fields': list(READ_FIELDS) if admet['endpoints'] else ['screening_flags']}
     # These are domains with live evidence, not complete question templates.
     descriptor = descriptor_context(projection.history, projection.session_id).get('property_evidence')
     if descriptor and re.search(r'测|来源|出处|实验|怎么算|怎么得|origin|measur|experiment|derived', question, re.I):
