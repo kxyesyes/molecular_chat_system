@@ -44,14 +44,14 @@ def read_prompt(catalog, *, repair=False):
                'then copy any other requested operation into remaining. ' if repair else '')
             + 'Use one of these argument shapes, replacing example values with the ones requested: '
             + json.dumps(examples, ensure_ascii=False, separators=(',', ':'))
-            + ('. For a target_batch continuation with the same questions about another row, omit fields '
-               'to repeat all previous_fields. For a changed question specify the new fields. '
-               'For the entire target_batch use positions [] and row_order "display" or "reverse".'
-               if 'target_batch' in catalog else '')
             + ('. selection_basis explains why rows qualified or failed the displayed filter, including why '
                'selection changed. Use this when asked for a reason with supporting measurements. Those measurements '
                'are part of the same explanation; use an empty remaining. Use [] to explain the whole batch.'
                if 'filter' in catalog.get('descriptors', {}) else '')
+            + ('. For a target_batch continuation with the same questions about another row, omit fields '
+               'to repeat all previous_fields. For a changed question specify the new fields. '
+               'For the entire target_batch use positions [] and row_order "display" or "reverse".'
+               if 'target_batch' in catalog else '')
             + '. Set remaining to the full verbatim suffix for ANY second instruction, including a second table read, '
             'after the first clause. Otherwise use an empty string. For two requests separated by a dash read only '
             'the first and copy everything after the dash into remaining. A row identity (e.g., requested SMILES) '
@@ -189,6 +189,10 @@ def receipt_backed(projection, offered):
     return False
 
 
+def _whole_batch_positions(row_order, size):
+    return range(size, 0, -1) if row_order == 'reverse' else range(1, size + 1)
+
+
 def valid(read, offered):
     keys = {'source', 'scope', 'remaining', 'operation', 'positions'}
     if 'row_ref' in read:
@@ -220,10 +224,11 @@ def valid(read, offered):
             if 'row_ref' in read or read.get('row_order') not in ('display', 'reverse'):
                 return False
             keys.add('row_order')
+            positions = _whole_batch_positions(read['row_order'], len(offered['rows']))
         if 'fields' not in read:
-            return op == 'lookup' and set(read) == keys
+            return op == 'lookup' and bool(positions) and set(read) == keys
     fields = read.get('fields')
-    return (source in ('target', 'target_batch') and op == 'lookup' and (source == 'target_batch' or not positions)
+    return (source in ('target', 'target_batch') and op == 'lookup' and (bool(positions) == (source == 'target_batch'))
             and set(read) == keys | {'fields'}
             and isinstance(fields, list) and 0 < len(fields) <= 2 and all(k in offered['fields'] for k in fields)
             and len(set(fields)) == len(fields))
@@ -323,9 +328,7 @@ def read_displayed(projection, read):
     if source == 'target_batch':
         from src.agent.target_structure_followup import read_target_batch
         if 'row_order' in read:
-            positions = list(range(1, len(order) + 1))
-            if read['row_order'] == 'reverse':
-                positions.reverse()
+            positions = _whole_batch_positions(read['row_order'], len(order))
         else:
             positions = list(dict.fromkeys(named or positions))
         view = read_target_batch(previous['target_batch_evidence'], positions, read.get('fields'))
