@@ -2,9 +2,9 @@
 import json
 import re
 
-from src.agent.contracts.decision import DecisionProtocolError, FinishDecision, ToolDecision, decode_protocol_json
+from src.agent.contracts.decision import ToolDecision
 from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, ordinal_number
-from src.agent.pi_runtime.provider import ModelProviderAdapter
+from src.agent.pi_runtime.provider import ModelProviderAdapter, review_arguments
 from src.agent.routing.reverse_request import _fresh_molecule_reverse_request
 from src.system.redaction import contains_secret_material
 from .decision_request import SOCIAL_TURN
@@ -195,26 +195,12 @@ async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_t
         timeout_seconds, system_message={'role': 'system', 'content': prompt},
         max_tokens=max_tokens, temperature=0, input_budget=input_budget)
     decision = response.decision
-    if not response.success:
-        return None
-    if review_tool and isinstance(decision, ToolDecision) and decision.tool_name == review_tool:
-        return decision.arguments
     if local_view and isinstance(decision, ToolDecision) and decision.tool_name == 'read_displayed_result':
         source = decision.arguments.get('source')
         if set(decision.arguments) != {'route'} and (not isinstance(source, str) or source not in displayed_science.SOURCES):
             return None
-        content = json.dumps(decision.arguments, ensure_ascii=False)
-    elif isinstance(decision, FinishDecision) and decision.response_kind == 'chat' and not decision.evidence_ids:
-        content = decision.text
-    else:
-        return None
-    try:
-        read = decode_protocol_json(content, max_bytes=4096, max_depth=3)
-    except DecisionProtocolError:
-        return None
-    if not isinstance(read, dict):
-        return None
-    return read
+        review_tool = decision.tool_name
+    return review_arguments(response, review_tool, max_bytes=4096, max_depth=3)
 
 
 def unbound_admet_fields(question, read, catalog):

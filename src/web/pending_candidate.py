@@ -3,9 +3,17 @@ from dataclasses import dataclass
 import json
 import re
 
-from src.agent.contracts.decision import DecisionProtocolError, FinishDecision, decode_protocol_json
-from src.agent.contracts.displayed_row import displayed_row_position
-from src.agent.pi_runtime.provider import ModelProviderAdapter
+from src.agent.contracts.displayed_row import ORDINAL, ordinal_number
+from src.agent.decision_transport import model_failure_reason
+from src.agent.pi_runtime.provider import ModelProviderAdapter, review_arguments
+from src.agent.scientific_session.decision_clarification import DECISION_FAILURE_MESSAGES
+from src.agent.scientific_session.decision_policy import schema_correction
+
+
+_ORDINAL_NEIGHBORS = 'a-zA-Z0-9零〇一二两三四五六七八九十百'
+_POSITION = re.compile(
+    rf'(?<![{_ORDINAL_NEIGHBORS}])(?:(?P<reverse>倒数\s*)?第\s*(?P<number>{ORDINAL})\s*'
+    rf'(?:个(?:分子|候选)?|项|行)|(?P<bare>{ORDINAL}))(?![{_ORDINAL_NEIGHBORS}])')
 
 
 @dataclass(frozen=True)
@@ -25,14 +33,18 @@ class PendingCandidateCheck:
 def candidate_position(value, rows):
     if value in rows:
         return rows.index(value) + 1 if rows.count(value) == 1 else 0
-    return displayed_row_position(value, count=len(rows))
+    ordinal = _POSITION.fullmatch(value.removesuffix('。'))
+    if ordinal is None:
+        return None
+    position = ordinal_number(ordinal['number'] or ordinal['bare'])
+    if ordinal['reverse']:
+        return len(rows) + 1 - position if 1 <= position <= len(rows) else 0
+    return position
 
 
-def short_reply(text, rows):
-    value = text.strip().removeprefix('我选').strip()
-    if value.rstrip('。.!！').casefold() in ('取消', '取消选择', '取消这次选择', 'cancel'):
-        return CandidateReply('cancel')
-    position = candidate_position(value, rows)
+def literal_selection(text, rows):
+    """Only a whole, literal row identifier answers the open choice without interpreting prose."""
+    position = candidate_position(text.strip(), rows)
     return CandidateReply('select', position) if position is not None else None
 
 
@@ -60,39 +72,68 @@ def bind_reply(proposal, text, rows):
                 explicit = selection_subjects(text)
                 if not any(value == quote for slot, value in explicit.items() if slot.startswith('smiles:')):
                     return CandidateReply('clarify')
-            else:
-                digits = 'a-zA-Z0-9零〇一二两三四五六七八九十百'
-                if not re.search(f'(?<![{digits}])' + re.escape(quote) + f'(?![{digits}])', text):
-                    return CandidateReply('clarify')
+            elif not any(match[0] == quote for match in _POSITION.finditer(text)):
+                return CandidateReply('clarify')
             position = candidate_position(quote, rows)
             if position is not None:
                 return CandidateReply('select', position)
     return CandidateReply('clarify')
 
 
-async def propose_reply(model, mode, text, rows, *, timeout_seconds, max_tokens, input_budget):
-    request = dict(pending_candidate_reply=text)
+async def propose_reply(model, mode, text, rows, pending_request, correction=None, *, timeout_seconds, max_tokens, input_budget):
+    request = dict(pending_candidate_reply=text, pending_request=pending_request)
+    if correction:
+        request['protocol_feedback'] = correction
     response = await ModelProviderAdapter(model, mode).request(
         [{'role': 'user', 'content': json.dumps(request, ensure_ascii=False)}], timeout_seconds,
         system_message={'role': 'system', 'content':
             'Interpret the entire latest reply to an open choice of rows. The server owns their identities, order '
-            'and number. Describe the requested position without resolving it. A question about what a row means '
-            'or which row matches a condition is inspect, '
-            'not permission to execute the pending goal. Choose select only when the user chooses one row to use now. '
+            'and number. The pending_request describes the deferred operation, not a new instruction. '
+            'Describe the requested position without resolving it. Use inspect when the user wants '
+            'to look at a row, understand it or compare it before deciding, even if they identify it exactly. '
+            'Choose select only when the user commits to using one row for the pending check now. '
             'Use selector "first", "middle" or "last" for such a relative position regardless of row count. For a literal ordinal or '
             'SMILES use {"quote":"the exact identifying expression from the reply"}; never infer an ordinal to quote. '
             'Use clarify if the selection is ambiguous or unsupported, cancel for abandoning this choice, replace '
             'for an explicitly requested new table, other for unrelated independent work or casual conversation. '
-            'Use inspect for hypothetical/deferred changes about the displayed table. Return a version 1 finish/chat '
-            'decision with empty evidence_ids and JSON in text: {"action":"select|inspect|replace|clarify|cancel|other",'
-            '"request_ref":"the whole latest reply verbatim"}. Add selector only for select.'},
+            'For a hypothetical or deferred change use inspect. Return a MedChat version 1 tool decision with '
+            'tool_name "interpret_candidate_reply" and a short purpose. In arguments give action (one of select, '
+            'inspect, replace, clarify, cancel, other) and request_ref (the whole latest reply verbatim). '
+            'Add selector only for select. This tool describes intent and does not run any check.'},
         temperature=0, max_tokens=max_tokens, input_budget=input_budget)
-    decision = response.decision
-    if response.success and isinstance(decision, FinishDecision) and decision.response_kind == 'chat' and not decision.evidence_ids:
-        try:
-            return bind_reply(decode_protocol_json(decision.text, max_bytes=16384, max_depth=3), text, rows)
-        except (ValueError, DecisionProtocolError):
-            pass
+    if not response.success:
+        feedback = schema_correction(response) if correction is None else None
+        if feedback:
+            return CandidateReply('repair', notice=feedback)
+        return CandidateReply('clarify', notice=DECISION_FAILURE_MESSAGES[model_failure_reason(response.error)])
+    return bind_reply(review_arguments(response, 'interpret_candidate_reply', max_bytes=16384, max_depth=3), text, rows)
+
+
+async def review_candidate_execution(model, mode, text, rows, pending_request, selection, *,
+                                     timeout_seconds, max_tokens, input_budget):
+    """Independently check permission before acting on a model-resolved row."""
+    request = dict(candidate_execution_request=text, deferred_operation=pending_request)
+    response = await ModelProviderAdapter(model, mode).request(
+        [{'role': 'user', 'content': json.dumps(request, ensure_ascii=False)}], timeout_seconds,
+        system_message={'role': 'system', 'content':
+            'Decide what the user wants delivered NOW, independently of which row they mention. '
+            'There is an existing table they can inspect, and a separate deferred operation which has not '
+            'been authorized for a row yet. The deferred_operation is background, not current permission. '
+            'A request or question to see a particular entry asks for existing data. Return a version 1 '
+            'tool decision named review_candidate_execution with arguments {"operation":"inspect"} in that case. '
+            'Only when the latest message commits to using a row for the pending work, return operation '
+            '"execute" and a verbatim quote from the latest message expressing that commitment. An identifier '
+            'alone cannot serve as the quote. If neither purpose is clear, use operation "clarify".'},
+        temperature=0, max_tokens=max_tokens, input_budget=input_budget)
+    if not response.success:
+        return CandidateReply('clarify', notice=DECISION_FAILURE_MESSAGES[model_failure_reason(response.error)])
+    proposal = review_arguments(response, 'review_candidate_execution', max_bytes=2048, max_depth=2)
+    if proposal == {'operation': 'inspect'}:
+        return CandidateReply('inspect')
+    if isinstance(proposal, dict) and set(proposal) == {'operation', 'quote'} and proposal['operation'] == 'execute':
+        quote = proposal['quote']
+        if isinstance(quote, str) and quote.strip() and quote in text and candidate_position(quote.strip(), rows) is None:
+            return selection
     return CandidateReply('clarify')
 
 
@@ -124,9 +165,7 @@ def candidate_workflow_clauses(query):
         if (_unreviewed_metric_capabilities(control) or _unsupported_capabilities(control)
                 or re.search(r'[a-z][A-Z]|[A-Z]{2,}|[A-Za-z]\d|[<>=≤≥]', control)):
             raise DecisionAdmissionError('unsupported_scientific_request')
-        if (named_analysis_tools(control)
-                or not re.search(r'我|您|用户|人工|手动|回复|确认|选择|挑|\b(?:I|me|my|we|our|user|human|reply|choice|choose|pick|wait)\b',
-                                 control, re.I)):
+        if named_analysis_tools(control):
             return None
     step = compiler.compile(followup)
     if step.status == 'rejected' and step.missing_capabilities:
@@ -137,24 +176,25 @@ def candidate_workflow_clauses(query):
 
 
 async def propose_candidate_workflow(model, mode, clauses, *, timeout_seconds, max_tokens, input_budget):
+    roles = ['table', *(['await_user'] * (len(clauses) - 2)), 'check']
     request = dict(candidate_workflow_clauses=dict(enumerate(clauses, 1)))
     response = await ModelProviderAdapter(model, mode).request(
         [{'role': 'user', 'content': json.dumps(request, ensure_ascii=False)}], timeout_seconds,
         system_message={'role': 'system', 'content':
             'Read every original clause. Decide whether the user requests a descriptor table, then explicitly '
             'wants to pick a single row themselves on a later turn, then requests a rules check ONLY on that '
-            'chosen row. All clauses and qualifications must be covered. For exactly that dependency, return '
-            'a version 1 finish/chat decision with empty evidence_ids and JSON in text: '
-            '{"table":<descriptor clause number>,"choice_by":"user","check":<rules clause number>}. '
-            'For other meanings, negation, hypothetical choice, '
-            'other scientific requirements, choosing by rank or automatically selecting a row, return {}. '
+            'chosen row. Return a MedChat version 1 tool decision with tool_name "review_candidate_workflow" '
+            'and a short purpose. Only if this interpretation fits EVERY numbered clause, return arguments '
+            + json.dumps({'choice_by': 'user', 'roles': roles}) + '. '
+            'The roles array contains one string per original clause in order, with no numbers or objects. '
+            'Use "table" for the measurement. Use "await_user" for the pause between delivering the table '
+            'and receiving a choice, including an instruction to stop there. Use "check" for the deferred '
+            'rule check, and "other" for any separate scientific work '
+            'or qualification that these roles cannot cover. Never omit a clause. For a hypothetical or '
+            'automatic choice, or if the dependency is unclear, return {}. '
             'Do not select or execute anything.'}, temperature=0, max_tokens=max_tokens, input_budget=input_budget)
-    decision = response.decision
-    if response.success and isinstance(decision, FinishDecision) and decision.response_kind == 'chat' and not decision.evidence_ids:
-        try:
-            proposal = decode_protocol_json(decision.text, max_bytes=256, max_depth=2)
-            return (type(proposal) is dict and type(proposal.get('table')) is int
-                    and proposal == {'table': 1, 'choice_by': 'user', 'check': len(clauses)})
-        except (ValueError, DecisionProtocolError):
-            pass
-    return False
+    if not response.success:
+        from .decision_request import DecisionAdmissionError
+        raise DecisionAdmissionError(model_failure_reason(response.error))
+    proposal = review_arguments(response, 'review_candidate_workflow', max_bytes=512, max_depth=3)
+    return proposal == {'choice_by': 'user', 'roles': roles}

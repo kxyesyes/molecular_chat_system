@@ -17,7 +17,7 @@ from src.agent.scientific_session.decision_execution import settle_owned_call
 from src.agent.scientific_session.decision_policy import schema_correction
 from .result_summary import TOOL_LABELS
 from .property_comparison import difference_metric, raw_descriptor_values
-from .pending_candidate import PendingCandidateCheck, candidate_position, short_reply
+from .pending_candidate import PendingCandidateCheck, candidate_position, literal_selection
 from .goal_condition import EXISTING_ONLY, GoalCondition, needs_direction_read, preview_requested, read_direction, threshold_request
 
 
@@ -438,7 +438,7 @@ class _GoalRun:
             self.previous_inputs.clear()
             return
         rows = record['arguments']['smiles']
-        intent = self.state.candidate_reply or short_reply(reply, rows)
+        intent = self.state.candidate_reply or literal_selection(reply, rows)
         if intent and intent.action == 'cancel':
             self.state.sealed = True
             self.answer = {'status': 'cancelled', 'text': '已取消本次候选选择。'}

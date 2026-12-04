@@ -35,6 +35,18 @@ def decision():
                         arguments={'input_ref': 'user'}, purpose='Compute supplied inputs')
 
 
+@pytest.mark.parametrize('wire', ['tool', 'chat'])
+def test_review_arguments_require_a_matching_envelope_and_bounded_object(adapter, wire):
+    args = {'input_ref': 'user'}
+    proposal = decision() if wire == 'tool' else FinishDecision(version='1', action='finish',
+        response_kind='chat', text=json.dumps(args), evidence_ids=[])
+    response = DecisionResponse(proposal, None, 'r1', {})
+    assert adapter.review_arguments(response, 'property_calculator', max_bytes=100, max_depth=2) == args
+    assert adapter.review_arguments(response, 'property_calculator', max_bytes=5, max_depth=2) is None
+    if wire == 'tool':
+        assert adapter.review_arguments(response, 'another_tool', max_bytes=100, max_depth=2) is None
+
+
 def pair(proposal=None, *, call_id='call-1', name=None, content='{"status":"failed"}'):
     proposal = proposal or decision()
     name = name or {'tool': getattr(proposal, 'tool_name', None),

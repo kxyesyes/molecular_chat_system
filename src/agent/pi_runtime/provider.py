@@ -43,6 +43,24 @@ def _bounded(value, *, max_bytes=_MAX_BYTES):
         raise DecisionProtocolError('invalid_pi_protocol') from None
 
 
+def review_arguments(response, tool_name, *, max_bytes, max_depth):
+    """Read a structured proposal from either wire format. The caller binds its fields."""
+    decision = response.decision
+    if not response.success:
+        return None
+    if isinstance(decision, ToolDecision) and decision.tool_name == tool_name:
+        document = json.dumps(decision.arguments, ensure_ascii=False)
+    elif isinstance(decision, FinishDecision) and decision.response_kind == 'chat' and not decision.evidence_ids:
+        document = decision.text
+    else:
+        return None
+    try:
+        value = decode_protocol_json(document, max_bytes=max_bytes, max_depth=max_depth)
+    except DecisionProtocolError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def _mode(mode):
     if type(mode) is not str or mode not in {'native', 'json'}:
         raise DecisionProtocolError('invalid_decision_options')

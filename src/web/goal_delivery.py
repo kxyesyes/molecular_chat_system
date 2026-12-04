@@ -84,19 +84,32 @@ def is_pending_chat_choice(sender, payload):
 
 
 async def interpret_waiting_choice(runtime, handler, turn):
-    from .pending_candidate import CandidateReply, propose_reply, short_reply
+    from .pending_candidate import (
+        CandidateReply, PendingCandidateCheck, literal_selection, propose_reply, review_candidate_execution,
+    )
     state = turn.goal
     if not (state and state.revision == 1 and isinstance(state.pending_candidate, tuple)):
         return
-    key, _ = state.pending_candidate
+    key, pending = state.pending_candidate
     if record := state.previous.get(key):
         rows = record['arguments']['smiles']
-        if short_reply(state.goal, rows) is not None:
+        if literal_selection(state.goal, rows) is not None:
             return
         await runtime.application._refresh_llm_config_from_env()
-        state.model_requests += 1
-        interpretation = await runtime._literature_model_request(
-            handler, turn, propose_reply, state.goal, rows, timeout_seconds=25, max_tokens=500)
+        pending_request = pending.query if isinstance(pending, PendingCandidateCheck) else pending
+
+        async def review(callback, *extra, max_tokens):
+            if state.revision != 1 or state.model_requests >= runtime.max_model_requests:
+                return None
+            state.model_requests += 1
+            return await runtime._literature_model_request(handler, turn, callback, state.goal, rows,
+                pending_request, *extra, timeout_seconds=25, max_tokens=max_tokens)
+
+        interpretation = await review(propose_reply, max_tokens=500)
+        if interpretation and interpretation.action == 'repair':
+            interpretation = await review(propose_reply, interpretation.notice, max_tokens=500)
+        if interpretation and interpretation.action == 'select' and 1 <= interpretation.position <= len(rows):
+            interpretation = await review(review_candidate_execution, interpretation, max_tokens=220)
         if state.revision != 1:
             return
         state.candidate_reply = interpretation or CandidateReply('clarify')
