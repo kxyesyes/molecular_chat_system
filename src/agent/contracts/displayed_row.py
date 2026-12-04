@@ -99,6 +99,18 @@ def descriptor_positions(query, count, *, ordinals=None):
     return [n for match in _row_selections(query) for n in _selected_positions(match, count, ordinals)]
 
 
+def readback_positions(query, count, *, ordinals=None):
+    """Collect row references, including bare ordinals, in the original display."""
+    positions = set(descriptor_positions(query, count, ordinals=ordinals))
+    for ordinal in re.finditer(r'(?P<back>倒数)?第\s*(?P<n>' + ORDINAL + r')', query):
+        position = ordinal_number(ordinal['n'])
+        if ordinal['back']:
+            position = (ordinals[-position] if ordinals is not None and 0 < position <= len(ordinals)
+                        else count + 1 - position)
+        positions.add(position)
+    return positions
+
+
 def separate_row_subtraction(query, count):
     """Bind literal row arithmetic independently of any other row references in the request."""
     directions = set()
