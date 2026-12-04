@@ -938,6 +938,7 @@ def test_salt_property_origin_and_followup_use_whole_input(web_handler):
 
 
 def test_property_calculation_reports_unavailable_pka_without_inventing_value(web_handler):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {'pka': 'requested', 'ionization_fraction': 'requested'}}
     query = ('请计算 SMILES: CC(=O)O 的分子量，并预测它的 pKa 和 pH 7.4 下的电离比例。'
              '若无法预测，请明确说明。')
     complete, frames = run_web_turn(web_handler, query)
@@ -952,6 +953,83 @@ def test_property_calculation_reports_unavailable_pka_without_inventing_value(we
     assert WebTurnProjection(extra, 'session', []).execution_query() == extra
 
 
+@pytest.mark.parametrize('result_format', [None, 'summary_details_v1'])
+def test_property_turn_keeps_every_requested_measurement_with_conversational_wording(web_handler, result_format):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {'pka': 'requested', 'ionization_fraction': 'requested'}}
+    query = ('请计算 SMILES: CC(=O)O 的分子量。它的 pKa 呢？'
+             '在 pH 7.4 时有多少会电离？缺数据的部分请直接说。')
+    history = []
+    complete, frames = run_web_turn(web_handler, query, history, 'measurement', result_format=result_format)
+    assert complete['status'] == 'partial', complete['content']
+    assert all(word in complete['content'] for word in ('60.05', '未', 'pKa', '电离比例'))
+    result = result_of(frames)
+    assert result['status'] == 'partial'
+    record, = web_handler.agent_system.state_store.get_tool_executions(result['trace_id'])
+    assert record['tool_name'] == 'property_calculator'
+    row, = record['output']['data']
+    assert row['smiles'] == 'CC(=O)O' and row['properties']['molecular_weight'] == pytest.approx(60.05, abs=.01)
+    recalled, _ = run_web_turn(web_handler, '它刚才的分子量是多少？', history, 'measurement', result_format=result_format)
+    assert recalled['status'] == 'completed' and '60.05' in recalled['content']
+    assert not web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
+
+
+def test_property_delivery_can_bind_a_later_calculation_and_one_missing_quantity(web_handler):
+    web_handler.model.property_delivery = {'work': [2], 'fields': {'pka': 'requested'}}
+    complete, frames = run_web_turn(web_handler, '能预测它的 pKa 吗？请计算 SMILES: CCO 的分子量。')
+    assert complete['status'] == 'partial' and '46.07' in complete['content']
+    assert '未计算 pKa' in complete['content'] and '电离比例' not in complete['content']
+    step, = result_of(frames)['tool_result_sequence']
+    assert step['tool_name'] == 'property_calculator' and step['data'][0]['smiles'] == 'CCO'
+
+
+def test_property_delivery_does_not_advertise_a_background_quantity_as_missing(web_handler):
+    web_handler.model.property_delivery = {'work': [2], 'fields': {'pka': 'context'}}
+    complete, frames = run_web_turn(web_handler, 'pKa 已另有记录。请计算 SMILES: CCO 的分子量。')
+    assert complete['status'] == 'completed' and '46.07' in complete['content']
+    assert '未计算' not in complete['content']
+    assert len(result_of(frames)['tool_result_sequence']) == 1
+
+
+@pytest.mark.parametrize('proposal', [
+    {}, {'work': [1], 'fields': {'pka': 'requested'}},
+    {'work': [0], 'fields': {'pka': 'requested', 'ionization_fraction': 'requested'}},
+])
+def test_incomplete_measurement_review_never_executes_a_shortened_request(web_handler, proposal):
+    web_handler.model.property_delivery = proposal
+    complete, _ = run_web_turn(web_handler, '请计算 CCO 的分子量。还需要 pKa 和 pH 7 下的电离比例。')
+    assert complete['status'] != 'completed' and '46.07' not in complete['content']
+    turn = web_handler.web_turns[-1]
+    assert not web_handler.agent_system.state_store.get_tool_executions(turn.trace_id)
+
+
+def test_review_cannot_select_the_measurement_question_as_an_executable_calculation(web_handler):
+    web_handler.model.property_delivery = {'work': [2], 'fields': {'pka': 'requested'}}
+    complete, _ = run_web_turn(web_handler, '请计算 CCO 的分子量。它的 pKa 呢？')
+    assert complete['status'] != 'completed'
+    assert not web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
+
+
+def test_partial_property_batch_keeps_the_failed_row_and_unavailable_measurement(tmp_path):
+    class PartialProperties(PropertyCalculator):
+        def execute(self, query):
+            output = super().execute(query)
+            output['data'][0] = {'smiles': 'CCO', 'properties': {}, 'status': 'failed'}
+            return output
+
+    model = PlannedWebModel()
+    model.property_delivery = {'work': [1], 'fields': {'pka': 'requested'}}
+    handler = make_web_handler([PartialProperties()], SQLiteAgentStateStore(tmp_path / 'partial.sqlite'), model)
+    try:
+        complete, _ = run_web_turn(handler, '计算 CCO 和 CCN 的分子量。还有各自的 pKa 呢？',
+                                   result_format='summary_details_v1')
+        assert complete['status'] == 'partial'
+        for expected in ('第 1 项 CCO', '失败', 'CCN', '45.08', '未计算 pKa'):
+            assert expected in complete['content'], complete['content']
+        assert len(handler.agent_system.state_store.get_tool_executions(handler.web_turns[-1].trace_id)) == 1
+    finally:
+        handler.agent_system.tool_registry.close()
+
+
 def test_single_molecule_natural_threshold_question_checks_each_bound(web_handler):
     query = ('请计算 SMILES: CC(=O)O 的分子量和 logP，并判断其是否符合'
              '分子量小于 500、logP 小于 5 的要求。')
@@ -963,6 +1041,7 @@ def test_single_molecule_natural_threshold_question_checks_each_bound(web_handle
 
 
 def test_threshold_request_reports_unavailable_ionization_as_partial(web_handler):
+    web_handler.model.property_delivery = {'work': [1, 2], 'fields': {'ionization_fraction': 'requested'}}
     query = ('请计算 SMILES: CC(=O)O 的分子量和 logP，并判断其是否符合'
              '分子量小于 500、logP 小于 5 的要求；同时告诉我 pH 7.4 下的电离比例，'
              '无法预测的项目请明确说明。')

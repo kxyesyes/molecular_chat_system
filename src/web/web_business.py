@@ -263,21 +263,7 @@ class WebTurnProjection:
         self.repeated_batch = None
         self.display_extrema = ()
         self.property_bound_question = False
-        pka_partial = re.fullmatch(
-            r'(.+?)[，,]\s*并预测(?:它|其|该分子)的\s*pKa\s*(?:和|及|与)\s*'
-            r'pH\s*\d+(?:\.\d+)?\s*下的电离比例[。.!！]\s*'
-            r'(?:若|如果)无法预测[，,]\s*请明确说明[。.!！?？]?\s*', query.strip(), re.I)
-        self.pka_partial_requested = pka_partial is not None
-        if pka_partial:
-            self.property_calculation_query = pka_partial.group(1)
-        ionization_partial = re.fullmatch(
-            r'(.+?)[；;]\s*(?:同时|并且?|另外)?\s*(?:请)?(?:告诉我|计算|预测|给出)\s*'
-            r'pH\s*\d+(?:\.\d+)?\s*(?:下|时)的?(?:电离|离子化)(?:比例|分数|百分比|率)'
-            r'[，,]\s*(?:若|如果)?无法预测(?:的项目)?[，,]?\s*请明确说明[。.!！?？]?\s*',
-            query.strip(), re.I)
-        self.ionization_partial_requested = ionization_partial is not None
-        if ionization_partial:
-            self.property_calculation_query = ionization_partial.group(1)
+        self.missing_property_outputs = ()
         bound_pattern = (
             r'(.+?)[，,]\s*(?:并|并且)?\s*判断\s*(?:其|该分子的|这个分子的)?\s*'
             r'(?:分子量|MW|logP|TPSA|QED|HBA|HBD)\s*(?:是否)?\s*'
@@ -2713,17 +2699,6 @@ class WebTurnProjection:
                         answer += '\n\n表中性质和描述符均由结构计算，非实测值。'
                         view = {'final_answer': answer, 'summary_answer': answer,
                                 'status': 'completed', 'warnings': []}
-                if (self.pka_partial_requested or self.ionization_partial_requested) and properties is not None and result.success:
-                    from .decision_chat import scientific_display_answer
-                    answer = scientific_display_answer(result.tool_results, concise=True,
-                                                       metrics=result.metadata.get('metrics'))
-                    if answer:
-                        answer += ('\n\n本次未计算指定 pH 下的电离比例；需要可靠的 pKa、'
-                                   '相关电离状态及适用条件。')
-                        if self.pka_partial_requested:
-                            answer += '本次也未预测 pKa。'
-                        view = {'final_answer': answer, 'summary_answer': answer,
-                                'status': 'partial', 'success': False, 'partial': True, 'warnings': []}
                 if properties is not None and result.success:
                     from rdkit import Chem
                     molecule = Chem.MolFromSmiles(properties['canonical_smiles'])

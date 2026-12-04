@@ -1457,6 +1457,22 @@ class WebDecisionRuntime:
                     from .web_business import UNVERIFIED_NAME_WARNING
                     if not any(warning != UNVERIFIED_NAME_WARNING for warning in business_view['warnings']):
                         business_view.update(status='completed', success=True, partial=False)
+        if (web_projection and web_projection.missing_property_outputs
+                and result.outcome in {RunOutcome.COMPLETED, RunOutcome.PARTIAL}):
+            from .decision_chat import scientific_display_answer, web_scientific_display
+            answer = (web_scientific_display(result, concise=True)
+                      or scientific_display_answer(result.tool_results, concise=True, metrics=plan.metrics))
+            if business_view is None:
+                business_view = {'final_answer': answer, 'summary_answer': answer, 'warnings': []}
+            missing = web_projection.missing_property_outputs
+            note = '本次未计算 ' + '、'.join(missing) + '。'
+            if '电离比例' in missing:
+                note += '评估电离比例需要可靠的 pKa、相关电离状态和适用条件。'
+            for field in ('final_answer', 'summary_answer'):
+                business_view[field] = (business_view.get(field) or answer or '').rstrip() + '\n\n' + note
+            business_view.update(status='partial', partial=True, success=False)
+            result.outcome, result.success, result.partial = RunOutcome.PARTIAL, False, True
+            result.final_answer = business_view['final_answer']
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError()
         frames = await _prepare_result_frames(handler, result, False,
@@ -2523,6 +2539,18 @@ class WebDecisionRuntime:
                 # such as "解释 LogP 是什么" remains ordinary Pi chat.
                 compiler = ScientificObligationCompiler()
                 turn.scientific_plan = compiler.compile(compile_query)
+                if compile_query == envelope.query:
+                    from .property_delivery import delivery_candidates, review_property_delivery
+                    offered = delivery_candidates(compile_query, turn.scientific_plan)
+                    if offered:
+                        await self.application._refresh_llm_config_from_env()
+                        if not self._reserve_display_review(turn):
+                            raise DecisionAdmissionError('request_clarification_required')
+                        reviewed = await self._literature_model_request(handler, turn, review_property_delivery,
+                            compile_query, offered, turn.scientific_plan, timeout_seconds=30, max_tokens=400)
+                        if reviewed is None:
+                            raise DecisionAdmissionError('request_clarification_required')
+                        turn.scientific_plan, projection.missing_property_outputs = reviewed
                 if (turn.scientific_plan.missing_capabilities == ('metric:unreviewed',)
                         and compile_query == envelope.query and not (envelope.reference or envelope.selection)):
                     from .goal_delivery import bind_candidate_workflow, execute_goal
