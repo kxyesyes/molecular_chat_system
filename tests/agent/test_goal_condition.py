@@ -206,6 +206,49 @@ def test_filter_reply_uses_only_saved_rows(intent, missing, calls):
         assert not state.condition or not state.condition.pending_action
 
 
+def test_revised_preview_and_failed_confirmation_reuse_only_the_revised_selection():
+    import asyncio
+    from src.web.goal_planning import GoalState
+    from tests.agent.test_goal_planning import Model, Tools, finish, plan, run
+
+    tools = Tools()
+    subjects = ['CCO', 'CCN', 'CO']
+    rule = 'drug_likeness_assessment'
+    prior = GoalCondition('molecular_weight', '<', 45.5, 'Da', 'select', tuple(subjects), rule)
+    batch = ('property_calculator', {'smiles': subjects})
+    facts = [dict(smiles=s, molecular_weight=v) for s, v in zip(subjects, [46.07, 45.08, 32.04])]
+    key = tools.bind(*batch, user_texts=subjects).key
+    previous = {key: dict(tool_name=batch[0], arguments=batch[1], facts=facts, ok=True, message='verified')}
+
+    async def decide(request, n):
+        if n == 1:
+            assert request['numeric_condition'] and request['preview_only']
+            proposal = plan(batch)
+            proposal.arguments['condition'] = condition(smiles=subjects, operator='<', threshold=40, action='select')
+            return proposal
+        return finish(*request['verified_plan_evidence_ids'])
+
+    state = GoalState('分子量低于 40 Da 的，先给我看看名单，规则留到下一步。', previous,
+                      previous_condition=prior, filter_reply='defer')
+    answer = asyncio.run(run(state, Model(decide), tools))
+    assert answer['status'] == 'completed' and state.condition.threshold == 40
+    assert state.condition.selected(facts) == ['CO'] and state.condition.pending_action == rule
+    assert not tools.calls
+
+    async def unexpected(*args):
+        pytest.fail('confirmation must use the checked table')
+
+    for ok, status in [(False, 'partial'), (True, 'completed')]:
+        state = GoalState('就给这些做吧', state.completed_observations,
+                          previous_condition=state.condition, filter_reply='confirm')
+        tools.execute_hook = lambda step: dict(ok=ok, message='checked' if ok else 'temporary failure',
+                                               facts=[dict(smiles='CO')] if ok else [])
+        result = asyncio.run(run(state, Model(unexpected), tools))
+        assert result['status'] == status
+        assert state.condition.pending_action == (None if ok else rule)
+    assert tools.calls == [(rule, {'smiles': ['CO']})] * 2
+
+
 @pytest.mark.parametrize('previous_op', [None, '>'])
 def test_colloquial_direction_must_agree_with_this_turns_independent_read(previous_op):
     subjects = ['CCO', 'CCN']

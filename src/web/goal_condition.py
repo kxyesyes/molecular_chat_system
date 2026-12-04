@@ -90,10 +90,13 @@ async def review_filter_action(model, mode, query, previous, **limits):
     return None
 
 
-def threshold_request(query, previous=None):
+def threshold_request(query, previous=None, *, filter_reply=None):
     """Route numeric conditional work to Pi before the flat scientific plan dispatches."""
     if not _NUMBER.search(query):
         return False
+    if previous and filter_reply in ('preview', 'defer', 'confirm'):
+        # Even an unfamiliar edit must bind its literal before reusing the selection.
+        return True
     conditional = re.search(r'如果|若|达到|才|就查|只对|仅对|满足|符合|的(?:分子|候选)?\s*(?:做|查|检查|评估)|'
                             r'\b(?:if|only|when|provided)\b', query, re.I)
     if not conditional and _RULE.search(query) and any(

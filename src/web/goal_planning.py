@@ -827,7 +827,8 @@ class _GoalRun:
         if self.state.condition:
             self.state.previous_condition = self.state.condition
         self.state.condition = None
-        self.numeric_condition = threshold_request(text, self.state.previous_condition)
+        self.numeric_condition = threshold_request(text, self.state.previous_condition,
+            filter_reply=self.state.filter_reply if self.state.revision == 1 else None)
         if not selection and not self.numeric_condition and not self.rule_dependency and requests_ranked_rule_check(text):
             subjects = selection_subjects(positive_intent_text(text), referenced_smiles=refs)
             if sum(slot.startswith('smiles:') for slot in subjects) >= 2:
@@ -1447,7 +1448,8 @@ async def run_goal(state, *, model, mode, tools, progress, cancelled, input_limi
     if run.answer is not None:
         return run.answer
     if state.filter_reply in ('cancel', 'confirm', 'preview', 'defer') and state.revision == 1 and (
-            state.filter_reply == 'cancel' or not threshold_request(state.goal, state.previous_condition)):
+            state.filter_reply == 'cancel' or not threshold_request(state.goal, state.previous_condition,
+                                                                    filter_reply=state.filter_reply)):
         prior = state.previous_condition
         if state.filter_reply == 'cancel':
             state.sealed = True
@@ -1463,7 +1465,7 @@ async def run_goal(state, *, model, mode, tools, progress, cancelled, input_limi
         if state.filter_reply == 'defer' and prior.action == 'drug_likeness_assessment':
             pending = prior.action
         state.condition = replace(prior, action=prior.pending_action if confirm else 'select',
-                                  pending_action=None if confirm else pending)
+                                  pending_action=pending)
         run.numeric_condition = True
         try:
             batch = tools.bind('property_calculator', {'smiles': list(prior.smiles)}, user_texts=run.binding_inputs)
@@ -1481,7 +1483,10 @@ async def run_goal(state, *, model, mode, tools, progress, cancelled, input_limi
         await run._advance(1, steps)
         if state.revision == 1:
             if run.answer is None:
-                run._stop(completed=all(run.observations.get(step.key, {}).get('ok') for step in steps))
+                completed = all(run.observations.get(step.key, {}).get('ok') for step in steps)
+                if confirm and completed:
+                    state.condition = replace(state.condition, pending_action=None)
+                run._stop(completed=completed)
             return run.answer
     if run.selection and state.revision == 1 and isinstance(state.pending_candidate[1], PendingCandidateCheck):
         pending = state.pending_candidate[1]
