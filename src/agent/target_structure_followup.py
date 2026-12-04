@@ -73,7 +73,7 @@ def target_batch_row(batch, position, topic):
     if row['status'] not in ('annotated', 'missing_annotation'):
         view = {'content': f"{accession}：{FUNCTION_LOOKUP_LIMITATIONS[row['status']]}。", 'status': 'partial'}
     elif topic == 'function':
-        view = _target_summary('', None, row, function_question=True, docking_choice=False)
+        view = target_function_summary(row)
     elif row['experimental'] is None:
         view = {'content': f'{accession} 的实验结构未能从本批记录中核实。', 'status': 'partial'}
     else:
@@ -195,39 +195,68 @@ def parse_domain_suitability_question(query):
         r'[？?。]?\s*', query, re.I)
 
 
-def _target_summary(query, structures, function, *, function_question, docking_choice):
-    if function_question:
-        if function is None:
-            return {'content': '无法确认上一轮的单一靶点，请重新检索并指定靶点。', 'status': 'partial'}
-        if not function.get('function'):
-            return {'content': f"{function['uniprot_id']} 的功能注释未在本次检索记录中返回，无法据此说明。",
-                    'status': 'partial'}
-        annotation = re.sub(r'\s*\((?:PubMed:\d+\s*,?\s*)+\)', '', function['function'])
-        first_sentence = re.split(r'(?<=\.)\s+', annotation, maxsplit=1)[0]
-        annotation = html.escape(first_sentence).replace('`', r'\`').replace('[', r'\[').replace(']', r'\]')
-        return {'content': f"{function['uniprot_id']} 的功能注释（原文首句）：{annotation}",
-                'status': 'completed'}
+def structure_resolutions(structures, identifiers, *, compare):
+    """Read the requested stored PDB rows in order, comparing only a complete selection."""
+    if not identifiers:
+        return {'content': '本次靶点检索没有可核对的结构记录。', 'status': 'partial'}
+    lines, values = [], {}
+    for pdb in identifiers:
+        matches = [(i, row) for i, row in enumerate(structures, 1) if row['structure_id'] == pdb]
+        if not matches:
+            lines.append(f'{pdb}：本次检索未返回该结构。')
+        elif len(matches) != 1:
+            lines.append(f'{pdb}：有多条记录，无法唯一确定分辨率。')
+        else:
+            index, row = matches[0]
+            value = row.get('resolution')
+            label = f'第 {index} 项 {pdb}'
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                lines.append(f'{label}：未记录可核对的分辨率。')
+            else:
+                values[pdb] = value
+                note = {'stale': '（过期缓存）', 'unverified': '（来源未核验）'}.get(row.get('record_status'), '')
+                lines.append(f"{label}：{str(value).removesuffix('.0')} Å{note}。")
+    complete = len(values) == len(identifiers)
+    if compare and len(identifiers) > 1:
+        if not complete:
+            lines.append('记录不全，无法比较全部所选结构。')
+        else:
+            best = min(values.values())
+            winners = [pdb for pdb in identifiers if values[pdb] == best]
+            if len(winners) == len(identifiers):
+                lines.append('所选结构记录的分辨率相同。')
+            else:
+                rank = '并列最高' if len(winners) > 1 else '更高'
+                lines.append('就所选结构而言，' + '、'.join(winners) + f' 的分辨率{rank}（Å 数值更小）。')
+    return {'content': '\n'.join(lines), 'status': 'completed' if complete else 'partial'}
+
+
+def target_function_summary(function):
+    if function is None:
+        return {'content': '无法确认上一轮的单一靶点，请重新检索并指定靶点。', 'status': 'partial'}
+    if not function.get('function'):
+        return {'content': f"{function['uniprot_id']} 的功能注释未在本次检索记录中返回，无法据此说明。",
+                'status': 'partial'}
+    annotation = re.sub(r'\s*\((?:PubMed:\d+\s*,?\s*)+\)', '', function['function'])
+    first_sentence = re.split(r'(?<=\.)\s+', annotation, maxsplit=1)[0]
+    annotation = html.escape(first_sentence).replace('`', r'\`').replace('[', r'\[').replace(']', r'\]')
+    return {'content': f"{function['uniprot_id']} 的功能注释（原文首句）：{annotation}",
+            'status': 'completed'}
+
+
+def _resolution_summary(query, structures, docking_choice):
     if structures is None:
         return {'content': '缺少上一轮可核对的结构记录，请先检索靶点结构。', 'status': 'partial'}
-    rows = [row for row in structures['structures'] if row.get('resolution') is not None]
-    if not rows:
-        return {'content': '已检索结构没有可比较的分辨率，无法判断。',
-                'status': 'partial'}
-    best = min(row['resolution'] for row in rows)
-    identifiers = '、'.join(row['structure_id'] for row in rows if row['resolution'] == best)
+    rows = structures['structures']
+    result = structure_resolutions(rows, list(dict.fromkeys(row['structure_id'] for row in rows)), compare=True)
     if '对接' not in query:
-        return {'content': f'在上一轮列出且有分辨率记录的结构中，{identifiers} 的分辨率最高（{best:g} Å）。',
-                'status': 'completed'}
+        return result
     if docking_choice:
-        return {'content': f'目前不能确定哪个受体最适合对接。在已检索且有分辨率记录的结构中，'
-                f'{identifiers} 分辨率最高（{best:g} Å），可作为进一步核查的起点；'
-                '分辨率本身不足以确定最佳受体。还需核实目标蛋白的构象和完整性、共晶配体的身份及位置、'
-                '对接口袋、辅因子和受体准备情况；本次未执行对接，检索也未必覆盖全部结构。',
-                'status': 'partial'}
-    return {'content': f'在已检索且有分辨率记录的结构中，{identifiers} 的分辨率最高（{best:g} Å）。'
-            '本次检索不保证覆盖全部结构。不能仅凭分辨率确认可直接对接；还需核查结构完整性、'
-            '配体与口袋，并完成受体准备。',
-            'status': 'partial'}
+        note = ('目前不能确定哪个受体最适合对接。还需核实目标蛋白的构象和完整性、共晶配体的身份及位置、'
+                '对接口袋、辅因子和受体准备情况。本次未执行对接，检索也未必覆盖全部结构。')
+    else:
+        note = '本次检索不保证覆盖全部结构。不能仅凭分辨率确认可直接对接，还需核查结构完整性、配体与口袋，并完成受体准备。'
+    return {'content': result['content'] + '\n' + note, 'status': 'partial'}
 
 
 def structure_followup(query, history, session_id, *, enable_tools=True):
@@ -270,29 +299,6 @@ def structure_followup(query, history, session_id, *, enable_tools=True):
                 '核实后再依据配体坐标设置盒子中心与大小，并考虑用参考配体重对接验证。'
                 '本次未下载或检查坐标，也未运行对接。'),
                 'status': 'partial', 'evidence': deepcopy(evidence)}
-    pair = re.fullmatch(
-        r'\s*(?:刚才列出的|上一轮的|上述)\s*(?P<first>[0-9][A-Za-z0-9]{3})\s*(?:和|与)\s*'
-        r'(?P<second>[0-9][A-Za-z0-9]{3})[，,]\s*(?:哪个|哪一个)分辨率更高[？?]'
-        r'(?:\s*仅依据已返回的结构信息回答[，,]\s*不要假设配体结合方式[。.!！]?)?\s*', query, re.I)
-    if pair:
-        evidence = history[-1].get('target_structure_evidence') if history else None
-        if not isinstance(evidence, dict) or not session_id or evidence.get('session_id') != session_id:
-            return {'content': '缺少本会话可核对的结构记录，请先检索该靶点的实验结构。', 'status': 'partial'}
-        ids = [pair['first'].upper(), pair['second'].upper()]
-        records = [[row for row in evidence.get('structures', []) if row.get('structure_id') == pdb] for pdb in ids]
-        if len(set(ids)) != 2 or any(len(rows) != 1 for rows in records):
-            return {'content': '无法在上一轮记录中唯一核对这两个结构，请检查结构编号。', 'status': 'partial'}
-        first, second = (rows[0] for rows in records)
-        values = [row.get('resolution') for row in (first, second)]
-        if any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0 for value in values):
-            return {'content': '上一轮记录缺少可比较的分辨率，无法判断。', 'status': 'partial'}
-        if values[0] == values[1]:
-            comparison = '两者记录的分辨率相同。'
-        else:
-            comparison = f'{ids[0] if values[0] < values[1] else ids[1]} 的分辨率更高。'
-        return {'content': (f'{ids[0]}：{values[0]:g} Å；{ids[1]}：{values[1]:g} Å。'
-                + comparison + '分辨率数值越小，通常代表解析细节越高；这不足以单独判断结构是否适合对接。'),
-                'status': 'completed', 'evidence': deepcopy(evidence)}
     candidate_question = re.fullmatch(
         r'\s*(?:这些|上述|刚才列出的)结构(?:中|里)[，,]?\s*(?:哪个|哪一个)'
         r'(?:适合|可用于|适合用于)(?:用于)?\s*(?P<target>[A-Za-z0-9-]{1,32})\s*'
@@ -605,8 +611,10 @@ def structure_followup(query, history, session_id, *, enable_tools=True):
             record = previous.get(key)
             if isinstance(record, dict) and session_id and record.get('session_id') == session_id:
                 saved[field] = deepcopy(record)
-        summary = _target_summary(query, saved.get('evidence'), saved.get('function_evidence'),
-                                  function_question=function_question, docking_choice=docking_choice)
+        if function_question:
+            summary = target_function_summary(saved.get('function_evidence'))
+        else:
+            summary = _resolution_summary(query, saved.get('evidence'), docking_choice)
         return {**summary, **saved}
     ligand_list = re.fullmatch(
         r'(?:这些|上述|刚才的|上一轮的)结构(?:中)?哪些(?:含有|包含|有)(?:共晶)?配体[？?。]?',

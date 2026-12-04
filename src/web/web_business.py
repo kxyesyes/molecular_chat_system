@@ -2634,9 +2634,8 @@ class WebTurnProjection:
             from .decision_chat import web_scientific_display
             answer = web_scientific_display(result, concise=True)
             if answer:
-                from src.agent.target_structure_followup import structure_followup
-                detail = (structure_followup('这个靶点的生物学功能是什么？',
-                    [{'target_function_evidence': target_function}], self.session_id) if target_function else
+                from src.agent.target_structure_followup import target_function_summary
+                detail = (target_function_summary(target_function) if target_function else
                     {'content': '本次未取得可核对的单一靶点功能注释。', 'status': 'partial'})
                 text = answer + '\n\n' + detail['content']
                 incomplete = detail['status'] != 'completed'

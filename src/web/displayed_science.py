@@ -33,6 +33,9 @@ def read_prompt(catalog, *, repair=False):
         shape('activity', 'rank_consistent')
     if 'target' in catalog:
         shape('target', 'lookup', fields=['function', 'resolution'])
+        if catalog['target'].get('structure_ids'):
+            for operation in ('values', 'highest'):
+                shape('target', operation, fields=['resolution'])
     if 'target_batch' in catalog:
         shape('target_batch', 'lookup', [1], fields=['function', 'experimental'])
     return ('Resolve a reference to a previously displayed result. Propose one local view with action "tool", '
@@ -58,6 +61,9 @@ def read_prompt(catalog, *, repair=False):
             'is requested, always include batch:"previous" and batch_ref with its exact reference, even if the '
             'catalog has no previous table. Otherwise omit batch. Positions use original one-based numbering. '
             'For an implicit ordinal quote row_ref. Activity conversion uses unit μM or nM. '
+            'For target structure resolutions use values to list them, or highest to compare. '
+            'highest includes each requested value and their comparison in the same read. '
+            'Use positions from structure_ids in the requested order, or [] for the entire list. '
             'rank_consistent uses the entire activity batch, ranks accepted predictions and explains excluded rows. '
             'For a new task, changed entity, rerun, or general explanation return {"route":"new_work"}. '
             'For an ambiguous reference return {"route":"clarify"}.')
@@ -154,6 +160,7 @@ def catalog(projection):
         function = target.get('target_function_evidence', {})
         structures = target.get('target_structure_evidence', {}).get('structures', [])
         result['target'] = {'fields': ['function', 'resolution'],
+                            'structure_ids': [r['structure_id'] for r in structures],
                             'target_ids': list(dict.fromkeys(filter(None, [function.get('uniprot_id'),
                                 function.get('gene_symbol'), *(r.get('uniprot_id') for r in structures),
                                 *(r.get('target') for r in structures)])))}
@@ -208,6 +215,8 @@ def valid(read, offered):
                 or op == 'rank_consistent' and not positions and set(read) == keys
                 or op == 'conversion' and set(read) == keys | {'unit'} and read['unit'] in ('nM', 'μM')))
     fields = read.get('fields')
+    if source == 'target' and op in ('values', 'highest'):
+        return set(read) == keys | {'fields'} and fields == ['resolution']
     return (source in ('target', 'target_batch') and op == 'lookup' and (bool(positions) == (source == 'target_batch'))
             and set(read) == keys | {'fields'}
             and isinstance(fields, list) and 0 < len(fields) <= 2 and all(k in offered['fields'] for k in fields)
@@ -230,7 +239,7 @@ def read_displayed(projection, read):
         if any(re.match(r'[`\'"A-Za-z0-9\[]', query[m.end():]) for m in _MARKER.finditer(query)):
             return {'status': 'partial', 'content': '请核对指定的 SMILES 或提供原表编号。'}
     if source == 'target':
-        from src.agent.target_structure_followup import _target_summary
+        from src.agent.target_structure_followup import structure_resolutions, target_function_summary
         from src.target_identifiers import canonical_target_identifier, target_mentions
         names = {canonical_target_identifier(name) or name.upper() for name in offered['target_ids']}
         if (any(subject.upper() not in names for subject in subjects.values())
@@ -238,14 +247,31 @@ def read_displayed(projection, read):
             return {'status': 'partial', 'content': '指定对象与本次靶点检索记录不一致。', 'awaiting_read_clarification': True}
         target = projection._target_facts(previous, projection.session_id)
         structures = target.get('target_structure_evidence')
-        pdb_ids = {s.upper() for s in re.findall(r'(?<![a-zA-Z0-9])[0-9][a-zA-Z0-9]{3}(?![a-zA-Z0-9])', query)}
-        if pdb_ids:
-            rows = [r for r in (structures or {}).get('structures', []) if r['structure_id'] in pdb_ids]
-            if {row['structure_id'] for row in rows} != pdb_ids:
-                return {'status': 'partial', 'content': '指定结构未全部出现在本会话的靶点检索中。'}
-            structures = {**structures, 'structures': rows}
-        views = [_target_summary('', structures, target.get('target_function_evidence'),
-                                 function_question=field == 'function', docking_choice=False) for field in read['fields']]
+        ids = offered['structure_ids']
+        named = list(dict.fromkeys(s.upper() for s in re.findall(
+            r'(?<![a-zA-Z0-9])[0-9][a-zA-Z0-9]{3}(?![a-zA-Z0-9])', query)))
+        op = read['operation']
+        fields = {}
+        if 'resolution' in read['fields']:
+            try:
+                ordinals = descriptor_positions(query, len(ids))
+            except ValueError:
+                return {'status': 'partial', 'content': '请核对所选结构的原编号。'}
+            selected = ordinals or ([] if named else positions)
+            if any(n > len(ids) for n in selected):
+                return {'status': 'partial', 'content': '所选编号超出本次结构列表。'}
+            from_positions = [ids[n - 1] for n in selected]
+            if named and ordinals and named != from_positions:
+                return {'status': 'partial', 'content': '给出的结构编号与 PDB ID 不一致，请核对。'}
+            selected_ids = named or from_positions or ids
+            fields['resolution'] = structure_resolutions((structures or {}).get('structures', []),
+                                                        list(dict.fromkeys(selected_ids)), compare=op != 'values')
+        if 'function' in read['fields']:
+            if any(pdb not in ids for pdb in named):
+                fields['function'] = {'status': 'partial', 'content': '指定结构未全部出现在本会话的靶点检索中。'}
+            else:
+                fields['function'] = target_function_summary(target.get('target_function_evidence'))
+        views = [fields[field] for field in read['fields']]
         return {'status': 'completed' if all(view['status'] == 'completed' for view in views) else 'partial',
                 'content': '\n\n'.join(view['content'] for view in views)}
     order = offered['rows']
