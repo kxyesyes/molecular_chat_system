@@ -429,6 +429,9 @@ class ScientificReferenceService:
         if not view:
             raise ValueError(REFERENCE_CLARIFICATION)
         if query is None:
+            # The ordinal has already been bound to the named property table.
+            if selection is None:
+                return None
             return self._resolve_row(view, pointer, selection, None)
         count = len(view['ordered_candidates'])
         positions = readback_positions(query, count)

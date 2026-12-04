@@ -321,7 +321,8 @@ def test_selected_card_binds_only_the_current_read_clause():
 
 
 @pytest.mark.parametrize('position, matches', [(2, True), (1, False)])
-def test_named_property_table_uses_its_own_order_even_when_a_card_is_selected(tmp_path, position, matches):
+@pytest.mark.parametrize('selection', [{'ordinal': 1}, None])
+def test_named_property_table_uses_its_own_order_with_a_card_view(tmp_path, position, matches, selection):
     store, _, pointer = published_cards(tmp_path)
     history = descriptor_history()
     history[0]['property_evidence']['session_id'] = 'session'
@@ -329,7 +330,7 @@ def test_named_property_table_uses_its_own_order_even_when_a_card_is_selected(tm
         rows=[{'smiles': 'CCN', 'logp': -0.0348}, {'smiles': 'CCO', 'logp': -0.0014}])
     handler = make_web_handler([], store, ReadModel(read('properties', 'origin')))
     result, _ = run_web_turn(handler, f'性质表第{position}项的 logP 是算出来的吗？', history, 'session',
-        reference=pointer, selection={'ordinal': 1}, enable_tools=False)
+        reference=pointer, selection=selection, enable_tools=False)
     assert (result['status'] == 'completed') == matches, result['content']
     assert ('RDKit' in result['content']) == matches
     assert not store.get_tool_executions(handler.web_turns[-1].trace_id)

@@ -138,9 +138,8 @@ def available_reads(projection, *, separate_action=False):
         record = {'fields': ['origin', 'input_structure'], 'positions': 1, 'smiles': descriptor.get('canonical_smiles')}
         if 'descriptors' in catalog:
             rows = catalog['descriptors']['rows']
-            if len(rows) > 1:
-                record['table_size'] = len(rows)
-                record['table_positions'] = displayed_science.descriptor_matches(record['smiles'], rows)
+            record['table_size'] = len(rows)
+            record['table_positions'] = displayed_science.descriptor_matches(record['smiles'], rows)
             catalog['descriptors']['selected_property_record'] = record
         else:
             catalog['properties'] = record
@@ -470,7 +469,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if card_ordinals:
         from .molecular_row_readback import has_row_reference, named_row_tables
         tables = named_row_tables(read_part) if has_row_reference(read_part) else []
-        if tables == ['properties']:
+        if tables == ['properties'] and 'table_positions' in source:
             read['ordinal_table'] = 'properties'
         elif tables and tables != ['cards']:
             return {'source': 'unresolved_read', 'remaining': ''}
