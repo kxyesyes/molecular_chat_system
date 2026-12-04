@@ -943,13 +943,23 @@ def test_requested_origin_cannot_complete_a_missing_interpretation(web_handler, 
     assert len(web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)) == 1
 
 
-@pytest.mark.parametrize('additional', ['请预测 CCO 的口服吸收。', '请检查 Lipinski 规则。', '请重新计算 CCN 的 logP。'])
-def test_interpretation_cannot_hide_an_additional_operation(web_handler, additional):
+@pytest.mark.parametrize('additional, other_tool', [
+    ('请预测 CCO 的口服吸收。', 'admet_predictor'),
+    ('请检查 Lipinski 规则。', 'drug_likeness_assessment'),
+    ('请重新计算 CCN 的 logP。', None),
+])
+def test_interpretation_cannot_hide_an_additional_operation(web_handler, additional, other_tool):
     web_handler.model.property_delivery = {'work': [1], 'fields': {},
         'interpret': 'oral_significance', 'question': [2, 3]}
     complete, _ = run_web_turn(web_handler, '计算 CCO 的 logP。这对初筛有什么参考价值？' + additional)
-    assert complete['status'] != 'completed'
-    assert not web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
+    runs = web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
+    if other_tool:
+        assert complete['status'] == 'partial'
+        assert [(r['tool_name'], r['status']) for r in runs] == [
+            ('property_calculator', 'succeeded'), (other_tool, 'unavailable')]
+        assert not any('Review the complete descriptor request' in m[0]['content'] for m in web_handler.model.messages)
+    else:
+        assert complete['status'] == 'rejected' and not runs
 
 
 def test_descriptor_significance_does_not_hide_unknown_metric(web_handler):

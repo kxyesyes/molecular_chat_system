@@ -37,6 +37,14 @@ _QUANTITIES = {
 }
 
 
+def _independent_scientific_request(clause):
+    compiler = ScientificObligationCompiler()
+    if not compiler.is_profile_candidate(clause):
+        return False
+    plan = compiler.compile(clause)
+    return plan.status == 'ready' or plan.missing_fields == ('smiles',)
+
+
 def delivery_candidates(query, plan):
     """Return available missing fields, or None when the compiled request needs no review."""
     if plan.status == 'ready':
@@ -49,6 +57,11 @@ def delivery_candidates(query, plan):
     topics = set(named_analysis_tools(query))
     if (not requested_descriptor_metrics(query) or contains_secret_material(query)
             or external_operation_requested(query) or 'property_calculator' not in topics or topics - _DESCRIPTOR_TOPICS):
+        return None
+    if topics - {'property_calculator'} and any(
+            set(named_analysis_tools(clause)) - {'property_calculator'} and _independent_scientific_request(clause)
+            for clause in request_clauses(query)):
+        # The goal planner owns the other tool and any candidate choice it depends on.
         return None
     if not mentioned:
         clauses = [clause.strip(' ，,；;。.!！?？\n') for clause in request_clauses(without_comparison_presentation(query))]
@@ -137,10 +150,8 @@ async def review_property_delivery(model, mode, query, offered, original_plan, *
         for position in questions:
             clause = clauses[position - 1]
             positive = positive_intent_text(clause)
-            question_plan = compiler.compile(clause)
             if (set(named_analysis_tools(positive)) - _DESCRIPTOR_TOPICS
-                    or question_plan.status == 'ready' or external_operation_requested(clause)
-                    or (question_plan.missing_fields == ('smiles',) and compiler.is_profile_candidate(clause))
+                    or _independent_scientific_request(clause) or external_operation_requested(clause)
                     or FRESH.search(positive) or any(requested_property_bounds(clause))
                     or set(explicit_descriptor_metrics(clause)) - set(plan.metrics)
                     or (not subjects and selection_subjects(clause))):
