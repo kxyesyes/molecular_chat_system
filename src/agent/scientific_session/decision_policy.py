@@ -150,6 +150,11 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
                          or request.get('metadata', {}).get('tool_free_consultation') is True) else '')
     validation_guidance = ''
     if web_chat:
+        validation_guidance = (
+            'When a request refers back to a setting, choice or direction, first locate its actual '
+            'antecedent in the supplied conversation or verified context. If absent, ask a specific '
+            'question identifying the missing choice. Do not acknowledge retaining a setting you cannot '
+            'identify, assume a scientific domain, or replace the question with a list of capabilities. ')
         from src.agent.contracts.response_length import three_sentence_range
         if three_sentence_range(query) is not None:
             validation_guidance += (

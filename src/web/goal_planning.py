@@ -18,13 +18,13 @@ from src.agent.scientific_session.decision_policy import schema_correction
 from .result_summary import TOOL_LABELS
 from .property_comparison import difference_metric, raw_descriptor_values
 from .pending_candidate import PendingCandidateCheck, candidate_position, short_reply
-from .goal_condition import EXISTING_ONLY, GoalCondition, preview_requested, threshold_request
+from .goal_condition import EXISTING_ONLY, GoalCondition, needs_direction_read, preview_requested, read_direction, threshold_request
 
 
 class GoalState:
     """One active turn. Revisions are applied on its WebSocket's event loop."""
     def __init__(self, goal, previous=None, pending_candidate=None, *, referenced_smiles=(), previous_condition=None,
-                 prior_read=None):
+                 prior_read=None, filter_reply=None):
         self._texts = [goal]
         self.prior_read = prior_read
         self.referenced_smiles = referenced_smiles
@@ -36,6 +36,7 @@ class GoalState:
         self.rule_dependency = None
         self.rank_subjects = None
         self.previous_condition = previous_condition
+        self.filter_reply = filter_reply
         self.condition = None
         self.model_requests = 0
         self.previous = previous or {}
@@ -95,6 +96,8 @@ your first plan_goal arguments must declare "condition" with
 "action" ("drug_likeness_assessment" for a requested check, "select" for a selection without that check).
 Express operator as DESCRIPTOR compared to THRESHOLD. If the threshold is the left operand in the
 source, reverse the operator before proposing it.
+For revised filters interpret the current wording before inheriting any fields. A new comparison direction
+overrides the previous operator even if the threshold itself stays the same. Reuse verified measurements.
 If preview_only is true, use "select" and plan only the property measurement needed for the preview.
 The server binds the subjects. Use an array of literal ordered SMILES in property_calculator.arguments.smiles.
 Once verified the property step stays in this plan. verified_selection, when present, is the server's comparison of
@@ -125,6 +128,9 @@ An ok=false attempt has no scientific evidence. Do not retry it unchanged. If it
 if independent work remains, plan it and preserve awareness of what could not be established.
 When ALL steps of the current plan have valid results, submit action "finish", response_kind "scientific",
 text "完成", and evidence_ids containing every actual receipt id from that plan, with no obsolete receipts.
+If verified_plan_evidence_ids is supplied, the current plan already has verified results and satisfies its
+bound checks. Compare it with the user's whole goal. If it covers the goal, finish now with exactly those
+IDs. If the goal needs more work, propose only the missing work or clarify what is unresolved.
 For an ordered property view cite every listed evidence_ids entry; the view itself is not a receipt.
 Adding or reordering SMILES can reuse verified descriptor rows. Only for an explicit request to calculate
 again, include refresh_request in the property step arguments with the user's exact words asking for a fresh run.
@@ -362,6 +368,8 @@ class _GoalRun:
         self.rule_goal = '' if state.rank_subjects else state.user_texts[0].strip()
         self.rule_dependency = state.rule_dependency
         self.numeric_condition = False
+        self.direction_read = None
+        self.direction_revision = 0
         self.required_checks = {}
         self.offered_rule_subjects = {}
         self.forbidden_checks = set()
@@ -510,6 +518,17 @@ class _GoalRun:
                 valid.append(step)
         return valid
 
+    def _plan_evidence_ids(self, steps):
+        if not steps or len(steps) != len(self.steps):
+            return None
+        ids = []
+        for step in steps:
+            record = self.observations.get(step.key)
+            if not record or not record['ok']:
+                return None
+            ids.extend(record['evidence_ids'] if record.get('view_id') else [record['id']])
+        return list(dict.fromkeys(ids))
+
     def _source_current(self, record):
         if record.get('row_sources'):
             from .property_rows import current_rows
@@ -590,8 +609,9 @@ class _GoalRun:
 
     def _with_verified_steps(self, proposed, difference):
         carried = []
-        if self.rule_dependency and not any(step.tool_name == 'property_calculator' for step in proposed):
-            values = self.rule_dependency['smiles']
+        condition = self.state.condition
+        if (condition or self.rule_dependency) and not any(step.tool_name == 'property_calculator' for step in proposed):
+            values = list(condition.smiles) if condition else self.rule_dependency['smiles']
             try:
                 batch = self.tools.bind('property_calculator', {'smiles': values}, user_texts=self.binding_inputs)
             except ValueError:
@@ -682,6 +702,12 @@ class _GoalRun:
             if selected is None:
                 raise ValueError('现有性质记录缺失或精度不足，无法核验筛选条件。')
             expected = selected if condition.action == 'drug_likeness_assessment' else []
+            if expected and not rules and not finishing:
+                # Reattach only an already successful check on exactly these rows.
+                # A missing check remains a planning decision after viewing the measurement.
+                prior = self.tools.bind('drug_likeness_assessment', {'smiles': expected}, user_texts=self.binding_inputs)
+                if self.observations.get(prior.key, {}).get('ok'):
+                    return [*steps, prior]
             if (rules or finishing and expected) and (
                     len(rules) != 1 or not expected or rules[0].arguments['smiles'] != expected):
                 raise ValueError('类药检查的候选与本轮筛选结果或请求的操作不一致。')
@@ -801,7 +827,8 @@ class _GoalRun:
         if self.state.condition:
             self.state.previous_condition = self.state.condition
         self.state.condition = None
-        self.numeric_condition = threshold_request(text, self.state.previous_condition)
+        self.numeric_condition = threshold_request(text, self.state.previous_condition,
+            filter_reply=self.state.filter_reply if self.state.revision == 1 else None)
         if not selection and not self.numeric_condition and not self.rule_dependency and requests_ranked_rule_check(text):
             subjects = selection_subjects(positive_intent_text(text), referenced_smiles=refs)
             if sum(slot.startswith('smiles:') for slot in subjects) >= 2:
@@ -865,16 +892,26 @@ class _GoalRun:
             requested_checks=self.required_checks)
         if self.numeric_condition:
             request['numeric_condition'] = True
-            if preview_requested(self.state.goal):
+            if (self.state.revision == 1 and self.state.filter_reply in ('defer', 'preview')
+                    or preview_requested(self.state.goal)):
                 request['preview_only'] = True
             if self.state.previous_condition:
                 request['previous_condition'] = vars(self.state.previous_condition)
             if self.state.condition:
-                for step in self._current_steps():
+                steps = self._current_steps()
+                for step in steps:
                     if step.tool_name == 'property_calculator' and (record := self.observations.get(step.key)):
                         if record['ok']:
                             request['verified_selection'] = self.state.condition.selected(record['facts'])
                         break
+                ids = self._plan_evidence_ids(steps)
+                if ids and not self._missing_requirements(steps, self.difference) and not self._review_rule_scope():
+                    try:
+                        self._bind_ranked_rules(steps, finishing=True)
+                    except ValueError:
+                        pass  # Measurement can be complete while the selected rows still need checking.
+                    else:
+                        request['verified_plan_evidence_ids'] = ids
         if self._review_rule_scope():
             from .default_tool_selection import selection_subjects
             previous_rows = (self.rule_dependency['smiles'] if self.rule_dependency else
@@ -1082,13 +1119,11 @@ class _GoalRun:
                 self._bind_ranked_rules(steps, finishing=True)
             except ValueError as exc:
                 return self._stop(str(exc))
-            checked = [self.observations[s.key] for s in steps if self.observations.get(s.key, {}).get('ok')]
-            ids = list(dict.fromkeys(i for record in checked for i in
-                       (record['evidence_ids'] if record.get('view_id') else [record['id']])))
+            ids = self._plan_evidence_ids(steps)
             missing = self._missing_requirements(steps, self.difference)
             if missing:
                 self.feedback = 'Finish rejected. Cover the original request: ' + ', '.join(key for key, _ in missing)
-            elif steps and len(checked) == len(self.steps):
+            elif ids is not None:
                 if set(ids) == set(decision.evidence_ids):
                     return self._stop(completed=True)
                 self.feedback = 'Finish rejected. Cite exactly the verified results of this plan: ' + ', '.join(ids)
@@ -1129,6 +1164,20 @@ class _GoalRun:
                     args = dict(decision.arguments)
                     if 'condition' in args:
                         prior = self.state.previous_condition
+                        if needs_direction_read(self.state.goal) and self.direction_revision != revision:
+                            remaining = self.deadline - time.monotonic()
+                            if self.state.model_requests >= self.model_budget or remaining <= 0:
+                                return self._stop('尚未核对本轮筛选方向，请确认条件。')
+                            self.state.model_requests += 1
+                            try:
+                                direction = await asyncio.wait_for(read_direction(self.provider, self.state.goal,
+                                    min(remaining, 60), self.input_limit), min(remaining, 60))
+                            except asyncio.TimeoutError:
+                                direction = None
+                            self._check_cancel()
+                            if self.state.revision != revision:
+                                return {'content': 'Goal revised.'}
+                            self.direction_read, self.direction_revision = direction, revision
                         subjects = selection_subjects(positive_intent_text(self.state.goal),
                             referenced_smiles=self.state.referenced_smiles or (prior.smiles if prior else ()))
                         match args.get('steps'):
@@ -1138,6 +1187,8 @@ class _GoalRun:
                                 property_only = False
                         bound = GoalCondition.bind(args.pop('condition'), self.state.goal,
                             [v for k, v in subjects.items() if k.startswith('smiles:')], prior,
+                            direction=self.direction_read if self.direction_revision == revision else None,
+                            preview_intent=self.state.filter_reply if revision == 1 else None,
                             infer_dimension=bool(self.state.prior_read and revision == 1), property_only=property_only)
                         if self.state.condition and self.state.condition != bound:
                             raise ValueError
@@ -1396,6 +1447,47 @@ async def run_goal(state, *, model, mode, tools, progress, cancelled, input_limi
                    max_model_requests, max_tool_attempts, worker_owner, deadline)
     if run.answer is not None:
         return run.answer
+    if state.filter_reply in ('cancel', 'confirm', 'preview', 'defer') and state.revision == 1 and (
+            state.filter_reply == 'cancel' or not threshold_request(state.goal, state.previous_condition,
+                                                                    filter_reply=state.filter_reply)):
+        prior = state.previous_condition
+        if state.filter_reply == 'cancel':
+            state.sealed = True
+            state.completed_observations = {key: record for key, record in run.observations.items()
+                                            if record['tool_name'] == 'property_calculator' and record['ok']}
+            return {'status': 'completed', 'text': '已取消本次筛选的后续检查。'}
+        if not prior or (state.filter_reply == 'confirm' and prior.pending_action != 'drug_likeness_assessment'):
+            run._stop('请先明确筛选条件和要对入选分子执行的检查。')
+            return run.answer
+        run.proposal_revision = 1
+        confirm = state.filter_reply == 'confirm'
+        pending = prior.pending_action
+        if state.filter_reply == 'defer' and prior.action == 'drug_likeness_assessment':
+            pending = prior.action
+        state.condition = replace(prior, action=prior.pending_action if confirm else 'select',
+                                  pending_action=pending)
+        run.numeric_condition = True
+        try:
+            batch = tools.bind('property_calculator', {'smiles': list(prior.smiles)}, user_texts=run.binding_inputs)
+            record = run.observations.get(batch.key)
+            selected = state.condition.selected(record['facts']) if record and record['ok'] else None
+            if selected is None:
+                raise ValueError('原性质表已不可用，请重新选择候选并核对筛选条件。')
+            steps = [batch]
+            if confirm and selected:
+                steps.append(tools.bind(prior.pending_action, {'smiles': selected}, user_texts=run.binding_inputs))
+        except ValueError as exc:
+            state.condition = None
+            run._stop(str(exc))
+            return run.answer
+        await run._advance(1, steps)
+        if state.revision == 1:
+            if run.answer is None:
+                completed = all(run.observations.get(step.key, {}).get('ok') for step in steps)
+                if confirm and completed:
+                    state.condition = replace(state.condition, pending_action=None)
+                run._stop(completed=completed)
+            return run.answer
     if run.selection and state.revision == 1 and isinstance(state.pending_candidate[1], PendingCandidateCheck):
         pending = state.pending_candidate[1]
         smiles = run.selection['smiles']

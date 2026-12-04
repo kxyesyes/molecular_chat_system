@@ -1,7 +1,9 @@
 """Bind a model-proposed descriptor condition to this goal and verified tool facts."""
+import json
 import re
 from dataclasses import dataclass
 
+from src.agent.contracts.decision import FinishDecision, ToolDecision, decode_protocol_json
 from src.agent.planning.request_parsing import positive_intent_text
 from src.agent.property_constraints import check_reported_property_bounds, finite_number
 
@@ -32,18 +34,69 @@ EXISTING_ONLY = re.compile(r'(?:只|仅)(?:根据|用|使用|看)(?:已有|现�
 _RULE = re.compile(r'Lipinski|五规则|类药|drug.likeness|rule of five', re.I)
 _PREVIEW = re.compile(r'(?:会|能|要)?选(?:中|出)?(?:哪些|哪几个|谁)|只(?:想|需)?(?:知道|列出|看).*?(?:候选|符合)|'
                       r'which .*?(?:would|qualif)|(?:不要|别|不用|无需)(?:做|执行|运行|检查|再查)', re.I)
-_EXECUTE = re.compile(r'(?:那|好[，,]?)?\s*(?:就|现在|按(?:这个|刚才的)条件|请)?\s*'
-                      r'(?:查|检查|执行|开始)(?:一下|吧)?|(?:now\s+)?(?:run|do|execute)\s+(?:it|the check)', re.I)
+
+
+def needs_direction_read(query):
+    return bool(_NUMBER.search(query) and not _COMPARISON.search(query))
+
+
+async def read_direction(provider, query, timeout, input_limit):
+    """Interpret unfamiliar wording without showing the planner's guess or the old direction."""
+    instruction = (
+        'Interpret only the comparison direction of a single descriptor against a single numeric cutoff '
+        'in this user message. Return a MedChat version 1 decision, action "tool", tool_name "read_direction", '
+        'arguments {"operator":"<","quote":"verbatim comparison including its number"}, and a short purpose. '
+        'Choose operator from <, <=, >, >=, inherit. '
+        'For a stated comparison quote its relation and numeric cutoff together, and express descriptor '
+        'relative to cutoff. Use inherit only when the user requests keeping the direction or changing '
+        'only the cutoff; quote that instruction. If unclear, multiple conditions, a range, an expression, '
+        'or no comparison, use action "clarify". This decision only interprets the wording.')
+    response = await provider.request([{'role': 'user', 'content': json.dumps({'query': query}, ensure_ascii=False)}],
+        timeout, system_message={'role': 'system', 'content': instruction}, temperature=0, max_tokens=250,
+        input_budget={'max_chars': input_limit, 'history_max_chars': 0, 'history': []})
+    decision = response.decision
+    if response.success and isinstance(decision, ToolDecision) and decision.tool_name == 'read_direction':
+        return decision.arguments
+    if response.success and isinstance(decision, FinishDecision) and decision.response_kind == 'chat' and not decision.evidence_ids:
+        try:
+            return decode_protocol_json(decision.text, max_bytes=2048, max_depth=2)
+        except ValueError:
+            pass
+    return None
 
 
 def preview_requested(query):
     return bool(_PREVIEW.search(query))
 
 
-def threshold_request(query, previous=None):
+async def review_filter_action(model, mode, query, previous, **limits):
+    """Classify the whole turn. The model cannot supply a tool, rows or an edited predicate."""
+    from .result_readback import _read_decision
+    payload = {'filter_message': query, 'current_filter': vars(previous) if previous else None}
+    instruction = (
+        'Interpret the entire message about a molecular descriptor filter. Return action tool, '
+        'tool_name filter_intent, arguments {"intent":"..."} with no other fields. '
+        'defer: preview matching rows now and postpone the associated rules check for later. '
+        'preview: only show matches now, retaining any existing pending action. confirm: explicitly perform the outstanding '
+        'check on the unchanged selection now. Only use confirm for an unqualified affirmative instruction, '
+        'never for a question, example, negation, new subject or changed condition. cancel: discard the '
+        'pending check. other: a new batch, an ordinary calculation, an explanation, or another task. '
+        'If scope or permission is unclear use clarify. A numeric filter with instructions to wait is a '
+        'preview or defer even if it names the eventual tool. Do not execute anything.')
+    reply = await _read_decision(model, mode, instruction, payload, review_tool='filter_intent', **limits)
+    if isinstance(reply, dict) and set(reply) == {'intent'} and reply['intent'] in (
+            'preview', 'defer', 'confirm', 'cancel', 'other', 'clarify'):
+        return reply['intent']
+    return None
+
+
+def threshold_request(query, previous=None, *, filter_reply=None):
     """Route numeric conditional work to Pi before the flat scientific plan dispatches."""
     if not _NUMBER.search(query):
-        return bool(previous and previous.pending_action and _EXECUTE.fullmatch(query.strip(' \t\n。.!！')))
+        return False
+    if previous and filter_reply in ('preview', 'defer', 'confirm'):
+        # Even an unfamiliar edit must bind its literal before reusing the selection.
+        return True
     conditional = re.search(r'如果|若|达到|才|就查|只对|仅对|满足|符合|的(?:分子|候选)?\s*(?:做|查|检查|评估)|'
                             r'\b(?:if|only|when|provided)\b', query, re.I)
     if not conditional and _RULE.search(query) and any(
@@ -70,7 +123,8 @@ class GoalCondition:
     pending_action: str | None = None
 
     @classmethod
-    def bind(cls, proposal, query, subjects, previous=None, *, infer_dimension=False, property_only=False):
+    def bind(cls, proposal, query, subjects, previous=None, *, infer_dimension=False, property_only=False,
+             direction=None, preview_intent=None):
         fields = {'metric', 'operator', 'threshold', 'unit', 'action'}
         if not isinstance(proposal, dict) or proposal.keys() - {'smiles'} != fields:
             raise ValueError('请明确用于筛选候选的性质、阈值和后续操作。')
@@ -79,13 +133,6 @@ class GoalCondition:
             echo = [echo]
         if not subjects or echo != list(subjects):
             raise ValueError('计划中的候选与当前清单或展示顺序不一致。')
-        if not _NUMBER.search(query) and threshold_request(query, previous):
-            if (any(proposal[key] != getattr(previous, key) for key in ('metric', 'operator', 'threshold', 'unit'))
-                    or not finite_number(proposal['threshold']) or tuple(subjects) != previous.smiles
-                    or proposal['action'] != previous.pending_action):
-                raise ValueError('后续检查必须使用刚才预览的条件和候选。')
-            return cls(previous.metric, previous.operator, previous.threshold, previous.unit,
-                       previous.pending_action, previous.smiles)
         metric, op, limit = (proposal[k] for k in ('metric', 'operator', 'threshold'))
         mentioned = {k for k, (pattern, _) in _METRICS.items() if re.search(pattern, query, re.I)}
         operators = list(_COMPARISON.finditer(query))
@@ -117,9 +164,21 @@ class GoalCondition:
                 operator = _REVERSE_OPERATOR[operator]
             mentioned = direct or mentioned
         else:
-            operator = previous.operator if previous else None
             numbers = list(_NUMBER.finditer(query))
             number = numbers[0] if len(numbers) == 1 else None
+            operator = None
+            if isinstance(direction, dict) and set(direction) == {'operator', 'quote'}:
+                quote = direction['quote']
+                if isinstance(quote, str) and quote.strip() and quote in query:
+                    if direction['operator'] == 'inherit' and previous and previous.smiles == tuple(subjects):
+                        operator = previous.operator
+                    elif number and (quoted_number := _NUMBER.search(quote)) and quoted_number[0] == number[0]:
+                        quoted_unit = _UNIT.match(quote, quoted_number.end())
+                        end = quoted_unit.end() if quoted_unit else quoted_number.end()
+                        if (quote[:quoted_number.start()] + quote[end:]).strip():
+                            operator = direction['operator']
+            if operator not in ('<', '<=', '>', '>=') or operator != op:
+                raise ValueError('请确认本轮筛选方向，是小于、不超过、大于还是至少达到门槛。')
         unit = _UNIT.match(query, number.end()) if number else None
         if infer_dimension and not mentioned and unit:
             # An explicit mass or area unit identifies exactly one supported dimension.
@@ -137,9 +196,9 @@ class GoalCondition:
             raise ValueError('请给出单个明确的阈值。')
         named_rule = bool(_RULE.search(query))
         prohibited = named_rule and not _RULE.search(positive_intent_text(query))
-        preview = prohibited or preview_requested(query)
+        preview = preview_intent in ('preview', 'defer') or prohibited or preview_requested(query)
         action = proposal['action']
-        if preview and property_only and action == 'drug_likeness_assessment':
+        if preview and (property_only or preview_intent) and action == 'drug_likeness_assessment':
             # The proposed step measures the filter; the user's preview bounds any later rule check.
             action = 'select'
         if (action not in ('select', 'drug_likeness_assessment') or preview and action != 'select'
@@ -147,8 +206,8 @@ class GoalCondition:
                 or action == 'drug_likeness_assessment' and not (named_rule or previous and previous.action == action)):
             raise ValueError('请确认是只查看符合条件的候选，还是实际检查类药规则。')
         pending = None
-        if preview and not prohibited and (named_rule or previous and (
-                previous.action == 'drug_likeness_assessment' or previous.pending_action)):
+        prior_check = previous and (previous.pending_action or previous.action == 'drug_likeness_assessment')
+        if preview and (not prohibited or preview_intent == 'defer') and (named_rule or prior_check):
             pending = 'drug_likeness_assessment'
         return cls(metric, op, limit, proposal['unit'], action, tuple(subjects), pending)
 

@@ -1819,9 +1819,14 @@ class WebDecisionRuntime:
                 except ValueError:
                     raise DecisionAdmissionError('scientific_reference_unavailable') from None
 
-            from .goal_condition import threshold_request
+            from .goal_condition import review_filter_action, threshold_request
+            from .property_comparison import descriptor_context
+            from .property_rows import table_identity
+            table = descriptor_context(turn.scientific_update or [], envelope.session_id)
             previous = (turn.scientific_update or [{}])[-1].get('conditional_goal', {})
-            if previous.get('session_id') != envelope.session_id:
+            batch = table.get('batch_property_evidence') or {}
+            if (previous.get('session_id') != envelope.session_id or previous.get('table')
+                    and previous['table'] != (batch.get('trace_id'), table_identity(batch))):
                 previous = {}
             work = envelope.query
             prior_read = None
@@ -1829,7 +1834,22 @@ class WebDecisionRuntime:
                 work, prior_read = await self._descriptor_work(handler, turn, work, envelope.session_id)
                 if prior_read:
                     previous = {}
-            if envelope.enable_tools and (prior_read or threshold_request(work, previous.get('condition'))):
+            prior = previous.get('condition')
+            numeric_filter = threshold_request(work, prior)
+            reply = None
+            if envelope.enable_tools and not prior_read:
+                from .default_tool_selection import selection_subjects
+                if (numeric_filter and (prior or table)) or (prior and not selection_subjects(work)):
+                    await self.application._refresh_llm_config_from_env()
+                    turn.selection_model_requests += 1
+                    reply = await self._literature_model_request(handler, turn, review_filter_action, work, prior,
+                                                                timeout_seconds=25, max_tokens=220)
+                    if reply is None or reply == 'clarify':
+                        raise DecisionAdmissionError('request_clarification_required',
+                            question='请说明是只预览入选分子、执行当前待办检查，还是更换筛选条件。')
+                    if reply == 'other' or numeric_filter and reply == 'confirm':
+                        reply = None
+            if envelope.enable_tools and (prior_read or numeric_filter or reply):
                 from .goal_planning import GoalState
                 from .goal_delivery import execute_goal
                 refs = ()
@@ -1838,13 +1858,16 @@ class WebDecisionRuntime:
                                                        worker_owner=turn.worker_owner)
                     if selected is not None:
                         refs = (selected.canonical_smiles,)
+                        if reply and prior and not numeric_filter and refs != prior.smiles:
+                            raise DecisionAdmissionError('scientific_reference_unavailable')
                     else:
                         # Explicit input takes precedence over a displayed card. It must
                         # stand on its own even if this socket has an older valid batch.
                         previous = {}
                 turn.goal = GoalState(work, previous.get('observations'),
                                       previous_condition=previous.get('condition'), referenced_smiles=refs,
-                                      prior_read=prior_read)
+                                      prior_read=prior_read, filter_reply=reply)
+                turn.goal.model_requests = turn.selection_model_requests
                 await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
                 return
             from src.agent.contracts.concept_request import is_concept_explanation

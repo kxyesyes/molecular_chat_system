@@ -62,6 +62,8 @@ def inherit_property_batch(state, history, owner, tools):
     if state.referenced_smiles or explicit and explicit != values:
         return
     state.previous = {step.key: record}
+    if state.filter_reply in ('preview', 'defer') and not explicit:
+        state.referenced_smiles = tuple(values)
     if not state.rule_dependency and requests_ranked_rule_check(state.goal):
         state.rank_subjects = {f'smiles:{i}': value for i, value in enumerate(values, 1)}
 
@@ -237,9 +239,12 @@ async def execute_goal(runtime, handler, sender, turn, destination, *, model_hel
             batches = [r for r in state.completed_observations.values() if r['tool_name'] == 'property_calculator'
                        and len(r['facts']) > 1 and (r['revision'] > 0 or r.get('source_trace_id'))]
             if from_chat and len(batches) == 1:
-                from .property_rows import table_record
+                from .property_rows import table_identity, table_record
                 batch, = batches
-                turn.scientific_update[0]['batch_property_evidence'] = table_record(batch, owner, trace)
+                table = table_record(batch, owner, trace)
+                turn.scientific_update[0]['batch_property_evidence'] = table
+                if state.condition and state.condition.selected(table['rows']) is not None:
+                    turn.scientific_update[0]['conditional_goal']['table'] = (table['trace_id'], table_identity(table))
             if from_chat:
                 from .goal_admet import delivered_candidate_evidence
                 evidence = delivered_candidate_evidence(state.completed_observations, message, owner)
