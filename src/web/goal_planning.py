@@ -1106,7 +1106,7 @@ class _GoalRun:
             else:
                 notice = '现有输入、结果或工具不足以完成目标，请补充分析对象或具体要回答的问题。'
             from src.agent.scientific_session.decision_clarification import checked_clarification_question
-            question = checked_clarification_question(decision)
+            question = checked_clarification_question(decision.question)
             if question and ('smiles' in fields and 'smiles' not in question.casefold()
                              or 'uniprot_id' in fields and 'uniprot' not in question.casefold()):
                 question += ' ' + notice

@@ -1107,7 +1107,7 @@ class ScientificSession:
                 state.answer = (decision.question if request_kind == 'chat'
                                 else scientific_clarification(context.query, required_tools))
                 if state.answer == GENERIC and 'smiles' not in {f.casefold() for f in decision.missing_fields}:
-                    state.answer = checked_clarification_question(decision) or state.answer
+                    state.answer = checked_clarification_question(decision.question) or state.answer
                 if (binding and policy.is_web and decision.missing_fields == ['target']
                         and 'activity_predictor' in required_tools):
                     state.answer = '请补充活性预测靶点（PDE 或 BuChE），以继续本次任务。'
