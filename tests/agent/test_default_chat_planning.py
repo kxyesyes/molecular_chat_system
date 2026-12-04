@@ -57,6 +57,10 @@ def test_conditional_card_uses_confirmed_row_and_rejects_revoked_view(actual_app
     async def scenario():
         async def decide(payload):
             request = json.loads(payload['messages'][-1]['content'])
+            if 'filter_message' in request:
+                intent = 'confirm' if request['filter_message'] == '那就查' else 'defer'
+                return dict(version='1', action='tool', tool_name='filter_intent', purpose='识别对上轮预览的操作',
+                            arguments={'intent': intent})
             if set(request) == {'query'}:
                 return dict(version='1', action='tool', tool_name='read_direction', purpose='只修改阈值',
                             arguments={'operator': 'inherit', 'quote': '改成 40 Da'})
@@ -98,10 +102,16 @@ def test_conditional_card_uses_confirmed_row_and_rejects_revoked_view(actual_app
     asyncio.run(scenario())
 
 
-def test_chat_threshold_reuses_rdkit_and_preserves_preview_vs_execution(actual_app):
+@pytest.mark.parametrize('confirmation', ['大于 40 Da 就查 Lipinski。', '就给这些做吧'])
+def test_chat_threshold_reuses_rdkit_and_preserves_preview_vs_execution(actual_app, confirmation):
     async def scenario():
         async def decide(payload):
             request = json.loads(payload['messages'][-1]['content'])
+            if 'filter_message' in request:
+                intent = {'如果改成 40 Da，会选中谁？': 'defer', '先看看哪些符合，暂时别查': 'preview',
+                          '就给这些做吧': 'confirm'}.get(request['filter_message'], 'other')
+                return dict(version='1', action='tool', tool_name='filter_intent', purpose='识别本轮操作',
+                            arguments={'intent': intent})
             if set(request) == {'query'}:
                 return dict(version='1', action='tool', tool_name='read_direction', purpose='只修改阈值',
                             arguments={'operator': 'inherit', 'quote': '改成 40 Da'})
@@ -126,7 +136,8 @@ def test_chat_threshold_reuses_rdkit_and_preserves_preview_vs_execution(actual_a
                 for message, calls, reused, word in [
                     ('计算 CCO 的分子量；如果大于 500 Da，才检查 Lipinski 规则。', ['property_calculator'], [], '跳过'),
                     ('如果改成 40 Da，会选中谁？', [], ['property_calculator'], 'CCO'),
-                    ('大于 40 Da 就查 Lipinski。', ['drug_likeness_assessment'], ['property_calculator'], 'Lipinski'),
+                    ('先看看哪些符合，暂时别查', [], ['property_calculator'], '仅预览'),
+                    (confirmation, ['drug_likeness_assessment'], ['property_calculator'], 'Lipinski'),
                 ]:
                     frames = await ws.turn(dict(type='chat', message=message))
                     result = result_of(frames)

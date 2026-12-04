@@ -24,7 +24,7 @@ from .goal_condition import EXISTING_ONLY, GoalCondition, needs_direction_read, 
 class GoalState:
     """One active turn. Revisions are applied on its WebSocket's event loop."""
     def __init__(self, goal, previous=None, pending_candidate=None, *, referenced_smiles=(), previous_condition=None,
-                 prior_read=None):
+                 prior_read=None, filter_reply=None):
         self._texts = [goal]
         self.prior_read = prior_read
         self.referenced_smiles = referenced_smiles
@@ -36,6 +36,7 @@ class GoalState:
         self.rule_dependency = None
         self.rank_subjects = None
         self.previous_condition = previous_condition
+        self.filter_reply = filter_reply
         self.condition = None
         self.model_requests = 0
         self.previous = previous or {}
@@ -890,7 +891,8 @@ class _GoalRun:
             requested_checks=self.required_checks)
         if self.numeric_condition:
             request['numeric_condition'] = True
-            if preview_requested(self.state.goal):
+            if (self.state.revision == 1 and self.state.filter_reply in ('defer', 'preview')
+                    or preview_requested(self.state.goal)):
                 request['preview_only'] = True
             if self.state.previous_condition:
                 request['previous_condition'] = vars(self.state.previous_condition)
@@ -1185,6 +1187,7 @@ class _GoalRun:
                         bound = GoalCondition.bind(args.pop('condition'), self.state.goal,
                             [v for k, v in subjects.items() if k.startswith('smiles:')], prior,
                             direction=self.direction_read if self.direction_revision == revision else None,
+                            preview_intent=self.state.filter_reply if revision == 1 else None,
                             infer_dimension=bool(self.state.prior_read and revision == 1), property_only=property_only)
                         if self.state.condition and self.state.condition != bound:
                             raise ValueError
@@ -1443,6 +1446,43 @@ async def run_goal(state, *, model, mode, tools, progress, cancelled, input_limi
                    max_model_requests, max_tool_attempts, worker_owner, deadline)
     if run.answer is not None:
         return run.answer
+    if state.filter_reply in ('cancel', 'confirm', 'preview', 'defer') and state.revision == 1 and (
+            state.filter_reply == 'cancel' or not threshold_request(state.goal, state.previous_condition)):
+        prior = state.previous_condition
+        if state.filter_reply == 'cancel':
+            state.sealed = True
+            state.completed_observations = {key: record for key, record in run.observations.items()
+                                            if record['tool_name'] == 'property_calculator' and record['ok']}
+            return {'status': 'completed', 'text': '已取消本次筛选的后续检查。'}
+        if not prior or (state.filter_reply == 'confirm' and prior.pending_action != 'drug_likeness_assessment'):
+            run._stop('请先明确筛选条件和要对入选分子执行的检查。')
+            return run.answer
+        run.proposal_revision = 1
+        confirm = state.filter_reply == 'confirm'
+        pending = prior.pending_action
+        if state.filter_reply == 'defer' and prior.action == 'drug_likeness_assessment':
+            pending = prior.action
+        state.condition = replace(prior, action=prior.pending_action if confirm else 'select',
+                                  pending_action=None if confirm else pending)
+        run.numeric_condition = True
+        try:
+            batch = tools.bind('property_calculator', {'smiles': list(prior.smiles)}, user_texts=run.binding_inputs)
+            record = run.observations.get(batch.key)
+            selected = state.condition.selected(record['facts']) if record and record['ok'] else None
+            if selected is None:
+                raise ValueError('原性质表已不可用，请重新选择候选并核对筛选条件。')
+            steps = [batch]
+            if confirm and selected:
+                steps.append(tools.bind(prior.pending_action, {'smiles': selected}, user_texts=run.binding_inputs))
+        except ValueError as exc:
+            state.condition = None
+            run._stop(str(exc))
+            return run.answer
+        await run._advance(1, steps)
+        if state.revision == 1:
+            if run.answer is None:
+                run._stop(completed=all(run.observations.get(step.key, {}).get('ok') for step in steps))
+            return run.answer
     if run.selection and state.revision == 1 and isinstance(state.pending_candidate[1], PendingCandidateCheck):
         pending = state.pending_candidate[1]
         smiles = run.selection['smiles']

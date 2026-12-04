@@ -145,11 +145,11 @@ def test_preview_only_carries_a_named_operation_for_an_explicit_execution_contin
     first = GoalCondition.bind(condition(threshold=500), 'CCO 分子量若大于 500 Da 就查 Lipinski。', ['CCO'])
     preview = GoalCondition.bind(condition(action='select'), '改成 40 Da，会选中谁？', ['CCO'], first,
                                  direction={'operator': 'inherit', 'quote': '改成 40 Da'})
-    for request in ('那就查', '按这个条件检查一下。', '现在执行'):
-        assert threshold_request(request, preview)
-        assert GoalCondition.bind(condition(), request, ['CCO'], preview).action == 'drug_likeness_assessment'
+    assert preview.pending_action == 'drug_likeness_assessment'
+    for request in ('那就查', '按这个条件检查一下。', '就给这些做吧'):
+        assert not threshold_request(request, preview)
         with pytest.raises(ValueError):
-            GoalCondition.bind(condition(threshold=41), request, ['CCO'], preview)
+            GoalCondition.bind(condition(), request, ['CCO'], preview)
     for request in ('不用查', '谢谢', '那就查下一个靶点', '能解释一下吗？'):
         assert not threshold_request(request, preview)
     assert not threshold_request('那就查')
@@ -176,6 +176,34 @@ def test_new_batch_does_not_expose_old_observations_to_pi():
         return finish(payload['observations'][0]['id'])
     tools.execute_hook = lambda step: dict(ok=True, message='verified', facts=[dict(smiles='CO', molecular_weight=32.04)])
     assert asyncio.run(run(state, Model(decide), tools))['status'] == 'completed'
+
+
+@pytest.mark.parametrize('intent,missing,calls', [('defer', False, []), ('preview', False, []), ('confirm', False, ['CCN']),
+                                                   ('confirm', True, []), ('cancel', False, [])])
+def test_filter_reply_uses_only_saved_rows(intent, missing, calls):
+    import asyncio
+    from src.web.goal_planning import GoalState
+    from tests.agent.test_goal_planning import Model, Tools, run
+
+    tools = Tools()
+    subjects = ['CCO', 'CCN']
+    prior = GoalCondition('molecular_weight', '<', 45.5, 'Da', 'select', tuple(subjects),
+                          'drug_likeness_assessment')
+    batch = tools.bind('property_calculator', {'smiles': subjects}, user_texts=subjects)
+    record = dict(tool_name=batch.tool_name, arguments=batch.arguments, ok=True, message='verified',
+                  facts=[dict(smiles='CCO', molecular_weight=46.07), dict(smiles='CCN', molecular_weight=45.08)])
+    state = GoalState('回复上一轮', {} if missing else {batch.key: record},
+                      previous_condition=prior, filter_reply=intent)
+    tools.execute_hook = lambda step: dict(ok=True, message='verified', facts=[dict(smiles='CCN')])
+    async def unexpected(*args):
+        pytest.fail('已核验的预览和确认不应再次规划')
+    answer = asyncio.run(run(state, Model(unexpected), tools))
+    assert tools.calls == ([('drug_likeness_assessment', {'smiles': calls})] if calls else [])
+    assert (answer['status'] == 'completed') != missing
+    if intent in ('preview', 'defer'):
+        assert state.condition.pending_action == 'drug_likeness_assessment' and 'CCN' in answer['text']
+    else:
+        assert not state.condition or not state.condition.pending_action
 
 
 @pytest.mark.parametrize('previous_op', [None, '>'])

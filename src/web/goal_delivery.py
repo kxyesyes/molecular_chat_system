@@ -62,6 +62,8 @@ def inherit_property_batch(state, history, owner, tools):
     if state.referenced_smiles or explicit and explicit != values:
         return
     state.previous = {step.key: record}
+    if state.filter_reply in ('preview', 'defer') and not explicit:
+        state.referenced_smiles = tuple(values)
     if not state.rule_dependency and requests_ranked_rule_check(state.goal):
         state.rank_subjects = {f'smiles:{i}': value for i, value in enumerate(values, 1)}
 
