@@ -43,6 +43,12 @@ def test_read_only_literature_turn_preserves_owned_prediction_context(actual_app
         'hit_count': 1, 'articles': [{'pmid': '27379394', 'pmcid': None, 'open_access': False}]})
     seen = []
     async def respond(payload):
+        if owned:
+            message = json.loads(payload['messages'][-1]['content'])
+            table = message['catalog']['admet']
+            seen.append(table)
+            return chat_decision(json.dumps(dict(source='admet', field='value', positions=[],
+                endpoints=['hERG', 'DILI'], scope='existing', remaining='')))
         marker = '. Immutable result requirements (not a tool sequence): '
         prompt = next(m['content'] for m in payload['messages'] if marker in (m.get('content') or ''))
         requirements = json.loads(prompt.split(marker, 1)[1])
@@ -69,11 +75,18 @@ def test_read_only_literature_turn_preserves_owned_prediction_context(actual_app
                 assert not bundle.calls
                 frames = await socket.turn({'message': '回到之前那个分子，hERG 和 DILI 的原预测值各是多少？'
                                             '只回答已有记录，不要重新计算。', 'enable_rag': False})
-                assert frames[-1]['status'] == 'completed'
-                assert bool(seen[-1]) == owned
                 if owned:
-                    assert seen[-1]['candidates'][0]['admet']['endpoints']['Solubility_AqSolDB']['value'] == -1.419
-                    assert sender.scientific_memory[-1]['candidate_evidence'] == prior
+                    assert frames[-1]['status'] == 'partial'
+                    assert '哪个候选' in frames[-1]['content']
+                    assert [row['smiles'] for row in seen[0]['rows']] == ['CCO', 'CCN']
+                    assert 'hERG' in seen[0]['endpoints'] and 'DILI' not in seen[0]['endpoints']
+                    retained = sender.scientific_memory[-1]['candidate_evidence']
+                    assert retained['candidates'] == prior['candidates']
+                    assert retained['read_focus']['endpoints'] == ['hERG', 'DILI']
+                else:
+                    assert frames[-1]['status'] == 'completed' and seen == [None]
+                assert len(bundle.calls) == len(seen) == 1
+                assert not bundle.claims and not any(frame.get('tool_result_sequence') for frame in frames)
                 assert not bundle.protocol_errors
     asyncio.run(run())
 

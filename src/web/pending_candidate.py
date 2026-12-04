@@ -36,6 +36,15 @@ def short_reply(text, rows):
     return CandidateReply('select', position) if position is not None else None
 
 
+def relative_candidate(selector, count):
+    if selector in ('first', 'last'):
+        return CandidateReply('select', 1 if selector == 'first' else count)
+    center = (count + 1) // 2
+    if count % 2:
+        return CandidateReply('select', center)
+    return CandidateReply('clarify', notice=f'中间有两项：第 {center} 项和第 {center + 1} 项。请指定其中一项。')
+
+
 def bind_reply(proposal, text, rows):
     if type(proposal) is not dict or proposal.get('request_ref') != text:
         return CandidateReply('clarify')
@@ -45,13 +54,8 @@ def bind_reply(proposal, text, rows):
     if action != 'select' or set(proposal) != {'action', 'request_ref', 'selector'}:
         return CandidateReply('clarify')
     selector = proposal['selector']
-    if selector in ('first', 'last'):
-        return CandidateReply('select', 1 if selector == 'first' else len(rows))
-    if selector == 'middle':
-        center = (len(rows) + 1) // 2
-        if len(rows) % 2:
-            return CandidateReply('select', center)
-        return CandidateReply('clarify', notice=f'中间有两项：第 {center} 项和第 {center + 1} 项。请指定其中一项。')
+    if selector in ('first', 'middle', 'last'):
+        return relative_candidate(selector, len(rows))
     if isinstance(selector, dict) and set(selector) == {'quote'} and type(selector['quote']) is str:
         quote = selector['quote']
         if quote and quote in text:

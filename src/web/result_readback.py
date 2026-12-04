@@ -114,8 +114,8 @@ def available_reads(projection, *, separate_action=False):
         from src.agent.planning.request_parsing import positive_intent_text, without_past_result_actions
         from .decision_chat import ADMET_PREVIEW_ENDPOINTS
         from .molecular_row_readback import table_action_requested
-        explicit, _, _ = bind_admet_endpoints(admet['endpoints'], [], question, question, {}, None, None)
-        named_columns = set(explicit).intersection(admet['endpoints'])
+        positive = positive_intent_text(question)
+        named_columns, _, _ = bind_admet_endpoints(admet['endpoints'], [], question, positive, {}, None, None)
         try:
             multiple_rows = len(descriptor_positions(question, len(admet['rows']))) > 1
         except ValueError:
@@ -130,7 +130,7 @@ def available_reads(projection, *, separate_action=False):
             needs_table = bool(interrupted_admet_table(projection, require_named_subject=True))
         # Select fields before considering an entire multi-endpoint model result for consultation.
         has_detail_table = len(admet['endpoints']) > ADMET_PREVIEW_ENDPOINTS
-        action_text = without_past_result_actions(positive_intent_text(question))
+        action_text = without_past_result_actions(positive)
         if (not previous_context or needs_table
                 or has_detail_table and not table_action_requested(action_text)):
             catalog['admet'] = {**admet, 'fields': list(READ_FIELDS)}

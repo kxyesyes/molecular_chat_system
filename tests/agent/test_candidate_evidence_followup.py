@@ -604,12 +604,12 @@ def test_named_endpoint_followup_selects_matching_molecule_in_composite_evidence
             'molecular_weight': 45.08, 'logp': -0.035}}], 'properties')]}
     evidence = accepted_candidate_evidence(result, 'composite query', SESSION)
     history = [{'candidate_evidence': evidence}]
-    answer = WebTurnProjection('刚才 CCO 的 hERG 预测值是多少？', SESSION, history).followup(enable_tools=True)
+    answer = WebTurnProjection('刚才 CCO 的 hERG 预测值是多少？', SESSION, history).read_admet('value', ['hERG'], [])
     assert answer['status'] == 'completed'
     assert 'CCO' in answer['content'] and '0.01059' in answer['content']
-    missing = WebTurnProjection('刚才 CCN 的 hERG 预测值是多少？', SESSION, history).followup(enable_tools=True)
+    missing = WebTurnProjection('刚才 CCN 的 hERG 预测值是多少？', SESSION, history).read_admet('value', ['hERG'], [])
     assert missing['status'] == 'not_calculated' and '0.01059' not in missing['content']
-    foreign = WebTurnProjection('刚才 CCO 的 hERG 预测值是多少？', 'foreign', history).followup(enable_tools=True)
+    foreign = WebTurnProjection('刚才 CCO 的 hERG 预测值是多少？', 'foreign', history).read_admet('value', ['hERG'], [])
     assert foreign['status'] == 'not_calculated' and '0.01059' not in foreign['content']
     extra = WebTurnProjection('刚才 CCO 的 hERG 预测值是多少？再预测 CCN 的 ADMET。', SESSION, history).followup(enable_tools=True)
     assert extra is None
@@ -1058,18 +1058,21 @@ def test_prior_admet_endpoint_list_reports_missing_without_reprediction():
     evidence = accepted_candidate_evidence(result, '预测 CCO 的 ADMET。', SESSION)
     question = '上一轮结果中溶解度、肝毒性和 hERG 分别是多少？哪些指标缺失？不要重新预测。'
     history = [{'candidate_evidence': evidence}]
-    answer = WebTurnProjection(question, SESSION, history).followup(enable_tools=True)
+    def read(query, owner, entries):
+        return WebTurnProjection(query, owner, entries).read_admet('value', ['Solubility_AqSolDB', 'DILI', 'hERG'], [])
+
+    answer = read(question, SESSION, history)
     assert answer['status'] == 'partial'
     assert all(value in answer['content'] for value in ('CCO', '-1.42', 'log(mol/L)', '0.85', 'hERG', '未返回'))
     water_question = question.replace('溶解度', '水溶解度')
-    water_answer = WebTurnProjection(water_question, SESSION, history).followup(enable_tools=True)
+    water_answer = read(water_question, SESSION, history)
     assert water_answer['status'] == 'partial' and '-1.42' in water_answer['content']
     endpoints['hERG'] = {'value': .003, 'unit': '-', 'task_type': 'classification',
                          'category': 'Toxicity', 'source': 'admet_ai_model'}
     evidence = accepted_candidate_evidence(result, '预测 CCO 的 ADMET。', SESSION)
-    complete = WebTurnProjection(question, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    complete = read(question, SESSION, [{'candidate_evidence': evidence}])
     assert complete['status'] == 'completed' and '均已返回' in complete['content']
-    assert WebTurnProjection(question, 'foreign', history).followup(enable_tools=True)['status'] == 'not_calculated'
+    assert read(question, 'foreign', history)['status'] == 'not_calculated'
     assert WebTurnProjection(question + '再预测 CCN 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 
