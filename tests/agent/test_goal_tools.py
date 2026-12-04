@@ -69,7 +69,8 @@ def test_ordinary_property_batch_is_reusable_only_for_its_owner_revision_and_ver
     assert list(state.rank_subjects.values()) == values
     for goal in ('按质量从低到高排，排头那一行送去做 Lipinski。', '这张表有几行就给我做几份成药性评估。'):
         assert list(restore(history, goal=goal).rank_subjects.values()) == values
-    for goal in ('给第二个查 Lipinski。', '如果分子量大于 40 Da 才查 Lipinski。', '只解释 Lipinski 的含义。',
+    assert list(restore(history, goal='给第二个查 Lipinski。').rank_subjects.values()) == values
+    for goal in ('如果分子量大于 40 Da 才查 Lipinski。', '只解释 Lipinski 的含义。',
                  '先别做 Lipinski。', '说说足球规则。', '对这批做 ADMET 和 Lipinski。', '训练后保存 Lipinski 模型。'):
         assert restore(history, goal=goal).rank_subjects is None
     assert not restore(history, 'other').previous

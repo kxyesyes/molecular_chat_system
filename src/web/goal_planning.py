@@ -41,6 +41,7 @@ class GoalState:
         self.model_requests = 0
         self.previous = previous or {}
         self.completed_observations = {}
+        self.checked_rule_smiles = None
         self.delivered_activity = None
         self.pending_candidate = pending_candidate
         self.candidate_reply = None
@@ -110,6 +111,9 @@ selected by its field and min/max order. Compare raw_properties when available; 
 precision requires asking which molecule to use. Send just steps
 while this dependency remains bound. If you repeat dependency, keep its field, order and ordered subjects unchanged.
 If review_rule_subjects is present, decide from the whole request whether the rules apply to every row or to a ranked row.
+For explicitly numbered rows of the ORIGINAL table, set dependency to {"display_rows":[the user's one-based positions]}.
+When a position refers to the result of sorting, include its one-based position in the ranking dependency.
+Order min sorts lowest first, max highest first. Clarify an unclear ordering before choosing a molecule.
 For every row include dependency:null and check the full batch in supplied order. If the scope is unclear, clarify.
 For a ranked row, bind the user's current ranking request to those verified subjects. In the same plan_goal
 arguments as steps include dependency: {"field":"molecular_weight" or "logp","order":"min" or "max",
@@ -258,6 +262,8 @@ def _checked_report(steps, observations, *, notice='', status='completed', diffe
     from .property_comparison import batch_descriptor_comparison
     from .decision_chat import property_table
     metrics = requested_descriptor_metrics(query) if query else ()
+    if not metrics and rank and rank.get('display_order') in ('ascending', 'descending'):
+        metrics = ('mw' if rank['field'] == 'molecular_weight' else 'logp',)
     compare = bool(re.search(r'比较|对比|谁更|哪个更|\bcompare\b', query, re.I))
     lipinski = (re.search(r'Lipinski|五规则|rule\s+of\s+five', query, re.I)
                 and not re.search(r'Veber|先导|lead[- ]?likeness|类药性|成药性', query, re.I))
@@ -376,6 +382,7 @@ class _GoalRun:
         self.offered_rule_subjects = {}
         self.forbidden_checks = set()
         self.rule_subjects = state.rank_subjects
+        self.rule_display_rows = ()
         self.difference = None
         self.previous_inputs = []
         self.observations = {}
@@ -656,6 +663,9 @@ class _GoalRun:
         """Check the current user revision independently of the model's last plan."""
         gaps = []
         for name, expected in self.required_checks.items():
+            if name == 'candidate_ranker' and self.rule_dependency and self.rule_dependency.get('display_order') in (
+                    'ascending', 'descending'):
+                continue  # The checked report sorts the verified descriptor rows.
             if self.state.condition and name == 'drug_likeness_assessment':
                 continue  # Membership and completion are checked against the verified threshold below.
             matching = [s for s in steps if s.tool_name == name]
@@ -725,7 +735,8 @@ class _GoalRun:
         rules = [s for s in steps if s.tool_name == 'drug_likeness_assessment']
         if not dependency:
             if rules and self.rule_subjects is not None:
-                rows = [value for key, value in self.rule_subjects.items() if key.startswith('smiles:')]
+                rows = (list(self.rule_display_rows) if self.rule_display_rows else
+                        [value for key, value in self.rule_subjects.items() if key.startswith('smiles:')])
                 if [value for step in rules for value in step.arguments['smiles']] != rows:
                     raise ValueError('请明确新目标要检查整批候选，还是按某个性质选择其中一项。')
             return steps
@@ -751,8 +762,8 @@ class _GoalRun:
             if field == 'logp':
                 raise ValueError('本批记录缺少原始 logP，请指定要检查的候选或重新计算性质。')
             values = [row[field] for row in rows]
-        extreme = min(values) if dependency['order'] == 'min' else max(values)
-        winners = [row['smiles'] for row, value in zip(rows, values) if value == extreme]
+        ranked_value = sorted(values, reverse=dependency['order'] == 'max')[dependency.get('position', 1) - 1]
+        winners = [row['smiles'] for row, value in zip(rows, values) if value == ranked_value]
         if len(winners) != 1:
             raise ValueError('候选的比较值并列，请指定要做类药规则检查的分子。')
         if rules[0].arguments['smiles'] != winners:
@@ -802,6 +813,11 @@ class _GoalRun:
         if status in {'completed', 'partial'}:
             selected = {step.key: record for step in steps
                         if (record := self.observations.get(step.key)) and record['ok']}
+            if status == 'completed' and (self.rule_dependency or self.rule_display_rows):
+                checked = [s for record in selected.values() if record['tool_name'] == 'drug_likeness_assessment'
+                           for s in record['arguments']['smiles']]
+                if len(checked) == 1:
+                    self.state.checked_rule_smiles = checked[0]
             prior = {k: r for k, r in self.observations.items() if r['revision'] == 0}
             batches = [k for k, r in prior.items() if r['tool_name'] == 'property_calculator']
             # A narrower rule check still belongs to the displayed batch. A new
@@ -1137,17 +1153,16 @@ class _GoalRun:
             reviewing = self._review_rule_scope()
             if (decision.tool_name == 'plan_goal' and 'dependency' in decision.arguments
                     and (reviewing or self.offered_rule_subjects and not (self.rule_dependency or self.numeric_condition))):
-                from .default_tool_selection import bind_rule_dependency, requests_ranked_rule_check
+                from .default_tool_selection import bind_rule_scope
                 args = dict(decision.arguments)
                 subjects = self.review_subjects if reviewing else self.offered_rule_subjects
                 query = self.review_query if reviewing else self.state.goal
                 try:
-                    dependency = bind_rule_dependency(args.pop('dependency'), subjects, query)
-                    if dependency is None and requests_ranked_rule_check(query):
-                        raise ValueError('请选择比较的性质和方向，再对符合条件的候选检查规则。')
+                    dependency, selected_rows = bind_rule_scope(args.pop('dependency'), subjects, query)
                 except ValueError as exc:
                     return self._revise_rank_plan(str(exc))
                 self.rule_dependency = dependency
+                self.rule_display_rows = selected_rows
                 self.rule_goal = self.state.goal.strip()
                 self.rule_subjects = subjects
                 decision = decision.model_copy(update={'arguments': args})
@@ -1156,6 +1171,8 @@ class _GoalRun:
                 echoed = args.pop('dependency')
                 rule = self.rule_dependency
                 rank = {'field': rule['field'], 'order': rule['order']}
+                if 'position' in rule:
+                    rank['position'] = rule['position']
                 if isinstance(echoed, dict) and 'display_order' in echoed:
                     rank['display_order'] = rule.get('display_order', 'input')
                 slots = [f'smiles:{i}' for i in range(1, len(rule['smiles']) + 1)]

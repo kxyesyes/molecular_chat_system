@@ -216,7 +216,10 @@ def test_default_chat_selects_only_the_missing_real_check_and_keeps_the_batch(ac
     ('ranked', '只给较轻的那个查 Lipinski 规则。'),
     ('ranked', '按质量从低到高排，排头那一行送去做 Lipinski。'),
     ('all', '这张表有几行就给我做几份 Lipinski，照原顺序交回来。'),
-], ids=['lighter', 'first-ranked-row', 'every-row'])
+    ('ranked', '按质量从小到大排列，只给第一行做 Lipinski。'),
+    ('original', '按原表编号，只给第一行做 Lipinski。'),
+    ('rank2', '按分子量升序排序，只给第二行做 Lipinski。'),
+], ids=['lighter', 'first-ranked-row', 'every-row', 'after-sort', 'original-row', 'second-after-sort'])
 def test_rule_followup_uses_the_current_property_table_in_chat_and_goal_mode(actual_app, scope, followup):
     from src.agent.evidence import EvidenceLedger
 
@@ -224,6 +227,14 @@ def test_rule_followup_uses_the_current_property_table_in_chat_and_goal_mode(act
         reviewed_batches = []
         async def respond(payload):
             prompt = json.loads(payload['messages'][-1]['content'])
+            if 'ordered_rule_table' in prompt:
+                reviewed_batches.append(prompt['ordered_rule_table'])
+                if scope == 'original':
+                    return dict(version='1', action='tool', tool_name='drug_likeness_assessment',
+                                arguments={'subject_ids': list(prompt['subjects'])}, purpose='读取原始编号')
+                return dict(version='1', action='tool', tool_name='plan_goal', purpose='按质量选择分子',
+                            arguments={'dependency': dict(field='molecular_weight', order='min', display_order='ascending',
+                                                         position=2 if scope == 'rank2' else 1)})
             if 'subjects' in prompt:
                 ids = list(prompt['subjects'])
                 return dict(version='1', action='tool', tool_name='property_calculator', purpose='比较质量',
@@ -238,6 +249,10 @@ def test_rule_followup_uses_the_current_property_table_in_chat_and_goal_mode(act
             rows = properties['facts']
             winner = min(rows, key=lambda r: r['raw_properties']['molecular_weight'])['smiles']
             chosen = [winner] if scope == 'ranked' else [r['smiles'] for r in rows]
+            if scope == 'original':
+                chosen = [rows[0]['smiles']]
+            elif scope == 'rank2':
+                chosen = [max(rows, key=lambda r: r['raw_properties']['molecular_weight'])['smiles']]
             args = {'steps': [
                 dict(tool_name='property_calculator', arguments={'smiles': [r['smiles'] for r in rows]}),
                 dict(tool_name='drug_likeness_assessment', arguments={'smiles': chosen}),
@@ -252,6 +267,11 @@ def test_rule_followup_uses_the_current_property_table_in_chat_and_goal_mode(act
                 reviewed_batches.append(list(subjects.values()))
                 args['dependency'] = (dict(field='molecular_weight', order='min', subject_ids=list(subjects))
                                       if scope == 'ranked' else None)
+                if scope == 'original':
+                    args['dependency'] = {'display_rows': [1]}
+                elif scope == 'rank2':
+                    args['dependency'] = dict(field='molecular_weight', order='min', position=2, display_order='ascending',
+                                              subject_ids=list(subjects))
             return dict(version='1', action='tool', tool_name='plan_goal', purpose='按本次范围检查候选', arguments=args)
 
         async with actual_app(ordinary_policy=None, respond=respond) as bundle:
@@ -266,11 +286,29 @@ def test_rule_followup_uses_the_current_property_table_in_chat_and_goal_mode(act
                     frames = await socket.turn({'type': mode, 'message': followup, 'enable_tools': True})
                     result = result_of(frames)
                     assert result['status'] == 'completed', result['final_answer']
+                    if mode == 'chat' and scope == 'original':
+                        checks = store.get_tool_executions(result['trace_id'])
+                        assert [step['tool_name'] for step in checks] == ['drug_likeness_assessment']
+                        step, = result['tool_result_sequence']
+                        assert [r['smiles'] for r in step['data']] == [batch[0]]
+                        continue
                     assert [f['tool'] for f in frames if f.get('phase') == 'running'] == ['drug_likeness_assessment']
                     receipt, = store.get_run(result['trace_id'])['metadata']['goal_receipts']
+                    if scope == 'rank2':
+                        sequence = sorted(range(len(batch)), key=lambda i: batch[i] != winner)
+                        first, second = [f'| {i + 1} | `{batch[i]}`' for i in sequence]
+                        assert result['final_answer'].index(first) < result['final_answer'].index(second)
                     expected_input = winner if scope == 'ranked' else '\n'.join(batch)
+                    if scope == 'original':
+                        expected_input = batch[0]
+                    elif scope == 'rank2':
+                        expected_input, = [s for s in batch if s != winner]
                     assert receipt['provenance']['input_digest'] == EvidenceLedger.output_digest(
                         ['drug_likeness_assessment', receipt['tool_version'], {'query': expected_input}])
+                    if mode == 'chat' and scope == 'ranked' and '第一行' in followup:
+                        read = result_of(await socket.turn({'message': '它的分子量是多少？'}))
+                        assert read['status'] == 'completed' and '45.08' in read['final_answer']
+                        assert not store.get_tool_executions(read['trace_id'])
                 assert reviewed_batches == [['CCO', 'CCN'], ['CO', 'CCC']]
             async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as fresh:
                 await fresh.ready()

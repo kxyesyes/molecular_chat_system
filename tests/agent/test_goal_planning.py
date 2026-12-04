@@ -1042,6 +1042,29 @@ def test_difference_metric_binds_to_the_requested_measurement():
     assert difference_metric('请计算 logP 差值，不要计算分子量差值。') == 'logp'
 
 
+@pytest.mark.parametrize('weights,chosen,allowed', [
+    ([50, 30, 40], 'CO', True),
+    ([50, 30, 40], 'CCN', False),
+    ([50, 40, 40], 'CO', False),
+])
+def test_ranked_rule_uses_the_requested_position_and_requires_a_unique_value(weights, chosen, allowed):
+    smiles = ['CCO', 'CCN', 'CO']
+    batch = (PROPERTY[0], {'smiles': smiles})
+    rules = (RULES[0], {'smiles': [chosen]})
+    state = GoalState('按本批的分子量升序，给第二行做 Lipinski。')
+    state.rule_dependency = dict(field='molecular_weight', order='min', position=2, smiles=smiles)
+    tools = Tools()
+    rows = [dict(smiles=s, molecular_weight=w) for s, w in zip(smiles, weights)]
+    tools.execute_hook = lambda step: dict(ok=True, message='verified', facts=rows if step.tool_name == batch[0] else [])
+    async def decide(payload, n):
+        if n == 1:
+            return plan(batch)
+        return plan(batch, rules) if n == 2 else finish('r1', 'r2')
+    result = asyncio.run(run(state, Model(decide), tools))
+    assert tools.calls == ([batch, rules] if allowed else [batch])
+    assert (result['status'] == 'completed') == allowed
+
+
 def test_negated_difference_is_not_required_and_cannot_be_added_to_the_plan():
     batch = (PROPERTY[0], {'smiles': ['CCO', 'CCN']})
     tools = Tools()

@@ -1486,7 +1486,7 @@ class WebDecisionRuntime:
             self._finish_compiled_turn(sender, turn, context, result)
 
     async def _apply_default_selection(self, handler, sender, turn, destination, envelope, prepared, options,
-                                       *, conditional, only_prediction=None):
+                                       *, conditional, only_prediction=None, ordinal_rules=False):
         """Return the admitted Pi request, or deliver the explicitly selected read here."""
         from src.agent.contracts.decision import ToolDecision, ClarifyDecision
         from .default_tool_selection import chat_tool_catalog, eligible_default_question, propose_default_tool, selection_subjects
@@ -1501,7 +1501,7 @@ class WebDecisionRuntime:
         if projection.acknowledgement or SOCIAL_TURN.fullmatch(query) or not eligible_default_question(query):
             if prediction_operation_text(query) is None:
                 raise DecisionAdmissionError('prediction_row_clarification_required')
-            if only_prediction:
+            if only_prediction or ordinal_rules:
                 raise DecisionAdmissionError('request_clarification_required')
             return prepared
         prior = descriptor_context(projection.history, envelope.session_id)
@@ -1542,7 +1542,12 @@ class WebDecisionRuntime:
             positions = []
         row = rows[positions[0] - 1] if len(positions) == 1 else None
         row_smiles = {str(i): rows[i - 1]['smiles'] for i in positions}
-        subjects = selection_subjects(bind_descriptor_ordinals(query, row_smiles, row_count)) if positions else explicit
+        if ordinal_rules:
+            if not positions or explicit:
+                raise DecisionAdmissionError('request_clarification_required')
+            subjects = {f'smiles:{i}': rows[pos - 1]['smiles'] for i, pos in enumerate(positions, 1)}
+        else:
+            subjects = selection_subjects(bind_descriptor_ordinals(query, row_smiles, row_count)) if positions else explicit
         table = None
         row_by_smiles = {r['smiles']: i for i, r in enumerate(rows, 1)}
         if not only_prediction and batch and (not explicit or positions and set(explicit.values()) <= row_by_smiles.keys()):
@@ -1558,6 +1563,10 @@ class WebDecisionRuntime:
             if previous_batch:
                 subjects = {f'smiles:{i}': row['smiles'] for i, row in enumerate(rows, 1)}
         catalog = chat_tool_catalog(self.registry) if subjects else {}
+        ordered_rule_subjects = None
+        if ordinal_rules:
+            ordered_rule_subjects = {f'smiles:{i}': r['smiles'] for i, r in enumerate(rows, 1)}
+            catalog = {k: v for k, v in catalog.items() if k in ('property_calculator', 'drug_likeness_assessment')}
         if previous_batch:
             catalog = {name: entry for name, entry in catalog.items()
                        if name in {'property_calculator', 'drug_likeness_assessment'}}
@@ -1571,13 +1580,17 @@ class WebDecisionRuntime:
         proposal = await propose_default_tool(self.application.model, mode=self.wire_mode, query=query, subjects=subjects,
             catalog=catalog, descriptor_table=table, input_limit=handler._input_limit(), timeout_seconds=self.timeout_seconds,
             max_tokens=handler._model_max_tokens(self.application.model), rank_then_check=conditional,
-            reserve_review=lambda: self._reserve_display_review(turn))
+            reserve_review=lambda: self._reserve_display_review(turn), ordered_rule_subjects=ordered_rule_subjects)
         if turn.cancel_event.is_set():
             raise asyncio.CancelledError()
         if isinstance(proposal, ClarifyDecision):
             from src.agent.scientific_session.decision_clarification import checked_clarification_question
             raise DecisionAdmissionError('request_clarification_required',
                 question=checked_clarification_question(proposal.question))
+        if ordinal_rules and (not isinstance(proposal, ToolDecision)
+                or proposal.tool_name != 'drug_likeness_assessment'
+                and not (proposal.tool_name == 'plan_goal' and proposal.arguments.get('dependency'))):
+            raise DecisionAdmissionError('request_clarification_required')
         if not isinstance(proposal, ToolDecision):
             if only_prediction or conditional:
                 raise DecisionAdmissionError('request_clarification_required')
@@ -1598,7 +1611,7 @@ class WebDecisionRuntime:
         if proposal.tool_name == 'plan_goal':
             from .goal_delivery import execute_chat_goal
             bound_row = ((card.canonical_smiles,) if card else
-                         (row['smiles'],) if row and list(subjects.values()) == [row['smiles']] else ())
+                         (row['smiles'],) if row and not ordinal_rules and list(subjects.values()) == [row['smiles']] else ())
             await execute_chat_goal(self, handler, sender, turn, destination,
                 referenced_smiles=bound_row, dependency=proposal.arguments.get('dependency'))
             return None
@@ -1774,6 +1787,7 @@ class WebDecisionRuntime:
         if self.full_web and turn.waiting is not None and tool_free_consultation_requested(turn.payload['message']):
             raise DecisionAdmissionError('consultation_requires_clarification')
         conditional_selection = False
+        ordinal_rules = False
         used_displayed_row = False
         quantity_prediction = None
         if self.full_web and turn.waiting is None:
@@ -2529,21 +2543,6 @@ class WebDecisionRuntime:
                     if await bind_candidate_workflow(self, handler, turn, envelope.query):
                         await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
                         return
-                if (turn.scientific_plan.missing_fields == ('smiles',) and envelope.reference is None
-                        and envelope.selection is None):
-                    from .property_comparison import descriptor_context, referenced_descriptor_row
-                    prior = descriptor_context(projection.history, envelope.session_id)
-                    try:
-                        row = referenced_descriptor_row(envelope.query, prior)
-                    except ValueError:
-                        raise DecisionAdmissionError('prediction_row_clarification_required') from None
-                    if row:
-                        bound = compiler.compile(f"{compile_query}\nSMILES: {row['smiles']}")
-                        if (bound.status == 'ready' and bound.canonical_smiles == row['smiles']
-                                and set(bound.required_tools) <= {'property_calculator', 'drug_likeness_assessment'}):
-                            turn.scientific_plan = bound
-                            projection.repeated_batch = prior['batch_property_evidence']
-                            used_displayed_row = True
             execution_payload = turn.payload if turn.tool_free_consultation else {**turn.payload, 'message': (
                 projection.query if (projection.property_explanation is not None
                                      or projection.mixed_execution_query is not None)
@@ -2555,22 +2554,44 @@ class WebDecisionRuntime:
             # A flat workflow cannot bind a later check to the winner of an earlier comparison.
             from .default_tool_selection import requests_ranked_rule_check, selection_subjects, table_rule_operation
             if (not turn.tool_free_consultation and envelope.enable_tools and envelope.reference is None
-                    and envelope.selection is None and not used_displayed_row and table_rule_operation(envelope.query)
+                    and envelope.selection is None and table_rule_operation(envelope.query, displayed=bool(table))
                     and (turn.scientific_plan is None or turn.scientific_plan.missing_fields == ('smiles',)
+                         or table.get('batch_property_evidence') and turn.scientific_plan.missing_capabilities == ('ranking',)
                          or turn.scientific_plan.status == 'ready' and
                          set(turn.scientific_plan.required_tools) <= {'property_calculator', 'drug_likeness_assessment'})):
                 subjects = selection_subjects(envelope.query)
-                conditional_selection = len(subjects) > 1 and requests_ranked_rule_check(envelope.query)
+                conditional_selection = (len(subjects) > 1 and requests_ranked_rule_check(envelope.query)
+                                         and not (turn.scientific_plan and turn.scientific_plan.missing_capabilities))
                 if not subjects and table.get('batch_property_evidence'):
                     from .goal_delivery import execute_goal, inherit_property_batch
                     from .goal_planning import GoalState
                     from .goal_tools import GoalTools
                     state = GoalState(envelope.query)
                     inherit_property_batch(state, projection.history, envelope.session_id, GoalTools(self.registry))
+                    from src.agent.contracts.displayed_row import descriptor_positions
+                    positions = descriptor_positions(envelope.query, len(table['batch_property_evidence']['rows']))
+                    if positions and not state.previous:
+                        raise DecisionAdmissionError('scientific_reference_unavailable')
                     if state.rank_subjects:
-                        turn.goal = state
-                        await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
-                        return
+                        ordinal_rules = bool(positions)
+                        if not ordinal_rules:
+                            turn.goal = state
+                            await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
+                            return
+            if (not ordinal_rules and turn.scientific_plan and turn.scientific_plan.missing_fields == ('smiles',)
+                    and envelope.reference is None and envelope.selection is None):
+                from .property_comparison import referenced_descriptor_row
+                try:
+                    row = referenced_descriptor_row(envelope.query, table)
+                except ValueError:
+                    raise DecisionAdmissionError('prediction_row_clarification_required') from None
+                if row:
+                    bound = ScientificObligationCompiler().compile(f"{compile_query}\nSMILES: {row['smiles']}")
+                    if (bound.status == 'ready' and bound.canonical_smiles == row['smiles']
+                            and set(bound.required_tools) <= {'property_calculator', 'drug_likeness_assessment'}):
+                        turn.scientific_plan = bound
+                        projection.repeated_batch = table['batch_property_evidence']
+                        used_displayed_row = True
         await self.application._refresh_llm_config_from_env()
         self._credit(turn)
         async with self._model_request(turn):
@@ -2656,6 +2677,11 @@ class WebDecisionRuntime:
                                 projection.mixed_history_view = {'content': explanation, 'status': 'completed'}
                 base = self.application.ordinary_capability_base if self.semantic else None
                 capability_generation = self.application.capability_generation if self.semantic else None
+                if ordinal_rules:
+                    await self._apply_default_selection(handler, sender, turn,
+                        allocation_sender or _TurnSender(sender, turn), envelope, None, {},
+                        conditional=False, ordinal_rules=True)
+                    return
                 if (
                     self.full_web
                     and turn.waiting is None
