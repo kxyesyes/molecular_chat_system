@@ -1097,15 +1097,17 @@ def test_dili_short_question_uses_matching_session_endpoint(value, hit, expected
                 'task_type': 'classification', 'category': 'Toxicity', 'source': 'admet_ai_model'}}}}], 'e1')]}
     evidence = accepted_candidate_evidence(result, '预测 CCO 的 ADMET。', SESSION)
     query = 'DILI 的预测值是多少？阈值是多少？'
-    answer = WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    def ask(history):
+        return WebTurnProjection(query, SESSION, history).read_admet('threshold', ['DILI'], [])
+    answer = ask([{'candidate_evidence': evidence}])
     assert answer['status'] == 'completed' and str(value) in answer['content']
     assert '0.5' in answer['content'] and expected in answer['content']
-    assert WebTurnProjection(query, SESSION, []).followup(enable_tools=True)['status'] != 'completed'
+    assert ask([])['status'] != 'completed'
     assert WebTurnProjection(query + '再预测 CCN 的 ADMET。', SESSION,
                              [{'candidate_evidence': evidence}]).followup(enable_tools=True) is None
     result['tool_result_sequence'][0]['data'][0]['admet']['risk_endpoint_ids'] = [] if hit else ['DILI']
     inconsistent = accepted_candidate_evidence(result, '预测 CCO 的 ADMET。', SESSION)
-    assert WebTurnProjection(query, SESSION, [{'candidate_evidence': inconsistent}]).followup(enable_tools=True)['status'] == 'partial'
+    assert ask([{'candidate_evidence': inconsistent}])['status'] == 'partial'
 
 
 def test_admet_endpoint_followup_uses_endpoint_specific_semantics():
@@ -1123,8 +1125,9 @@ def test_admet_endpoint_followup_uses_endpoint_specific_semantics():
             }}}], 'e1')]}
     evidence = accepted_candidate_evidence(result, '预测 CCO 的 ADMET。', SESSION)
     history = [{'candidate_evidence': evidence}]
-    def ask(endpoint):
-        return WebTurnProjection(f'{endpoint} 的预测值是多少？阈值是多少？', SESSION, history).followup(enable_tools=True)
+    def ask(endpoint, records=history):
+        turn = WebTurnProjection(f'{endpoint} 的预测值是多少？阈值是多少？', SESSION, records)
+        return turn.read_admet('threshold', [endpoint], [])
     ames = ask('AMES')
     assert ames['status'] == 'completed' and '0.12' in ames['content'] and '0.5' in ames['content']
     assert '未命中' in ames['content']
@@ -1133,7 +1136,7 @@ def test_admet_endpoint_followup_uses_endpoint_specific_semantics():
         assert answer['status'] == 'partial' and '阈值' in answer['content']
         assert '0.5' not in answer['content'] and '无法判断' in answer['content']
     assert ask('UNKNOWN')['status'] == 'partial'
-    assert WebTurnProjection('AMES 的预测值是多少？阈值是多少？', SESSION, []).followup(enable_tools=True)['status'] != 'completed'
+    assert ask('AMES', [])['status'] != 'completed'
     assert WebTurnProjection('AMES 的预测值是多少？阈值是多少？再预测 CCN 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 

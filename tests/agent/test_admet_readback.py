@@ -292,6 +292,68 @@ def test_admet_priority_without_directions_identifies_the_missing_criterion(evid
     assert all(s in answer['content'] for s in ('DILI', '方向', '实测')) and ' → ' not in answer['content']
 
 
+@pytest.mark.parametrize('question', ['DILI 的预测值是多少？阈值是多少？', '照当时的 DILI 判定线，它算踩线了吗？'])
+def test_home_uses_pi_for_recorded_endpoint_threshold(question, evidence, tmp_path):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    row = evidence['candidates'][1]
+    row['admet'] = {'dili_risk': {'value': .61, 'threshold': .61, 'hit': True}}
+    evidence['candidates'] = [row]
+    read = dict(source='admet', field='threshold', endpoints=['DILI'], positions=[], scope='existing', remaining='')
+    model = ReadModel(read)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'threshold.sqlite'), model)
+    answer, frames = run_web_turn(handler, question, [{'candidate_evidence': evidence}], 'owner')
+    assert answer['status'] == 'completed' and 'CCN' in answer['content']
+    assert '0.61' in answer['content'] and '命中' in answer['content'] and '未命中' not in answer['content']
+    assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+def test_threshold_followup_reuses_endpoint_with_each_rows_own_cutoff(evidence, tmp_path):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    for row, cutoff in zip(evidence['candidates'], (.4, .400070001)):
+        detail = row['admet']['endpoints']['DILI']
+        detail.update(threshold=cutoff, hit=detail['value'] >= cutoff)
+    read = dict(source='admet', field='threshold', endpoints=['DILI'], positions=[2], scope='existing', remaining='')
+    model = ReadModel(read, {**read, 'endpoints': [], 'positions': [1]})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'repeat.sqlite'), model)
+    history = [{'candidate_evidence': evidence}]
+    second, first_frames = run_web_turn(handler, '第二个的 DILI 有没有踩线？', history, 'owner')
+    assert second['status'] == 'completed' and all(term in second['content'] for term in ('CCN', '0.400070001', '未命中'))
+    assert history[-1]['candidate_evidence']['read_focus'] == {'positions': [2], 'endpoints': ['DILI'], 'field': 'threshold'}
+    first, next_frames = run_web_turn(handler, '那第一项呢？', history, 'owner')
+    assert first['status'] == 'completed' and all(term in first['content'] for term in ('CCO', '0.40008', '命中'))
+    assert all(term not in first['content'] for term in ('CCN', '未命中', '0.400070001'))
+    assert len(model.calls) == 2 and not any(frame.get('tool_result_sequence') for frame in first_frames + next_frames)
+
+
+@pytest.mark.parametrize('cutoff,hit', [(None, True), (.6, False), (True, True), (.6, 1), (1.1, False)])
+def test_threshold_read_rejects_incomplete_or_inconsistent_record(evidence, cutoff, hit):
+    from src.agent.admet_readback import read_admet_evidence
+    row = evidence['candidates'][0]
+    row['admet']['endpoints']['DILI'].update(value=.7, threshold=cutoff, hit=hit)
+    row['admet']['dili_risk'] = dict(value=.8, threshold=.5, hit=True)
+    answer = read_admet_evidence(evidence, 'owner', operation='threshold', endpoints=['DILI'], positions=[1])
+    assert answer['status'] == 'partial'
+    assert '0.7' in answer['content'] and '无法判断' in answer['content']
+    assert '0.5' not in answer['content'] and '0.8' not in answer['content']
+
+
+def test_home_cannot_apply_threshold_read_to_another_sessions_report(evidence, tmp_path):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    read = dict(source='admet', field='threshold', endpoints=['DILI'], positions=[], scope='existing', remaining='')
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'foreign.sqlite'), ReadModel(read))
+    answer, frames = run_web_turn(handler, 'DILI 的预测值是多少？阈值是多少？',
+                                  [{'candidate_evidence': evidence}], 'other')
+    assert answer['status'] != 'completed' and '核对' in answer['content']
+    assert all(word not in answer['content'] for word in ('0.40008', 'threshold', 'CCO'))
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
 def test_requested_order_is_partial_until_the_direction_is_bound(evidence):
     from src.web.web_business import WebTurnProjection
     turn = WebTurnProjection('请按 DILI 从低到高，给出验证的先后顺序。', 'owner', [{'candidate_evidence': evidence}])

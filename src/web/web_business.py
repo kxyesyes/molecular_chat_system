@@ -706,7 +706,7 @@ class WebTurnProjection:
         if answer.pop('reused_evidence', None) is not None:
             record = deepcopy(evidence)
             record['read_focus'] = {'positions': positions or list(range(1, len(rows) + 1)), 'endpoints': endpoints}
-            if operation in PAIR_DIFFERENCES:
+            if operation in (*PAIR_DIFFERENCES, 'threshold'):
                 record['read_focus']['field'] = operation
             if operation == 'subtract':
                 record['read_focus'].update(minuend=minuend, subtrahend=subtrahend)
@@ -1863,10 +1863,6 @@ class WebTurnProjection:
             r'(?:刚才|上一轮|上次)(?:的)?肝损伤风险提示的预测值和判定阈值分别是多少[？?]'
             r'\s*这能证明(?P<subject>[^，,。？?]{1,32}?)会导致肝损伤吗[？?。]?',
             self.mixed_history_query or self.query.strip(), re.I)
-        short_dili_question = re.fullmatch(
-            r'(?:刚才|上一轮|上次)?\s*(?:的)?\s*(?:DILI|肝损伤)\s*(?:的)?\s*预测值是多少[？?]'
-            r'\s*(?:判定|筛查)?阈值是多少[？?。]?',
-            self.query.strip(), re.I)
         scored_dili_question = re.fullmatch(
             r'DILI\s*的\s*(?P<score>\d+(?:\.\d+)?)\s*(?:是不是|是否|能否)'
             r'(?:说明|意味着|证明)(?P<subject>[^，,。？?]{1,32}?)'
@@ -1908,9 +1904,6 @@ class WebTurnProjection:
                                 'status': 'completed'}
             return {'content': '上一轮没有该分子可核对的端点预测记录，请提供结构并重新预测。',
                     'status': 'not_calculated'}
-        endpoint_question = re.fullmatch(
-            r'(?P<endpoint>[A-Za-z][A-Za-z0-9_-]{0,99})\s*的\s*预测值是多少[？?]'
-            r'\s*(?:判定|筛查)?阈值是多少[？?。]?', self.query.strip(), re.I)
         endpoint_safety_question = re.fullmatch(
             r'(?:刚才|上一轮|上次)(?:的)?\s*'
             r'(?P<names>[A-Za-z][A-Za-z0-9_-]{0,99}(?:\s*(?:、|和|与|及|,)\s*'
@@ -1950,7 +1943,7 @@ class WebTurnProjection:
                                       self.mixed_history_query or self.query.strip(), re.I)
         negative_liver_question = re.fullmatch(_NEGATIVE_LIVER_FOLLOWUP + r'[？?。]?',
                                                self.mixed_history_query or self.query.strip(), re.I)
-        if risk_question or risk_detail_question or short_dili_question or scored_dili_question or dili_probability_question or scored_dili_probability or dili_validation_question or endpoint_question or liver_question or negative_liver_question:
+        if risk_question or risk_detail_question or scored_dili_question or dili_probability_question or scored_dili_probability or dili_validation_question or liver_question or negative_liver_question:
             evidence = self.history[-1].get('candidate_evidence') if self.history else None
             named_question = risk_question or risk_detail_question or scored_dili_question or dili_probability_question or liver_question
             subject = named_question.group('subject') if named_question and not negative_liver_question else None
@@ -1980,23 +1973,11 @@ class WebTurnProjection:
                 identity_notice = (' ' + UNVERIFIED_NAME_WARNING
                                    if subject and subject not in {'这个分子', '该分子', '它'} else '')
                 admet = row.get('admet', {})
-                if endpoint_question and not short_dili_question:
-                    endpoints = admet.get('endpoints', {})
-                    matches = [(key, value) for key, value in endpoints.items()
-                               if key.casefold() == endpoint_question.group('endpoint').casefold()]
-                    if len(matches) == 1 and any(source.get('tool_name') == 'admet_predictor'
-                            and source.get('evidence_id') for source in row.get('sources', [])):
-                        key, endpoint = matches[0]
-                        unit = '' if endpoint['unit'] in ('', '-', 'unknown') else ' ' + endpoint['unit']
-                        content = f"上一轮 `{key}` 的模型预测值为 {endpoint['value']:.4g}{unit}。"
-                        self.entry['candidate_evidence'] = deepcopy(evidence)
-                        if 'threshold' in endpoint:
-                            state = '命中' if endpoint['hit'] else '未命中'
-                            content += f"风险筛查阈值为 {endpoint['threshold']:.4g}，{state}阈值。"
-                            return {'content': content + '这是模型预测，不能据此确认实验结果。', 'status': 'completed'}
-                        return {'content': content + '当前记录没有可用于该端点的风险筛查阈值，无法判断阈值命中。', 'status': 'partial'}
-                    return {'content': '上一轮没有可核对的该端点预测记录，无法给出数值或阈值。', 'status': 'partial'}
-                if risk_detail_question or short_dili_question or scored_dili_question or dili_probability_question or scored_dili_probability or dili_validation_question:
+                if risk_detail_question:
+                    answer = self.read_admet('threshold', ['DILI'], [1], include_explanation=True)
+                    answer['content'] += identity_notice
+                    return answer
+                if scored_dili_question or dili_probability_question or scored_dili_probability or dili_validation_question:
                     detail = admet.get('dili_risk')
                     if (isinstance(detail, dict) and any(source.get('tool_name') == 'admet_predictor'
                             and source.get('evidence_id') for source in row.get('sources', []))):
@@ -2418,24 +2399,31 @@ class WebTurnProjection:
                     view = view or {'status': 'completed', 'warnings': []}
                     view.update(final_answer=displayed, summary_answer=displayed,
                                 suppress_raw_answer=True)
-            if getattr(context, 'metadata', {}).get('prior_candidate_context') is not None:
-                answer = (view or {}).get('final_answer', result.final_answer)
-                displayed = answer
-                if context.metadata['prior_candidate_context'].get('admet_reads') and answer.lstrip().startswith('{'):
-                    from src.agent.contracts.decision import DecisionProtocolError, decode_protocol_json
-                    from src.agent.admet_readback import valid_admet_read
-                    try:
-                        read = decode_protocol_json(answer, max_bytes=4096, max_depth=3)
-                    except DecisionProtocolError:
-                        read = None
-                    if isinstance(read, dict) and read.get('source') == 'admet':
-                        if valid_admet_read(read) and not read['remaining']:
+            candidate_context = getattr(context, 'metadata', {}).get('prior_candidate_context')
+            answer = (view or {}).get('final_answer', result.final_answer)
+            if isinstance(answer, str) and answer.lstrip().startswith('{'):
+                from src.agent.contracts.decision import DecisionProtocolError, decode_protocol_json
+                from src.agent.admet_readback import valid_admet_read
+                try:
+                    read = decode_protocol_json(answer, max_bytes=4096, max_depth=3)
+                except DecisionProtocolError:
+                    read = None
+                if isinstance(read, dict) and read.get('source') == 'admet':
+                    has_table = (candidate_context or {}).get('admet_reads')
+                    valid = valid_admet_read(read)
+                    if valid or has_table:
+                        if not has_table:
+                            reply = {'content': '当前会话没有可核对的 ADMET 预测表。', 'status': 'not_calculated'}
+                        elif valid and not read['remaining']:
                             reply = self.admet_read_result(read)
                         else:
                             reply = {'content': '请确认要读取的候选和端点。', 'status': 'partial'}
+                        complete = reply['status'] == 'completed'
                         return {'final_answer': reply['content'], 'summary_answer': reply['content'],
-                                'status': reply['status'], 'partial': reply['status'] != 'completed',
-                                'success': reply['status'] == 'completed', 'suppress_raw_answer': True}
+                                'status': 'completed' if complete else 'partial', 'partial': not complete,
+                                'success': complete, 'suppress_raw_answer': True}
+            if candidate_context is not None:
+                displayed = answer
                 if not re.search(
                         r'完整(?:精度|原值|数值)|原始(?:精度|数值)|(?:不要|不|无需)(?:四舍五入|舍入)|'
                         r'保留(?:所有|全部)小数|(?:保留|精确到)\s*[一二三四五六七八九十\d]+位|'

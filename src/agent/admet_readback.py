@@ -13,7 +13,7 @@ _MODEL_SOURCE = re.compile(r'版本|来源|出处|模型(?:名|信息)|(?:哪[�
 PAIR_DIFFERENCES = ('subtract', 'absolute_difference')
 PRIORITY_READS = ('assess_priority', 'assess_priority_basis')
 ASSESSMENTS = ('assess_outcome', *PRIORITY_READS)
-READ_FIELDS = ('value', 'compare', 'explain', *PAIR_DIFFERENCES, *ASSESSMENTS)
+READ_FIELDS = ('value', 'compare', 'explain', *PAIR_DIFFERENCES, *ASSESSMENTS, 'threshold')
 ENDPOINT_ALIASES = {'herg': 'hERG', 'dili': 'DILI', 'bbb': 'BBB_Martins', '水溶解度': 'Solubility_AqSolDB',
                     '溶解度': 'Solubility_AqSolDB', '水溶性': 'Solubility_AqSolDB',
                     'solubility': 'Solubility_AqSolDB', 'aqueous solubility': 'Solubility_AqSolDB',
@@ -28,6 +28,9 @@ READ_INSTRUCTION = (
     'Choose the field from the current question: value for numbers, explain for meanings, '
     'compare for extrema or ordering, absolute_difference for how far apart two scores are. '
     'A question asking what decision the evidence supports is an ADMET read, even if every value is known. '
+    'Use threshold for the recorded screening cutoff or whether the score crossed it. This includes the score. '
+    'If asked what a hit establishes, include_explanation must be true. '
+    'Do not select a cutoff, precompute the decision or infer clinical outcomes. '
     'For whether these predictions establish an actual outcome, choose assess_outcome and add judgment, '
     'a short verbatim phrase from the question naming that outcome. For a requested candidate order '
     'choose assess_priority. Choose assess_priority_basis only if the user just wants to know whether '
@@ -136,6 +139,8 @@ def admet_read_catalog(evidence, session_id):
         prediction = _prediction(row)
         endpoints.update(prediction.get('endpoints', {}))
         endpoints.update(prediction.get('invalid_endpoints', []))
+        if isinstance(prediction.get('dili_risk'), dict):
+            endpoints.add('DILI')
     if not endpoints:
         return None
     saved = evidence.get('read_focus', {})
@@ -245,6 +250,10 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
             lines.append(f'预测模型：ADMET-AI {version}。' if version else '记录中缺少模型版本。')
         for key, values in scores.items():
             detail = prediction.get('endpoints', {}).get(key)
+            if (operation == 'threshold' and detail is None and key == 'DILI'
+                    and isinstance(prediction.get('dili_risk'), dict)):
+                # Older accepted reports kept this classification in a dedicated record.
+                detail = {**prediction['dili_risk'], 'task_type': 'classification', 'unit': '-'}
             value = _endpoint_value(key, detail)
             if key in prediction.get('invalid_endpoints', []):
                 lines.append(f'{key} 的模型输出超出物理范围，预测不可用。')
@@ -254,7 +263,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                 missing = True
             else:
                 kind, unit = detail['task_type'], detail['unit']
-                display = str(value) if full_precision else format(value, '.4g' if quoted_values else '.8g')
+                display = str(value) if full_precision or operation == 'threshold' else format(value, '.4g' if quoted_values else '.8g')
                 if quoted_values and key in quoted_values and float(display) != quoted_values[key]:
                     lines.append(f'{key} 的引用数值与上一轮显示值 {display} 不一致。')
                     missing = True
@@ -263,6 +272,15 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                     label = '分类预测' if kind == 'classification' else '回归预测'
                     suffix = f' {unit}' if unit != '-' else ''
                     lines.append(f'{key}（{label}）为 {display}{suffix}。')
+                    if operation == 'threshold':
+                        threshold, hit = detail.get('threshold'), detail.get('hit')
+                        if (kind == 'classification' and type(threshold) in (int, float)
+                                and 0 <= threshold <= 1 and type(hit) is bool and hit == (value >= threshold)):
+                            state = '命中' if hit else '未命中'
+                            lines.append(f'记录的筛查阈值为 {threshold}，{state}阈值。')
+                        else:
+                            lines.append('没有可核对的筛查阈值或命中记录，无法判断是否过线。')
+                            missing = True
                 if explain:
                     name = _KNOWN.get(key, (None, key, None))[1]
                     if kind == 'classification':
@@ -272,7 +290,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                         explanations[key] = f'{name}的回归值是模型对该端点的数值估计，实验测量需要单独核实。'
         if operation == 'compare' and directions and len(endpoints) == 1:
             row_blocks[i] = lines[start:]
-    if operation not in ('explain', 'assess_outcome') and len(positions) > 1:
+    if operation not in ('explain', 'assess_outcome', 'threshold') and len(positions) > 1:
         for index, (key, values) in enumerate(scores.items()):
             sort_direction = directions[index] if operation == 'compare' and directions else None
             if values_only and operation not in (*PAIR_DIFFERENCES, *PRIORITY_READS) and sort_direction not in ('lower', 'higher'):
@@ -319,6 +337,8 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     if operation == 'value' and len(scores) > 1 and not missing:
         lines.append('所请求的端点均已返回。')
     lines.extend(explanations.values())
+    if operation == 'threshold' and include_explanation:
+        lines.append('筛查结果不能证明该分子在实验或临床中会或不会产生所问的效应。')
     if include_explanation and explanations and len(positions) > 1:
         lines.append('单凭这些预测值无法确定候选差异的成因或分子机制。')
     if operation == 'assess_outcome':
