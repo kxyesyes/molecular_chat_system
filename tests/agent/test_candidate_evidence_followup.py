@@ -1212,7 +1212,11 @@ def test_herg_safety_question_uses_verified_current_session_evidence(value, hit,
     assert WebTurnProjection(query, SESSION, []).admet_read_result(read)['status'] != 'completed'
     assert WebTurnProjection(query + '再预测 CCN 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
     if 'hERG' not in query:
-        ambiguous = {**evidence, 'query': '预测 CCO 的 ADMET。'}
+        from copy import deepcopy
+        ambiguous = deepcopy(evidence)
+        ambiguous['query'] = '预测 CCO 的 ADMET。'
+        ambiguous['candidates'][0]['admet']['endpoints']['DILI'] = {
+            'value': .43, 'unit': '-', 'task_type': 'classification'}
         assert WebTurnProjection(query, SESSION, [{'candidate_evidence': ambiguous}]).admet_read_result(read)['status'] != 'completed'
 
 

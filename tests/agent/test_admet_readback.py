@@ -870,6 +870,28 @@ def test_home_cardiac_outcome_uses_selected_row_and_endpoint_after_a_value_read(
     assert not any(store.get_tool_executions(turn.trace_id) for turn in handler.web_turns)
 
 
+def test_outcome_after_table_replacement_can_read_its_only_cell_without_the_old_focus(evidence):
+    from copy import deepcopy
+    from src.web.web_business import WebTurnProjection
+
+    old = WebTurnProjection('读第二个的 DILI', 'owner', [{'candidate_evidence': evidence}])
+    old.read_admet('value', ['DILI'], [2])
+    new = deepcopy(evidence)
+    new['candidates'] = new['candidates'][:1]
+    prediction = new['candidates'][0]['admet']
+    prediction['endpoints'] = {'DILI': prediction['endpoints']['DILI']}
+    prediction.pop('invalid_endpoints', None)
+    view = WebTurnProjection('只凭这一项可以排除风险吗？', 'owner', [old.entry, {'candidate_evidence': new}])
+    result = view.read_admet('assess_outcome', [], [])
+    assert result['status'] == 'completed' and '0.40008' in result['content']
+    assert 'CCN' not in result['content'] and '0.40007' not in result['content']
+    new['candidates'][0]['sources'].append({'tool_name': 'property_calculator', 'evidence_id': 'logp'})
+    new['candidates'][0]['properties'] = {'logp': -.001}
+    mixed = WebTurnProjection('只凭这一项可以排除风险吗？', 'owner', [old.entry, {'candidate_evidence': new}])
+    ambiguous = mixed.read_admet('assess_outcome', ['DILI'], [])
+    assert ambiguous['status'] == 'partial' and '0.40008' not in ambiguous['content']
+
+
 def test_no_implicit_singleton_in_batch(evidence):
     from src.agent.admet_readback import read_admet_evidence
     result = read_admet_evidence(evidence, 'owner', operation='value', positions=[], endpoints=['DILI'])

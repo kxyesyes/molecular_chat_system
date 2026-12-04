@@ -674,7 +674,12 @@ class WebTurnProjection:
                     origin = evidence.get('query', '')
                     original, _, _ = bind_admet_endpoints(catalog['endpoints'], [], origin,
                                                            positive_intent_text(origin), {}, None, None)
-                    endpoints = original if len(original) == 1 and original[0] in catalog['endpoints'] else []
+                    if len(original) == 1 and original[0] in catalog['endpoints']:
+                        endpoints = original
+                    elif not original and len(rows) == 1 and len(catalog['endpoints']) == 1 and all(
+                            isinstance(source, dict) and source.get('tool_name') == 'admet_predictor'
+                            for source in rows[0].get('sources', [])):
+                        endpoints = catalog['endpoints']
                 if not endpoints:
                     return self._clarify_admet_read('请确认用于判断实际效果的预测指标。')
             elif judgment is None:
