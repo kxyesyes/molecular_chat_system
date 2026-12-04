@@ -62,7 +62,7 @@ def test_solubility_followup_preserves_prior_calculations_without_inventing_rank
     assert WebTurnProjection(query + '再预测 CCO 活性。', SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True) is None
 
 
-def test_solubility_prediction_followup_binds_both_owned_candidates():
+def test_prediction_followup_preserves_the_original_question_for_pi():
     from src.web.web_business import WebTurnProjection
     rows = [{'smiles': smiles, 'properties': {'molecular_weight': mw, 'logp': logp}}
             for smiles, mw, logp in [('CCO', 46.07, -0.001), ('CCN', 45.08, -0.035)]]
@@ -70,8 +70,7 @@ def test_solubility_prediction_followup_binds_both_owned_candidates():
         observation('property_calculator', rows, 'p')]}, '比较 CCO 和 CCN 的性质。', SESSION)
     query = '请预测这两个分子的水溶解度，并比较预测值。'
     projection = WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}])
-    resolved = projection.execution_query()
-    assert all(value in resolved for value in ('CCO', 'CCN', 'ADMET', '水溶解度'))
+    assert projection.execution_query() == query
     assert WebTurnProjection(query, 'other', [{'candidate_evidence': evidence}]).execution_query() == query
     mixed = query + '再预测活性。'
     assert WebTurnProjection(mixed, SESSION, [{'candidate_evidence': evidence}]).execution_query() == mixed

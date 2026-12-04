@@ -292,9 +292,18 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         rows = catalog['descriptors']['rows']
         matches = {value: displayed_science.descriptor_matches(value, rows)
                    for key, value in selection_subjects(question, for_read=True).items() if key.startswith('smiles:')}
+        current_batch = not matches and set(catalog) <= {'descriptors', 'previous_tables'} and not (
+            bound_previous or focus_previous or previous_batch_requested(question))
         if matches:
             catalog['descriptors'] = {**catalog['descriptors'], 'matched_positions': matches}
             prompt += ' matched_positions gives verified original row numbers for each supplied SMILES spelling.'
+        elif current_batch:
+            prompt += (' When the user requests a new read-only analysis for every molecule of the current '
+                       'descriptor table, return {"route":"new_work","source":"descriptors","scope":"all",'
+                       '"subject_ref":"<exact words referring to the entire current batch>",'
+                       '"action_ref":"<exact words asking to perform the new analysis>"}. '
+                       'If the requested delivery compares new values, add compare_ref quoting that instruction. '
+                       'Never use this for a subset, a previous batch, a preview, or an explanation of known values.')
     if qualifier and not bound_previous:
         payload['table_qualifier'] = qualifier
         prompt += (' The question specifies a table before its first clause separator. For a displayed result '
@@ -330,6 +339,22 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                             scope='existing', remaining='')
     if read is None:
         return None
+    if read.get('route') == 'new_work' and 'source' in read:
+        from src.agent.contracts.displayed_row import has_prediction_row
+        from src.agent.planning.request_parsing import positive_intent_text
+        from .default_tool_selection import eligible_default_question
+        positive = positive_intent_text(question)
+        spans = [read.get(key) for key in ('subject_ref', 'action_ref')]
+        if 'compare_ref' in read:
+            spans.append(read['compare_ref'])
+        if (set(read) - {'compare_ref'} == {'route', 'source', 'scope', 'subject_ref', 'action_ref'}
+                and read['source'] == 'descriptors' and read['scope'] == 'all'
+                and 'descriptors' in catalog and current_batch and not has_prediction_row(question)
+                and not _EXISTING.search(question) and eligible_default_question(question)
+                and all(isinstance(span, str) and span.strip() and span in positive for span in spans)):
+            return {'source': 'current_batch_work', 'view': 'compare' if 'compare_ref' in read else 'values',
+                    'remaining': ''}
+        return {'source': 'unresolved_read', 'remaining': ''}
     if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or 'papers' in catalog):
         if 'descriptors' in catalog and _EXISTING.search(question):
             return {'source': 'unresolved_read', 'remaining': ''}
