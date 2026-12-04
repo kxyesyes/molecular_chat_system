@@ -1771,6 +1771,7 @@ class WebDecisionRuntime:
             await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
             return
         execution_payload = turn.payload
+        independent_step_inputs = None
         if self.full_web and turn.waiting is not None and tool_free_consultation_requested(turn.payload['message']):
             raise DecisionAdmissionError('consultation_requires_clarification')
         conditional_selection = False
@@ -2512,7 +2513,19 @@ class WebDecisionRuntime:
                             safely_displayed=True)
                     return
             compile_query = envelope.query if turn.tool_free_consultation else projection.execution_query()
-            if not quantity_prediction and not turn.tool_free_consultation and (_should_compile_scientific_plan(envelope)
+            if (compile_query == envelope.query and envelope.enable_tools and not turn.tool_free_consultation
+                    and envelope.reference is None and envelope.selection is None and not quantity_prediction
+                    and not turn.repeat_evaluation):
+                from .design_step_inputs import independent_inputs, review_inputs
+                roles = independent_inputs(compile_query)
+                if roles is not None:
+                    await self.application._refresh_llm_config_from_env()
+                    if (not self._reserve_display_review(turn)
+                            or not await self._literature_model_request(handler, turn, review_inputs,
+                                compile_query, roles, timeout_seconds=30, max_tokens=200)):
+                        raise DecisionAdmissionError('request_clarification_required')
+                    independent_step_inputs = roles
+            if not independent_step_inputs and not quantity_prediction and not turn.tool_free_consultation and (_should_compile_scientific_plan(envelope)
                     or ((projection.contextual_property or projection.property_bound_question or projection.concept_calculation is not None or projection.property_explanation is not None
                          or projection.property_comparison_requested or projection.mixed_execution_query is not None)
                         and envelope.enable_tools
@@ -2699,6 +2712,8 @@ class WebDecisionRuntime:
                         if quantity_prediction and quantity_prediction.prediction:
                             options.update(prediction_tool='activity_predictor',
                                            prediction_smiles=quantity_prediction.prediction_smiles)
+                        if independent_step_inputs is not None:
+                            options['independent_step_inputs'] = independent_step_inputs
                         only_prediction = None
                         try:
                             prepared = prepare(execution_payload, **options)

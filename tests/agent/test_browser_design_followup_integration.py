@@ -13,6 +13,61 @@ from src.agent.tools.lead_optimization_verifier import LeadOptimizationVerifier
 from tests.test_scientific_reference_target_context import confirmed, pointer, FOLLOWUP, SOURCE
 
 
+@pytest.mark.parametrize('query,roles,measured', [
+    ('先计算 CCO 的分子量，再生成两个候选。', ['user_molecule', 'independent_design'], ['CCO']),
+    ('先生成两个候选，再计算 CCO 的分子量。', ['independent_design', 'user_molecule'], ['CCO']),
+    ('Generate two molecules, then calculate the molecular weight of CCO.',
+     ['independent_design', 'user_molecule'], ['CCO']),
+    ('先生成两个候选，再计算它们的分子量。', None, ['CO', 'CCN']),
+    ('先计算 CCO 的分子量，如果合适再生成两个候选。', [], []),
+])
+def test_design_turn_binds_literal_or_generated_rows(tmp_path, offline_models, query, roles, measured):
+    from tests.agent.pi_web_support import PlannedWebModel
+    from src.agent.contracts.decision import FinishDecision
+    from src.agent.decision_transport import DecisionResponse
+
+    class Model(PlannedWebModel):
+        reviews = 0
+
+        async def decide(self, messages, **kwargs):
+            if messages[0]['content'].startswith('Review input ownership'):
+                self.reviews += 1
+                assert roles is not None
+                review = {'inputs': roles} if roles else {}
+                decision = FinishDecision(version='1', action='finish', response_kind='chat',
+                                          text=json.dumps(review), evidence_ids=[])
+                return DecisionResponse(decision, None, 'review', {})
+            return await super().decide(messages, **kwargs)
+
+    generation_model = offline_models('CO\nCCN')
+    store = SQLiteAgentStateStore(tmp_path / 'design.sqlite')
+    model = Model()
+    handler = make_web_handler([LLMMolecularGenerator(generation_model), PropertyCalculator()], store, model)
+    complete, frames = run_web_turn(handler, query, [], 'owner')
+    trace_id = handler.web_turns[-1].trace_id
+    executions = store.get_tool_executions(trace_id)
+    assert model.reviews == int(roles is not None)
+    if not measured:
+        assert not executions and not generation_model.prompts
+        assert '请明确' in complete['content']
+        return
+    assert complete['status'] == 'completed', complete['content']
+    order = [GEN, 'property_calculator']
+    if roles and roles[0] == 'user_molecule':
+        order.reverse()
+    assert [e['tool_name'] for e in executions] == order
+    assert len(generation_model.prompts) == 1 and 'CCO' not in generation_model.prompts[0]
+    public = next(frame for frame in frames if frame['type'] == 'agent_result')
+    observations = json.loads(public['final_answer'])['observations']
+    props = next(o for o in observations if o['tool'] == 'property_calculator')
+    assert [row['smiles'] for row in props['data']] == measured
+    assert all(f'| `{smiles}` |' in complete['content'] for smiles in measured), complete['content']
+    if measured == ['CCO']:
+        assert '46.07' in complete['content']
+    cards, = [frame['candidate_set'] for frame in frames if frame['type'] == 'molecule_candidates']
+    assert [row['canonical_smiles'] for row in cards['candidates']] == ['CO', 'CCN']
+
+
 @pytest.mark.parametrize("query", [FOLLOWUP, FOLLOWUP.replace("优化", "结构改造")])
 def test_handler_passes_confirmed_source_target_to_optimizer(tmp_path, confirmed, query):
     store, service, view, _ = confirmed
