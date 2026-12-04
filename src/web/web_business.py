@@ -586,7 +586,7 @@ class WebTurnProjection:
         rows = record.get('candidates')
         return record, rows if isinstance(rows, list) else []
 
-    def admet_read_result(self, read, *, query=None):
+    def admet_read_result(self, read, *, query=None, confirmed_refs=None):
         if 'field' not in read:
             return self._clarify_admet_read('请说明要查看的候选、ADMET 端点和所需结果。')
         return self.read_admet(read['field'], read['endpoints'], read['positions'], query=query,
@@ -594,7 +594,7 @@ class WebTurnProjection:
                                include_explanation=read.get('include_explanation', False),
                                model_source_ref=read.get('model_source_ref'),
                                judgment=read.get('judgment'), directions=read.get('directions'),
-                               endpoint_refs=read.get('endpoint_refs'))
+                               endpoint_refs=read.get('endpoint_refs'), confirmed_refs=confirmed_refs)
 
     def _clarify_admet_read(self, message):
         evidence, rows = self._prior_candidate_rows()
@@ -604,9 +604,9 @@ class WebTurnProjection:
 
     def read_admet(self, operation, endpoints, positions, *, minuend=None, subtrahend=None,
                    include_explanation=False, quoted_values=None, query=None, judgment=None, directions=None,
-                   endpoint_refs=None, model_source_ref=None):
+                   endpoint_refs=None, model_source_ref=None, confirmed_refs=None):
         from src.agent.admet_readback import (
-            ENDPOINT_ALIASES, PAIR_DIFFERENCES, admet_read_catalog, bind_admet_endpoints, default_pair_order, read_admet_evidence,
+            PAIR_DIFFERENCES, admet_read_catalog, bind_admet_endpoints, default_pair_order, read_admet_evidence,
             requests_model_source,
         )
         from src.agent.candidate_evidence_followup import _canonical
@@ -661,18 +661,15 @@ class WebTurnProjection:
             positions = explicit_rows
         unresolved = []
         catalog = admet_read_catalog(evidence, self.session_id)
-        if catalog and operation == 'assess_outcome' and judgment is None:
-            explicit, _, _ = bind_admet_endpoints(catalog['endpoints'], [], query, positive, {}, '', None)
-            if not endpoints and len(explicit) == 1:
-                endpoints = explicit
-            chosen = {ENDPOINT_ALIASES.get(name.casefold(), name).casefold() for name in endpoints or ()}
-            if not explicit or chosen != {name.casefold() for name in explicit}:
-                return self._clarify_admet_read('请确认用于判断实际效果的预测指标。')
-        if not endpoints:
+        if not endpoints and operation != 'assess_outcome':
             endpoints = focus.get('endpoints', [])
         if catalog:
             endpoints, unresolved, directions = bind_admet_endpoints(
-                catalog['endpoints'], endpoints, query, positive, endpoint_refs or {}, judgment, directions)
+                catalog['endpoints'], endpoints, query, positive, endpoint_refs or {}, judgment, directions,
+                outcome_focus=catalog['focus'].get('endpoints', []) if operation == 'assess_outcome' else None,
+                confirmed_refs=confirmed_refs)
+            if operation == 'assess_outcome' and not endpoints:
+                return self._clarify_admet_read('请确认用于判断实际效果的预测指标。')
             if operation in ('value', 'compare') and len(endpoints) == 1:
                 ascending = re.search(r'升序|从(?:低到高|小到大)|\bascending\b', positive, re.I)
                 descending = re.search(r'降序|从(?:高到低|大到小)|\bdescending\b', positive, re.I)
@@ -1911,41 +1908,6 @@ class WebTurnProjection:
         endpoint_question = re.fullmatch(
             r'(?P<endpoint>[A-Za-z][A-Za-z0-9_-]{0,99})\s*的\s*预测值是多少[？?]'
             r'\s*(?:判定|筛查)?阈值是多少[？?。]?', self.query.strip(), re.I)
-        endpoint_safety_question = re.fullmatch(
-            r'(?:刚才|上一轮|上次)(?:的)?\s*'
-            r'(?P<names>[A-Za-z][A-Za-z0-9_-]{0,99}(?:\s*(?:、|和|与|及|,)\s*'
-            r'[A-Za-z][A-Za-z0-9_-]{0,99}){1,3})\s*'
-            r'(?:的)?预测值分别是多少[？?]\s*'
-            r'(?:这些|这两个)(?:结果|预测)(?:能否|能不能|能)证明'
-            r'(?:该|这个)分子(?:对人体|在人体中)安全吗[？?。]?', self.query.strip(), re.I)
-        if endpoint_safety_question:
-            names = re.findall(r'[A-Za-z][A-Za-z0-9_-]{0,99}', endpoint_safety_question.group('names'))
-            evidence, rows = self._prior_candidate_rows()
-            if (len(rows) != 1 or not isinstance(rows[0], dict)
-                    or not isinstance(rows[0].get('canonical_smiles'), str)
-                    or not any(source.get('tool_name') == 'admet_predictor' and source.get('evidence_id')
-                               for source in rows[0].get('sources', []))):
-                return {'content': '无法确认上一轮唯一分子的 ADMET 预测记录，请重新提供结构并预测。',
-                        'status': 'not_calculated'}
-            row = rows[0]
-            endpoints = row.get('admet', {}).get('endpoints', {})
-            lines, missing = [], []
-            for name in names:
-                matches = [(key, detail) for key, detail in endpoints.items() if key.casefold() == name.casefold()]
-                if len(matches) != 1:
-                    missing.append(name)
-                    continue
-                key, detail = matches[0]
-                unit = '' if detail['unit'] in ('', '-', 'unknown') else ' ' + detail['unit']
-                kind = {'classification': '分类', 'regression': '回归'}.get(detail['task_type'], '模型')
-                lines.append(f"{key}：{detail['value']:.4g}{unit}（{kind}预测）")
-            if missing:
-                lines.append('未找到可核对的预测端点：' + '、'.join(missing) + '。')
-            self.entry['candidate_evidence'] = deepcopy(evidence)
-            return {'content': (f"上一轮 `{row['canonical_smiles']}` 的模型结果：" + '；'.join(lines)
-                    + '。这些预测不能证明该分子对人体安全；应结合模型适用范围、剂量与暴露，'
-                      '以及相应实验和其他安全性证据判断。'),
-                    'status': 'partial' if missing else 'completed'}
         liver_question = re.fullmatch(_LIVER_FOLLOWUP + r'[？?。]?',
                                       self.mixed_history_query or self.query.strip(), re.I)
         negative_liver_question = re.fullmatch(_NEGATIVE_LIVER_FOLLOWUP + r'[？?。]?',

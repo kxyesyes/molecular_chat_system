@@ -117,6 +117,9 @@ def test_compact_outcome_proposal_reads_only_fields_grounded_in_the_question(evi
     assert from_query['status'] == 'completed'
     assert all(s in from_query['content'] for s in ('CCO', 'CCN', '-1.234', '口服'))
     assert read_result(view, {**read, 'endpoints':['DILI']}, enable_tools=False)['status'] == 'partial'
+    ambiguous = WebTurnProjection('水溶性足以排除肝损伤吗？', 'owner', [{'candidate_evidence': evidence}])
+    answer = read_result(ambiguous, read, enable_tools=False)
+    assert answer['status'] == 'partial' and '0.40008' not in answer['content']
 
 
 @pytest.fixture
@@ -326,6 +329,88 @@ def test_home_delivers_a_judgment_from_owned_rows_without_new_predictions(eviden
     assert answer['status'] == 'completed' and all(s in answer['content'] for s in ('不能', '实测', '实际暴露更高'))
     assert answer['content'].index('CCN') < answer['content'].index('CCO')
     assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+@pytest.mark.parametrize('judgment', [None, '排除风险'])
+def test_home_outcome_followup_uses_the_displayed_score_without_repeating_its_name(evidence, tmp_path, judgment):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    read = dict(source='admet', scope='existing', remaining='')
+    outcome = dict(read, field='assess_outcome', endpoints=[], positions=[])
+    if judgment:
+        outcome['judgment'] = judgment
+    model = ReadModel(dict(read, field='value', endpoints=['DILI'], positions=[2]), outcome)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'outcome.sqlite'), model)
+    history = [{'candidate_evidence': evidence}]
+    first, _ = run_web_turn(handler, '给我第二项的 DILI 数值。', history, 'owner')
+    answer, frames = run_web_turn(handler, '这个分数够不够让我排除风险？', history, 'owner')
+    assert first['status'] == answer['status'] == 'completed'
+    assert all(s in answer['content'] for s in ('CCN', '0.40007', '不能', '排除风险'))
+    assert 'CCO' not in answer['content'] and 'v-fixture' not in answer['content']
+    assert len(model.calls) == 2 and not any(f.get('tool_result_sequence') for f in frames)
+
+
+@pytest.mark.parametrize('judgment', [None, '排除风险'])
+def test_model_cannot_guess_an_unfocused_outcome_endpoint(evidence, judgment):
+    from src.web.web_business import WebTurnProjection
+    view = WebTurnProjection('这个分数够不够让我排除风险？', 'owner', [{'candidate_evidence': evidence}])
+    answer = view.read_admet('assess_outcome', ['DILI'], [2], judgment=judgment)
+    assert answer['status'] == 'partial' and answer['awaiting_admet_clarification']
+    assert '0.40007' not in answer['content']
+    quoted = view.read_admet('assess_outcome', ['DILI'], [2], judgment=judgment, endpoint_refs={'DILI': '这个分数'})
+    assert quoted['status'] == 'partial' and '0.40007' not in quoted['content']
+
+
+@pytest.mark.parametrize('phrase,endpoint,focus,resolution,expected', [
+    ('这个分数', 'DILI', [], None, None),
+    ('这个分数', 'DILI', [], '@current', None),
+    ('这个分数', 'DILI', ['DILI'], 'absent_column', None),
+    ('这个分数', 'DILI', ['DILI'], '@current', '0.40007'),
+    ('溶进水里的能力', 'Solubility_AqSolDB', [], 'Solubility_AqSolDB', '-1.234'),
+    ('溶进水里的能力', 'DILI', ['DILI'], 'Solubility_AqSolDB', '-1.234'),
+])
+def test_outcome_uses_an_indirect_criterion_only_when_pi_can_identify_it(
+        evidence, tmp_path, phrase, endpoint, focus, resolution, expected):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    query = f'单凭第二项的{phrase}，可以排除风险吗？'
+    evidence['read_focus'] = {'positions': [2], 'endpoints': focus}
+    model = ReadModel(dict(source='admet', field='assess_outcome', endpoints=[endpoint], positions=[2],
+        judgment='排除风险', endpoint_refs={endpoint: phrase}, scope='existing', remaining=''),
+        {'matches': {phrase: resolution}})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'criteria.sqlite'), model)
+    answer, frames = run_web_turn(handler, query, [{'candidate_evidence': evidence}], 'owner')
+    assert answer['status'] == ('completed' if expected else 'partial') and len(model.calls) == 2
+    payload = json.loads(model.calls[1][-1]['content'])
+    assert payload['phrases'] == [phrase] and set(payload) == {'phrases', 'endpoints'}
+    assert 'DILI' in payload['endpoints'] and 'Solubility_AqSolDB' in payload['endpoints']
+    for value in ('-1.234', '0.40007'):
+        assert (value in answer['content']) == (expected == value)
+    assert not any(f.get('tool_result_sequence') for f in frames)
+
+
+def test_an_outcome_judgment_uses_a_new_basis_or_a_single_owned_column(evidence):
+    from src.web.web_business import WebTurnProjection
+    old = WebTurnProjection('读第二个的 DILI', 'owner', [{'candidate_evidence': evidence}])
+    old.read_admet('value', ['DILI'], [2])
+    view = WebTurnProjection('换成水溶性来判断，能排除肝损伤吗？', 'owner', [old.entry])
+    answer = view.read_admet('assess_outcome', [], [], judgment='排除肝损伤')
+    assert answer['status'] == 'completed' and 'CCN' in answer['content']
+    assert 'Solubility_AqSolDB' in answer['content'] and '0.40007' not in answer['content']
+    new_batch = deepcopy(evidence)
+    new_batch['candidates'] = new_batch['candidates'][:1]
+    row = new_batch['candidates'][0]
+    row['admet']['endpoints'] = {'DILI': row['admet']['endpoints']['DILI']}
+    row['admet'].pop('invalid_endpoints', None)
+    query = '凭这一项可以排除风险吗？'
+    history = [old.entry, {'candidate_evidence': new_batch}]
+    result = WebTurnProjection(query, 'owner', history).read_admet('assess_outcome', [], [])
+    assert result['status'] == 'completed' and 'CCO' in result['content'] and '0.40008' in result['content']
+    assert 'CCN' not in result['content']
+    foreign = WebTurnProjection(query, 'other', history).read_admet('assess_outcome', [], [])
+    assert foreign['status'] == 'not_calculated' and '0.40008' not in foreign['content']
 
 
 def test_signed_difference_operands_are_independent_of_display_order(evidence):

@@ -1982,7 +1982,7 @@ class WebDecisionRuntime:
             read = None
             if followup is None:
                 from .result_readback import (clarify_paper_reference, propose_read, read_result,
-                                              repair_admet_refs, unbound_admet_fields)
+                                              repair_admet_refs, resolve_outcome_references, unbound_admet_fields)
                 card = envelope.selection is not None or envelope.reference is not None
                 read_question, next_action = independent_read_clause(envelope.query)
                 historical = not card and previous_batch_requested(read_question)
@@ -2081,18 +2081,27 @@ class WebDecisionRuntime:
                     if not read or read['source'] != 'admet' or read['remaining']:
                         turn.reading_current_admet = False
                     if read:
+                        confirmed_refs = None
                         if read['source'] == 'admet':
                             turn.selection_model_requests += 1
                             basis = read_question.removesuffix(read['remaining']) if read['remaining'] else read_question
                             endpoints = catalog['admet']['endpoints']
-                            gaps = unbound_admet_fields(basis, read, endpoints)
+                            gaps = unbound_admet_fields(basis, read, endpoints,
+                                focus=catalog['admet'].get('focus', {}).get('endpoints'))
                             seconds = read_deadline - time.monotonic()
                             if gaps and seconds > 0 and turn.selection_model_requests < self.max_model_requests:
                                 turn.selection_model_requests += 1
-                                repaired = await self._literature_model_request(handler, turn, repair_admet_refs,
-                                    basis, read, endpoints, gaps, timeout_seconds=seconds, max_tokens=300)
-                                if repaired:
-                                    read = repaired
+                                if read['field'] == 'assess_outcome':
+                                    reviewed = await self._literature_model_request(handler, turn,
+                                        resolve_outcome_references, read, catalog['admet'], gaps,
+                                        timeout_seconds=seconds, max_tokens=300)
+                                    if reviewed:
+                                        read, confirmed_refs = reviewed
+                                else:
+                                    repaired = await self._literature_model_request(handler, turn, repair_admet_refs,
+                                        basis, read, endpoints, gaps, timeout_seconds=seconds, max_tokens=300)
+                                    if repaired:
+                                        read = repaired
                         if next_action and not whole_request:
                             read['remaining'] = next_action
                         if historical:
@@ -2103,6 +2112,7 @@ class WebDecisionRuntime:
                                 worker_owner=turn.worker_owner)
                         else:
                             followup = await settle_owned_call(lambda: read_result(read_projection, read,
+                                confirmed_refs=confirmed_refs,
                                 resolve_selection=resolve_selection if card else None,
                                 enable_tools=envelope.enable_tools and not historical and not turn.tool_free_consultation),
                                 worker_owner=turn.worker_owner)
