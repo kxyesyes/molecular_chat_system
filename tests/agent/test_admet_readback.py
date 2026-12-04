@@ -971,6 +971,9 @@ def test_extremum_limits_the_comparison_to_explicit_original_rows(evidence):
     assert unbound.admet_read_result(read)['status'] == 'partial'
     retry = WebTurnProjection('它安全吗？', 'owner', [unbound.entry])
     assert retry.read_admet('assess_outcome', [], [3], judgment='安全')['status'] == 'partial'
+    chosen = WebTurnProjection('那就看第二项的数值。', 'owner', [unbound.entry])
+    answered = chosen.read_admet('value', [], [])
+    assert answered['status'] == 'completed' and '0.40007' in answered['content']
 
 
 

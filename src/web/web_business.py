@@ -602,8 +602,16 @@ class WebTurnProjection:
                                      directions=read.get('directions'), endpoint_refs=read.get('endpoint_refs'))
         record = self.entry.get('candidate_evidence')
         if read['field'] in EXTREMA and record and answer['status'] != 'completed':
-            # A failed new selection cannot leave the previous winner as the subject of "it".
-            record['read_focus'] = {'field': read['field'], 'positions': [], 'endpoints': []}
+            # Keep the known criterion for a reply naming a row, without carrying an old winner.
+            endpoints = record.get('read_focus', {}).get('endpoints', [])
+            if answer.get('awaiting_admet_clarification'):
+                from src.agent.admet_readback import admet_read_catalog, bind_admet_endpoints
+                from src.agent.planning.request_parsing import positive_intent_text
+                catalog = admet_read_catalog(record, self.session_id)
+                question = self.query if query is None else query
+                endpoints, _, _ = bind_admet_endpoints(catalog['endpoints'] if catalog else [], [], question,
+                    positive_intent_text(question), {}, read.get('judgment'), None)
+            record['read_focus'] = {'field': read['field'], 'positions': [], 'endpoints': endpoints}
         return answer
 
     def _clarify_admet_read(self, message):
