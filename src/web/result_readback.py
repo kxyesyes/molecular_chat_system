@@ -120,9 +120,13 @@ def available_reads(projection, *, separate_action=False):
             multiple_rows = len(descriptor_positions(question, len(admet['rows']))) > 1
         except ValueError:
             multiple_rows = False
-        # When descriptors also have numbered rows, offer both tables in the same read decision.
+        action_text = without_past_result_actions(positive)
+        action_mentioned = table_action_requested(action_text)
+        # A question about a predicted endpoint can also sound like a request
+        # to run the predictor. Give Pi the existing table to resolve that choice.
         needs_table = ('descriptors' in catalog or separate_action or previous_batch_requested(question)
-                       or multiple_rows or bool(admet['focus']) or len(named_columns) > 1)
+                       or multiple_rows or bool(admet['focus']) or len(named_columns) > 1
+                       or bool(named_columns) and action_mentioned)
         previous_context = projection.readback_contexts.get('prior_candidate_context')
         if previous_context and not needs_table:
             # A named row from this endpoint table uses the same cancellable
@@ -130,9 +134,8 @@ def available_reads(projection, *, separate_action=False):
             needs_table = bool(interrupted_admet_table(projection, require_named_subject=True))
         # Select fields before considering an entire multi-endpoint model result for consultation.
         has_detail_table = len(admet['endpoints']) > ADMET_PREVIEW_ENDPOINTS
-        action_text = without_past_result_actions(positive)
         if (not previous_context or needs_table
-                or has_detail_table and not table_action_requested(action_text)):
+                or has_detail_table and not action_mentioned):
             catalog['admet'] = {**admet, 'fields': list(READ_FIELDS)}
     # These are domains with live evidence, not complete question templates.
     descriptor = descriptor_context(projection.history, projection.session_id).get('property_evidence')

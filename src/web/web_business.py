@@ -597,7 +597,7 @@ class WebTurnProjection:
         except ValueError as exc:
             return self._clarify_admet_read(str(exc))
         positions = read['positions']
-        if read['field'] in ('value', 'unavailable'):
+        if read['field'] in ('value', 'explain', 'unavailable'):
             # Bind an indirect selection to the original table rather than a
             # row number invented by the model. Literal subjects bind below.
             from .pending_candidate import relative_candidate
@@ -1144,8 +1144,7 @@ class WebTurnProjection:
             return literature_offer
         if self.concept_history is not None:
             return None  # The concept still needs an ordinary model response.
-        from src.agent.candidate_evidence_followup import (endpoint_explanation_followup,
-            ranking_explanation_followup, hydrophobic_comparison)
+        from src.agent.candidate_evidence_followup import ranking_explanation_followup, hydrophobic_comparison
         solubility_followup = re.fullmatch(
             r'\s*(?:根据|基于)(?:刚才|上一轮|之前)的(?:结果|计算|性质)[，,]\s*'
             r'(?:能|可以|能否|是否能)?(?:判断|确定)(?:这两个分子中)?(?:哪个|哪一个)分子?'
@@ -1181,11 +1180,6 @@ class WebTurnProjection:
             if ranking_view.get('reused_evidence') is not None:
                 self.entry['candidate_evidence'] = deepcopy(ranking_view.pop('reused_evidence'))
             return ranking_view
-        endpoint_view = endpoint_explanation_followup(self.query, self.history, self.session_id)
-        if endpoint_view is not None:
-            if endpoint_view.get('reused_evidence') is not None:
-                self.entry['candidate_evidence'] = deepcopy(endpoint_view.pop('reused_evidence'))
-            return endpoint_view
         batch_followup = property_comparison.batch_property_followup(self.query, self.history, self.session_id)
         if batch_followup is not None:
             answer, history_update = batch_followup

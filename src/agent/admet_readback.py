@@ -64,7 +64,7 @@ READ_INSTRUCTION = (
     'uses the same two roles; leave them null if the requested directions differ across endpoints. '
     'Use focus to resolve omitted subjects and endpoints. previous_operation is historical: reuse it only '
     'when the current question also omits the action. An explicit new request replaces that operation. '
-    'For value and unavailable reads of multiple candidates, preserve explicit row numbers and SMILES. '
+    'For value, explain and unavailable reads of multiple candidates, preserve explicit row numbers and SMILES. '
     'If the user selects by relative position or asks for all rows, include row_ref with the exact '
     'subject phrase from this question in quote and selector first, last, middle, or all. '
     'Listing several endpoints does not select any row. Use positions=[] and omit row_ref when no row is specified. '
@@ -127,7 +127,7 @@ def quoted_scores(query, refs):
 def valid_admet_read(read):
     if 'row_ref' in read:
         ref = read['row_ref']
-        if (read.get('field') not in ('value', 'unavailable') or not isinstance(ref, dict) or set(ref) != {'quote', 'selector'}
+        if (read.get('field') not in ('value', 'explain', 'unavailable') or not isinstance(ref, dict) or set(ref) != {'quote', 'selector'}
                 or not isinstance(ref['quote'], str) or not 0 < len(ref['quote'].strip()) <= 180
                 or ref['selector'] not in ('first', 'last', 'middle', 'all')):
             return False
@@ -320,6 +320,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
         return {'content': '\n\n'.join(reports), 'status': status, 'reused_evidence': evidence}
 
     lines, missing = [], False
+    absent_cells = 0
     scores = {key: [] for key in endpoints}
     explanations = {}
     explain = operation == 'explain' or include_explanation
@@ -345,6 +346,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                 missing = True
             elif value is None:
                 lines.append(f'{key} 未返回可核对的预测值。')
+                absent_cells += 1
                 missing = True
             else:
                 kind, unit = detail['task_type'], detail['unit']
@@ -451,4 +453,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                                  for i in tied) for _, tied in grouped]
             lines.append(f'若按{criteria}，模型指标支持的初筛顺序为 ' + ' → '.join(order)
                          + '。实际表现还需实测验证。')
-    return {'content': '\n'.join(lines), 'status': 'partial' if missing else 'completed', 'reused_evidence': evidence}
+    status = 'partial' if missing else 'completed'
+    if operation == 'value' and absent_cells == len(positions) * len(endpoints):
+        status = 'not_calculated'
+    return {'content': '\n'.join(lines), 'status': status, 'reused_evidence': evidence}

@@ -272,11 +272,12 @@ def test_half_life_followup_distinguishes_invalid_valid_and_missing(value, valid
         observation('admet_predictor', data, 'a')]}, '预测 CCO 的 ADMET。', SESSION)
     history = [{'candidate_evidence': evidence}]
     query = '这个分子的预测半衰期是多少？'
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    read = dict(source='admet', field='value', endpoints=['Half_Life_Obach'], positions=[], remaining='', scope='existing')
+    answer = WebTurnProjection(query, SESSION, history).admet_read_result(read)
     assert answer['status'] == expected_status
     assert expected_text in answer['content'] and 'CCO' in answer['content']
     assert '-6.2' not in answer['content']
-    assert WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)['status'] == 'not_calculated'
+    assert WebTurnProjection(query, 'foreign', history).admet_read_result(read)['status'] == 'not_calculated'
     assert WebTurnProjection(query + '再预测 CCN 的活性。', SESSION, history).followup(enable_tools=True) is None
 
 
@@ -291,9 +292,11 @@ def test_half_life_followup_does_not_guess_between_molecules_or_trust_unmarked_n
             observation('admet_predictor', rows, 'a')]}, '预测 ADMET', SESSION)
         return [{'candidate_evidence': evidence}]
     query = '这个分子的预测半衰期是多少？'
-    for rows in ([row('CCO')], [row('CCO'), row('CCN')]):
-        answer = WebTurnProjection(query, SESSION, history(rows)).followup(enable_tools=True)
-        assert answer['status'] == 'not_calculated' and '-2' not in answer['content']
+    read = dict(source='admet', field='value', endpoints=['Half_Life_Obach'], positions=[], remaining='', scope='existing')
+    single = WebTurnProjection(query, SESSION, history([row('CCO')])).admet_read_result(read)
+    assert single['status'] == 'not_calculated' and '-2' not in single['content']
+    batch = WebTurnProjection(query, SESSION, history([row('CCO'), row('CCN')])).admet_read_result(read)
+    assert batch.get('awaiting_admet_clarification') and '-2' not in batch['content']
 
 
 @pytest.mark.parametrize('missing', [False, True])
@@ -308,11 +311,12 @@ def test_endpoint_explanation_followup_uses_prior_validated_prediction(missing):
         observation('admet_predictor', data, 'a')]}, '预测 CCO 的 ADMET。', SESSION)
     history = [{'candidate_evidence': evidence}]
     query = '刚才的 hERG 和 DILI 数值分别代表什么？可以直接当作人体发生心脏毒性和肝损伤的概率吗？'
-    view = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    read = dict(source='admet', field='explain', endpoints=['hERG', 'DILI'], positions=[], remaining='', scope='existing')
+    view = WebTurnProjection(query, SESSION, history).admet_read_result(read)
     assert view['status'] == ('partial' if missing else 'completed')
     assert all(value in view['content'] for value in ('CCO', 'hERG', '0.12', '不能', '人体'))
     assert ('未返回' in view['content']) is missing
-    assert WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)['status'] == 'not_calculated'
+    assert WebTurnProjection(query, 'foreign', history).admet_read_result(read)['status'] == 'not_calculated'
     assert WebTurnProjection(query + '再预测 CCN 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 

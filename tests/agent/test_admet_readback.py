@@ -1162,3 +1162,46 @@ def test_availability_uses_only_the_latest_batch_and_its_recorded_inventory(evid
     assert projected['missing_endpoints'] == ['DILI'] and 'invalid_endpoints' not in projected
     row['sources'] = []
     assert WebTurnProjection(view.query, 'owner', history).admet_read_result(read)['status'] == 'not_calculated'
+
+
+@pytest.mark.parametrize(('question', 'field', 'columns', 'expected'), [
+    ('这个分子的预测半衰期是多少？', 'value', ['Half_Life_Obach'], ('3.25', 'hr')),
+    ('它在体内大约多久剩一半？', 'value', ['Half_Life_Obach'], ('3.25', 'hr')),
+    ('刚才的 hERG 和 DILI 数值分别代表什么？可以直接当作人体发生心脏毒性和肝损伤的概率吗？',
+     'explain', ['hERG', 'DILI'], ('0.125', '0.40008', '通道阻断', '肝损伤', '校准')),
+    ('这两栏，一个跟肝有关，另一个跟心脏离子通道有关，能据此说人会出问题吗？',
+     'explain', ['DILI', 'hERG'], ('0.40008', '0.125', '肝损伤', '通道阻断', '校准')),
+])
+def test_home_reads_endpoint_questions_through_pi(evidence, tmp_path, question, field, columns, expected):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    evidence['candidates'] = evidence['candidates'][:1]
+    prediction = evidence['candidates'][0]['admet']
+    prediction['invalid_endpoints'] = []
+    prediction['endpoints'].update(Half_Life_Obach=dict(value=3.25, unit='hr', task_type='regression'),
+                                   hERG=dict(value=.125, unit='-', task_type='classification'))
+    read = dict(source='admet', field=field, endpoints=columns, positions=[], scope='existing', remaining='')
+    model = ReadModel(read)
+    store = SQLiteAgentStateStore(tmp_path / 'endpoint.sqlite')
+    handler = make_web_handler([], store, model)
+    try:
+        answer, _ = run_web_turn(handler, question, [{'candidate_evidence': evidence}], 'owner')
+        assert answer['status'] == 'completed' and all(term in answer['content'] for term in ('CCO', *expected)), answer
+        assert len(model.calls) == 1
+        assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    finally:
+        handler.agent_system.tool_registry.close()
+
+
+def test_explaining_two_columns_does_not_select_a_molecule(evidence):
+    from src.web.web_business import WebTurnProjection
+    read = dict(source='admet', field='explain', endpoints=['DILI', 'hERG'], positions=[2], scope='existing', remaining='')
+    history = [{'candidate_evidence': evidence}]
+    question = '这个分子的 DILI 和 hERG 怎么理解？'
+    reply = WebTurnProjection(question, 'owner', history).admet_read_result(read)
+    assert reply.get('awaiting_admet_clarification') and '0.40007' not in reply['content']
+    evidence['read_focus'] = {'positions': [1], 'endpoints': ['DILI']}
+    focused = WebTurnProjection(question, 'owner', history).admet_read_result(read)
+    assert 'CCO' in focused['content'] and 'CCN' not in focused['content']
