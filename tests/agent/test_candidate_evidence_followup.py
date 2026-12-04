@@ -13,6 +13,12 @@ QUERY = (
 )
 
 
+def property_rank(projection, field='logp', operation='highest', detail='values'):
+    from src.web.displayed_science import read_displayed
+    return read_displayed(projection, dict(source='descriptors', operation=operation, field=field,
+                                          positions=[], scope='existing', detail=detail, remaining=''))
+
+
 def test_hydrophobic_comparison_reuses_only_current_session_calculated_logp():
     from src.web.web_business import WebTurnProjection
     rows = [{'smiles': smiles, 'properties': {'molecular_weight': mw, 'logp': logp}}
@@ -672,7 +678,7 @@ def test_previous_two_molecules_can_be_compared_by_verified_logp():
         ], 'property-evidence')]}
     evidence = accepted_candidate_evidence(result, 'compare CCO and CCN', SESSION)
     projection = WebTurnProjection('刚才两个分子中哪个 LogP 更高？', SESSION, [{'candidate_evidence': evidence}])
-    answer = projection.followup(enable_tools=True)
+    answer = property_rank(projection)
     assert answer['status'] == 'completed'
     assert 'CCO' in answer['content'] and '-0.001' in answer['content'] and '-0.035' in answer['content']
 
@@ -707,14 +713,16 @@ def test_lipophilicity_followup_uses_prior_calculated_logp():
             {'smiles': 'CCN', 'properties': {'molecular_weight': 45.08, 'logp': -0.035}},
         ], 'property-evidence')]}
     evidence = accepted_candidate_evidence(result, 'compare CCO and CCN', SESSION)
-    answer = WebTurnProjection('刚才哪个分子的亲脂性更高？依据是什么？', SESSION,
-                               [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    answer = property_rank(WebTurnProjection('刚才哪个分子的亲脂性更高？依据是什么？', SESSION,
+                               [{'candidate_evidence': evidence}]))
     assert answer['status'] == 'completed'
     assert 'CCO' in answer['content'] and '-0.001' in answer['content'] and '-0.035' in answer['content']
-    assert 'LogP' in answer['content'] and '计算' in answer['content']
+    assert 'logP' in answer['content'] and '计算' in answer['content']
 
 
 def test_two_candidate_lipophilicity_question_uses_prior_evidence():
+    from src.web.displayed_science import read_displayed
+    from tests.agent.test_displayed_science_intent import saved
     from src.web.web_business import WebTurnProjection
     result = {'trace_id': 'compare-trace', 'tool_result_sequence': [
         observation('property_calculator', [
@@ -723,18 +731,21 @@ def test_two_candidate_lipophilicity_question_uses_prior_evidence():
         ], 'property-evidence')]}
     evidence = accepted_candidate_evidence(result, 'compare', SESSION)
     query = '这两个候选哪个更亲脂？各是多少？'
-    answer = WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    ranking = WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}])
+    answer = read_displayed(ranking, saved('descriptors', 'highest', field='logp', detail='values'))
     assert answer['status'] == 'completed'
     assert all(value in answer['content'] for value in ('CCO', 'CCN', '-0.001', '-0.035'))
-    assert '`CCO` 的计算LogP更高' in answer['content']
+    assert '`CCO` 的计算logP最高' in answer['content']
     assert WebTurnProjection(query + '再预测 CCO 的活性。', SESSION,
                              [{'candidate_evidence': evidence}]).followup(enable_tools=True) is None
-    followup = WebTurnProjection('这是否意味着它一定比另一个分子更容易口服吸收？', SESSION,
-                                 [{'user': query, 'candidate_evidence': evidence}]).followup(enable_tools=True)
+    followup = read_displayed(WebTurnProjection('这是否意味着它一定比另一个分子更容易口服吸收？', SESSION,
+                                                [ranking.entry]), saved('descriptors', 'comparison_scope', detail='oral_absorption'))
     assert followup['status'] == 'completed' and '不能' in followup['content'] and 'CCO' in followup['content']
 
 
 def test_candidate_lipophilicity_and_absorption_question_preserves_both_obligations():
+    from src.web.displayed_science import read_displayed
+    from tests.agent.test_displayed_science_intent import saved
     from src.web.web_business import WebTurnProjection
     result = {'trace_id': 'compare-trace', 'tool_result_sequence': [
         observation('property_calculator', [
@@ -744,11 +755,12 @@ def test_candidate_lipophilicity_and_absorption_question_preserves_both_obligati
     evidence = accepted_candidate_evidence(result, '生成两个候选并计算性质', SESSION)
     query = '刚才两个候选分子哪个更亲脂？这能证明它的口服吸收更好吗？'
     history = [{'candidate_evidence': evidence}]
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    read = saved('descriptors', 'highest', field='logp', detail='oral_absorption')
+    answer = read_displayed(WebTurnProjection(query, SESSION, history), read)
     assert answer['status'] == 'completed'
     assert all(value in answer['content'] for value in ('CCO', 'CCN', '-0.001', '-0.035', '不能', '口服吸收', '溶解'))
-    missing = WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)
-    assert missing['status'] == 'not_calculated' and '-0.001' not in missing['content']
+    missing = read_displayed(WebTurnProjection(query, 'foreign', history), read)
+    assert missing['status'] == 'partial' and '-0.001' not in missing['content']
     assert WebTurnProjection(query + '再预测 CCO 的活性。', SESSION, history).followup(enable_tools=True) is None
 
 
@@ -853,6 +865,8 @@ def test_optimization_choice_explains_limits_using_current_session_descriptors()
 
 
 def test_oral_absorption_followup_keeps_prior_comparison_context():
+    from src.web.displayed_science import read_displayed
+    from tests.agent.test_displayed_science_intent import saved
     from src.web.web_business import WebTurnProjection
     result = {'trace_id': 'compare-trace', 'tool_result_sequence': [
         observation('property_calculator', [
@@ -862,12 +876,17 @@ def test_oral_absorption_followup_keeps_prior_comparison_context():
     evidence = accepted_candidate_evidence(result, 'compare CCO and C1CC1', SESSION)
     query = '这是否意味着它一定比另一个分子更容易口服吸收？'
     history = [{'user': '刚才哪个分子的亲脂性更高？依据是什么？', 'candidate_evidence': evidence}]
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    read = saved('descriptors', 'comparison_scope', detail='oral_absorption')
+    assert read_displayed(WebTurnProjection(query, SESSION, history), read)['status'] == 'partial'
+    comparison = WebTurnProjection(history[0]['user'], SESSION, history)
+    assert property_rank(comparison)['status'] == 'completed'
+    history.append(comparison.entry)
+    answer = read_displayed(WebTurnProjection(query, SESSION, history), read)
     assert answer['status'] == 'completed'
-    assert '不能' in answer['content'] and 'LogP' in answer['content'] and '吸收' in answer['content']
+    assert '不能' in answer['content'] and 'logP' in answer['content'] and '吸收' in answer['content']
     assert 'C1CC1' in answer['content'] and '溶解' in answer['content']
-    assert WebTurnProjection(query, SESSION, []).followup(enable_tools=True)['status'] == 'not_calculated'
-    assert WebTurnProjection(query, 'foreign-session', history).followup(enable_tools=True)['status'] == 'not_calculated'
+    assert read_displayed(WebTurnProjection(query, SESSION, []), read)['status'] == 'partial'
+    assert read_displayed(WebTurnProjection(query, 'foreign-session', history), read)['status'] == 'partial'
     assert WebTurnProjection(query + '再预测 CCN 的活性。', SESSION, history).followup(enable_tools=True) is None
 
 
@@ -875,17 +894,17 @@ def test_previous_comparison_never_uses_foreign_or_missing_evidence():
     from src.web.web_business import WebTurnProjection
     query = '刚才两个分子中哪个 LogP 更高？'
     projection = WebTurnProjection(query, SESSION, [])
-    assert projection.followup(enable_tools=True)['status'] == 'not_calculated'
+    assert property_rank(projection)['status'] == 'partial'
     foreign = {'session_id': 'foreign', 'candidates': []}
     projection = WebTurnProjection(query, SESSION, [{'candidate_evidence': foreign}])
-    assert projection.followup(enable_tools=True)['status'] == 'not_calculated'
+    assert property_rank(projection)['status'] == 'partial'
 
 
 def test_natural_property_followup_requires_same_session_evidence():
     from src.web.web_business import WebTurnProjection
     query = '刚才这两个分子中哪个的分子量更高？各是多少？'
     for history in ([], [{'candidate_evidence': {'session_id': 'foreign', 'candidates': []}}]):
-        assert WebTurnProjection(query, SESSION, history).followup(enable_tools=True)['status'] == 'not_calculated'
+        assert property_rank(WebTurnProjection(query, SESSION, history), 'molecular_weight')['status'] == 'partial'
     assert WebTurnProjection(query + '再预测 CCO 的活性。', SESSION, []).followup(enable_tools=True) is None
 
 
@@ -1411,12 +1430,12 @@ def test_mixed_followup_keeps_history_when_new_request_fails():
     assert view['status'] == 'rejected' and '46.07' in view['summary_answer']
 
 
-@pytest.mark.parametrize(('query', 'expected'), [
-    ('刚才两个分子中哪个分子量更大？', 'CCO'),
-    ('上一轮两个分子中哪个分子量更小？', 'CCN'),
-    ('刚才两个分子中哪个 LogP 更低？', 'CCN'),
+@pytest.mark.parametrize(('query', 'field', 'operation', 'expected'), [
+    ('刚才两个分子中哪个分子量更大？', 'molecular_weight', 'highest', 'CCO'),
+    ('上一轮两个分子中哪个分子量更小？', 'molecular_weight', 'lowest', 'CCN'),
+    ('刚才两个分子中哪个 LogP 更低？', 'logp', 'lowest', 'CCN'),
 ])
-def test_property_followup_compares_requested_metric_and_direction(query, expected):
+def test_property_followup_compares_requested_metric_and_direction(query, field, operation, expected):
     from src.web.web_business import WebTurnProjection
     result = {'trace_id': 'compare-trace', 'tool_result_sequence': [
         observation('property_calculator', [
@@ -1424,7 +1443,7 @@ def test_property_followup_compares_requested_metric_and_direction(query, expect
             {'smiles': 'CCN', 'properties': {'molecular_weight': 45.08, 'logp': -0.035}},
         ], 'property-evidence')]}
     evidence = accepted_candidate_evidence(result, 'compare', SESSION)
-    answer = WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    answer = property_rank(WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]), field, operation)
     assert answer['status'] == 'completed'
     assert f'`{expected}` 的计算' in answer['content']
     if '分子量' in query:
@@ -1439,10 +1458,10 @@ def test_property_followup_reports_equal_values_without_a_winner():
             {'smiles': 'CCN', 'properties': {'molecular_weight': 45.08, 'logp': 1.0}},
         ], 'property-evidence')]}
     evidence = accepted_candidate_evidence(result, 'compare', SESSION)
-    answer = WebTurnProjection('刚才两个分子中哪个 LogP 更高？', SESSION,
-                               [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    answer = property_rank(WebTurnProjection('刚才两个分子中哪个 LogP 更高？', SESSION,
+                               [{'candidate_evidence': evidence}]))
     assert answer['status'] == 'partial'
-    assert '显示的计算LogP相同' in answer['content'] and '舍入精度不足' in answer['content']
+    assert '显示的计算logP相同' in answer['content'] and '舍入精度不足' in answer['content']
 
 
 def test_candidate_followup_reuses_evidence_and_reports_missing_admet_without_recalculation():

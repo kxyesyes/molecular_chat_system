@@ -22,6 +22,78 @@ def saved(table, operation, positions=(), **options):
             'scope': 'existing', 'remaining': '', **options}
 
 
+def test_comparison_scope_follows_the_verified_ranking_not_the_previous_wording(tmp_path):
+    table = descriptor_table()
+    rows = table['batch_property_evidence']['rows']
+    rows[0].update(logp=1.840, raw_properties={'logp': 1.8398})
+    rows[1].update(logp=1.840, raw_properties={'logp': 1.8402})
+    model = ReadModel(saved('descriptors', 'highest', field='logp', detail='values'),
+                      {'extrema': [{'clause': 0, 'field': 'logp', 'order': 'max'}]},
+                      saved('descriptors', 'comparison_scope', detail='oral_absorption'))
+    store = SQLiteAgentStateStore(tmp_path / 'rank.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [table]
+    rank, first = run_web_turn(handler, '这俩谁更偏向油相？把数也给我。', history, 'owner',
+                               result_format='summary_details_v1')
+    assert rank['status'] == 'completed' and 'CCN' in rank['content'] and 'CCO' in rank['content'], rank['content']
+    assert all(part in rank['content'] for part in ('1.8398', '1.8402', '`CCN` 的计算logP最高'))
+    pointer = rank['metadata']['research_context']
+    restored = store.read_research_readback('owner', pointer)
+    assert store.read_research_readback('other', pointer) is None
+    explanation, second = run_web_turn(handler, '这个优势就足以推断吃下去吸收更好吗？', [restored], 'owner')
+    assert explanation['status'] == 'completed' and '`CCN` 的计算logP最高' in explanation['content']
+    assert all(word in explanation['content'] for word in ('不能', '口服吸收', '溶解'))
+    assert len(model.calls) == 3
+    assert not any(f.get('tool_result_sequence') for f in first + second)
+
+
+def test_comparison_scope_cannot_cross_a_replaced_table_or_session():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    source = WebTurnProjection('哪个 logP 最高？', 'owner', [descriptor_table()])
+    assert read_displayed(source, saved('descriptors', 'highest', field='logp'))['status'] == 'completed'
+    prior = source.entry['descriptor_comparison']
+    replacement = descriptor_table()
+    replacement['batch_property_evidence']['evidence_id'] = 'replacement'
+    for owner, table in [('owner', replacement), ('another', descriptor_table())]:
+        view = WebTurnProjection('那就能证明它吸收更好吗？', owner, [{**table, 'descriptor_comparison': prior}])
+        answer = read_displayed(view, saved('descriptors', 'comparison_scope'))
+        assert answer['status'] == 'partial' and 'CCO' not in answer['content']
+
+
+def test_acknowledgement_preserves_the_comparison_without_reviving_an_action():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    rank = WebTurnProjection('哪个 logP 最高？', 'owner', [descriptor_table()])
+    read_displayed(rank, saved('descriptors', 'highest', field='logp'))
+    thanks = WebTurnProjection('谢谢！', 'owner', [{**rank.entry, 'pending_action': 'old'}])
+    thanks._retain_acknowledged_results()
+    continuation = WebTurnProjection('它吸收就更好吗？', 'owner', [thanks.entry])
+    result = read_displayed(continuation, saved('descriptors', 'comparison_scope', detail='oral_absorption'))
+    assert result['status'] == 'completed' and 'CCO' in result['content']
+    assert 'pending_action' not in thanks.entry
+
+
+def test_scope_of_an_unmeasured_outcome_does_not_introduce_absorption():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    view = WebTurnProjection('logP 最高的是谁？单凭这个就能断定它更耐储存吗？', 'owner', [descriptor_table()])
+    result = read_displayed(view, saved('descriptors', 'highest', field='logp', detail='limits'))
+    assert result['status'] == 'completed' and 'CCO' in result['content']
+    assert '不能' in result['content'] and '吸收' not in result['content']
+
+
+def test_integer_descriptor_counts_can_tie_without_hidden_precision():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    table = descriptor_table()
+    for row in table['batch_property_evidence']['rows']:
+        row['hba'] = 1
+    view = WebTurnProjection('氢键受体数最多的是哪些？给出依据。', 'owner', [table])
+    result = read_displayed(view, saved('descriptors', 'highest', detail='values', field='hba'))
+    assert result['status'] == 'completed' and '并列' in result['content']
+
+
 @pytest.mark.parametrize('query,operation,roles,expected', [
     ('用第二项的 logP 减去第一项的 logP。', 'difference', {}, '-0.0334'),
     ('第二项的 logP − 第一项的 logP 是多少？', 'difference', {}, '-0.0334'),
