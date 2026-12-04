@@ -29,7 +29,9 @@ READ_INSTRUCTION = (
     'compare for extrema or ordering, absolute_difference for how far apart two scores are. '
     'A question asking what decision the evidence supports is an ADMET read, even if every value is known. '
     'For whether these predictions establish an actual outcome, choose assess_outcome and add judgment, '
-    'a short verbatim phrase from the question naming that outcome. For a requested candidate order '
+    'a short verbatim phrase from the question naming that outcome. When a follow-up omits its '
+    'predictor, leave endpoints empty to reuse the current focus. Do not choose a predictor based '
+    'only on the feared outcome. For a requested candidate order '
     'choose assess_priority. Choose assess_priority_basis only if the user just wants to know whether '
     'the predictions suffice to prioritize candidates. Use all intended endpoint IDs in priority order '
     'and add directions in the same order ("higher" or "lower" only for an expressed preference, '
@@ -144,16 +146,20 @@ def admet_read_catalog(evidence, session_id):
             'previous_operation': {k: saved[k] for k in ('field', 'minuend', 'subtrahend') if k in saved}}
 
 
-def bind_admet_endpoints(catalog, proposed, query, positive, refs, judgment, directions):
+def bind_admet_endpoints(catalog, proposed, query, positive, refs, judgment, directions, *, outcome_focus=None):
     """Bind criteria to the requested evidence, separately from the outcome it might support."""
     names = {**ENDPOINT_ALIASES, **{key.casefold(): key for key in catalog}}
+    if outcome_focus is not None:
+        for key in proposed:
+            names.setdefault(key.casefold(), key)  # Also report explicitly requested, missing columns.
     proposed = [names.get(key.casefold(), key) for key in proposed]
     refs = {names.get(key.casefold(), key): term for key, term in refs.items()}
     pattern = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
     matcher = re.compile(r'(?<![A-Za-z0-9_])(?:' + pattern + r')(?![A-Za-z0-9_])', re.I)
     basis = positive.replace(judgment, '') if judgment else positive
     explicit = [names[m[0].casefold()] for m in matcher.finditer(basis)]
-    excluded = {names[m[0].casefold()] for m in matcher.finditer(query)} - set(explicit)
+    mentioned = {names[m[0].casefold()] for m in matcher.finditer(query)}
+    excluded = mentioned - set(explicit)
     overlap = set(explicit).intersection(proposed)
     bound, unresolved = [], []
     for key in proposed:
@@ -166,10 +172,22 @@ def bind_admet_endpoints(catalog, proposed, query, positive, refs, judgment, dir
         elif term and matcher.fullmatch(term) and names[term.casefold()] != key:
             unresolved.append(key)
         elif not term and explicit and key not in explicit:
-            if overlap:
+            if overlap or outcome_focus is not None:
                 unresolved.append(key)
         else:
             bound.append(key)
+    if outcome_focus is not None:
+        supported = list(dict.fromkeys([*explicit, *(key for key in bound if key in refs)]))
+        if not judgment and len(set(explicit)) > 1 and set(proposed) != set(explicit):
+            # Without a quoted outcome, an extra endpoint name can be the outcome itself.
+            return [], supported, None
+        if not supported:
+            # Only the displayed basis or a single available column can resolve an omitted criterion.
+            negated = mentioned - {names[m[0].casefold()] for m in matcher.finditer(positive)}
+            inherited = outcome_focus or (catalog if len(catalog) == 1 else [])
+            supported = [key for key in inherited if key in catalog and key not in negated]
+        unresolved.extend(key for key in bound if key not in supported)
+        return ([] if unresolved else supported), unresolved, None
     selected = list(dict.fromkeys([*bound, *explicit]))
     return selected, unresolved, directions if selected == proposed else None
 
@@ -322,8 +340,8 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     if include_explanation and explanations and len(positions) > 1:
         lines.append('单凭这些预测值无法确定候选差异的成因或分子机制。')
     if operation == 'assess_outcome':
-        lines.append(f'不能仅凭这些 ADMET 预测判定“{judgment}”。'
-                     '当前表缺少针对所问结局的实测数据和候选间的直接比较。')
+        missing_evidence = '实测数据和候选间的直接比较' if len(positions) > 1 else '实测数据'
+        lines.append(f'不能仅凭这些 ADMET 预测判定“{judgment}”。当前表缺少针对所问结局的{missing_evidence}。')
     elif operation in PRIORITY_READS:
         if missing:
             lines.append('当前证据不足以排定验证先后，需补齐各候选可直接比较的优先指标。')

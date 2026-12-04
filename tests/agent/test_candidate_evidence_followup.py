@@ -1064,8 +1064,12 @@ def test_prior_admet_endpoint_list_reports_missing_without_reprediction():
     assert WebTurnProjection(question + '再预测 CCN 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 
-def test_multiple_endpoint_safety_followup_uses_only_prior_model_records():
+def test_multiple_endpoint_safety_followup_uses_only_prior_model_records(tmp_path):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from src.web.result_readback import read_result
     from src.web.web_business import WebTurnProjection
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
     endpoints = {name: {'name': name, 'value': value, 'unit': '-', 'task_type': 'classification',
                         'category': 'Toxicity', 'source': 'admet_ai_model'}
                  for name, value in [('hERG', .003373), ('DILI', .8548)]}
@@ -1075,13 +1079,18 @@ def test_multiple_endpoint_safety_followup_uses_only_prior_model_records():
     evidence = accepted_candidate_evidence(result, '预测 CCO 的 ADMET。', SESSION)
     history = [{'candidate_evidence': evidence}]
     query = '刚才的 hERG 和 DILI 预测值分别是多少？这些结果能证明该分子对人体安全吗？'
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    request = dict(source='admet', field='assess_outcome', positions=[1], endpoints=['hERG', 'DILI'],
+                   judgment='对人体安全', scope='existing', remaining='')
+    model = ReadModel(request, {**request, 'endpoints': ['hERG', 'AMES']})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'outcomes.sqlite'), model)
+    answer, frames = run_web_turn(handler, query, list(history), SESSION)
     assert answer['status'] == 'completed'
     assert all(term in answer['content'] for term in ('CCO', 'hERG', '0.003373', 'DILI', '0.8548', '不能'))
     missing_query = query.replace('DILI', 'AMES')
-    missing = WebTurnProjection(missing_query, SESSION, history).followup(enable_tools=True)
+    missing, other_frames = run_web_turn(handler, missing_query, list(history), SESSION)
     assert missing['status'] == 'partial' and 'AMES' in missing['content'] and '未' in missing['content']
-    foreign = WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)
+    assert len(model.calls) == 2 and not any(f.get('tool_result_sequence') for f in frames + other_frames)
+    foreign = read_result(WebTurnProjection(query, 'foreign', history), request, enable_tools=False)
     assert foreign['status'] == 'not_calculated' and '0.8548' not in foreign['content']
     assert WebTurnProjection(query + '再预测 CCN 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
