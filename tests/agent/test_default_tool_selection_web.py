@@ -4,6 +4,7 @@ import json
 import pytest
 
 from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, chat_decision, cookie_for, result_of
+from tests.agent.ordinary_chat_fixtures import intent_http_response
 
 
 def test_qualitative_chat_gets_only_the_current_validated_graph_without_scientific_calls(actual_app):
@@ -164,8 +165,12 @@ def test_new_descriptor_batch_recovers_from_a_model_reading_the_old_rows(actual_
 def test_default_chat_selects_only_the_missing_real_check_and_keeps_the_batch(actual_app):
     async def run():
         proposals = []
+        rule_question = "只对上面第二个看看，它违反了几条 Lipinski 规则？"
 
         async def respond(payload):
+            if any(t.get('function', {}).get('name') == 'ordinary_intent' for t in payload.get('tools', [])):
+                assert payload['messages'][-1]['content'] == rule_question
+                return intent_http_response('scientific_execution')
             content = json.dumps(payload["messages"][-1], ensure_ascii=False)
             if "descriptor_table" in content and "轻多少" in content:
                 return dict(version="1", action="tool", tool_name="compare_recorded_values",
@@ -195,7 +200,7 @@ def test_default_chat_selects_only_the_missing_real_check_and_keeps_the_batch(ac
                 assert result["status"] == "completed" and calls == ["property_calculator"], result["final_answer"]
                 assert proposals == ["property_calculator"]
                 assert all(smiles in result["final_answer"] for smiles in ("CCO", "CCN", "CO"))
-                result, calls = await ask("只对上面第二个看看，它违反了几条 Lipinski 规则？")
+                result, calls = await ask(rule_question)
                 assert calls == ["drug_likeness_assessment"], result["final_answer"]
                 rows = result["tool_result_sequence"][0]["data"]
                 assert [r["smiles"] for r in rows] == ["CCN"]
@@ -228,7 +233,6 @@ def test_rule_followup_uses_the_current_property_table_in_chat_and_goal_mode(act
         reviewed_batches = []
         async def respond(payload):
             if any(tool.get('function', {}).get('name') == 'ordinary_intent' for tool in payload.get('tools', [])):
-                from tests.agent.ordinary_chat_fixtures import intent_http_response
                 assert payload['messages'][-1]['content'] == followup
                 return intent_http_response('scientific_execution')
             prompt = json.loads(payload['messages'][-1]['content'])
