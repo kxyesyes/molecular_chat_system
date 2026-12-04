@@ -1401,7 +1401,7 @@ class WebDecisionRuntime:
                           '可以说明描述符只是研究参考，不能单独确定药代性质。'
                           '不要输出任何数字或其他未提供的性质；不要使用数字编号。\n'
                           + json.dumps(evidence, ensure_ascii=False, allow_nan=False))
-                if business_view.get('property_explanation') in ('oral_significance', 'oral_screening_choice'):
+                if business_view.get('property_explanation') in ('oral_significance', 'oral_screening_choice', 'oral_comparison'):
                     from .property_comparison import batch_descriptor_comparison
                     comparison = batch_descriptor_comparison(
                         [{'properties': properties} for properties in property_rows], plan.metrics)
@@ -1425,6 +1425,9 @@ class WebDecisionRuntime:
                               + json.dumps(evidence, ensure_ascii=False, allow_nan=False))
                 if business_view.get('concept_question'):
                     prompt += '\n同时回答概念问题：' + business_view['concept_question']
+                if business_view.get('property_explanation_question'):
+                    prompt += '\n结合以上证据回答用户所问的解释问题。原问题：' + json.dumps(
+                        business_view['property_explanation_question'], ensure_ascii=False)
                 try:
                     explanation = await asyncio.wait_for(finish_on_cancel(generate_for_chat(
                         self.application.model, prompt, temperature=context.temperature,
@@ -1432,7 +1435,7 @@ class WebDecisionRuntime:
                     explanation, changed = public_scientific_data(explanation)
                     if (not isinstance(explanation, str) or not explanation.strip()
                             or changed or len(explanation) > 4000 or re.search(r'\d', explanation)
-                            or (business_view.get('property_explanation') in ('oral_significance', 'oral_screening_choice')
+                            or (business_view.get('property_explanation') in ('oral_significance', 'oral_screening_choice', 'oral_comparison')
                                 and (_oral_explanation_has_candidate_claim(explanation)
                                      or _oral_explanation_has_unrequested_descriptors(explanation, plan.metrics)))
                             or '模型调用失败' in explanation or '未配置' in explanation):
@@ -1457,6 +1460,9 @@ class WebDecisionRuntime:
                     from .web_business import UNVERIFIED_NAME_WARNING
                     if not any(warning != UNVERIFIED_NAME_WARNING for warning in business_view['warnings']):
                         business_view.update(status='completed', success=True, partial=False)
+        if web_projection and web_projection.reviewed_delivery:
+            from .property_delivery import finish_property_delivery
+            business_view = finish_property_delivery(result, business_view, web_projection.reviewed_delivery)
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError()
         frames = await _prepare_result_frames(handler, result, False,
@@ -2523,6 +2529,25 @@ class WebDecisionRuntime:
                 # such as "解释 LogP 是什么" remains ordinary Pi chat.
                 compiler = ScientificObligationCompiler()
                 turn.scientific_plan = compiler.compile(compile_query)
+                if compile_query == envelope.query:
+                    from .property_delivery import delivery_candidates, review_property_delivery
+                    offered = delivery_candidates(compile_query, turn.scientific_plan)
+                    if offered is not None:
+                        await self.application._refresh_llm_config_from_env()
+                        if not self._reserve_display_review(turn):
+                            raise DecisionAdmissionError('request_clarification_required')
+                        reviewed = await self._literature_model_request(handler, turn, review_property_delivery,
+                            compile_query, offered, turn.scientific_plan, timeout_seconds=30, max_tokens=400)
+                        if reviewed is None:
+                            raise DecisionAdmissionError('request_clarification_required')
+                        turn.scientific_plan = reviewed.plan
+                        projection.reviewed_delivery = reviewed
+                        if not reviewed.design_question:
+                            projection.property_explanation = reviewed.interpretation
+                        projection.property_explanation_question = reviewed.question
+                        projection.property_bound_question |= reviewed.bound
+                        if reviewed.interpretation:
+                            projection.property_calculation_query = reviewed.plan.original_query
                 if (turn.scientific_plan.missing_capabilities == ('metric:unreviewed',)
                         and compile_query == envelope.query and not (envelope.reference or envelope.selection)):
                     from .goal_delivery import bind_candidate_workflow, execute_goal

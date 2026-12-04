@@ -361,6 +361,7 @@ def test_target_resolution_ranking_does_not_claim_complete_corpus(tmp_path, trun
 
 
 def test_property_comparison_explains_oral_absorption_limits(web_handler):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'oral_comparison', 'question': [2]}
     query = ('比较阿司匹林（CC(=O)Oc1ccccc1C(=O)O）和布洛芬（CC(C)Cc1ccc(C(C)C(=O)O)cc1）'
              '的 logP 与 TPSA，并解释这些差异对口服吸收的意义。')
     _, frames = run_web_turn(web_handler, query)
@@ -372,26 +373,73 @@ def test_property_comparison_explains_oral_absorption_limits(web_handler):
     assert all(value in answer for value in ('不能', '口服吸收', '溶解', '离子'))
 
 
-def test_optimization_interpretation_is_reported_incomplete_after_calculation(web_handler, monkeypatch):
-    async def unavailable(*args, **kwargs):
-        raise RuntimeError('model unavailable')
-    monkeypatch.setattr(web_handler.decision_runtime.application.model, 'generate', unavailable)
-    query = '请计算 CCO 的理化性质，并指出结果对后续优化的意义。'
-    _, frames = run_web_turn(web_handler, query)
-    result = result_of(frames)
-    assert result['status'] == 'partial', result
-    assert result['tool_result_sequence'][0]['status'] == 'succeeded'
-    assert '模型说明未生成' in json.dumps(result, ensure_ascii=False)
+def test_oral_comparison_only_interprets_the_displayed_metric(web_handler, monkeypatch):
+    from unittest.mock import AsyncMock
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'oral_comparison', 'question': [2]}
+    explain = AsyncMock(return_value='计算的分子量可辅助初筛，单凭它无法判断口服吸收。')
+    monkeypatch.setattr('src.web.models.generate_for_chat', explain)
+    complete, _ = run_web_turn(web_handler, '比较 CCO 和 CCN 的分子量。这样的差异对口服吸收意味着什么？',
+                               result_format='summary_details_v1')
+    assert complete['status'] == 'completed' and '单凭它无法判断' in complete['content']
+    assert 'TPSA' not in complete['content'] and 'logp' not in complete['content'].lower()
+    explain.assert_awaited_once()
+
+
+@pytest.mark.parametrize('question,positions', [
+    ('下一轮调整结构时，凭这些结果能决定先改哪里吗？', [2, 3]),
+    ('Can these figures tell me which part to change first?', [2]),
+    ('并指出结果对后续优化的意义。', [2]),
+    ('只讨论这些数据能否决定位点，暂时别生成新结构。', [2, 3]),
+])
+def test_design_decision_uses_only_the_calculated_evidence(web_handler, question, positions):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'design_evidence_scope',
+                                           'question': positions}
+    complete, _ = run_web_turn(web_handler, '请计算 CCO 的理化性质。' + question, result_format='summary_details_v1')
+    assert complete['status'] == 'completed'
+    assert all(fact in complete['content'] for fact in ('CCO', '46.07', '整分子', '位点', '优化目标'))
+    calls = web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
+    assert [call['tool_name'] for call in calls] == ['property_calculator']
+
+
+@pytest.mark.parametrize('goal, focus, accepted', [
+    ('想调整亲脂性', 'logp', True), ('想调整亲脂性', 'tpsa', False),
+    ('想以 logP 为基准', 'mw', False),
+])
+def test_design_evidence_focus_is_bound_to_requested_observations(web_handler, goal, focus, accepted):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'design_evidence_scope',
+                                           'question': [2, 3], 'focus_metric': focus}
+    complete, _ = run_web_turn(web_handler, f'计算 CCO 的分子量和 logP。{goal}，这些数能告诉我先改哪里吗？',
+                               result_format='summary_details_v1')
+    calls = web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
+    if accepted:
+        assert complete['status'] == 'completed' and '以表中的 logP 为比较基准' in complete['content']
+        assert '-0.001' in complete['content'] and len(calls) == 1
+    else:
+        assert complete['status'] == 'rejected' and not calls
 
 
 def test_generic_descriptor_explanation_does_not_complete_optimization_request(web_handler, monkeypatch):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'specific_design_advice',
+                                           'question': [2]}
     async def explain(*args, **kwargs):
         return 'LogP 描述分子亲脂性，可作为研究参考。'
     monkeypatch.setattr(web_handler.decision_runtime.application.model, 'generate', explain)
-    _, frames = run_web_turn(web_handler, '请计算 CCO 的理化性质，并指出结果对后续优化的意义。')
+    _, frames = run_web_turn(web_handler, '请计算 CCO 的理化性质。给我一个有证据支持的具体改动位点。')
     result = result_of(frames)
     assert result['status'] == 'partial', result
     assert '优化建议尚未生成' in json.dumps(result, ensure_ascii=False)
+
+
+def test_reviewed_calculation_with_declined_explanation_does_not_generate_prose(web_handler, monkeypatch):
+    from unittest.mock import AsyncMock
+    explain = AsyncMock(return_value='不应展示的说明')
+    monkeypatch.setattr('src.web.models.generate_for_chat', explain)
+    web_handler.model.property_delivery = {'route': 'compiled'}
+    complete, _ = run_web_turn(web_handler, '计算 CCO 的分子量。不必再说明这些结果，只把表给我。',
+                               result_format='summary_details_v1')
+    assert complete['status'] == 'completed' and '46.07' in complete['content']
+    assert any('Review the complete descriptor request' in m[0]['content'] for m in web_handler.model.messages)
+    explain.assert_not_awaited()
 
 
 @pytest.mark.parametrize('subject, expected_warning', [
@@ -402,13 +450,15 @@ def test_property_and_drug_likeness_preserve_missing_optimization_warning(tmp_pa
     from src.agent.tools.drug_likeness_assessment import DrugLikenessAssessment
     store = SQLiteAgentStateStore(tmp_path / 'mixed.sqlite')
     handler = make_web_handler([PropertyCalculator(), DrugLikenessAssessment()], store, model=PlannedWebModel())
+    handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'specific_design_advice', 'question': [2]}
     try:
         query = (f'请评估{subject}的理化性质和类药性，'
-                 '并指出结果对后续优化的意义。')
+                 '请据此推荐一个具体改动位点。')
         _, frames = run_web_turn(handler, query)
         result = result_of(frames)
         assert result['status'] == 'partial', (result.get('metadata'), [x.get('tool_name') for x in result.get('tool_result_sequence', [])])
         assert '优化建议尚未生成' in json.dumps(result, ensure_ascii=False)
+        assert [item['tool_name'] for item in result['tool_result_sequence']] == ['property_calculator', 'drug_likeness_assessment']
         assert ('名称与所给结构的对应关系未核验' in json.dumps(result, ensure_ascii=False)) is expected_warning
     finally:
         handler.agent_system.tool_registry.close()
@@ -421,6 +471,7 @@ def test_oral_explanation_does_not_discard_a_later_operation():
 
 
 def test_oral_explanation_keeps_an_explicit_property_bound(web_handler):
+    web_handler.model.property_delivery = {'work': [1, 2], 'fields': {}, 'interpret': 'oral_comparison', 'question': [3]}
     query = ('比较 CCO 和 CCN 的 logP 与 TPSA，并判断 logP < 1，'
              '并解释这些差异对口服吸收的意义。')
     _, frames = run_web_turn(web_handler, query)
@@ -432,6 +483,7 @@ def test_oral_explanation_keeps_an_explicit_property_bound(web_handler):
 
 
 def test_oral_explanation_with_ambiguous_bound_is_not_reported_complete(web_handler):
+    web_handler.model.property_delivery = {'work': [1, 2], 'fields': {}, 'interpret': 'oral_comparison', 'question': [3]}
     query = ('比较 CCO 和 CCN 的 logP 与 TPSA，并判断 logP = 1，'
              '并解释这些差异对口服吸收的意义。')
     _, frames = run_web_turn(web_handler, query)
@@ -439,6 +491,7 @@ def test_oral_explanation_with_ambiguous_bound_is_not_reported_complete(web_hand
 
 
 def test_oral_explanation_uses_unrounded_logp_for_bound(web_handler):
+    web_handler.model.property_delivery = {'work': [1, 2], 'fields': {}, 'interpret': 'oral_comparison', 'question': [3]}
     query = ('比较 CCO 和 CCN 的 logP 与 TPSA，并判断 logP < -0.001，'
              '并解释这些差异对口服吸收的意义。')
     _, frames = run_web_turn(web_handler, query)
@@ -868,6 +921,7 @@ def test_named_structure_discloses_that_name_was_not_verified(web_handler):
 
 
 def test_name_warning_does_not_mark_completed_explanation_as_partial(web_handler, monkeypatch):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'oral_significance', 'question': [2]}
     async def explanation(*args, **kwargs):
         return '分子量和 logP 可用于初步描述分子的理化特征。'
 
@@ -881,6 +935,7 @@ def test_name_warning_does_not_mark_completed_explanation_as_partial(web_handler
 
 
 def test_descriptor_significance_keeps_calculation_and_explanation(web_handler, monkeypatch):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'descriptor_significance', 'question': [2]}
     async def explanation(*args, **kwargs):
         return 'logP 描述分子的亲脂性，可用于药物设计中的初步筛选。'
 
@@ -892,6 +947,58 @@ def test_descriptor_significance_keeps_calculation_and_explanation(web_handler, 
     assert 'CCO' in result['display_answer'] and '结果解释' in result['display_answer']
 
 
+@pytest.mark.parametrize('question,positions', [
+    ('做初筛时，这个数究竟能告诉我什么？', [2, 3]),
+    ('How should I use this number in an initial screen?', [2]),
+    ('做 ADMET 初筛时，这个数能告诉我什么？', [2, 3]),
+])
+def test_property_interpretation_uses_the_original_question_and_one_result(web_handler, monkeypatch, question, positions):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'descriptor_significance', 'question': positions}
+    seen = []
+    async def explain(model, prompt, **kwargs):
+        seen.append(prompt)
+        return '计算的亲脂性可以辅助初筛，但不能确定药效。'
+    monkeypatch.setattr('src.web.models.generate_for_chat', explain)
+    complete, _ = run_web_turn(web_handler, '计算 CCO 的 logP。' + question, result_format='summary_details_v1')
+    assert complete['status'] == 'completed' and '可以辅助初筛' in complete['content']
+    assert len(seen) == 1 and question in seen[0] and 'logp' in seen[0]
+    runs = web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
+    assert [run['tool_name'] for run in runs] == ['property_calculator']
+
+
+def test_requested_origin_cannot_complete_a_missing_interpretation(web_handler, monkeypatch):
+    from unittest.mock import AsyncMock
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'origin': 2,
+        'interpret': 'descriptor_significance', 'question': [3]}
+    explain = AsyncMock(side_effect=RuntimeError('unavailable'))
+    monkeypatch.setattr('src.web.models.generate_for_chat', explain)
+    complete, _ = run_web_turn(web_handler, '计算 CCO 的 logP。这个数怎么来的？它对初筛有什么参考价值？',
+                               result_format='summary_details_v1')
+    assert complete['status'] == 'partial' and '非实测' in complete['content']
+    assert '说明未生成' in complete['content']
+    explain.assert_awaited_once()
+    assert len(web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)) == 1
+
+
+@pytest.mark.parametrize('additional, other_tool', [
+    ('请预测 CCO 的口服吸收。', 'admet_predictor'),
+    ('请检查 Lipinski 规则。', 'drug_likeness_assessment'),
+    ('请重新计算 CCN 的 logP。', None),
+])
+def test_interpretation_cannot_hide_an_additional_operation(web_handler, additional, other_tool):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {},
+        'interpret': 'oral_significance', 'question': [2, 3]}
+    complete, _ = run_web_turn(web_handler, '计算 CCO 的 logP。这对初筛有什么参考价值？' + additional)
+    runs = web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
+    if other_tool:
+        assert complete['status'] == 'partial'
+        assert [(r['tool_name'], r['status']) for r in runs] == [
+            ('property_calculator', 'succeeded'), (other_tool, 'unavailable')]
+        assert not any('Review the complete descriptor request' in m[0]['content'] for m in web_handler.model.messages)
+    else:
+        assert complete['status'] == 'rejected' and not runs
+
+
 def test_descriptor_significance_does_not_hide_unknown_metric(web_handler):
     _, frames = run_web_turn(web_handler, '计算 CCO 的 logP 和 FooMetric，并解释这个数值对药物设计的意义。')
     result = result_of(frames)
@@ -899,6 +1006,7 @@ def test_descriptor_significance_does_not_hide_unknown_metric(web_handler):
 
 
 def test_property_comparison_identifies_computed_values(web_handler):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'origin': 2}
     _, frames = run_web_turn(web_handler,
         '比较 CCO 和 CCN 的理化性质，并指出哪些指标是计算值。')
     result = result_of(frames)
@@ -910,6 +1018,7 @@ def test_property_comparison_identifies_computed_values(web_handler):
 
 
 def test_property_experiment_origin_and_followup_reuse_actual_evidence(web_handler):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'origin': 2}
     history = []
     session = 'property-origin-followup'
     first, _ = run_web_turn(web_handler,
@@ -920,6 +1029,68 @@ def test_property_experiment_origin_and_followup_reuse_actual_evidence(web_handl
         '刚才的 LogP 是实验测得的吗？这两个数值是怎么得到的？', history=history, session=session)
     assert all(term in followup['content'] for term in ('1.31', '180.16', 'RDKit', '实验'))
     assert not result_of(frames)['tool_result_sequence']
+
+
+@pytest.mark.parametrize('question, origin', [
+    ('请计算 SMILES: CCO 的分子量和 LogP。顺带说下，这两个数是仪器量的还是结构算的？', 3),
+    ('请计算 SMILES: CCO 的分子量和 LogP。And how did you obtain those figures?', 2),
+    ('请计算 SMILES: CCO 的分子量和 LogP。表中的分子量是怎么来的？', 2),
+])
+def test_first_descriptor_calculation_delivers_requested_origin_from_one_execution(web_handler, question, origin):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'origin': origin}
+    complete, _ = run_web_turn(web_handler, question, result_format='summary_details_v1')
+    assert complete['status'] == 'completed' and '46.07' in complete['content']
+    assert '结构计算' in complete['content'] and '非实测' in complete['content']
+    run, = web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
+    assert run['tool_name'] == 'property_calculator' and run['output']['data'][0]['smiles'] == 'CCO'
+    assert sum('Review the complete descriptor request' in messages[0]['content']
+               for messages in web_handler.model.messages) == 1
+
+
+def test_known_output_format_does_not_need_a_delivery_review(web_handler):
+    complete, _ = run_web_turn(web_handler, '请计算 CCO 的分子量，并只输出工具结果。')
+    assert complete['status'] == 'completed' and '46.07' in complete['content']
+    assert '非实测' not in complete['content']
+    assert not any('Review the complete descriptor request' in messages[0]['content']
+                   for messages in web_handler.model.messages)
+
+
+@pytest.mark.parametrize('second_clause,proposal', [
+    ('它是怎么算出来的？', {}),
+    ('它是怎么算出来的？', {'work': [1], 'fields': {}, 'origin': 1}),
+    ('请对 CCN 重新计算分子量。', {'work': [1], 'fields': {}, 'origin': 2}),
+    ('请再算一次分子量。', {'work': [1], 'fields': {}, 'origin': 2}),
+])
+def test_unbound_origin_review_cannot_start_a_calculation(web_handler, second_clause, proposal):
+    web_handler.model.property_delivery = proposal
+    complete, _ = run_web_turn(web_handler, '请计算 CCO 的分子量。' + second_clause)
+    assert complete['status'] != 'completed'
+    assert not web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
+
+
+@pytest.mark.parametrize('quality_change, provenance_change', [
+    ({'evidence_id': ''}, {}), ({'validated': False}, {}),
+    ({}, {'demo_mode': True}), ({}, {'fallback_used': True}), ({}, {'output_digest': 'mismatch'}),
+])
+def test_property_origin_needs_a_valid_receipt_for_every_observation(quality_change, provenance_change):
+    from src.agent.contracts.result import AgentResult, RunOutcome
+    from src.system.scientific_contracts import ToolProvenance, ToolResult
+    from src.web.property_delivery import ReviewedDelivery, finish_property_delivery
+
+    receipt = ToolResult.success_result('property_calculator',
+        data=[{'smiles': 'CCO', 'properties': {'molecular_weight': 46.07}}],
+        quality={'validated': True, 'evidence_id': 'observation'},
+        provenance=ToolProvenance('property_calculator', input_digest='input'))
+    unverified = replace(receipt, quality={**receipt.quality, **quality_change},
+                         provenance=replace(receipt.provenance, **provenance_change))
+    result = AgentResult('trace', True, '', outcome=RunOutcome.COMPLETED, tool_results=[receipt, unverified])
+    delivery = ReviewedDelivery(ScientificObligationCompiler().compile('计算 CCO 的分子量。'), origin=True,
+                                interpretation='design_evidence_scope')
+    view = finish_property_delivery(result, {'final_answer': '既有结果'}, delivery)
+    assert result.outcome == RunOutcome.PARTIAL and view['status'] == 'partial'
+    assert '既有结果' in view['final_answer'] and '未能核实' in view['final_answer']
+    assert '非实测' not in view['final_answer']
+    assert '没有可核实的性质数据' in view['final_answer']
 
 
 def test_salt_property_origin_and_followup_use_whole_input(web_handler):
@@ -938,6 +1109,7 @@ def test_salt_property_origin_and_followup_use_whole_input(web_handler):
 
 
 def test_property_calculation_reports_unavailable_pka_without_inventing_value(web_handler):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {'pka': 'requested', 'ionization_fraction': 'requested'}}
     query = ('请计算 SMILES: CC(=O)O 的分子量，并预测它的 pKa 和 pH 7.4 下的电离比例。'
              '若无法预测，请明确说明。')
     complete, frames = run_web_turn(web_handler, query)
@@ -952,6 +1124,89 @@ def test_property_calculation_reports_unavailable_pka_without_inventing_value(we
     assert WebTurnProjection(extra, 'session', []).execution_query() == extra
 
 
+@pytest.mark.parametrize('result_format', [None, 'summary_details_v1'])
+def test_property_turn_keeps_every_requested_measurement_with_conversational_wording(web_handler, result_format):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {'pka': 'requested', 'ionization_fraction': 'requested'}}
+    query = ('请计算 SMILES: CC(=O)O 的分子量。它的 pKa 呢？'
+             '在 pH 7.4 时有多少会电离？缺数据的部分请直接说。')
+    history = []
+    complete, frames = run_web_turn(web_handler, query, history, 'measurement', result_format=result_format)
+    assert complete['status'] == 'partial', complete['content']
+    assert all(word in complete['content'] for word in ('60.05', '未', 'pKa', '电离比例'))
+    result = result_of(frames)
+    assert result['status'] == 'partial'
+    record, = web_handler.agent_system.state_store.get_tool_executions(result['trace_id'])
+    assert record['tool_name'] == 'property_calculator'
+    row, = record['output']['data']
+    assert row['smiles'] == 'CC(=O)O' and row['properties']['molecular_weight'] == pytest.approx(60.05, abs=.01)
+    recalled, _ = run_web_turn(web_handler, '它刚才的分子量是多少？', history, 'measurement', result_format=result_format)
+    assert recalled['status'] == 'completed' and '60.05' in recalled['content']
+    assert not web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
+
+
+def test_property_delivery_can_bind_a_later_calculation_and_one_missing_quantity(web_handler):
+    web_handler.model.property_delivery = {'work': [2], 'fields': {'pka': 'requested'}}
+    complete, frames = run_web_turn(web_handler, '能预测它的 pKa 吗？请计算 SMILES: CCO 的分子量。')
+    assert complete['status'] == 'partial' and '46.07' in complete['content']
+    assert '未计算 pKa' in complete['content'] and '电离比例' not in complete['content']
+    step, = result_of(frames)['tool_result_sequence']
+    assert step['tool_name'] == 'property_calculator' and step['data'][0]['smiles'] == 'CCO'
+
+
+def test_property_delivery_does_not_advertise_a_background_quantity_as_missing(web_handler):
+    web_handler.model.property_delivery = {'work': [2], 'fields': {'pka': 'context'}}
+    complete, frames = run_web_turn(web_handler, 'pKa 已另有记录。请计算 SMILES: CCO 的分子量。')
+    assert complete['status'] == 'completed' and '46.07' in complete['content']
+    assert '未计算' not in complete['content']
+    assert len(result_of(frames)['tool_result_sequence']) == 1
+
+
+@pytest.mark.parametrize('proposal', [
+    {}, {'work': [1], 'fields': {'pka': 'requested'}},
+    {'work': [0], 'fields': {'pka': 'requested', 'ionization_fraction': 'requested'}},
+])
+def test_incomplete_measurement_review_never_executes_a_shortened_request(web_handler, proposal):
+    web_handler.model.property_delivery = proposal
+    complete, _ = run_web_turn(web_handler, '请计算 CCO 的分子量。还需要 pKa 和 pH 7 下的电离比例。')
+    assert complete['status'] != 'completed' and '46.07' not in complete['content']
+    turn = web_handler.web_turns[-1]
+    assert not web_handler.agent_system.state_store.get_tool_executions(turn.trace_id)
+
+
+def test_review_cannot_select_the_measurement_question_as_an_executable_calculation(web_handler):
+    web_handler.model.property_delivery = {'work': [2], 'fields': {'pka': 'requested'}}
+    complete, _ = run_web_turn(web_handler, '请计算 CCO 的分子量。它的 pKa 呢？')
+    assert complete['status'] != 'completed'
+    assert not web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
+
+
+@pytest.mark.parametrize('include_design_question', [False, True])
+def test_partial_property_batch_keeps_the_failed_row_and_unavailable_measurement(tmp_path, include_design_question):
+    class PartialProperties(PropertyCalculator):
+        def execute(self, query):
+            output = super().execute(query)
+            output['data'][0] = {'smiles': 'CCO', 'properties': {}, 'status': 'failed'}
+            return output
+
+    model = PlannedWebModel()
+    model.property_delivery = {'work': [1], 'fields': {'pka': 'requested'}, 'origin': 3}
+    query = '计算 CCO 和 CCN 的分子量。还有各自的 pKa 呢？表中的数怎么得到的？'
+    if include_design_question:
+        model.property_delivery.update(interpret='design_evidence_scope', question=[4], focus_metric='mw')
+        query += '凭分子量能确定下一轮优先改哪个位点吗？'
+    handler = make_web_handler([PartialProperties()], SQLiteAgentStateStore(tmp_path / 'partial.sqlite'), model)
+    try:
+        complete, _ = run_web_turn(handler, query, result_format='summary_details_v1')
+        assert complete['status'] == 'partial'
+        for expected in ('第 1 项 CCO', '失败', 'CCN', '45.08', '未计算 pKa', '已返回的性质均由分子结构计算'):
+            assert expected in complete['content'], complete['content']
+        assert len(handler.agent_system.state_store.get_tool_executions(handler.web_turns[-1].trace_id)) == 1
+        if include_design_question:
+            assert '位点' in complete['content'] and '比较基准' in complete['content']
+    finally:
+        handler.agent_system.tool_registry.close()
+
+
 def test_single_molecule_natural_threshold_question_checks_each_bound(web_handler):
     query = ('请计算 SMILES: CC(=O)O 的分子量和 logP，并判断其是否符合'
              '分子量小于 500、logP 小于 5 的要求。')
@@ -963,6 +1218,7 @@ def test_single_molecule_natural_threshold_question_checks_each_bound(web_handle
 
 
 def test_threshold_request_reports_unavailable_ionization_as_partial(web_handler):
+    web_handler.model.property_delivery = {'work': [1, 2], 'fields': {'ionization_fraction': 'requested'}}
     query = ('请计算 SMILES: CC(=O)O 的分子量和 logP，并判断其是否符合'
              '分子量小于 500、logP 小于 5 的要求；同时告诉我 pH 7.4 下的电离比例，'
              '无法预测的项目请明确说明。')
@@ -1304,6 +1560,7 @@ def test_two_molecule_property_comparison_can_request_each_value(web_handler):
 
 
 def test_computed_value_explanation_does_not_hide_unknown_metric(web_handler):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'origin': 2}
     _, frames = run_web_turn(web_handler,
         '比较 CCO 和 CCN 的分子量和 FooMetric，并指出哪些指标是计算值。')
     result = result_of(frames)
@@ -1412,6 +1669,7 @@ def test_comparison_clause_cannot_hide_unknown_metrics(web_handler):
 
 
 def test_labeled_oral_lead_comparison_has_no_drug_name_warning(web_handler, monkeypatch):
+    web_handler.model.property_delivery = {'work': [1, 2, 3], 'fields': {}, 'interpret': 'oral_screening_choice', 'question': [4, 5]}
     async def explanation(*args, **kwargs):
         return '分子量和 logP 可用于描述分子的理化特征，不能单独决定口服表现。'
 
@@ -1426,6 +1684,7 @@ def test_labeled_oral_lead_comparison_has_no_drug_name_warning(web_handler, monk
 
 
 def test_oral_screening_keeps_calculated_results_and_partial_status(web_handler, monkeypatch):
+    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'oral_screening_choice', 'question': [2]}
     async def explanation(*args, **kwargs):
         return '分子量、logP 和 TPSA 可用于初步描述分子的理化特征。'
 

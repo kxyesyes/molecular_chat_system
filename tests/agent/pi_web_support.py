@@ -42,6 +42,10 @@ class PlannedWebModel:
         self.messages.append(deepcopy(messages))
         try:
             prompt = messages[0]['content']
+            if prompt.startswith('Review the complete descriptor request'):
+                decision = ToolDecision(version='1', action='tool', tool_name='property_delivery',
+                    arguments=getattr(self, 'property_delivery', {'route': 'compiled'}), purpose='classify requested outputs')
+                return DecisionResponse(decision, None, 'property-delivery', {})
             if prompt.startswith('Resolve a reference to a previously displayed result.'):
                 # This fixture scripts compiled obligations. A structured read it did not
                 # select is an abstention, rather than a malformed scientific protocol.
