@@ -24,10 +24,11 @@ from .goal_condition import EXISTING_ONLY, GoalCondition, needs_direction_read, 
 class GoalState:
     """One active turn. Revisions are applied on its WebSocket's event loop."""
     def __init__(self, goal, previous=None, pending_candidate=None, *, referenced_smiles=(), previous_condition=None,
-                 prior_read=None, filter_reply=None):
+                 prior_read=None, filter_reply=None, batch_view=None):
         self._texts = [goal]
         self.prior_read = prior_read
         self.referenced_smiles = referenced_smiles
+        self.batch_view = batch_view
         self._dispatch_lock = Lock()
         self.sealed = False
         self.receipts = []
@@ -251,7 +252,8 @@ def _logp_pair(rows, difference):
     return None
 
 
-def _checked_report(steps, observations, *, notice='', status='completed', difference=None, query='', rank=None):
+def _checked_report(steps, observations, *, notice='', status='completed', difference=None, query='', rank=None,
+                    comparison_owner=None):
     from .scientific_obligations import requested_descriptor_metrics
     from .property_comparison import batch_descriptor_comparison
     from .decision_chat import property_table
@@ -325,6 +327,16 @@ def _checked_report(steps, observations, *, notice='', status='completed', diffe
                 if requested:
                     rows = [(row, row['admet'], row['admet']['endpoints']) for row in facts]
                     table, complete = focused_admet_table(rows, requested, details_available=False)
+                    if complete and comparison_owner:
+                        from .goal_admet import delivered_candidate_evidence
+                        from src.agent.admet_readback import read_admet_evidence
+                        evidence = delivered_candidate_evidence({step.key: observation}, query, comparison_owner)
+                        comparison = read_admet_evidence(evidence, comparison_owner, operation='compare',
+                            endpoints=list(requested), positions=[], include_explanation=True)
+                        if comparison['status'] == 'completed':
+                            table = comparison['content']
+                        else:
+                            complete = False
                     paragraphs.append(table)
                     if not complete and status == 'completed':
                         status = 'partial'
@@ -791,7 +803,9 @@ class _GoalRun:
         status = 'completed' if completed else 'partial' if partial else 'not_calculated'
         query = self.selection['goal'] if self.selection and self.state.revision == 1 else self.state.goal
         self.answer = _checked_report(steps, self.observations, notice=notice, status=status,
-                                      difference=self.difference, query=query, rank=self.rule_dependency)
+                                      difference=self.difference, query=query, rank=self.rule_dependency,
+                                      comparison_owner=(self.state.session_id if self.state.batch_view == 'compare'
+                                                        and self.state.revision == 1 else None))
         status = self.answer['status']
         if bounds:
             self.answer['text'] = '\n\n'.join(filter(None, (self.answer['text'], bounds[0])))
@@ -925,6 +939,8 @@ class _GoalRun:
             request['available_rule_subjects'] = self.offered_rule_subjects
         if self.state.referenced_smiles:
             request['referenced_smiles'] = self.state.referenced_smiles
+            if self.state.batch_view and self.state.revision == 1:
+                request['input_scope'] = 'Use every referenced_smiles entry once, in order, for each molecular step.'
         if self.selection and self.proposal_revision == 1:
             request['candidate_selection'] = self.selection
         if self.candidate_records and self.proposal_revision == 1:
@@ -1237,6 +1253,9 @@ class _GoalRun:
                             self.rule_goal = self.state.goal.strip()
                 for step in steps:
                     if step.tool_name in self.forbidden_checks:
+                        raise ValueError
+                    if (self.state.batch_view and revision == 1
+                            and tuple(step.arguments.get('smiles', ())) != self.state.referenced_smiles):
                         raise ValueError
                     expected = self.required_checks.get(step.tool_name)
                     if expected and not (self.rule_dependency and step.tool_name == 'drug_likeness_assessment'):

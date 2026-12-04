@@ -2068,6 +2068,17 @@ class WebDecisionRuntime:
                                 return {'source':'unresolved_read','remaining':''}
                         return candidate or ({'source':'unresolved_read','remaining':''} if needs_verified or absent else None)
                     read = await resolve_read(read_question, catalog, needs_verified=protected_read)
+                    if read and read['source'] == 'current_batch_work':
+                        if (envelope.enable_tools and not (card or historical or next_action or turn.tool_free_consultation)
+                                and current_receipt and read_question == envelope.query):
+                            from .goal_delivery import execute_goal
+                            from .goal_planning import GoalState
+                            # Row identities are operands only. The planner still binds its tool and verifies its output.
+                            turn.goal = GoalState(envelope.query, referenced_smiles=tuple(catalog['descriptors']['rows']),
+                                                  batch_view=read['view'])
+                            await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
+                            return
+                        read = {'source': 'unresolved_read', 'remaining': ''}
                     new_work = bool(read and read['source'] == 'new_work')
                     if new_work:
                         read = None

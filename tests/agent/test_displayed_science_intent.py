@@ -483,6 +483,26 @@ def test_versioned_read_cannot_take_over_a_new_calculation(tmp_path):
     assert result is None
 
 
+@pytest.mark.parametrize('question,scope,action,extra', [
+    ('只用已有记录，读出全表的预测值。', '全表', '预测', {}),
+    ('全表只对第 2 项预测。', '全表', '预测', {}),
+    ('全表改成 CCO、CCC 再预测。', '全表', '预测', {}),
+    ('对上一批全表预测。', '全表', '预测', {}),
+    ('给全表预测。', '这两种分子', '预测', {}),
+    ('给全表预测。', '全表', '提交', {}),
+    ('给全表预测。', '全表', '预测', {'bound_previous_table': True}),
+    ('给全表预测。', '全表', '预测', {'activity': {'rows': ['CCC']}}),
+])
+def test_new_batch_work_needs_an_unambiguous_current_table(question, scope, action, extra):
+    import asyncio
+    from src.web.result_readback import propose_read
+    proposal = dict(route='new_work', scope='all', source='descriptors', subject_ref=scope, action_ref=action)
+    table = {'rows': ['CCN', 'CCO'], 'fields': ['logp']}
+    result = asyncio.run(propose_read(ReadModel(proposal), 'native', question, {'descriptors': table, **extra},
+        timeout_seconds=3, max_tokens=400, input_budget={'max_chars':6000,'history_max_chars':0,'history':[]}))
+    assert result == {'source': 'unresolved_read', 'remaining': ''}
+
+
 def test_semantic_read_cannot_invent_an_unselected_activity_candidate():
     from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
     from src.web.result_readback import read_result

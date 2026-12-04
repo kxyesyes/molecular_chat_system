@@ -412,14 +412,6 @@ class WebTurnProjection:
         self.entry = {'user': query, 'agent_used': False}
 
     def execution_query(self):
-        if re.fullmatch(r'\s*(?:请)?预测(?:这两个|这两种|上述两个)分子的水?溶解度'
-                        r'[，,]\s*(?:并)?(?:比较|对比)(?:其|它们的)?预测值[。.!！]?\s*', self.query):
-            from src.agent.candidate_evidence_followup import hydrophobic_comparison
-            evidence = self.history[-1].get('candidate_evidence') if self.history else None
-            if hydrophobic_comparison(evidence, self.session_id) is not None:
-                self.solubility_requested_smiles = [row['canonical_smiles'] for row in evidence['candidates']]
-                self.resumed_named_admet = (f"预测 {self.solubility_requested_smiles[0]} 和 "
-                    f"{self.solubility_requested_smiles[1]} 的 ADMET，重点关注水溶解度。")
         if self.resumed_named_admet is not None:
             self.contextual_property = True
             return self.resumed_named_admet

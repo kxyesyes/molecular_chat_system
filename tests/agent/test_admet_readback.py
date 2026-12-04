@@ -10,6 +10,88 @@ from tests.agent.test_candidate_evidence_followup import observation
 from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, chat_decision, cookie_for
 
 
+@pytest.mark.parametrize('batch,scope,question,available', [
+    (['CCO', 'CCN'], '这两个分子', '请预测这两个分子的水溶解度，并比较预测值。', True),
+    (['CCO', 'CCN'], '这两个分子', '请预测这两个分子的水溶解度，并比较预测值。', False),
+    (['CO', 'CCN', 'CCO'], '上表每一行', '给上表每一行补一列 HIA_Hou 预测值。', True),
+    (['CO', 'CCN', 'CCO'], '这整张表', '这整张表都补上 HIA_Hou 预测，顺便看看谁的值靠前。', True),
+])
+def test_predict_on_current_descriptor_table(tmp_path, batch, scope, question, available):
+    from src.admet.predictor import ADMETPredictor
+    from src.agent.contracts.decision import FinishDecision
+    from src.agent.persistence import SQLiteAgentStateStore
+    from src.web.result_readback import available_reads
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_admet_ai_integration import FakeBackend
+    from tests.agent.test_goal_planning import Model, finish, plan
+
+    rows = [dict(smiles=s, properties={'molecular_weight': 32 + i, 'logp': 0.2})
+            for i, s in enumerate(batch)]
+    record = accepted_candidate_evidence({'trace_id': 'descriptor-turn', 'tool_result_sequence': [
+        observation('property_calculator', rows, 'r1')]}, 'TPSA', 'owner')
+    history = [{'candidate_evidence': record}]
+    assert WebTurnProjection(question, 'owner', history).execution_query() == question
+    assert 'descriptors' not in available_reads(WebTurnProjection(question, 'another-owner', history))
+    attempts = []
+    async def decide(request, _):
+        if 'observations' not in request and 'descriptors' not in request.get('catalog', {}):
+            return FinishDecision(**chat_decision('请提供本次候选。'))
+        if 'catalog' in request and 'observations' not in request:
+            intent = dict(route='new_work', source='descriptors', scope='all', subject_ref=scope, action_ref='预测')
+            if '比较预测值' in question:
+                intent['compare_ref'] = '比较预测值'
+            elif '谁的值靠前' in question:
+                intent['compare_ref'] = '谁的值靠前'
+            return FinishDecision(**chat_decision(json.dumps(intent)))
+        assert request['referenced_smiles'] == batch and 'input_scope' in request
+        seen = request['observations']
+        if seen:
+            return finish(*(row['id'] for row in seen))
+        attempts.append(True)
+        return plan(('admet_predictor', {'smiles': batch if len(attempts) > 1 else batch[::-1]}))
+
+    class Backend(FakeBackend):
+        def predict_batch(self, smiles, molecule_ids):
+            rows = super().predict_batch(smiles, molecule_ids)
+            if available:
+                for i, row in enumerate(rows):
+                    admet = row['admet']
+                    admet['endpoints']['Solubility_AqSolDB'] = dict(
+                        value=-2.5 + i, unit='log(mol/L)', task_type='regression', source='admet_ai_model')
+                    admet['units']['Solubility_AqSolDB'] = 'log(mol/L)'
+                    admet['total_endpoints'] = len(admet['endpoints'])
+            return rows
+
+    backend = Backend()
+    handler = make_web_handler([ADMETPredictor(backend=backend)], SQLiteAgentStateStore(tmp_path/'pi.sqlite'),
+                               Model(decide))
+    try:
+        stale = deepcopy(record)
+        stale['trace_id'] = 'old-descriptors'
+        stale['candidates'].reverse()
+        stale['generated_order'] = batch[::-1]
+        history.insert(0, {'candidate_evidence': stale})
+        for other, enabled in [('another-owner', True), ('owner', False)]:
+            _, withheld = run_web_turn(handler, question, deepcopy(history), other, enable_tools=enabled)
+            assert not backend.calls and not any(f.get('phase') == 'running' for f in withheld)
+        result, frames = run_web_turn(handler, question, history, 'owner')
+        assert [s for s, _ in backend.calls] == [batch], result
+        assert [f['tool'] for f in frames if f.get('phase') == 'running'] == ['admet_predictor']
+        assert result['status'] == ('completed' if available else 'partial'), result
+        if not available:
+            assert '未返回可用预测' in result['content'] and '水溶解度更高' not in result['content']
+        elif '水溶解度' in question:
+            assert '最高为 CCN，最低为 CCO' in result['content'] and '-1.5' in result['content']
+        else:
+            assert 'HIA_Hou' in result['content'] and '0.91' in result['content']
+            if '谁的值靠前' in question:
+                assert '记录值相同' in result['content']
+        assert [r['canonical_smiles'] for r in history[-1]['candidate_evidence']['candidates']] == batch
+    finally:
+        handler.agent_system.tool_registry.close()
+
+
 def test_chat_goal_publishes_its_verified_admet_batch_for_the_next_turn(tmp_path):
     from src.admet.predictor import ADMETPredictor
     from src.agent.contracts.decision import FinishDecision, ToolDecision
