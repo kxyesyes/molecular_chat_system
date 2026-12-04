@@ -799,6 +799,45 @@ def test_reads_reject_foreign_and_invalid_positions(evidence, owner, positions):
     assert result['status'] != 'completed' and '0.400' not in result['content']
 
 
+@pytest.mark.parametrize('question,judgment', [
+    ('刚才的 DILI 分数是否意味着这个分子一定会导致人体肝损伤？还需要哪些实验来验证？', '一定会导致人体肝损伤'),
+    ('从 DILI 这一列能断定它伤肝吗？怎样用实验来检验这个推断？', '伤肝'),
+])
+def test_home_dili_outcome_checks_the_original_endpoint_before_explaining_validation(evidence, tmp_path, question, judgment):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    evidence['candidates'] = evidence['candidates'][:1]
+    prediction = evidence['candidates'][0]['admet']
+    prediction['dili_risk'] = dict(value=1.37, threshold=.6, hit=True)
+    model = ReadModel(dict(source='admet', field='assess_outcome', endpoints=['DILI'], positions=[1],
+                           judgment=judgment, include_explanation=True, scope='existing', remaining=''))
+    store = SQLiteAgentStateStore(tmp_path / 'outcome.sqlite')
+    handler = make_web_handler([], store, model)
+    result, _ = run_web_turn(handler, question, [{'candidate_evidence': evidence}], 'owner')
+    assert result['status'] == 'completed', result['content']
+    assert all(term in result['content'] for term in ('0.40008', '0.5', '未命中', '不能', '实验', '暴露'))
+    assert '1.37' not in result['content'] and '0.6' not in result['content']
+    assert len(model.calls) == 1
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+@pytest.mark.parametrize('threshold,hit,status,expected', [
+    (.5, False, 'completed', '未命中阈值'), (None, False, 'partial', '没有可核对的筛查阈值'),
+    (.5, True, 'partial', '没有可核对的筛查阈值'),
+])
+def test_dili_outcome_explains_legacy_scores_only_with_their_recorded_threshold(evidence, threshold, hit, status, expected):
+    from src.agent.admet_readback import read_admet_evidence
+
+    evidence['candidates'][0]['admet'] = {'dili_risk': dict(value=.31, threshold=threshold, hit=hit)}
+    result = read_admet_evidence(evidence, 'owner', operation='assess_outcome', positions=[1], endpoints=['DILI'],
+                                 include_explanation=True, judgment='人体肝损伤')
+    assert result['status'] == status
+    assert '0.31' in result['content'] and expected in result['content']
+    assert '0.40007' not in result['content']
+
+
 def test_no_implicit_singleton_in_batch(evidence):
     from src.agent.admet_readback import read_admet_evidence
     result = read_admet_evidence(evidence, 'owner', operation='value', positions=[], endpoints=['DILI'])

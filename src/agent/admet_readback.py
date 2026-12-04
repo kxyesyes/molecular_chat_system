@@ -34,7 +34,8 @@ READ_INSTRUCTION = (
     'If asked what a hit establishes, include_explanation must be true. '
     'Do not select a cutoff, precompute the decision or infer clinical outcomes. '
     'For whether these predictions establish an actual outcome, choose assess_outcome and add judgment, '
-    'a short verbatim phrase from the question naming that outcome. For a requested candidate order '
+    'a short verbatim phrase from the question naming that outcome. If asked how to validate it or '
+    'what evidence is still needed, also set include_explanation:true. For a requested candidate order '
     'choose assess_priority. Choose assess_priority_basis only if the user just wants to know whether '
     'the predictions suffice to prioritize candidates. Use all intended endpoint IDs in priority order '
     'and add directions in the same order ("higher" or "lower" only for an expressed preference, '
@@ -281,6 +282,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     scores = {key: [] for key in endpoints}
     explanations = {}
     explain = operation == 'explain' or include_explanation
+    explain_outcome = operation == 'assess_outcome' and include_explanation
     row_blocks = {}
     for i in positions:
         row = rows[i - 1]
@@ -293,7 +295,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
             lines.append(f'预测模型：ADMET-AI {version}。' if version else '记录中缺少模型版本。')
         for key, values in scores.items():
             detail = prediction.get('endpoints', {}).get(key)
-            if (operation == 'threshold' and detail is None and key == 'DILI'
+            if ((operation == 'threshold' or explain_outcome) and detail is None and key == 'DILI'
                     and isinstance(prediction.get('dili_risk'), dict)):
                 # Older accepted reports kept this classification in a dedicated record.
                 detail = {**prediction['dili_risk'], 'task_type': 'classification', 'unit': '-'}
@@ -319,7 +321,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                     lines.append(f'{key}（{label}）为 {display}{suffix}。')
                     if quote is not None and quote != Decimal(str(value)):
                         lines.append(f'引用值 {quote} 与舍入后的显示值一致。')
-                    if operation == 'threshold':
+                    if operation == 'threshold' or (explain_outcome and kind == 'classification'):
                         threshold, hit = detail.get('threshold'), detail.get('hit')
                         if (kind == 'classification' and type(threshold) in (int, float)
                                 and 0 <= threshold <= 1 and type(hit) is bool and hit == (value >= threshold)):
@@ -389,8 +391,11 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     if include_explanation and explanations and len(positions) > 1:
         lines.append('单凭这些预测值无法确定候选差异的成因或分子机制。')
     if operation == 'assess_outcome':
-        lines.append(f'不能仅凭这些 ADMET 预测判定“{judgment}”。'
-                     '当前表缺少针对所问结局的实测数据和候选间的直接比较。')
+        missing_evidence = ('当前表缺少针对所问结局的实测数据和候选间的直接比较。' if len(positions) > 1
+                            else '当前表缺少针对所问结局的实测数据。')
+        lines.append(f'不能仅凭这些 ADMET 预测判定“{judgment}”。' + missing_evidence)
+        if include_explanation and scores.get('DILI'):
+            lines.append('验证肝损伤风险需结合剂量与暴露，参考肝细胞毒性和代谢方面的实验数据。')
     elif operation in PRIORITY_READS:
         if missing:
             lines.append('当前证据不足以排定验证先后，需补齐各候选可直接比较的优先指标。')

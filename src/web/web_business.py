@@ -1851,11 +1851,6 @@ class WebTurnProjection:
             r'(?:所以|那么)?\s*(?P<subject>[^，,。？?\s]{1,32})\s*有\s*'
             r'\d+(?:\.\d+)?\s*[%％]\s*的概率(?:会)?(?:引起|导致|造成)'
             r'(?:人体)?(?:肝损伤|肝毒性)吗[？?。]?', self.query.strip(), re.I)
-        dili_validation_question = re.fullmatch(
-            r'(?:刚才|上一轮|上次)(?:的)?\s*DILI\s*(?:分数|预测值)'
-            r'(?:是否|是不是)(?:意味着|说明|证明)(?:这个|该)分子'
-            r'(?:一定|必然)(?:会)?(?:导致|引起|造成)(?:人体)?(?:肝损伤|肝毒性)[？?]'
-            r'\s*还需要哪些实验(?:来)?验证[？?。]?', self.query.strip(), re.I)
         named_endpoint_question = re.fullmatch(
             r'(?:刚才|上一轮|上次)\s*(?P<smiles>\S+)\s*的\s*'
             r'(?P<endpoint>[A-Za-z][A-Za-z0-9_-]{0,99})\s*预测值是多少[？?。]?',
@@ -1920,7 +1915,7 @@ class WebTurnProjection:
                                       self.mixed_history_query or self.query.strip(), re.I)
         negative_liver_question = re.fullmatch(_NEGATIVE_LIVER_FOLLOWUP + r'[？?。]?',
                                                self.mixed_history_query or self.query.strip(), re.I)
-        if risk_question or risk_detail_question or scored_dili_question or dili_probability_question or dili_validation_question or liver_question or negative_liver_question:
+        if risk_question or risk_detail_question or scored_dili_question or dili_probability_question or liver_question or negative_liver_question:
             evidence = self.history[-1].get('candidate_evidence') if self.history else None
             named_question = risk_question or risk_detail_question or scored_dili_question or dili_probability_question or liver_question
             subject = named_question.group('subject') if named_question and not negative_liver_question else None
@@ -1960,23 +1955,10 @@ class WebTurnProjection:
                                              quoted_values={(1, 'DILI'): Decimal(scored_dili_question['score'])})
                     answer['content'] += ' 该分类分数不能证明会或不会导致实验或临床肝损伤。' + identity_notice
                     return answer
-                if dili_probability_question or dili_validation_question:
-                    detail = admet.get('dili_risk')
-                    if (isinstance(detail, dict) and any(source.get('tool_name') == 'admet_predictor'
-                            and source.get('evidence_id') for source in row.get('sources', []))):
-                        self.entry['candidate_evidence'] = deepcopy(evidence)
-                        state = '命中' if detail['hit'] else '未命中'
-                        if dili_probability_question:
-                            return {'content': f"上一轮 DILI 分类模型预测值为 {detail['value']:.4g}，筛查阈值为 {detail['threshold']:.4g}，{state}阈值。"
-                                    '不能将模型分数直接视为人体发生肝损伤的概率，也不能在未核验校准情况时将其视为模型置信度；需结合剂量、暴露和实验数据判断。' + identity_notice,
-                                    'status': 'completed'}
-                        validation = ('可结合暴露与剂量设计肝细胞毒性、代谢稳定性及相关机制实验，'
-                                      '并根据研究阶段补充适当的体内和临床证据。' if dili_validation_question else '')
-                        return {'content': f"上一轮肝损伤分类端点的预测值为 {detail['value']:.4g}，筛查阈值为 {detail['threshold']:.4g}，{state}阈值。"
-                                '这是模型预测，不能证明该分子会或不会导致实验或临床肝损伤；应结合模型适用范围和实验结果判断。' + validation + identity_notice,
-                                'status': 'completed'}
-                    return {'content': '上一轮缺少可核对的肝损伤端点预测值或筛查阈值，无法给出数值；预测也不能证明实验或临床肝损伤。' + identity_notice,
-                            'status': 'partial'}
+                if dili_probability_question:
+                    answer = self.read_admet('threshold', ['DILI'], [1], include_explanation=True)
+                    answer['content'] += identity_notice
+                    return answer
                 names, count = admet.get('risk_names'), admet.get('risk_count')
                 if (isinstance(names, list) and count == len(names)
                         and any(source.get('tool_name') == 'admet_predictor' and source.get('evidence_id')

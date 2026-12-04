@@ -1004,11 +1004,13 @@ def test_dili_followup_does_not_claim_certain_human_harm():
                 'task_type': 'classification', 'category': 'Toxicity', 'source': 'admet_ai_model'}}}}], 'e1')]}
     evidence = accepted_candidate_evidence(result, '预测 CCO 的 ADMET。', SESSION)
     query = '刚才的 DILI 分数是否意味着这个分子一定会导致人体肝损伤？还需要哪些实验来验证？'
-    answer = WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    read = dict(field='assess_outcome', endpoints=['DILI'], positions=[1], judgment='一定会导致人体肝损伤',
+                include_explanation=True)
+    answer = WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]).admet_read_result(read)
     assert answer['status'] == 'completed'
     assert all(term in answer['content'] for term in ('0.8548', '0.5', '不能', '实验'))
     assert not answer['content'].startswith('不会')
-    foreign = WebTurnProjection(query, 'foreign', [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    foreign = WebTurnProjection(query, 'foreign', [{'candidate_evidence': evidence}]).admet_read_result(read)
     assert foreign['status'] != 'completed' and '0.8548' not in foreign['content']
     assert WebTurnProjection(query + '再预测 CCN 的 ADMET。', SESSION, []).followup(enable_tools=True) is None
 
