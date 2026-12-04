@@ -589,17 +589,30 @@ class WebTurnProjection:
     def admet_read_result(self, read, *, query=None):
         if 'field' not in read:
             return self._clarify_admet_read('请说明要查看的候选、ADMET 端点和所需结果。')
-        from src.agent.admet_readback import quoted_scores
+        from src.agent.admet_readback import EXTREMA, quoted_scores
         try:
             quotes = quoted_scores(self.query if query is None else query, read.get('number_refs', []))
         except ValueError as exc:
-            return self._clarify_admet_read(str(exc))
-        return self.read_admet(read['field'], read['endpoints'], read['positions'], query=query, quoted_values=quotes,
-                               minuend=read.get('minuend'), subtrahend=read.get('subtrahend'),
-                               include_explanation=read.get('include_explanation', False),
-                               model_source_ref=read.get('model_source_ref'),
-                               judgment=read.get('judgment'), directions=read.get('directions'),
-                               endpoint_refs=read.get('endpoint_refs'))
+            answer = self._clarify_admet_read(str(exc))
+        else:
+            answer = self.read_admet(read['field'], read['endpoints'], read['positions'], query=query,
+                                     quoted_values=quotes, minuend=read.get('minuend'), subtrahend=read.get('subtrahend'),
+                                     include_explanation=read.get('include_explanation', False),
+                                     model_source_ref=read.get('model_source_ref'), judgment=read.get('judgment'),
+                                     directions=read.get('directions'), endpoint_refs=read.get('endpoint_refs'))
+        record = self.entry.get('candidate_evidence')
+        if read['field'] in EXTREMA and record and answer['status'] != 'completed':
+            # Keep the known criterion for a reply naming a row, without carrying an old winner.
+            endpoints = record.get('read_focus', {}).get('endpoints', [])
+            if answer.get('awaiting_admet_clarification'):
+                from src.agent.admet_readback import admet_read_catalog, bind_admet_endpoints
+                from src.agent.planning.request_parsing import positive_intent_text
+                catalog = admet_read_catalog(record, self.session_id)
+                question = self.query if query is None else query
+                endpoints, _, _ = bind_admet_endpoints(catalog['endpoints'] if catalog else [], [], question,
+                    positive_intent_text(question), {}, read.get('judgment'), None)
+            record['read_focus'] = {'field': read['field'], 'positions': [], 'endpoints': endpoints}
+        return answer
 
     def _clarify_admet_read(self, message):
         evidence, rows = self._prior_candidate_rows()
@@ -611,7 +624,7 @@ class WebTurnProjection:
                    include_explanation=False, quoted_values=None, query=None, judgment=None, directions=None,
                    endpoint_refs=None, model_source_ref=None):
         from src.agent.admet_readback import (
-            ENDPOINT_ALIASES, PAIR_DIFFERENCES, admet_read_catalog, bind_admet_endpoints, default_pair_order, read_admet_evidence,
+            ENDPOINT_ALIASES, EXTREMA, PAIR_DIFFERENCES, admet_read_catalog, bind_admet_endpoints, default_pair_order, read_admet_evidence,
             requests_model_source,
         )
         from src.agent.candidate_evidence_followup import _canonical
@@ -622,7 +635,7 @@ class WebTurnProjection:
         evidence, rows = self._prior_candidate_rows()
         query = self.query if query is None else query
         positive = positive_intent_text(query)
-        if operation == 'assess_outcome' and judgment is not None and (not judgment or judgment not in query):
+        if judgment is not None and (not judgment or judgment not in query):
             return self._clarify_admet_read('请确认希望根据当前预测判断的实际结局。')
         if re.search(r'(?:重新|再做|重跑|重做|再)\s*(?:一次)?\s*(?:预测|评估)|'
                      r'\b(?:rerun|repredict|predict again)\b', positive, re.I):
@@ -664,6 +677,13 @@ class WebTurnProjection:
                 return self._clarify_admet_read('请核对要相减的两个候选及其顺序。')
         elif explicit_rows and (named or operation != 'compare' or len(explicit_rows) > 1):
             positions = explicit_rows
+        if operation in EXTREMA and not explicit_rows and positions and set(positions) != set(range(1, len(rows) + 1)):
+            return self._clarify_admet_read('请指定要比较的候选编号或结构。')
+        if (focus.get('field') in EXTREMA and operation in ('assess_outcome', 'explain', 'threshold', 'value')
+                and not explicit_rows and len(positions) <= 1):
+            positions = focus.get('positions', [])
+            if len(positions) != 1:
+                return self._clarify_admet_read('上一轮没有唯一的候选，请指定编号或结构。')
         unresolved = []
         catalog = admet_read_catalog(evidence, self.session_id)
         if catalog and operation == 'assess_outcome':
@@ -709,7 +729,7 @@ class WebTurnProjection:
                         positions = list(range(1, len(rows) + 1))
             if operation == 'assess_outcome' and judgment is None:
                 judgment = query.rstrip('？?。') if len(query) <= 180 else '所问的实际效果'
-        if not positions and operation != 'compare':
+        if not positions and operation not in ('compare', *EXTREMA):
             positions = focus.get('positions', [])
         full_precision = re.search(r'完整(?:精度|原值|数值)|(?:不要|无需|不)(?:四舍五入|舍入)|'
                                    r'\b(?:full|original)\s+precision\b|\bunrounded\b', query, re.I)
@@ -728,8 +748,9 @@ class WebTurnProjection:
             answer['status'] = 'partial'
         if answer.pop('reused_evidence', None) is not None:
             record = deepcopy(evidence)
-            record['read_focus'] = {'positions': positions or list(range(1, len(rows) + 1)), 'endpoints': endpoints}
-            if operation in (*PAIR_DIFFERENCES, 'threshold'):
+            selected = answer.pop('matched_positions', positions or list(range(1, len(rows) + 1)))
+            record['read_focus'] = {'positions': selected, 'endpoints': endpoints}
+            if operation in (*PAIR_DIFFERENCES, *EXTREMA, 'threshold'):
                 record['read_focus']['field'] = operation
             if operation == 'subtract':
                 record['read_focus'].update(minuend=minuend, subtrahend=subtrahend)
@@ -1727,64 +1748,6 @@ class WebTurnProjection:
                 self.mixed_history_view = answer
                 return None
             return answer
-        herg_comparison = re.fullmatch(
-            r'(?:根据|基于)(?:刚才|上一轮|上次)(?:的)?结果[，,]\s*'
-            r'(?:这两个|两个|两种)(?:分子|候选)(?:的)?\s*hERG\s*(?:预测|预测值)'
-            r'(?:有何差异|有什么差异|有什么不同|如何比较)[？?]'
-            r'\s*(?:这些|这两个)(?:数值|预测值)(?:能否|能不能|是否能)'
-            r'(?:说明|判断)(?:哪一个|哪个)(?:在人体中|对人体)(?:更安全)[？?。]?',
-            self.query.strip(), re.I)
-        herg_order = re.fullmatch(
-            r'(?:刚才|上一轮|上次)?(?:这)?两个(?:分子|候选)(?:中)?'
-            r'(?:哪一个|哪个)(?:的)?\s*hERG\s*(?:的)?预测值(?:更|较)(?P<direction>高|低)[？?。]?',
-            self.query.strip(), re.I)
-        if herg_comparison or herg_order:
-            evidence, rows = self._prior_candidate_rows()
-            if (len(rows) != 2
-                    or any(not isinstance(row.get('canonical_smiles'), str)
-                           or not any(source.get('tool_name') == 'admet_predictor' and source.get('evidence_id')
-                                      for source in row.get('sources', []))
-                           or not isinstance(row.get('admet', {}).get('endpoints', {}).get('hERG'), dict)
-                           or row['admet']['endpoints']['hERG'].get('task_type') != 'classification'
-                           for row in rows)):
-                return {'content': '无法确认上一轮两个分子的 hERG 分类预测记录，请重新提供结构并预测。',
-                        'status': 'not_calculated'}
-            details = [row['admet']['endpoints']['hERG'] for row in rows]
-            if details[0]['unit'] != details[1]['unit']:
-                return {'content': '上一轮两个 hERG 端点的单位不一致，无法直接比较；不能据此判断人体安全性。',
-                        'status': 'partial'}
-            values = [float(f"{detail['value']:.4g}") for detail in details]
-            comparison = ('显示精度下两者相同。' if values[0] == values[1] else
-                f"`{rows[0 if values[0] > values[1] else 1]['canonical_smiles']}` 的模型分类预测值较高。")
-            self.entry['candidate_evidence'] = deepcopy(evidence)
-            if herg_order and herg_order.group('direction') == '低' and values[0] != values[1]:
-                comparison += f"`{rows[0 if values[0] < values[1] else 1]['canonical_smiles']}` 的预测值较低。"
-            if herg_order and values[0] != values[1]:
-                direction = herg_order.group('direction')
-                index = 0 if (values[0] > values[1]) == (direction == '高') else 1
-                self.entry['herg_compared'] = {'smiles': rows[index]['canonical_smiles'], 'direction': direction}
-            return {'content': (f"上一轮 hERG 分类预测：`{rows[0]['canonical_smiles']}` 为 {values[0]:.4g}；"
-                    f"`{rows[1]['canonical_smiles']}` 为 {values[1]:.4g}。{comparison}"
-                    '这些是模型预测，不能据此判断哪个分子在人体中更安全；'
-                    '还需结合模型适用域、hERG 实验、暴露水平和其他安全性证据。'),
-                    'status': 'completed'}
-        herg_safety_followup = re.fullmatch(
-            r'(?:那|这)(?:是不是|是否|能否)(?:说明|意味着|证明)'
-            r'(?:它|该分子)(?:在人体中|对人体)(?:更不安全|更安全)[？?。]?', self.query.strip())
-        if herg_safety_followup:
-            previous = self.history[-1] if self.history else {}
-            evidence = previous.get('candidate_evidence')
-            compared = previous.get('herg_compared')
-            if (not isinstance(evidence, dict) or evidence.get('session_id') != self.session_id
-                    or not isinstance(compared, dict) or compared.get('direction') not in ('高', '低')
-                    or compared.get('smiles') not in [row.get('canonical_smiles') for row in evidence.get('candidates', [])]):
-                return {'content': '无法确认上一轮所指的 hERG 比较，请重新提供分子并比较。',
-                        'status': 'not_calculated'}
-            self.entry['candidate_evidence'] = deepcopy(evidence)
-            return {'content': (f"不能。上一轮 `{compared['smiles']}` 的 hERG 模型分类预测值较{compared['direction']}，"
-                    '但不能仅凭该预测判断它在人体中更安全或更不安全；'
-                    '还需结合模型适用域、hERG 实验、暴露水平及其他安全性证据。'),
-                    'status': 'completed'}
         risk_question = re.fullmatch(
             r'(?:请)?(?:刚才|上一轮|上次)(?:的)?(?:ADMET\s*)?(?:预测|结果)'
             r'(?:里|中)?(?:有哪些风险提示|有什么风险提示|风险提示是什么)[？?。]'

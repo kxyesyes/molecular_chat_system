@@ -892,6 +892,102 @@ def test_outcome_after_table_replacement_can_read_its_only_cell_without_the_old_
     assert ambiguous['status'] == 'partial' and '0.40008' not in ambiguous['content']
 
 
+@pytest.mark.parametrize('question,field,expected,other', [
+    ('刚才这两个分子哪个 hERG 预测值更高？', 'maximum', 'CCO', 'CCN'),
+    ('用刚才的表告诉我，hERG 读数靠下的是哪一项？', 'minimum', 'CCN', 'CCO'),
+])
+def test_home_extremum_carries_only_the_verified_candidate_into_a_safety_question(
+        evidence, tmp_path, question, field, expected, other):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    for row, value in zip(evidence['candidates'], (.400081, .400079)):
+        row['admet']['endpoints']['hERG'] = dict(value=value, unit='-', task_type='classification',
+                                                threshold=.5, hit=False)
+    choose = dict(source='admet', field=field, endpoints=['hERG'], positions=[], scope='existing', remaining='')
+    outcome = {**choose, 'field': 'assess_outcome', 'endpoints': [], 'judgment': '一定更安全',
+               'include_explanation': True}
+    model = ReadModel(choose, outcome)
+    store = SQLiteAgentStateStore(tmp_path / 'extreme.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [{'candidate_evidence': evidence}]
+    first, _ = run_web_turn(handler, question, history, 'owner')
+    assert first['status'] == 'completed', first['content']
+    assert '0.400081' in first['content'] and '0.400079' in first['content']
+    focus = history[-1]['candidate_evidence']['read_focus']
+    assert focus['positions'] == ([1] if field == 'maximum' else [2])
+    second, _ = run_web_turn(handler, '这样就能说它一定更安全吗？', history, 'owner')
+    assert second['status'] == 'completed', second['content']
+    assert expected in second['content'] and other not in second['content'] and '不能' in second['content']
+    assert len(model.calls) == 2
+    assert not any(store.get_tool_executions(turn.trace_id) for turn in handler.web_turns)
+
+
+@pytest.mark.parametrize('case,expected', [('tie', [1, 2]), ('missing', []), ('version', []), ('invalid', [])])
+def test_extremum_with_no_unique_verified_match_cannot_focus_a_single_candidate(evidence, case, expected):
+    from src.web.web_business import WebTurnProjection
+
+    batch = evidence['candidates']
+    evidence['read_focus'] = {'endpoints': ['DILI'], 'positions': [2]}
+    detail = batch[1]['admet']['endpoints']
+    if case == 'tie':
+        detail['DILI']['value'] = batch[0]['admet']['endpoints']['DILI']['value']
+    elif case == 'missing':
+        del detail['DILI']
+    elif case == 'version':
+        batch[1]['admet']['model_version'] = 'different-version'
+    else:
+        detail['DILI']['value'] = 1.4
+    projection = WebTurnProjection('整批哪个 DILI 分数更低？', 'owner', [{'candidate_evidence': evidence}])
+    result = projection.read_admet('minimum', ['DILI'], [])
+    assert result['status'] == ('completed' if case == 'tie' else 'partial')
+    assert projection.entry['candidate_evidence']['read_focus']['positions'] == expected
+    if case == 'tie':
+        assert '并列' in result['content']
+    for proposed in ([], [2]):
+        turn = WebTurnProjection('这样能证明它更安全吗？', 'owner', [projection.entry])
+        reply = turn.read_admet('assess_outcome', [], proposed, judgment='更安全')
+        assert reply['status'] == 'partial' and '指定' in reply['content'] and '0.400' not in reply['content']
+
+
+def test_extremum_limits_the_comparison_to_explicit_original_rows(evidence):
+    from copy import deepcopy
+    from src.web.web_business import WebTurnProjection
+
+    third = deepcopy(evidence['candidates'][1])
+    third['canonical_smiles'] = 'CO'
+    third['admet']['endpoints']['DILI']['value'] = .8
+    evidence['candidates'].append(third)
+    first = WebTurnProjection('只比较第 2 项和第 3 项，哪个 DILI 分数最低？', 'owner', [{'candidate_evidence': evidence}])
+    reply = first.read_admet('minimum', ['DILI'], [1, 2, 3])
+    assert reply['status'] == 'completed' and 'CCO' not in reply['content']
+    assert first.entry['candidate_evidence']['read_focus']['positions'] == [2]
+    whole = WebTurnProjection('全表里 DILI 最高的是哪条？', 'owner', [first.entry])
+    assert whole.read_admet('maximum', ['DILI'], [])['status'] == 'completed'
+    assert whole.entry['candidate_evidence']['read_focus']['positions'] == [3]
+    unbound = WebTurnProjection('全表里 DILI 最低的是哪条？', 'owner', [whole.entry])
+    read = dict(field='minimum', endpoints=['DILI'], positions=[1, 3])
+    assert unbound.admet_read_result(read)['status'] == 'partial'
+    retry = WebTurnProjection('它安全吗？', 'owner', [unbound.entry])
+    assert retry.read_admet('assess_outcome', [], [3], judgment='安全')['status'] == 'partial'
+    chosen = WebTurnProjection('那就看第二项的数值。', 'owner', [unbound.entry])
+    answered = chosen.read_admet('value', [], [])
+    assert answered['status'] == 'completed' and '0.40007' in answered['content']
+
+
+
+def test_extremum_shows_the_precision_that_distinguishes_the_selected_candidate(evidence):
+    from src.web.web_business import WebTurnProjection
+
+    for row, value in zip(evidence['candidates'], (.400080001, .400080004)):
+        row['admet']['endpoints']['DILI']['value'] = value
+    turn = WebTurnProjection('选 DILI 数值最高的候选。', 'owner', [{'candidate_evidence': evidence}])
+    answer = turn.read_admet('maximum', ['DILI'], [])
+    assert all(value in answer['content'] for value in ('0.400080001', '0.400080004', '最高为 候选 2'))
+    assert turn.entry['candidate_evidence']['read_focus']['positions'] == [2]
+
+
 def test_no_implicit_singleton_in_batch(evidence):
     from src.agent.admet_readback import read_admet_evidence
     result = read_admet_evidence(evidence, 'owner', operation='value', positions=[], endpoints=['DILI'])

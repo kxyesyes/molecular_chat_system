@@ -13,9 +13,10 @@ _NUMBER_IN_TEXT = re.compile(r'(?<![A-Za-z0-9_.+−-])' + _NUMBER + r'(?![A-Za-z
 _MODEL_SOURCE = re.compile(r'版本|来源|出处|模型(?:名|信息)|(?:哪[个种一款]*|什么)模型|'
                            r'\b(?:version|provenance|source|model name|(?:which|what) model)\b', re.I)
 PAIR_DIFFERENCES = ('subtract', 'absolute_difference')
+EXTREMA = ('minimum', 'maximum')
 PRIORITY_READS = ('assess_priority', 'assess_priority_basis')
 ASSESSMENTS = ('assess_outcome', *PRIORITY_READS)
-READ_FIELDS = ('value', 'compare', 'explain', *PAIR_DIFFERENCES, *ASSESSMENTS, 'threshold')
+READ_FIELDS = ('value', 'compare', 'explain', *EXTREMA, *PAIR_DIFFERENCES, *ASSESSMENTS, 'threshold')
 ENDPOINT_ALIASES = {'herg': 'hERG', 'dili': 'DILI', 'bbb': 'BBB_Martins', '水溶解度': 'Solubility_AqSolDB',
                     '溶解度': 'Solubility_AqSolDB', '水溶性': 'Solubility_AqSolDB',
                     'solubility': 'Solubility_AqSolDB', 'aqueous solubility': 'Solubility_AqSolDB',
@@ -28,7 +29,11 @@ READ_INSTRUCTION = (
     'For a pair difference, positions may be [] when no display order is specified and the pair is uniquely '
     'identified by the arithmetic roles or by the only two rows. '
     'Choose the field from the current question: value for numbers, explain for meanings, '
-    'compare for extrema or ordering, absolute_difference for how far apart two scores are. '
+    'minimum or maximum for which candidate has the lowest or highest value of one endpoint. '
+    'Positions describe the rows to compare ([] for the full table), never the guessed winner. '
+    'Use compare for a comparison or a complete ordering without selecting one extreme. '
+    'If the comparison also asks about an actual outcome, include its verbatim judgment. '
+    'Use absolute_difference for how far apart two scores are. '
     'A question asking what decision the evidence supports is an ADMET read, even if every value is known. '
     'Use threshold for the recorded screening cutoff or whether the score crossed it. This includes the score. '
     'If asked what a hit establishes, include_explanation must be true. '
@@ -126,7 +131,7 @@ def valid_admet_read(read):
             and read['source'] == 'admet' and read['field'] in READ_FIELDS
             and ('number_refs' not in read or isinstance(read['number_refs'], list)
                  and all(_valid_number_ref(ref) for ref in read['number_refs']))
-            and ('judgment' not in read or read['field'] == 'assess_outcome'
+            and ('judgment' not in read or read['field'] in ('assess_outcome', 'compare', *EXTREMA)
                  and isinstance(read['judgment'], str) and 0 < len(read['judgment']) <= 180)
             and ('directions' not in read or read['field'] in ('compare', *PRIORITY_READS)
                  and isinstance(read['directions'], list) and isinstance(read['endpoints'], list)
@@ -270,16 +275,19 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     if operation == 'subtract' and (type(minuend) is not int or type(subtrahend) is not int
                                     or {minuend, subtrahend} != set(positions)):
         return {'content': '请说明从哪个候选的值中减去哪一个。', 'status': 'needs_clarification'}
-    if not positions and len(rows) > 1 and operation not in ('compare', *ASSESSMENTS):
+    if operation in EXTREMA and len(endpoints) != 1:
+        return {'content': '请指定一个端点来确定最高或最低的候选。', 'status': 'needs_clarification'}
+    if not positions and len(rows) > 1 and operation not in ('compare', *EXTREMA, *ASSESSMENTS):
         return {'content': '想查看本批的哪个候选？请提供编号或结构。', 'status': 'needs_clarification'}
     positions = list(dict.fromkeys(positions or range(1, len(rows) + 1)))
     if quoted_values and any(i not in positions or key not in endpoints for i, key in quoted_values):
         return {'content': '引用的数值与当前指定的候选或端点不对应，请核对。', 'status': 'needs_clarification'}
-    if operation in ('compare', *PRIORITY_READS) and len(positions) < 2:
+    if operation in ('compare', *EXTREMA, *PRIORITY_READS) and len(positions) < 2:
         return {'content': '比较需要至少两个候选。', 'status': 'needs_clarification'}
 
     lines, missing = [], False
     scores = {key: [] for key in endpoints}
+    matched_positions = []
     explanations = {}
     explain = operation == 'explain' or include_explanation
     explain_outcome = operation == 'assess_outcome' and include_explanation
@@ -309,7 +317,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
             else:
                 kind, unit = detail['task_type'], detail['unit']
                 quote = (quoted_values or {}).get((i, key))
-                display = str(value) if full_precision or operation == 'threshold' or quote is not None else format(value, '.8g')
+                display = str(value) if full_precision or operation in ('threshold', *EXTREMA) or quote is not None else format(value, '.8g')
                 if quote is not None and quote not in (Decimal(str(value)), Decimal(format(value, '.4g')),
                                                         Decimal(format(value, '.8g'))):
                     lines.append(f'{key} 的引用数值与记录值 {display} 不一致。')
@@ -342,12 +350,12 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     if operation not in ('explain', 'assess_outcome', 'threshold') and len(positions) > 1:
         for index, (key, values) in enumerate(scores.items()):
             sort_direction = directions[index] if operation == 'compare' and directions else None
-            if values_only and operation not in (*PAIR_DIFFERENCES, *PRIORITY_READS) and sort_direction not in ('lower', 'higher'):
+            if values_only and operation not in (*EXTREMA, *PAIR_DIFFERENCES, *PRIORITY_READS) and sort_direction not in ('lower', 'higher'):
                 continue
             if len(values) != len(positions):
                 continue
             if len({item[2] for item in values}) > 1 or any(not item[2][2] for item in values):
-                lines.append(f'{key} 的任务、单位或模型版本不同，无法直接比较。')
+                lines.append(f'{key} 的任务、单位或模型版本不一致或未记录，无法直接比较。')
                 missing = True
                 continue
             if sort_direction in ('lower', 'higher'):
@@ -377,7 +385,13 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                     continue
             low = min(value for value, _, _ in values)
             high = max(value for value, _, _ in values)
-            if low == high:
+            if operation in EXTREMA:
+                selected = low if operation == 'minimum' else high
+                matched_positions = [i for i, item in zip(positions, values) if item[0] == selected]
+                labels = '、'.join(f"候选 {i} `{rows[i - 1]['canonical_smiles']}`" for i in matched_positions)
+                tie = '并列' if len(matched_positions) > 1 else ''
+                lines.append(f"{key} {tie}{'最低' if operation == 'minimum' else '最高'}为 {labels}。")
+            elif low == high:
                 lines.append(f'{key} 的记录值相同。')
             else:
                 minima = '、'.join(s for value, s, _ in values if value == low)
@@ -390,7 +404,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
         lines.append('筛查结果不能证明该分子在实验或临床中会或不会产生所问的效应。')
     if include_explanation and explanations and len(positions) > 1:
         lines.append('单凭这些预测值无法确定候选差异的成因或分子机制。')
-    if operation == 'assess_outcome':
+    if operation == 'assess_outcome' or judgment and operation in ('compare', *EXTREMA):
         missing_evidence = ('当前表缺少针对所问结局的实测数据和候选间的直接比较。' if len(positions) > 1
                             else '当前表缺少针对所问结局的实测数据。')
         lines.append(f'不能仅凭这些 ADMET 预测判定“{judgment}”。' + missing_evidence)
@@ -416,4 +430,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                                  for i in tied) for _, tied in grouped]
             lines.append(f'若按{criteria}，模型指标支持的初筛顺序为 ' + ' → '.join(order)
                          + '。实际表现还需实测验证。')
-    return {'content': '\n'.join(lines), 'status': 'partial' if missing else 'completed', 'reused_evidence': evidence}
+    result = {'content': '\n'.join(lines), 'status': 'partial' if missing else 'completed', 'reused_evidence': evidence}
+    if operation in EXTREMA:
+        result['matched_positions'] = [] if missing else matched_positions
+    return result

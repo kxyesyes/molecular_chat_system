@@ -1159,6 +1159,7 @@ def test_two_molecule_herg_followup_reuses_session_values_without_claiming_human
     rows = []
     for smiles, value in [('CCO', 0.01059), ('CCN', 0.07479)]:
         rows.append({'smiles': smiles, 'admet': {
+            'model_version': 'test-version',
             'total_endpoints': 1, 'risk_count': 0, 'risk_threshold': 0.5, 'risk_endpoint_ids': [],
             'endpoints': {'hERG': {'value': value, 'unit': '-', 'task_type': 'classification',
                                     'category': 'Toxicity', 'source': 'admet_ai_model'}}}})
@@ -1168,23 +1169,26 @@ def test_two_molecule_herg_followup_reuses_session_values_without_claiming_human
     history = [{'candidate_evidence': evidence}]
     short_query = '刚才这两个分子哪个 hERG 预测值更高？'
     projection = WebTurnProjection(short_query, SESSION, history)
-    short_answer = projection.followup(enable_tools=True)
+    short_answer = projection.read_admet('maximum', ['hERG'], [])
     assert short_answer['status'] == 'completed'
-    assert all(part in short_answer['content'] for part in ('CCO', 'CCN', '0.01059', '0.07479', 'CCN` 的模型分类预测值较高'))
-    safety = WebTurnProjection('那是不是说明它在人体中更不安全？', SESSION, [projection.entry]).followup(enable_tools=True)
+    assert all(part in short_answer['content'] for part in ('CCO', 'CCN', '0.01059', '0.07479', '最高为 候选 2'))
+    safety = WebTurnProjection('那是不是说明它在人体中更不安全？', SESSION, [projection.entry]).read_admet(
+        'assess_outcome', [], [], judgment='更不安全')
     assert safety['status'] == 'completed' and '不能' in safety['content'] and 'CCN' in safety['content']
     lower = WebTurnProjection(short_query.replace('更高', '更低'), SESSION, history)
-    assert 'CCO` 的预测值较低' in lower.followup(enable_tools=True)['content']
-    lower_safety = WebTurnProjection('那是不是说明它在人体中更安全？', SESSION, [lower.entry]).followup(enable_tools=True)
+    assert '最低为 候选 1' in lower.read_admet('minimum', ['hERG'], [])['content']
+    lower_safety = WebTurnProjection('那是不是说明它在人体中更安全？', SESSION, [lower.entry]).read_admet(
+        'assess_outcome', [], [], judgment='更安全')
     assert lower_safety['status'] == 'completed' and 'CCO' in lower_safety['content'] and '不能' in lower_safety['content']
     assert WebTurnProjection(short_query + '再预测 CCC 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    read = dict(field='compare', endpoints=['hERG'], positions=[], judgment='在人体中更安全')
+    answer = WebTurnProjection(query, SESSION, history).admet_read_result(read)
     assert answer['status'] == 'completed'
     assert all(part in answer['content'] for part in ('CCO', 'CCN', '0.01059', '0.07479', '不能', '人体'))
-    assert WebTurnProjection(query, 'other-session', history).followup(enable_tools=True)['status'] != 'completed'
+    assert WebTurnProjection(query, 'other-session', history).admet_read_result(read)['status'] != 'completed'
     assert WebTurnProjection(query + '再预测 CCC 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
     evidence['candidates'][1]['admet']['endpoints'].pop('hERG')
-    assert WebTurnProjection(query, SESSION, history).followup(enable_tools=True)['status'] != 'completed'
+    assert WebTurnProjection(query, SESSION, history).admet_read_result(read)['status'] != 'completed'
 
 
 @pytest.mark.parametrize('value,hit', [(0.2, False), (0.7, True)])
