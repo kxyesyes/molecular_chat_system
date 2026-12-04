@@ -1,7 +1,9 @@
 """Bind a model-proposed descriptor condition to this goal and verified tool facts."""
+import json
 import re
 from dataclasses import dataclass
 
+from src.agent.contracts.decision import FinishDecision, ToolDecision, decode_protocol_json
 from src.agent.planning.request_parsing import positive_intent_text
 from src.agent.property_constraints import check_reported_property_bounds, finite_number
 
@@ -34,6 +36,35 @@ _PREVIEW = re.compile(r'(?:会|能|要)?选(?:中|出)?(?:哪些|哪几个|谁)|
                       r'which .*?(?:would|qualif)|(?:不要|别|不用|无需)(?:做|执行|运行|检查|再查)', re.I)
 _EXECUTE = re.compile(r'(?:那|好[，,]?)?\s*(?:就|现在|按(?:这个|刚才的)条件|请)?\s*'
                       r'(?:查|检查|执行|开始)(?:一下|吧)?|(?:now\s+)?(?:run|do|execute)\s+(?:it|the check)', re.I)
+
+
+def needs_direction_read(query):
+    return bool(_NUMBER.search(query) and not _COMPARISON.search(query))
+
+
+async def read_direction(provider, query, timeout, input_limit):
+    """Interpret unfamiliar wording without showing the planner's guess or the old direction."""
+    instruction = (
+        'Interpret only the comparison direction of a single descriptor against a single numeric cutoff '
+        'in this user message. Return a MedChat version 1 decision, action "tool", tool_name "read_direction", '
+        'arguments {"operator":"<","quote":"verbatim comparison including its number"}, and a short purpose. '
+        'Choose operator from <, <=, >, >=, inherit. '
+        'For a stated comparison quote its relation and numeric cutoff together, and express descriptor '
+        'relative to cutoff. Use inherit only when the user requests keeping the direction or changing '
+        'only the cutoff; quote that instruction. If unclear, multiple conditions, a range, an expression, '
+        'or no comparison, use action "clarify". This decision only interprets the wording.')
+    response = await provider.request([{'role': 'user', 'content': json.dumps({'query': query}, ensure_ascii=False)}],
+        timeout, system_message={'role': 'system', 'content': instruction}, temperature=0, max_tokens=250,
+        input_budget={'max_chars': input_limit, 'history_max_chars': 0, 'history': []})
+    decision = response.decision
+    if response.success and isinstance(decision, ToolDecision) and decision.tool_name == 'read_direction':
+        return decision.arguments
+    if response.success and isinstance(decision, FinishDecision) and decision.response_kind == 'chat' and not decision.evidence_ids:
+        try:
+            return decode_protocol_json(decision.text, max_bytes=2048, max_depth=2)
+        except ValueError:
+            pass
+    return None
 
 
 def preview_requested(query):
@@ -70,7 +101,8 @@ class GoalCondition:
     pending_action: str | None = None
 
     @classmethod
-    def bind(cls, proposal, query, subjects, previous=None, *, infer_dimension=False, property_only=False):
+    def bind(cls, proposal, query, subjects, previous=None, *, infer_dimension=False, property_only=False,
+             direction=None):
         fields = {'metric', 'operator', 'threshold', 'unit', 'action'}
         if not isinstance(proposal, dict) or proposal.keys() - {'smiles'} != fields:
             raise ValueError('请明确用于筛选候选的性质、阈值和后续操作。')
@@ -117,9 +149,21 @@ class GoalCondition:
                 operator = _REVERSE_OPERATOR[operator]
             mentioned = direct or mentioned
         else:
-            operator = previous.operator if previous else None
             numbers = list(_NUMBER.finditer(query))
             number = numbers[0] if len(numbers) == 1 else None
+            operator = None
+            if isinstance(direction, dict) and set(direction) == {'operator', 'quote'}:
+                quote = direction['quote']
+                if isinstance(quote, str) and quote.strip() and quote in query:
+                    if direction['operator'] == 'inherit' and previous and previous.smiles == tuple(subjects):
+                        operator = previous.operator
+                    elif number and (quoted_number := _NUMBER.search(quote)) and quoted_number[0] == number[0]:
+                        quoted_unit = _UNIT.match(quote, quoted_number.end())
+                        end = quoted_unit.end() if quoted_unit else quoted_number.end()
+                        if (quote[:quoted_number.start()] + quote[end:]).strip():
+                            operator = direction['operator']
+            if operator not in ('<', '<=', '>', '>=') or operator != op:
+                raise ValueError('请确认本轮筛选方向，是小于、不超过、大于还是至少达到门槛。')
         unit = _UNIT.match(query, number.end()) if number else None
         if infer_dimension and not mentioned and unit:
             # An explicit mass or area unit identifies exactly one supported dimension.

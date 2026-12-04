@@ -57,6 +57,9 @@ def test_conditional_card_uses_confirmed_row_and_rejects_revoked_view(actual_app
     async def scenario():
         async def decide(payload):
             request = json.loads(payload['messages'][-1]['content'])
+            if set(request) == {'query'}:
+                return dict(version='1', action='tool', tool_name='read_direction', purpose='只修改阈值',
+                            arguments={'operator': 'inherit', 'quote': '改成 40 Da'})
             if request['plan_revision'] != request['revision']:
                 assert request['referenced_smiles'] == ['CCN']
                 preview = '会选中谁' in request['goal']
@@ -99,6 +102,9 @@ def test_chat_threshold_reuses_rdkit_and_preserves_preview_vs_execution(actual_a
     async def scenario():
         async def decide(payload):
             request = json.loads(payload['messages'][-1]['content'])
+            if set(request) == {'query'}:
+                return dict(version='1', action='tool', tool_name='read_direction', purpose='只修改阈值',
+                            arguments={'operator': 'inherit', 'quote': '改成 40 Da'})
             text = request['goal']
             preview = '选中谁' in text
             limit = 500 if '500' in text else 40

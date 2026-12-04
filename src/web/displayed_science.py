@@ -21,6 +21,8 @@ def read_prompt(catalog, *, repair=False):
         examples.append(dict(source=source, operation=operation, positions=list(positions), **keys, remaining=''))
     if 'descriptors' in catalog:
         shape('descriptors', 'identity', [1])
+        if 'filter' in catalog['descriptors']:
+            shape('descriptors', 'selection_basis', [2])
         field = next(iter(catalog['descriptors']['fields']), 'molecular_weight')
         for operation in ('lowest', 'highest', 'values', 'difference'):
             shape('descriptors', operation, [1, 2] if operation == 'difference' else [], field=field)
@@ -40,6 +42,10 @@ def read_prompt(catalog, *, repair=False):
                'then copy any other requested operation into remaining. ' if repair else '')
             + 'Use one of these argument shapes, replacing example values with the ones requested: '
             + json.dumps(examples, ensure_ascii=False, separators=(',', ':'))
+            + ('. selection_basis explains why rows qualified or failed the displayed filter, including why '
+               'selection changed. Use this when asked for a reason with supporting measurements. Those measurements '
+               'are part of the same explanation; use an empty remaining. Use [] to explain the whole batch.'
+               if 'filter' in catalog.get('descriptors', {}) else '')
             + '. Set remaining to the full verbatim suffix for ANY second instruction, including a second table read, '
             'after the first clause. Otherwise use an empty string. For two requests separated by a dash read only '
             'the first and copy everything after the dash into remaining. A row identity (e.g., requested SMILES) '
@@ -119,6 +125,15 @@ def catalog(projection):
             'rows': [row['smiles'] for row in rows], 'fields': [k for k in FIELDS if any(k in row for row in rows)],
             'selected': context.get('property_evidence', {}).get('canonical_smiles'),
             'previous_field': context.get('descriptor_metric')}
+        saved = previous.get('conditional_goal', {})
+        batch = context.get('batch_property_evidence')
+        condition = saved.get('condition')
+        from .property_rows import table_identity
+        if (condition and batch and saved.get('session_id') == projection.session_id
+                and saved.get('table') == (batch['trace_id'], table_identity(batch))
+                and list(condition.smiles) == result['descriptors']['rows']):
+            result['descriptors']['filter'] = dict(metric=condition.metric, operator=condition.operator,
+                                                   threshold=condition.threshold, unit=condition.unit)
     record = previous.get('activity_evidence')
     if record and record.get('session_id') == projection.session_id and record.get('trace_id'):
         from src.agent.activity_evidence_inspection import valid_inspection_evidence
@@ -178,6 +193,8 @@ def valid(read, offered):
         return False
     source, op = read['source'], read.get('operation')
     if source == 'descriptors':
+        if op == 'selection_basis':
+            return 'filter' in offered and set(read) == keys
         if op == 'identity':
             return bool(positions) and set(read) == keys
         if op == 'subtract':
@@ -311,6 +328,21 @@ def read_displayed(projection, read):
             result = _converted_activity(row, read['unit'], False)
         return {'status': result['status'], 'content': result['final_answer']}
     context, rows = descriptor_rows(projection)
+    if op == 'selection_basis':
+        saved = previous['conditional_goal']
+        condition = saved['condition']
+        selected = condition.selected(rows)
+        if selected is None:
+            return {'status': 'partial', 'content': '现有记录的精度不足以核对这次筛选。'}
+        label, unit = FIELDS[condition.metric]
+        lines = [f'本轮条件为{label} {condition.operator} {condition.threshold:g}{unit}。']
+        for i in positions or range(1, len(rows) + 1):
+            row = rows[i - 1]
+            value = (row.get('raw_properties') or {}).get(condition.metric, row[condition.metric])
+            outcome = '符合' if row['smiles'] in selected else '不符合'
+            lines.append(f"第 {i} 项 {row['smiles']} 的{label}为 {value:.12g}{unit}，{outcome}条件。")
+        projection.entry.update(context, conditional_goal=saved)
+        return {'status': 'completed', 'content': '\n'.join(lines)}
     if op == 'identity':
         from .scientific_obligations import DESCRIPTOR_COMPARATIVE, requested_descriptor_metrics
         metrics = ['molecular_weight' if m == 'mw' else m for m in requested_descriptor_metrics(query)]

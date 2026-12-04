@@ -18,7 +18,7 @@ from src.agent.scientific_session.decision_policy import schema_correction
 from .result_summary import TOOL_LABELS
 from .property_comparison import difference_metric, raw_descriptor_values
 from .pending_candidate import PendingCandidateCheck, candidate_position, short_reply
-from .goal_condition import EXISTING_ONLY, GoalCondition, preview_requested, threshold_request
+from .goal_condition import EXISTING_ONLY, GoalCondition, needs_direction_read, preview_requested, read_direction, threshold_request
 
 
 class GoalState:
@@ -95,6 +95,8 @@ your first plan_goal arguments must declare "condition" with
 "action" ("drug_likeness_assessment" for a requested check, "select" for a selection without that check).
 Express operator as DESCRIPTOR compared to THRESHOLD. If the threshold is the left operand in the
 source, reverse the operator before proposing it.
+For revised filters interpret the current wording before inheriting any fields. A new comparison direction
+overrides the previous operator even if the threshold itself stays the same. Reuse verified measurements.
 If preview_only is true, use "select" and plan only the property measurement needed for the preview.
 The server binds the subjects. Use an array of literal ordered SMILES in property_calculator.arguments.smiles.
 Once verified the property step stays in this plan. verified_selection, when present, is the server's comparison of
@@ -362,6 +364,8 @@ class _GoalRun:
         self.rule_goal = '' if state.rank_subjects else state.user_texts[0].strip()
         self.rule_dependency = state.rule_dependency
         self.numeric_condition = False
+        self.direction_read = None
+        self.direction_revision = 0
         self.required_checks = {}
         self.offered_rule_subjects = {}
         self.forbidden_checks = set()
@@ -590,8 +594,9 @@ class _GoalRun:
 
     def _with_verified_steps(self, proposed, difference):
         carried = []
-        if self.rule_dependency and not any(step.tool_name == 'property_calculator' for step in proposed):
-            values = self.rule_dependency['smiles']
+        condition = self.state.condition
+        if (condition or self.rule_dependency) and not any(step.tool_name == 'property_calculator' for step in proposed):
+            values = list(condition.smiles) if condition else self.rule_dependency['smiles']
             try:
                 batch = self.tools.bind('property_calculator', {'smiles': values}, user_texts=self.binding_inputs)
             except ValueError:
@@ -1129,6 +1134,20 @@ class _GoalRun:
                     args = dict(decision.arguments)
                     if 'condition' in args:
                         prior = self.state.previous_condition
+                        if needs_direction_read(self.state.goal) and self.direction_revision != revision:
+                            remaining = self.deadline - time.monotonic()
+                            if self.state.model_requests >= self.model_budget or remaining <= 0:
+                                return self._stop('尚未核对本轮筛选方向，请确认条件。')
+                            self.state.model_requests += 1
+                            try:
+                                direction = await asyncio.wait_for(read_direction(self.provider, self.state.goal,
+                                    min(remaining, 60), self.input_limit), min(remaining, 60))
+                            except asyncio.TimeoutError:
+                                direction = None
+                            self._check_cancel()
+                            if self.state.revision != revision:
+                                return {'content': 'Goal revised.'}
+                            self.direction_read, self.direction_revision = direction, revision
                         subjects = selection_subjects(positive_intent_text(self.state.goal),
                             referenced_smiles=self.state.referenced_smiles or (prior.smiles if prior else ()))
                         match args.get('steps'):
@@ -1138,6 +1157,7 @@ class _GoalRun:
                                 property_only = False
                         bound = GoalCondition.bind(args.pop('condition'), self.state.goal,
                             [v for k, v in subjects.items() if k.startswith('smiles:')], prior,
+                            direction=self.direction_read if self.direction_revision == revision else None,
                             infer_dimension=bool(self.state.prior_read and revision == 1), property_only=property_only)
                         if self.state.condition and self.state.condition != bound:
                             raise ValueError
