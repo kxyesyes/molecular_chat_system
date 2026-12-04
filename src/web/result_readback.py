@@ -93,7 +93,8 @@ def displayed_papers(previous, owner):
 def available_reads(projection, *, separate_action=False):
     from src.agent.contracts.concept_request import is_concept_explanation
     if (not projection.session_id or not projection.history or projection.acknowledgement
-            or SOCIAL_TURN.fullmatch(projection.query) or projection.mixed_execution_query):
+            or SOCIAL_TURN.fullmatch(projection.query) or projection.mixed_execution_query
+            or is_concept_explanation(projection.query)):
         return {}
     previous = projection.history[-1]
     question = projection.query
@@ -103,31 +104,25 @@ def available_reads(projection, *, separate_action=False):
         # A malformed supplied structure belongs to ordinary input admission.
         # Reading an old row would retain the wrong molecule for the next turn.
         return {}
-    from src.agent.admet_readback import READ_FIELDS, admet_read_catalog, bind_admet_endpoints, nonpercentage_numbers
+    catalog = displayed_science.catalog(projection)
+    from src.agent.admet_readback import READ_FIELDS, admet_read_catalog, bind_admet_endpoints
     candidate = previous.get('candidate_evidence')
     admet = admet_read_catalog(candidate, projection.session_id)
-    explicit = []
-    if admet:
-        explicit, _, _ = bind_admet_endpoints(admet['endpoints'], [], question, question, {}, None, None)
-        explicit = [key for key in explicit if key in admet['endpoints']]
-    if is_concept_explanation(question):
-        if explicit and projection.readback_contexts.get('prior_candidate_context') and nonpercentage_numbers(question):
-            return {'admet': {**admet, 'fields': list(READ_FIELDS)}}
-        return {}
-    catalog = displayed_science.catalog(projection)
     # Established consultation turns already call Pi with the accepted facts.
     # They can propose this read in their existing response without another request.
     if admet:
         from src.agent.planning.request_parsing import positive_intent_text, without_past_result_actions
         from .decision_chat import ADMET_PREVIEW_ENDPOINTS
         from .molecular_row_readback import table_action_requested
+        explicit, _, _ = bind_admet_endpoints(admet['endpoints'], [], question, question, {}, None, None)
+        named_columns = set(explicit).intersection(admet['endpoints'])
         try:
             multiple_rows = len(descriptor_positions(question, len(admet['rows']))) > 1
         except ValueError:
             multiple_rows = False
         # When descriptors also have numbered rows, offer both tables in the same read decision.
         needs_table = ('descriptors' in catalog or separate_action or previous_batch_requested(question)
-                       or multiple_rows or bool(admet['focus']) or len(explicit) > 1)
+                       or multiple_rows or bool(admet['focus']) or len(named_columns) > 1)
         previous_context = projection.readback_contexts.get('prior_candidate_context')
         if previous_context and not needs_table:
             # A named row from this endpoint table uses the same cancellable

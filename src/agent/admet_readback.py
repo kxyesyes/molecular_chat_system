@@ -95,16 +95,12 @@ def _valid_number_ref(ref):
                  and isinstance(ref['endpoint'], str) and _ENDPOINT.fullmatch(ref['endpoint']) is not None))
 
 
-def nonpercentage_numbers(query):
-    from src.agent.contracts.displayed_row import without_displayed_row_references
-    query = without_displayed_row_references(query)
-    return {m[0] for m in _NUMBER_IN_TEXT.finditer(query)
-            if not query[m.end():].lstrip().startswith(('%', '％'))}
-
-
 def quoted_scores(query, refs):
     """Bind copied number tokens before checking them against the selected table cells."""
-    tokens = nonpercentage_numbers(query)
+    from src.agent.contracts.displayed_row import without_displayed_row_references
+    query = without_displayed_row_references(query)
+    tokens = {m[0] for m in _NUMBER_IN_TEXT.finditer(query)
+              if not query[m.end():].lstrip().startswith(('%', '％'))}
     quotes = {}
     covered = set()
     for ref in refs:
