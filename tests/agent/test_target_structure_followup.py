@@ -189,21 +189,27 @@ def test_ligand_pocket_consultation_requires_owned_matching_record():
 
 
 def test_pairwise_resolution_comparison_requires_two_owned_structure_records():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
     evidence = {'session_id': 'session-1', 'structures': [
         {'structure_id': '1P0I', 'resolution': 2.0, 'target': 'BCHE', 'uniprot_id': 'P06276'},
         {'structure_id': '1P0M', 'resolution': 2.38, 'target': 'BCHE', 'uniprot_id': 'P06276'}]}
     history = [{'target_structure_evidence': evidence}]
     query = '刚才列出的 1P0I 和 1P0M，哪个分辨率更高？仅依据已返回的结构信息回答，不要假设配体结合方式。'
-    answer = structure_followup(query, history, 'session-1')
+    def ask(question=query, owner='session-1'):
+        turn = WebTurnProjection(question, owner, history)
+        return read_displayed(turn, dict(source='target', operation='highest', positions=[], fields=['resolution'],
+                                         scope='existing', remaining=''))
+    answer = ask()
     assert answer['status'] == 'completed'
     assert all(term in answer['content'] for term in ('1P0I', '1P0M', '2', '2.38', '更高'))
-    assert structure_followup(query, history, 'other')['status'] == 'partial'
-    assert structure_followup(query.replace('1P0M', '3XYZ'), history, 'session-1')['status'] == 'partial'
+    assert ask(owner='other')['status'] == 'partial'
+    assert ask(query.replace('1P0M', '3XYZ'))['status'] == 'partial'
     assert structure_followup(query + '请执行对接。', history, 'session-1') is None
     evidence['structures'][1]['resolution'] = None
-    assert structure_followup(query, history, 'session-1')['status'] == 'partial'
+    assert ask()['status'] == 'partial'
     evidence['structures'][1]['resolution'] = 2.0
-    assert '相同' in structure_followup(query, history, 'session-1')['content']
+    assert '相同' in ask()['content']
 
 
 def test_singular_structure_followup_requires_one_owned_record():

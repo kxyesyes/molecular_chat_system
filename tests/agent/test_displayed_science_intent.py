@@ -22,6 +22,68 @@ def saved(table, operation, positions=(), **options):
             'scope': 'existing', 'remaining': '', **options}
 
 
+@pytest.mark.parametrize('other,status,expected', [(2.38, 'completed', '更高'), (None, 'partial', '未记录'),
+                                                  (2.0, 'completed', '相同')])
+def test_home_reads_each_requested_structure_resolution(tmp_path, other, status, expected):
+    rows = [dict(structure_id=pdb, resolution=value, target='BCHE', uniprot_id='P06276', record_status='retrieved')
+            for pdb, value in [('1P0I', 2.0), ('1P0M', other), ('3XYZ', 1.0)]]
+    history = [{'target_structure_evidence': dict(session_id='owner', trace_id='accepted', structures=rows)}]
+    model = ReadModel(saved('target', 'highest', [2, 1], fields=['resolution']))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'pdb.sqlite'), model)
+    query = '请分别列出 1P0M 和 1P0I 当时记下的 Å 数，再说哪一个更清楚。'
+    answer, frames = run_web_turn(handler, query, history, 'owner')
+    assert answer['status'] == status and expected in answer['content'], answer['content']
+    text = answer['content']
+    assert text.index('1P0M') < text.index('1P0I') and '2 Å' in text and '3XYZ' not in text
+    if other == 2.38:
+        assert '2.38 Å' in text
+    if other is None:
+        assert '更高' not in text and '最高' not in text
+    assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+def test_home_reads_previous_pairwise_question_from_legacy_structure_records(tmp_path):
+    rows = [dict(structure_id='1P0I', resolution=2.0), dict(structure_id='1P0M', resolution=2.38)]
+    history = [{'target_structure_evidence': dict(session_id='owner', structures=rows)}]
+    model = ReadModel(saved('target', 'lookup', fields=['resolution']))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'legacy.sqlite'), model)
+    query = '刚才列出的 1P0I 和 1P0M，哪个分辨率更高？仅依据已返回的结构信息回答，不要假设配体结合方式。'
+    answer, frames = run_web_turn(handler, query, history, 'owner')
+    assert answer['status'] == 'completed', answer['content']
+    assert all(part in answer['content'] for part in ('1P0I：2 Å', '1P0M：2.38 Å', '1P0I 的分辨率更高'))
+    assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+def test_structure_values_use_current_rows_in_requested_order_and_keep_docking_selection():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    prior = {'target_structure_evidence': dict(session_id='owner', selected_structure_id='1P0I', structures=[
+        dict(structure_id='1P0I', resolution=2.), dict(structure_id='1P0M', resolution=2.38)])}
+    read = saved('target', 'values', [1], fields=['resolution'])
+    turn = WebTurnProjection('先读第2项，再读第1项的分辨率。', 'owner', [prior])
+    result = read_displayed(turn, read)
+    text = result['content']
+    assert result['status'] == 'completed' and text.index('第 2 项 1P0M') < text.index('第 1 项 1P0I')
+    assert '更高' not in text and turn.entry['target_structure_evidence']['selected_structure_id'] == '1P0I'
+    newer = {'target_structure_evidence': dict(session_id='owner', structures=[dict(structure_id='3XYZ', resolution=1.5)])}
+    turn = WebTurnProjection('对比 3XYZ 和 1P0I。', 'owner', [prior, newer])
+    result = read_displayed(turn, saved('target', 'highest', [], fields=['resolution']))
+    assert result['status'] == 'partial' and '3XYZ：1.5 Å' in result['content'] and '1P0I：本次检索未返回' in result['content']
+    assert '2 Å' not in result['content']
+    turn = WebTurnProjection('报一下 3XYZ。', 'other', [newer])
+    result = read_displayed(turn, read)
+    assert result['status'] == 'partial' and '1.5' not in result['content']
+
+
+@pytest.mark.parametrize('values', [[2.0, 2.3], [float('nan')], [0], [-1], [True]])
+def test_ambiguous_or_invalid_structure_measurement_cannot_win(values):
+    from src.agent.target_structure_followup import structure_resolutions
+    rows = [dict(structure_id='1P0I', resolution=2.1)]
+    rows.extend(dict(structure_id='1P0M', resolution=value) for value in values)
+    answer = structure_resolutions(rows, ['1P0M', '1P0I'], compare=True)
+    assert answer['status'] == 'partial' and '2.1 Å' in answer['content'] and '更高' not in answer['content']
+
+
 @pytest.mark.parametrize('query,operation,roles,expected', [
     ('用第二项的 logP 减去第一项的 logP。', 'difference', {}, '-0.0334'),
     ('第二项的 logP − 第一项的 logP 是多少？', 'difference', {}, '-0.0334'),
