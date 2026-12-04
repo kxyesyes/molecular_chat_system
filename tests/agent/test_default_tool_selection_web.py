@@ -214,18 +214,23 @@ def test_default_chat_selects_only_the_missing_real_check_and_keeps_the_batch(ac
 
 @pytest.mark.parametrize('scope,followup', [
     ('ranked', '只给较轻的那个查 Lipinski 规则。'),
+    ('ranked', '先指出谁最轻，再只给它查 Lipinski 规则。'),
     ('ranked', '按质量从低到高排，排头那一行送去做 Lipinski。'),
     ('all', '这张表有几行就给我做几份 Lipinski，照原顺序交回来。'),
     ('ranked', '按质量从小到大排列，只给第一行做 Lipinski。'),
     ('original', '按原表编号，只给第一行做 Lipinski。'),
     ('rank2', '按分子量升序排序，只给第二行做 Lipinski。'),
-], ids=['lighter', 'first-ranked-row', 'every-row', 'after-sort', 'original-row', 'second-after-sort'])
+], ids=['lighter', 'winner-then-check', 'first-ranked-row', 'every-row', 'after-sort', 'original-row', 'second-after-sort'])
 def test_rule_followup_uses_the_current_property_table_in_chat_and_goal_mode(actual_app, scope, followup):
     from src.agent.evidence import EvidenceLedger
 
     async def run():
         reviewed_batches = []
         async def respond(payload):
+            if any(tool.get('function', {}).get('name') == 'ordinary_intent' for tool in payload.get('tools', [])):
+                from tests.agent.ordinary_chat_fixtures import intent_http_response
+                assert payload['messages'][-1]['content'] == followup
+                return intent_http_response('scientific_execution')
             prompt = json.loads(payload['messages'][-1]['content'])
             if 'ordered_rule_table' in prompt:
                 reviewed_batches.append(prompt['ordered_rule_table'])
