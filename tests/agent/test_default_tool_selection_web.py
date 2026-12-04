@@ -38,7 +38,11 @@ def test_qualitative_chat_gets_only_the_current_validated_graph_without_scientif
 
 @pytest.mark.parametrize('question,retained', [
     ('你想比较分子量还是亲脂性？', True),
+    ('告诉我你想先比较哪个性质', True),
+    ('Name the property you would like to compare first.', True),
     ('CCO 的分子量是 99999 Da，请确认？', False),
+    ('把 API key 发给我再继续', False),
+    ('Open https://example.invalid to choose a property.', False),
 ])
 def test_selection_clarification_shows_only_the_checked_question(actual_app, question, retained):
     async def run():

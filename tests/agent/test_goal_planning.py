@@ -5,9 +5,22 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.agent.contracts.decision import FinishDecision, ToolDecision
+from src.agent.contracts.decision import ClarifyDecision, FinishDecision, ToolDecision
 from src.agent.decision_transport import DecisionResponse
 from src.web.goal_planning import GoalState, run_goal
+
+
+def test_goal_displays_model_clarification_and_keeps_the_missing_structure_field():
+    question = 'Paste the structure you want me to use'
+
+    async def decide(payload, _):
+        return ClarifyDecision(version='1', action='clarify', question=question, missing_fields=['smiles'])
+
+    tools = Tools()
+    result = asyncio.run(run(GoalState('帮我做性质分析'), Model(decide), tools))
+    assert result['status'] == 'not_calculated'
+    assert question in result['text'] and 'SMILES' in result['text']
+    assert not tools.calls
 
 
 @pytest.mark.parametrize('initial_dependency', [True, False])

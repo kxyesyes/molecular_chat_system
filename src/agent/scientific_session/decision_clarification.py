@@ -15,11 +15,10 @@ MAX_EXPLANATION_INPUT_BYTES = 256
 
 
 def checked_clarification_question(value):
-    """Only publish an input/scope question after checking its original contents."""
+    """The clarify decision already identifies the action; check its display text."""
     from .ordinary_chat_policy import scan_claim_risks
-    if (type(value) is not str or not 0 < len(value) <= 1000 or contains_sensitive_text(value)
-            or scan_claim_risks(value) or re.search(r'https?://|凭据|密钥|密码|password|api[ _-]?key', value, re.I)
-            or not re.search(r'[？?]|请(?:说明|确认|选择|提供|补充)', value)):
+    if (type(value) is not str or not 0 < len(value) <= 1000 or contains_sensitive_text(value) or scan_claim_risks(value)
+            or re.search(r'https?://|凭据|密钥|密码|password|api[ _-]?key', value, re.I)):
         return None
     return value.strip()
 
