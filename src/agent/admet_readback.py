@@ -13,7 +13,7 @@ _MODEL_SOURCE = re.compile(r'版本|来源|出处|模型(?:名|信息)|(?:哪[�
 PAIR_DIFFERENCES = ('subtract', 'absolute_difference')
 PRIORITY_READS = ('assess_priority', 'assess_priority_basis')
 ASSESSMENTS = ('assess_outcome', *PRIORITY_READS)
-READ_FIELDS = ('value', 'compare', 'explain', *PAIR_DIFFERENCES, *ASSESSMENTS)
+READ_FIELDS = ('value', 'compare', 'explain', 'screening_flags', *PAIR_DIFFERENCES, *ASSESSMENTS)
 ENDPOINT_ALIASES = {'herg': 'hERG', 'dili': 'DILI', 'bbb': 'BBB_Martins', '水溶解度': 'Solubility_AqSolDB',
                     '溶解度': 'Solubility_AqSolDB', '水溶性': 'Solubility_AqSolDB',
                     'solubility': 'Solubility_AqSolDB', 'aqueous solubility': 'Solubility_AqSolDB',
@@ -26,6 +26,10 @@ READ_INSTRUCTION = (
     'For a pair difference, positions may be [] when no display order is specified and the pair is uniquely '
     'identified by the arithmetic roles or by the only two rows. '
     'Choose the field from the current question: value for numbers, explain for meanings, '
+    'screening_flags to list previously flagged screening endpoints, with endpoints left empty. '
+    'For a screening read about a named compound, include subject_ref copied from the question. '
+    'For a row number, structure or pronoun, omit subject_ref. '
+    'A screening summary alone has no scores, thresholds or experimental outcomes. '
     'compare for extrema or ordering, absolute_difference for how far apart two scores are. '
     'A question asking what decision the evidence supports is an ADMET read, even if every value is known. '
     'For whether these predictions establish an actual outcome, choose assess_outcome and add judgment, '
@@ -78,9 +82,11 @@ def whole_table_sort(query, table):
 
 
 def valid_admet_read(read):
-    return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'model_source_ref', 'judgment', 'directions', 'endpoint_refs'}
+    return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'model_source_ref', 'judgment', 'directions', 'endpoint_refs', 'subject_ref'}
             == {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'}
             and read['source'] == 'admet' and read['field'] in READ_FIELDS
+            and ('subject_ref' not in read or read['field'] == 'screening_flags'
+                 and isinstance(read['subject_ref'], str) and 0 < len(read['subject_ref'].strip()) <= 160)
             and ('judgment' not in read or read['field'] == 'assess_outcome'
                  and isinstance(read['judgment'], str) and 0 < len(read['judgment']) <= 180)
             and ('directions' not in read or read['field'] in ('compare', *PRIORITY_READS)
@@ -94,6 +100,7 @@ def valid_admet_read(read):
             and read['scope'] in ('current', 'existing') and isinstance(read['remaining'], str)
             and isinstance(read['positions'], list) and all(type(i) is int for i in read['positions'])
             and isinstance(read['endpoints'], list)
+            and (read['field'] != 'screening_flags' or not read['endpoints'])
             and all(isinstance(key, str) and _ENDPOINT.fullmatch(key) for key in read['endpoints'])
             and ('endpoint_refs' not in read or isinstance(read['endpoint_refs'], dict) and all(
                 key in read['endpoints'] and isinstance(term, str) and 0 < len(term.strip()) <= 180
@@ -132,11 +139,14 @@ def _prediction(row):
 def admet_read_catalog(evidence, session_id):
     rows = _rows(evidence, session_id)
     endpoints = set()
+    has_summary = False
     for row in rows:
         prediction = _prediction(row)
         endpoints.update(prediction.get('endpoints', {}))
         endpoints.update(prediction.get('invalid_endpoints', []))
-    if not endpoints:
+        if prediction.get('risk_count') is not None or 'risk_names' in prediction:
+            has_summary = True
+    if not endpoints and not has_summary:
         return None
     saved = evidence.get('read_focus', {})
     return {'rows': [{'position': i, 'smiles': row['canonical_smiles']} for i, row in enumerate(rows, 1)],
@@ -204,6 +214,15 @@ def default_pair_order(operation, row_count, minuend, subtrahend, referenced_row
     return []
 
 
+def screening_flag_summary(row):
+    prediction = _prediction(row)
+    names, count = prediction.get('risk_names'), prediction.get('risk_count')
+    if (not isinstance(names, list) or type(count) not in (int, float) or count != len(names)
+            or not all(isinstance(name, str) and name.strip() and len(name) <= 160 for name in names)):
+        return None
+    return '风险筛查分类端点的阈值命中：' + ('、'.join(names) if names else '无') + '。'
+
+
 def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions, minuend=None, subtrahend=None,
                         include_explanation=False, quoted_values=None, full_precision=False, values_only=False,
                         judgment=None, directions=None, include_model_source=False):
@@ -211,7 +230,8 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     rows = _rows(evidence, session_id)
     if not rows or not any(_prediction(row) for row in rows):
         return {'content': '无法核对本轮候选的 ADMET 预测记录。', 'status': 'not_calculated'}
-    if (operation not in READ_FIELDS or not isinstance(endpoints, list) or not endpoints
+    if (operation not in READ_FIELDS or not isinstance(endpoints, list)
+            or (not endpoints and operation != 'screening_flags')
             or any(not isinstance(key, str) or not _ENDPOINT.fullmatch(key) for key in endpoints)):
         return {'content': '请指定要查看的 ADMET 端点。', 'status': 'needs_clarification'}
     if positions == []:
@@ -226,6 +246,16 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     if not positions and len(rows) > 1 and operation not in ('compare', *ASSESSMENTS):
         return {'content': '想查看本批的哪个候选？请提供编号或结构。', 'status': 'needs_clarification'}
     positions = list(dict.fromkeys(positions or range(1, len(rows) + 1)))
+    if operation == 'screening_flags':
+        lines = []
+        missing = False
+        for position in positions:
+            row = rows[position - 1]
+            summary = screening_flag_summary(row)
+            missing |= summary is None
+            lines.append(f"候选 {position} `{row['canonical_smiles']}`：" + (summary or '无法核对阈值命中清单。'))
+        lines.append('筛查结果不能证明存在实际毒性，也不能确认对人体安全。')
+        return {'content': '\n'.join(lines), 'status': 'partial' if missing else 'completed', 'reused_evidence': evidence}
     if operation in ('compare', *PRIORITY_READS) and len(positions) < 2:
         return {'content': '比较需要至少两个候选。', 'status': 'needs_clarification'}
 

@@ -885,3 +885,64 @@ def test_home_semantic_read_and_ellipsis_share_candidate_and_endpoint(evidence, 
         assert all(term in answer['content'] for term in expected)
         assert not any(frame.get('tool_result_sequence') for frame in frames)
     assert len(model.calls) == 3
+
+
+@pytest.mark.parametrize('names,count,expected,status', [
+    (['Drug Induced Liver Injury'], 1, 'Drug Induced Liver Injury', 'completed'),
+    ([], 0, '阈值命中：无', 'completed'),
+    (None, 0, '无法核对', 'partial'),
+    ([], 1, '无法核对', 'partial'),
+])
+def test_home_reads_legacy_screening_flags_without_endpoint_values(evidence, tmp_path, names, count, expected, status):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    row = evidence['candidates'][1]
+    row['admet'] = {'total_endpoints': 27, 'risk_count': count}
+    if names is not None:
+        row['admet']['risk_names'] = names
+    evidence['candidates'] = [row]
+    model = ReadModel(dict(source='admet', field='screening_flags', positions=[], endpoints=[],
+                           scope='existing', remaining=''))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'flags.sqlite'), model)
+    result, frames = run_web_turn(handler, '翻一下刚才那张单子，有没有亮灯的？',
+                                  [{'candidate_evidence': evidence}], 'owner')
+    assert result['status'] == status and expected in result['content']
+    if status == 'completed':
+        assert 'CCN' in result['content'] and '不能证明' in result['content']
+    else:
+        assert '阈值命中：无' not in result['content']
+    assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+@pytest.mark.parametrize('label,status,fragment', [('甲样', 'completed', '未核验'), ('乙样', 'partial', '无法确认')])
+def test_screening_read_binds_report_label_to_its_input_structure(evidence, label, status, fragment):
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    row = evidence['candidates'][1]
+    row['admet'] = {'risk_count': 1, 'risk_names': ['DILI']}
+    evidence.update(candidates=[row], query='预测甲样（SMILES: CCN）的 ADMET。')
+    query = f'那张报告给{label}圈出了哪些项目？'
+    turn = WebTurnProjection(query, 'owner', [{'candidate_evidence': evidence}])
+    read = dict(source='admet', field='screening_flags', positions=[], endpoints=[], scope='existing',
+                remaining='', subject_ref=label)
+    answer = read_result(turn, read, enable_tools=False)
+    assert answer['status'] == status and fragment in answer['content']
+    assert ('DILI' in answer['content']) == (status == 'completed')
+
+
+def test_screening_flags_keep_row_numbers_session_and_source(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    for row, name in zip(evidence['candidates'], ('first marker', 'second marker')):
+        row['admet'] = {'risk_count': 1, 'risk_names': [name]}
+    def read(positions, session='owner'):
+        return read_admet_evidence(evidence, session, positions=positions, operation='screening_flags', endpoints=[])
+    assert read([])['status'] == 'needs_clarification'
+    assert read([3])['status'] == 'needs_clarification'
+    ordered = read([2, 1])['content']
+    assert ordered.index('候选 2 `CCN`') < ordered.index('second marker') < ordered.index('候选 1 `CCO`')
+    assert read([1], 'other')['status'] == 'not_calculated'
+    evidence['candidates'][0]['sources'] = []
+    partial = read([1, 2])
+    assert partial['status'] == 'partial' and 'second marker' in partial['content']
+    assert 'first marker' not in partial['content']
