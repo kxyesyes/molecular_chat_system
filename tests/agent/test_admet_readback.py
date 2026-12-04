@@ -946,3 +946,16 @@ def test_screening_flags_keep_row_numbers_session_and_source(evidence):
     partial = read([1, 2])
     assert partial['status'] == 'partial' and 'second marker' in partial['content']
     assert 'first marker' not in partial['content']
+
+
+def test_screening_read_reuses_candidate_focus_without_carrying_a_numeric_endpoint(evidence):
+    from src.web.web_business import WebTurnProjection
+    evidence['read_focus'] = {'positions': [2], 'endpoints': ['DILI']}
+    evidence['candidates'][1]['admet'] = {'risk_count': 1, 'risk_names': ['saved marker']}
+    turn = WebTurnProjection('它那一行亮了哪些灯？', 'owner', [{'candidate_evidence': evidence}])
+    answer = turn.read_admet('screening_flags', [], [])
+    assert answer['status'] == 'completed' and '候选 2 `CCN`' in answer['content']
+    assert 'saved marker' in answer['content'] and 'DILI' not in answer['content']
+    assert turn.entry['candidate_evidence']['read_focus'] == {'positions': [2], 'endpoints': []}
+    numeric = turn.read_admet('value', ['DILI'], [2])
+    assert numeric['status'] == 'partial' and 'DILI 未返回可核对的预测值' in numeric['content']

@@ -695,9 +695,11 @@ class WebTurnProjection:
             chosen = {ENDPOINT_ALIASES.get(name.casefold(), name).casefold() for name in endpoints or ()}
             if not explicit or chosen != {name.casefold() for name in explicit}:
                 return self._clarify_admet_read('请确认用于判断实际效果的预测指标。')
-        if not endpoints and operation != 'screening_flags':
+        if not endpoints:
             endpoints = focus.get('endpoints', [])
-        if catalog and operation != 'screening_flags':
+        if operation == 'screening_flags':
+            endpoints = []
+        elif catalog:
             endpoints, unresolved, directions = bind_admet_endpoints(
                 catalog['endpoints'], endpoints, query, positive, endpoint_refs or {}, judgment, directions)
             if operation in ('value', 'compare') and len(endpoints) == 1:
