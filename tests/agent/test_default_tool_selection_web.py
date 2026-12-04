@@ -217,7 +217,9 @@ def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_go
 
     async def run():
         followup = '只给较轻的那个查 Lipinski 规则。'
+        missing_dependency_repaired = False
         async def respond(payload):
+            nonlocal missing_dependency_repaired
             prompt = json.loads(payload['messages'][-1]['content'])
             if 'subjects' in prompt:
                 ids = list(prompt['subjects'])
@@ -240,6 +242,12 @@ def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_go
                 dict(tool_name='drug_likeness_assessment', arguments={'smiles': [winner]}),
             ]}
             if 'review_rule_subjects' in prompt:
+                if not prompt.get('feedback'):
+                    return dict(version='1', action='tool', tool_name='plan_goal', purpose='选择候选',
+                                arguments={'steps': [args['steps'][-1]]})
+                assert 'dependency' in prompt['feedback']
+                assert all(row['tool_name'] == 'property_calculator' for row in observations)
+                missing_dependency_repaired = True
                 args['dependency'] = dict(field='molecular_weight', order='min',
                                           subject_ids=list(prompt['review_rule_subjects']))
             return dict(version='1', action='tool', tool_name='plan_goal', purpose='只检查较轻分子', arguments=args)
@@ -260,6 +268,7 @@ def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_go
                     receipt, = store.get_run(result['trace_id'])['metadata']['goal_receipts']
                     assert receipt['provenance']['input_digest'] == EvidenceLedger.output_digest(
                         ['drug_likeness_assessment', receipt['tool_version'], {'query': winner}])
+                assert missing_dependency_repaired
             async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as fresh:
                 await fresh.ready()
                 frames = await fresh.turn({'type': 'goal_start', 'message': followup, 'enable_tools': True})

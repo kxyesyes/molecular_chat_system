@@ -1240,12 +1240,12 @@ def test_native_rank_goal_can_measure_before_binding_the_followup(revision):
             proposal = plan(batch)
             proposal.arguments['mass_difference'] = {'subject': 'min', 'reference': 'max'}
             return proposal
-        if n == 4 or n == 3 and revision in ('direct', 'echo_difference'):
+        if n == 4:
             return finish('r1', 'r2')
         assert tools.calls == [batch] and payload['observations'][0]['facts'] == rows
-        if revision == 'direct':
+        if n == 2 and revision == 'direct':
             return plan(rules)
-        if revision == 'echo_difference':
+        if n == 2 and revision == 'echo_difference':
             proposal = plan(rules)
             proposal.arguments['mass_difference'] = {'subject': 'min', 'reference': 'max'}
             return proposal
@@ -1288,13 +1288,15 @@ def test_followup_difference_needs_a_current_batch_and_bounded_repair(fault):
     assert state.model_requests <= 3
 
 
-@pytest.mark.parametrize('case', ['lighter', 'heavier', 'wrong_row', 'tie', 'stale', 'wrong_order', 'ambiguous'])
-def test_single_rule_proposal_can_bind_directly_to_the_published_rank_operand(case):
+@pytest.mark.parametrize('case', ['lighter', 'heavier', 'missing_dependency', 'wrong_row', 'tie', 'stale',
+                                  'wrong_order', 'reordered_facts', 'ambiguous'])
+def test_single_rule_proposal_binds_the_model_ranking_to_the_published_batch(case):
     tools = Tools()
     batch = {'smiles': ['CCO', 'CCN']}
     key = tools.bind(PROPERTY[0], batch, user_texts=batch['smiles']).key
     values = [dict(smiles=s, molecular_weight=w) for s, w in zip(batch['smiles'], (46, 46 if case == 'tie' else 45))]
-    prior = {key: dict(tool_name=PROPERTY[0], arguments=batch, ok=True, facts=values, message='verified',
+    prior = {key: dict(tool_name=PROPERTY[0], arguments=batch, ok=True,
+                      facts=values[::-1] if case == 'reordered_facts' else values, message='verified',
                       source_trace_id='published', source_evidence_id='original')}
     query = '只给较轻的那个查 Lipinski，另一个沿用刚才的结果，标出你选中了谁。'
     if case in ('heavier', 'ambiguous'):
@@ -1306,7 +1308,13 @@ def test_single_rule_proposal_can_bind_directly_to_the_published_rank_operand(ca
         tools.version += 1
     proposed = (RULES[0], {'smiles': ['CCO' if case in ('heavier', 'wrong_row') else 'CCN']})
     async def decide(payload, n):
-        return plan(proposed) if n == 1 else finish('p1', 'r1')
+        if n > 1:
+            return finish('p1', 'r1')
+        proposal = plan(proposed)
+        if case not in ('missing_dependency', 'ambiguous'):
+            proposal.arguments['dependency'] = dict(field='molecular_weight',
+                order='max' if case == 'heavier' else 'min', subject_ids=list(state.rank_subjects))
+        return proposal
     answer = asyncio.run(run(state, Model(decide), tools, calls=2))
     valid = case in ('lighter', 'heavier')
     assert (answer['status'] == 'completed') is valid

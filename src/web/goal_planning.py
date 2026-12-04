@@ -741,6 +741,8 @@ class _GoalRun:
         if not observation['ok']:
             raise ValueError('本批性质计算未完成，无法确定应检查哪个候选。')
         rows = observation['facts']
+        if [row.get('smiles') for row in rows] != dependency['smiles']:
+            raise ValueError('性质记录的候选或顺序与本批不一致，无法确定应检查哪个分子。')
         field = dependency['field']
         values = raw_descriptor_values(rows, field)
         if values is None:
@@ -1223,18 +1225,6 @@ class _GoalRun:
                     self.rule_subjects = self.offered_rule_subjects
                     self.rule_goal = ''
                     return self._revise_rank_plan('请用 dependency 说明规则检查与排序的关系，再使用原批次的编号。')
-                if (revision == 1 and self._review_rule_scope() and len(steps) == 1
-                        and steps[0].tool_name == 'drug_likeness_assessment' and len(steps[0].arguments['smiles']) == 1):
-                    from .default_tool_selection import bind_rule_dependency
-                    subjects = [v for k, v in self.review_subjects.items() if k.startswith('smiles:')]
-                    batches = [r for r in self.observations.values() if r['tool_name'] == 'property_calculator' and r['ok']]
-                    if (len(batches) == 1 and batches[0]['arguments']['smiles'] == subjects
-                            and [row['smiles'] for row in batches[0]['facts']] == subjects):
-                        dependency = bind_rule_dependency(None, self.review_subjects, self.review_query, infer_explicit=True)
-                        if dependency is not None:
-                            self.rule_dependency = dependency
-                            self.rule_subjects = self.review_subjects
-                            self.rule_goal = self.state.goal.strip()
                 for step in steps:
                     if step.tool_name in self.forbidden_checks:
                         raise ValueError

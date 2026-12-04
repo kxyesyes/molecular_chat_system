@@ -196,7 +196,7 @@ from selected_smiles. Ask a clarification if the rows or field are ambiguous. Ne
 or difference. This comparison reads existing evidence and does not authorize a fresh scientific call."""
 
 
-def bind_rule_dependency(rule, subjects, query, *, infer_explicit=False):
+def bind_rule_dependency(rule, subjects, query):
     """Verify a proposed ranking against this goal's complete, ordered subject slots."""
     criteria = set()
     for subject in _RANKED_RULE_SUBJECT.finditer(query):
@@ -211,9 +211,6 @@ def bind_rule_dependency(rule, subjects, query, *, infer_explicit=False):
     if _WHOLE_BATCH_RULES.search(query):
         raise ValueError("请对本次指定的全部候选检查类药规则。")
     ids = [key for key in subjects if key.startswith("smiles:")]
-    if infer_explicit and rule is None and len(criteria) == 1:
-        field, order = next(iter(criteria))
-        rule = {'field': field, 'order': order, 'subject_ids': ids}
     if (type(rule) is not dict or set(rule) - {"display_order"} != {"field", "order", "subject_ids"}
             or rule.get("display_order", "input") not in ("ascending", "descending", "input")
             or rule["field"] not in ("molecular_weight", "logp") or rule["order"] not in ("min", "max")
