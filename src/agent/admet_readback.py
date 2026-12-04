@@ -146,7 +146,8 @@ def admet_read_catalog(evidence, session_id):
             'previous_operation': {k: saved[k] for k in ('field', 'minuend', 'subtrahend') if k in saved}}
 
 
-def bind_admet_endpoints(catalog, proposed, query, positive, refs, judgment, directions, *, outcome_focus=None):
+def bind_admet_endpoints(catalog, proposed, query, positive, refs, judgment, directions, *,
+                         outcome_focus=None, confirmed_refs=None):
     """Bind criteria to the requested evidence, separately from the outcome it might support."""
     names = {**ENDPOINT_ALIASES, **{key.casefold(): key for key in catalog}}
     if outcome_focus is not None:
@@ -177,7 +178,14 @@ def bind_admet_endpoints(catalog, proposed, query, positive, refs, judgment, dir
         else:
             bound.append(key)
     if outcome_focus is not None:
-        supported = list(dict.fromkeys([*explicit, *(key for key in bound if key in refs)]))
+        confirmed = confirmed_refs or {}
+        supported = list(dict.fromkeys(explicit))
+        for key in bound:
+            if key in refs and key not in supported:
+                if confirmed.get(key) == refs[key]:
+                    supported.append(key)
+                else:
+                    unresolved.append(key)
         if not judgment and len(set(explicit)) > 1 and set(proposed) != set(explicit):
             # Without a quoted outcome, an extra endpoint name can be the outcome itself.
             return [], supported, None
@@ -186,7 +194,7 @@ def bind_admet_endpoints(catalog, proposed, query, positive, refs, judgment, dir
             negated = mentioned - {names[m[0].casefold()] for m in matcher.finditer(positive)}
             inherited = outcome_focus or (catalog if len(catalog) == 1 else [])
             supported = [key for key in inherited if key in catalog and key not in negated]
-        unresolved.extend(key for key in bound if key not in supported)
+        unresolved.extend(key for key in bound if key not in supported and key not in unresolved)
         return ([] if unresolved else supported), unresolved, None
     selected = list(dict.fromkeys([*bound, *explicit]))
     return selected, unresolved, directions if selected == proposed else None

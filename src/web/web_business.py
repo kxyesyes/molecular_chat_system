@@ -586,7 +586,7 @@ class WebTurnProjection:
         rows = record.get('candidates')
         return record, rows if isinstance(rows, list) else []
 
-    def admet_read_result(self, read, *, query=None):
+    def admet_read_result(self, read, *, query=None, confirmed_refs=None):
         if 'field' not in read:
             return self._clarify_admet_read('请说明要查看的候选、ADMET 端点和所需结果。')
         return self.read_admet(read['field'], read['endpoints'], read['positions'], query=query,
@@ -594,7 +594,7 @@ class WebTurnProjection:
                                include_explanation=read.get('include_explanation', False),
                                model_source_ref=read.get('model_source_ref'),
                                judgment=read.get('judgment'), directions=read.get('directions'),
-                               endpoint_refs=read.get('endpoint_refs'))
+                               endpoint_refs=read.get('endpoint_refs'), confirmed_refs=confirmed_refs)
 
     def _clarify_admet_read(self, message):
         evidence, rows = self._prior_candidate_rows()
@@ -604,7 +604,7 @@ class WebTurnProjection:
 
     def read_admet(self, operation, endpoints, positions, *, minuend=None, subtrahend=None,
                    include_explanation=False, quoted_values=None, query=None, judgment=None, directions=None,
-                   endpoint_refs=None, model_source_ref=None):
+                   endpoint_refs=None, model_source_ref=None, confirmed_refs=None):
         from src.agent.admet_readback import (
             PAIR_DIFFERENCES, admet_read_catalog, bind_admet_endpoints, default_pair_order, read_admet_evidence,
             requests_model_source,
@@ -666,7 +666,8 @@ class WebTurnProjection:
         if catalog:
             endpoints, unresolved, directions = bind_admet_endpoints(
                 catalog['endpoints'], endpoints, query, positive, endpoint_refs or {}, judgment, directions,
-                outcome_focus=catalog['focus'].get('endpoints', []) if operation == 'assess_outcome' else None)
+                outcome_focus=catalog['focus'].get('endpoints', []) if operation == 'assess_outcome' else None,
+                confirmed_refs=confirmed_refs)
             if operation == 'assess_outcome' and not endpoints:
                 return self._clarify_admet_read('请确认用于判断实际效果的预测指标。')
             if operation in ('value', 'compare') and len(endpoints) == 1:

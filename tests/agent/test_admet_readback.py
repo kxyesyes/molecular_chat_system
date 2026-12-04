@@ -358,6 +358,37 @@ def test_model_cannot_guess_an_unfocused_outcome_endpoint(evidence, judgment):
     answer = view.read_admet('assess_outcome', ['DILI'], [2], judgment=judgment)
     assert answer['status'] == 'partial' and answer['awaiting_admet_clarification']
     assert '0.40007' not in answer['content']
+    quoted = view.read_admet('assess_outcome', ['DILI'], [2], judgment=judgment, endpoint_refs={'DILI': '这个分数'})
+    assert quoted['status'] == 'partial' and '0.40007' not in quoted['content']
+
+
+@pytest.mark.parametrize('phrase,endpoint,focus,resolution,expected', [
+    ('这个分数', 'DILI', [], None, None),
+    ('这个分数', 'DILI', [], '@current', None),
+    ('这个分数', 'DILI', ['DILI'], 'absent_column', None),
+    ('这个分数', 'DILI', ['DILI'], '@current', '0.40007'),
+    ('溶进水里的能力', 'Solubility_AqSolDB', [], 'Solubility_AqSolDB', '-1.234'),
+    ('溶进水里的能力', 'DILI', ['DILI'], 'Solubility_AqSolDB', '-1.234'),
+])
+def test_outcome_uses_an_indirect_criterion_only_when_pi_can_identify_it(
+        evidence, tmp_path, phrase, endpoint, focus, resolution, expected):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    query = f'单凭第二项的{phrase}，可以排除风险吗？'
+    evidence['read_focus'] = {'positions': [2], 'endpoints': focus}
+    model = ReadModel(dict(source='admet', field='assess_outcome', endpoints=[endpoint], positions=[2],
+        judgment='排除风险', endpoint_refs={endpoint: phrase}, scope='existing', remaining=''),
+        {'matches': {phrase: resolution}})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'criteria.sqlite'), model)
+    answer, frames = run_web_turn(handler, query, [{'candidate_evidence': evidence}], 'owner')
+    assert answer['status'] == ('completed' if expected else 'partial') and len(model.calls) == 2
+    payload = json.loads(model.calls[1][-1]['content'])
+    assert payload['phrases'] == [phrase] and set(payload) == {'phrases', 'endpoints'}
+    assert 'DILI' in payload['endpoints'] and 'Solubility_AqSolDB' in payload['endpoints']
+    for value in ('-1.234', '0.40007'):
+        assert (value in answer['content']) == (expected == value)
+    assert not any(f.get('tool_result_sequence') for f in frames)
 
 
 def test_an_outcome_judgment_uses_a_new_basis_or_a_single_owned_column(evidence):
