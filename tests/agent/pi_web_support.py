@@ -30,6 +30,7 @@ class PlannedWebModel:
     def __init__(self):
         self.messages = []
         self.errors = []
+        self.displayed_read = {}
 
     async def generate(self, *args, **kwargs):
         pytest.fail('scientific presentation must not invoke model prose generation')
@@ -46,7 +47,7 @@ class PlannedWebModel:
                 # This fixture scripts compiled obligations. A structured read it did not
                 # select is an abstention, rather than a malformed scientific protocol.
                 decision = FinishDecision(version='1', action='finish', response_kind='chat',
-                                          text='{}', evidence_ids=[])
+                                          text=json.dumps(self.displayed_read), evidence_ids=[])
                 return DecisionResponse(decision, None, 'read-' + str(len(self.messages)), {})
             marker = '. Immutable result requirements (not a tool sequence): '
             requirements, _ = json.JSONDecoder().raw_decode(prompt.split(marker, 1)[1])

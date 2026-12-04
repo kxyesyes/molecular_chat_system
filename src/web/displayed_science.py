@@ -68,7 +68,7 @@ def descriptor_rows(projection):
     batch, single = context.get('batch_property_evidence'), context.get('property_evidence')
     if batch:
         return context, batch['rows']
-    if single:
+    if single and single.get('canonical_smiles'):
         row = single.get('descriptor_row') or single
         return context, [{**row, 'smiles': single['canonical_smiles']}]
     # A mixed scientific workflow can publish descriptor cells inside its candidate table.
