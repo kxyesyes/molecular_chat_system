@@ -20,11 +20,40 @@ QUESTIONS = [QUESTION,
 ]
 
 
+def test_unresolved_rule_question_with_a_table_cannot_start_a_goal(actual_app):
+    async def run():
+        async def respond(payload):
+            if any(t.get('function', {}).get('name') == 'ordinary_intent' for t in payload.get('tools', [])):
+                return intent_http_response('uncertain', unresolved=True)
+            return chat_decision('{"route":"new_work"}')
+
+        async with actual_app(ordinary_policy=None, respond=respond) as built:
+            async with ActualSocket(built.app, await cookie_for(built.app)) as socket:
+                await socket.ready()
+                from tests.agent.test_displayed_science_intent import descriptor_table
+                sender, = built.app.decision_runtime.sockets
+                table = descriptor_table()
+                table['batch_property_evidence'].update(session_id=sender.scope['agent_session_id'], tool_version='1')
+                sender.scientific_memory[:] = [table]
+                frames = await socket.turn({'message': '这份 Lipinski 到底该怎么看？'})
+                assert not any(f.get('type') == 'goal_progress' for f in frames)
+                result = result_of(frames)
+                assert result['status'] == 'rejected'
+                assert '解释' in result['final_answer'] and '检查' in result['final_answer']
+                from src.web.property_comparison import descriptor_context
+                retained = descriptor_context(sender.scientific_memory, sender.scope['agent_session_id'])
+                assert retained['batch_property_evidence'] == table['batch_property_evidence']
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('query,previous', [
     ('为什么 Ki 和 IC50 不能当作同一个指标？', False),
     ('科研新人常把 ADMET 模型不可用理解成化合物安全，错在哪里？', False),
     ('如果软件提示活性模型不可用，这代表分子没有活性吗？', True),
     ('为什么通过 Lipinski 规则仍不能证明一种药物安全？', True),
+    ('拿到 Lipinski 全通过的报告，就能对药物安全性下结论了吗？', True),
+    ('即使第二个分子通过 Lipinski 规则，为什么也不能据此证明安全？', True),
 ])
 def test_unbound_concepts_are_interpreted_before_a_predictor_claim(actual_app, query, previous):
     async def run():
@@ -58,8 +87,10 @@ def test_unbound_concepts_are_interpreted_before_a_predictor_claim(actual_app, q
                     record = descriptor_table()
                     record['batch_property_evidence'].update(session_id=sender.scope['agent_session_id'],tool_version='1')
                     sender.scientific_memory[:] = [record]
-                result = result_of(await socket.turn({'message':query}))
-                assert result['success'] and stages == ['intent','answer'], (result, stages, b.protocol_errors)
+                frames = await socket.turn({'message':query})
+                result = result_of(frames)
+                assert not any(f.get('type') == 'goal_progress' for f in frames), 'Concept entered goal execution'
+                assert result.get('success') and stages == ['intent','answer'], (result, stages, b.protocol_errors)
                 if previous:
                     assert sender.scientific_memory[-1]['descriptor_carry']['batch_property_evidence'] == record['batch_property_evidence']
                 assert not b.app.agent_state_store.get_tool_executions(result['trace_id'])

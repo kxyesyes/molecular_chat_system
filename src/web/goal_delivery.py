@@ -26,7 +26,9 @@ def valid_goal_text(value, limit):
 
 def inherit_property_batch(state, history, owner, tools):
     """Hand the last delivered descriptor table to Pi under its producing version."""
-    from .default_tool_selection import requests_ranked_rule_check, selection_subjects
+    from .default_tool_selection import requests_ranked_rule_check, selection_subjects, table_rule_operation
+    from src.agent.contracts.displayed_row import descriptor_positions
+    from .goal_condition import threshold_request
     from .decision_chat import property_table
     from .property_comparison import descriptor_context
     if state.revision != 1 or state.previous or state.pending_candidate:
@@ -64,7 +66,11 @@ def inherit_property_batch(state, history, owner, tools):
     state.previous = {step.key: record}
     if state.filter_reply in ('preview', 'defer') and not explicit:
         state.referenced_smiles = tuple(values)
-    if not state.rule_dependency and requests_ranked_rule_check(state.goal):
+    if (len(values) >= 2 and not state.rule_dependency and not state.filter_reply
+            and (not context.get('property_evidence') or descriptor_positions(state.goal, len(values))
+                 or requests_ranked_rule_check(state.goal))
+            and table_rule_operation(state.goal, displayed=True)
+            and not threshold_request(state.goal, state.previous_condition)):
         state.rank_subjects = {f'smiles:{i}': value for i, value in enumerate(values, 1)}
 
 
@@ -239,10 +245,14 @@ async def execute_goal(runtime, handler, sender, turn, destination, *, model_hel
             batches = [r for r in state.completed_observations.values() if r['tool_name'] == 'property_calculator'
                        and len(r['facts']) > 1 and (r['revision'] > 0 or r.get('source_trace_id'))]
             if from_chat and len(batches) == 1:
-                from .property_rows import table_identity, table_record
+                from .property_rows import selected_property_evidence, table_identity, table_record
                 batch, = batches
                 table = table_record(batch, owner, trace)
                 turn.scientific_update[0]['batch_property_evidence'] = table
+                if state.checked_rule_smiles:
+                    positions = [i for i, row in enumerate(table['rows'], 1) if row['smiles'] == state.checked_rule_smiles]
+                    if len(positions) == 1:
+                        turn.scientific_update[0]['property_evidence'] = selected_property_evidence(table, positions[0])
                 if state.condition and state.condition.selected(table['rows']) is not None:
                     turn.scientific_update[0]['conditional_goal']['table'] = (table['trace_id'], table_identity(table))
             if from_chat:

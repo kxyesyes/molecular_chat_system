@@ -6,12 +6,12 @@ import time
 
 from src.agent.contracts.concept_request import is_concept_explanation
 from src.agent.contracts.decision import ClarifyDecision, DecisionProtocolError, FinishDecision, ToolDecision
-from src.agent.contracts.displayed_row import has_prediction_row
+from src.agent.contracts.displayed_row import descriptor_positions, has_prediction_row
 from src.agent.evidence_followup import MAX_CANDIDATES
 from src.agent.pi_runtime.provider import ModelProviderAdapter
 from src.agent.planning.request_parsing import positive_intent_text
 from src.agent.scientific_session.web_requirements import (
-    PREDICTION_SKILLS, forbidden_analysis_tools, readonly_operation_text,
+    PREDICTION_SKILLS, forbidden_analysis_tools, named_analysis_tools, readonly_operation_text,
 )
 from src.agent.tools.base_tool import BaseMolecularTool
 from src.agent.tools.molecular_input import MolecularInputMissing, _MARKER, parse_molecular_smiles
@@ -59,6 +59,18 @@ def eligible_default_question(query):
     operation = readonly_operation_text(query)
     return bool(operation and not re.search(r'只(?:解释|解读)|不(?:要)?计算', operation)
                 and not is_concept_explanation(query))
+
+
+def table_rule_operation(query, *, displayed=False):
+    """Admit a read-only rules operation without deciding which rows it applies to."""
+    operation = positive_intent_text(query)
+    tools = set(named_analysis_tools(operation))
+    if 'drug_likeness_assessment' not in tools and not requests_ranked_rule_check(operation):
+        return False
+    allowed = {'drug_likeness_assessment', 'property_calculator'}
+    if displayed:
+        allowed.add('candidate_ranker')
+    return tools <= allowed and eligible_default_question(query)
 
 
 def selection_subjects(query, *, referenced_smiles=(), for_read=False):
@@ -114,7 +126,6 @@ def selection_subjects(query, *, referenced_smiles=(), for_read=False):
 
 def requested_goal_checks(query, *, referenced_smiles=()):
     """Bind named checks to the subjects of their clauses, independent of Pi's steps."""
-    from src.agent.scientific_session.web_requirements import named_analysis_tools
     positive = positive_intent_text(query)
     all_subjects = selection_subjects(positive, referenced_smiles=referenced_smiles)
     checks = {}
@@ -196,7 +207,7 @@ from selected_smiles. Ask a clarification if the rows or field are ambiguous. Ne
 or difference. This comparison reads existing evidence and does not authorize a fresh scientific call."""
 
 
-def bind_rule_dependency(rule, subjects, query, *, infer_explicit=False):
+def bind_rule_dependency(rule, subjects, query):
     """Verify a proposed ranking against this goal's complete, ordered subject slots."""
     criteria = set()
     for subject in _RANKED_RULE_SUBJECT.finditer(query):
@@ -211,10 +222,7 @@ def bind_rule_dependency(rule, subjects, query, *, infer_explicit=False):
     if _WHOLE_BATCH_RULES.search(query):
         raise ValueError("请对本次指定的全部候选检查类药规则。")
     ids = [key for key in subjects if key.startswith("smiles:")]
-    if infer_explicit and rule is None and len(criteria) == 1:
-        field, order = next(iter(criteria))
-        rule = {'field': field, 'order': order, 'subject_ids': ids}
-    if (type(rule) is not dict or set(rule) - {"display_order"} != {"field", "order", "subject_ids"}
+    if (type(rule) is not dict or set(rule) - {"display_order", "position"} != {"field", "order", "subject_ids"}
             or rule.get("display_order", "input") not in ("ascending", "descending", "input")
             or rule["field"] not in ("molecular_weight", "logp") or rule["order"] not in ("min", "max")
             or len(ids) < 2 or rule["subject_ids"] != ids):
@@ -222,13 +230,43 @@ def bind_rule_dependency(rule, subjects, query, *, infer_explicit=False):
     if criteria and criteria != {(rule['field'], rule['order'])}:
         raise ValueError("拟选择的比较条件与请求不一致，请确认要检查的候选。")
     bound = {"field": rule["field"], "order": rule["order"], "smiles": [subjects[key] for key in ids]}
+    positions = descriptor_positions(query, len(ids))
+    position = rule.get('position', 1)
+    if type(position) is not int or not 1 <= position <= len(ids) or (positions or [1]) != [position]:
+        raise ValueError('排序名次必须与原问题指定的位置一致，且在本批范围内。')
+    if position != 1:
+        bound['position'] = position
+    if positions and rule.get('display_order') in ('ascending', 'descending'):
+        expected = 'ascending' if rule['order'] == 'min' else 'descending'
+        if rule['display_order'] != expected:
+            raise ValueError('所取名次必须沿已声明的表格排序方向计算。')
     if "display_order" in rule:
         bound["display_order"] = rule["display_order"]
     return bound
 
 
+def bind_rule_scope(rule, subjects, query):
+    """Bind a plan to literal original rows, a verified ranking, or the full batch."""
+    positions = descriptor_positions(query, len(subjects))
+    sorting = 'candidate_ranker' in named_analysis_tools(positive_intent_text(query))
+    if isinstance(rule, dict) and set(rule) == {'display_rows'}:
+        claimed = rule['display_rows']
+        if (not positions or type(claimed) is not list or claimed != positions
+                or any(type(i) is not int or f'smiles:{i}' not in subjects for i in claimed)
+                or len(set(positions)) != len(positions) or sorting or requests_ranked_rule_check(query)):
+            raise ValueError('请按本批原表中明确指定的编号选择候选。')
+        return None, tuple(subjects[f'smiles:{i}'] for i in positions)
+    dependency = bind_rule_dependency(rule, subjects, query)
+    if sorting and (not dependency or dependency.get('display_order') not in ('ascending', 'descending')):
+        raise ValueError('请明确本批如何按已核验的性质排序。')
+    if not dependency and (positions or requests_ranked_rule_check(query)):
+        raise ValueError('请明确要检查原表中的哪一项，或按哪个性质和方向选择候选。')
+    return dependency, ()
+
+
 async def propose_default_tool(model, *, mode, query, subjects, catalog, input_limit, timeout_seconds,
-                               descriptor_table=None, max_tokens=512, rank_then_check=False, reserve_review=None):
+                               descriptor_table=None, max_tokens=512, rank_then_check=False, reserve_review=None,
+                               ordered_rule_subjects=None):
     """Return one chat/clarification or a proposal with server-resolved GoalTools arguments."""
     unavailable = ClarifyDecision(version="1", action="clarify",
         question="模型选择的分析步骤与本次输入或要求不符。请确认要检查的对象和所需结果。", missing_fields=["analysis"])
@@ -276,7 +314,16 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
             'Include every supplied SMILES ID in its given order. The executor will calculate and choose the row. '
             'If the requested dependency cannot be represented, use action "clarify" with question and missing_fields.'
         )
-    if can_compare:
+    if ordered_rule_subjects:
+        request['ordered_rule_table'] = list(ordered_rule_subjects.values())
+        instruction = ('Return a MedChat v1 decision. Resolve the ordinal in the whole query. If it refers to the original displayed '
+                        'order, call drug_likeness_assessment with the literal subject_ids from subjects. '
+                        'If it refers to the result of sorting ordered_rule_table, choose tool plan_goal with arguments '
+                        '{"dependency":{"field":"molecular_weight" or "logp","order":"min" or "max","position":one-based rank}}. '
+                        'Order min sorts lowest first, max highest first. Include display_order (ascending or descending) '
+                        'when asked to sort. The server supplies the complete original table. '
+                        'Never name a molecule for a rank computed by sorting. Clarify an unclear field, direction or reference.')
+    elif can_compare:
         request["descriptor_table"] = descriptor_table
         instruction += "\n" + _COMPARE
     content = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
@@ -295,6 +342,9 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
         from src.agent.decision_transport import model_failure_reason
         raise DecisionAdmissionError(model_failure_reason(response.error))
     decision = response.decision
+    if (ordered_rule_subjects and isinstance(decision, ToolDecision) and decision.tool_name != 'plan_goal'
+            and 'candidate_ranker' in named_analysis_tools(positive_intent_text(query))):
+        return unavailable
     if (not isinstance(decision, ClarifyDecision) and not rank_then_check and not can_compare
             and getattr(decision, 'tool_name', None) != 'plan_goal'):
         checks = requested_goal_checks(query)
@@ -318,7 +368,13 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
                 or not {"property_calculator", "drug_likeness_assessment"} <= available.keys()):
             return unavailable
         try:
-            dependency = bind_rule_dependency(rule, subjects, query)
+            if ordered_rule_subjects:
+                if not isinstance(rule, dict) or 'subject_ids' in rule:
+                    return unavailable
+                rule = {**rule, 'subject_ids': list(ordered_rule_subjects)}
+                dependency, _ = bind_rule_scope(rule, ordered_rule_subjects, query)
+            else:
+                dependency = bind_rule_dependency(rule, subjects, query)
         except ValueError:
             return unavailable
         return decision.model_copy(update={"arguments": {"dependency": dependency}})

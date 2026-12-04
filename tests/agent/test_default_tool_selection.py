@@ -294,6 +294,24 @@ def test_model_cannot_narrow_an_explicit_whole_batch_rules_check():
     assert isinstance(decision, ClarifyDecision)
 
 
+@pytest.mark.parametrize('claim', [
+    {'display_rows': [1]}, {'display_rows': [2.0]}, {'display_rows': [3]}, None,
+    {'field': 'molecular_weight', 'order': 'min', 'subject_ids': ['smiles:1', 'smiles:2']},
+    {'field': 'molecular_weight', 'order': 'min', 'position': True, 'subject_ids': ['smiles:1', 'smiles:2']},
+    {'field': 'molecular_weight', 'order': 'min', 'position': 2, 'display_order': 'descending',
+     'subject_ids': ['smiles:1', 'smiles:2']},
+])
+def test_row_claim_must_match_the_stated_ordinal_and_order(claim):
+    with pytest.raises(ValueError):
+        selection.bind_rule_scope(claim, {'smiles:1': 'CCO', 'smiles:2': 'CCN'}, '给第二行做 Lipinski。')
+
+
+def test_declared_sort_cannot_be_satisfied_by_the_original_row():
+    with pytest.raises(ValueError):
+        selection.bind_rule_scope({'display_rows': [2]}, {'smiles:1': 'CCO', 'smiles:2': 'CCN'},
+                                  '请按分子量升序排序，然后给第二行做 Lipinski。')
+
+
 def test_web_target_description_covers_real_function_lookup():
     from src.web.goal_tools import GoalTools
 

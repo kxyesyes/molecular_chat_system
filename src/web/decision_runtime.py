@@ -125,6 +125,8 @@ def terminal_message_for_reason(reason):
         return '请把更正后的 SMILES 和要执行的计算一起发来。'
     if reason == 'descriptor_row_out_of_range':
         return '所选序号超出了当前分子表的范围。请按表中的编号重新选择。'
+    if reason == 'table_rule_intent_unclear':
+        return '你希望我解释类药规则的含义，还是用它检查当前表中的分子？如果要检查，请说明选哪些分子。'
     if reason == 'prediction_row_clarification_required':
         return '请明确要预测的分子序号，或直接提交所选分子的 SMILES。'
     if reason == 'prediction_options_clarification_required':
@@ -1017,8 +1019,7 @@ class WebDecisionRuntime:
             binding, snapshot.model_dump_json(), None)
         return prepared, context
 
-    async def _classify_tool_free_consultation(self, sender, turn, model, generation, input_limit,
-                                              rejection='consultation_requires_clarification', independent=False):
+    async def _request_consultation_intent(self, sender, turn, model, generation, input_limit):
         if self.max_model_requests < 2:
             raise _SemanticFailure('model_budget_exhausted')
         if not callable(getattr(model, 'propose_ordinary_intent', None)):
@@ -1060,9 +1061,11 @@ class WebDecisionRuntime:
             if response.error.details.get('reason') == 'decision_input_budget_exceeded':
                 raise DecisionAdmissionError('decision_input_budget_exceeded')
             raise _SemanticFailure('consultation_intent_unavailable')
-        intent = response.intent
-        if independent and (intent.kind != 'general_knowledge' or intent.history_relation != 'none'):
-            return False
+        return response.intent, ordinary_history
+
+    async def _classify_tool_free_consultation(self, sender, turn, model, generation, input_limit,
+                                              rejection='consultation_requires_clarification'):
+        intent, ordinary_history = await self._request_consultation_intent(sender, turn, model, generation, input_limit)
         if (intent.unresolved or intent.kind not in {
                 'general_knowledge', 'conversation', 'capability', 'follow_up'}
                 or (intent.history_relation == 'prior_ordinary_turn' and not ordinary_history)):
@@ -1149,7 +1152,7 @@ class WebDecisionRuntime:
             if reason in {'input_budget_exceeded', 'molecular_input_required'}:
                 result.error = AgentExecutionError(AgentErrorCode.INVALID_INPUT, message, {'reason': reason})
             turn.scientific_update = [{'user': turn.payload.get('message', ''), 'agent_used': False}]
-            if reason == 'descriptor_row_out_of_range':
+            if reason in {'descriptor_row_out_of_range', 'table_rule_intent_unclear'}:
                 turn.scientific_update = [turn.scientific_projection.entry]
         if self.semantic:
             record = (turn.intent_journal.snapshot() if turn.intent_journal is not None else
@@ -1486,7 +1489,7 @@ class WebDecisionRuntime:
             self._finish_compiled_turn(sender, turn, context, result)
 
     async def _apply_default_selection(self, handler, sender, turn, destination, envelope, prepared, options,
-                                       *, conditional, only_prediction=None):
+                                       *, conditional, only_prediction=None, ordinal_rules=False):
         """Return the admitted Pi request, or deliver the explicitly selected read here."""
         from src.agent.contracts.decision import ToolDecision, ClarifyDecision
         from .default_tool_selection import chat_tool_catalog, eligible_default_question, propose_default_tool, selection_subjects
@@ -1501,7 +1504,7 @@ class WebDecisionRuntime:
         if projection.acknowledgement or SOCIAL_TURN.fullmatch(query) or not eligible_default_question(query):
             if prediction_operation_text(query) is None:
                 raise DecisionAdmissionError('prediction_row_clarification_required')
-            if only_prediction:
+            if only_prediction or ordinal_rules:
                 raise DecisionAdmissionError('request_clarification_required')
             return prepared
         prior = descriptor_context(projection.history, envelope.session_id)
@@ -1542,7 +1545,12 @@ class WebDecisionRuntime:
             positions = []
         row = rows[positions[0] - 1] if len(positions) == 1 else None
         row_smiles = {str(i): rows[i - 1]['smiles'] for i in positions}
-        subjects = selection_subjects(bind_descriptor_ordinals(query, row_smiles, row_count)) if positions else explicit
+        if ordinal_rules:
+            if not positions or explicit:
+                raise DecisionAdmissionError('request_clarification_required')
+            subjects = {f'smiles:{i}': rows[pos - 1]['smiles'] for i, pos in enumerate(positions, 1)}
+        else:
+            subjects = selection_subjects(bind_descriptor_ordinals(query, row_smiles, row_count)) if positions else explicit
         table = None
         row_by_smiles = {r['smiles']: i for i, r in enumerate(rows, 1)}
         if not only_prediction and batch and (not explicit or positions and set(explicit.values()) <= row_by_smiles.keys()):
@@ -1558,6 +1566,10 @@ class WebDecisionRuntime:
             if previous_batch:
                 subjects = {f'smiles:{i}': row['smiles'] for i, row in enumerate(rows, 1)}
         catalog = chat_tool_catalog(self.registry) if subjects else {}
+        ordered_rule_subjects = None
+        if ordinal_rules:
+            ordered_rule_subjects = {f'smiles:{i}': r['smiles'] for i, r in enumerate(rows, 1)}
+            catalog = {k: v for k, v in catalog.items() if k in ('property_calculator', 'drug_likeness_assessment')}
         if previous_batch:
             catalog = {name: entry for name, entry in catalog.items()
                        if name in {'property_calculator', 'drug_likeness_assessment'}}
@@ -1571,13 +1583,17 @@ class WebDecisionRuntime:
         proposal = await propose_default_tool(self.application.model, mode=self.wire_mode, query=query, subjects=subjects,
             catalog=catalog, descriptor_table=table, input_limit=handler._input_limit(), timeout_seconds=self.timeout_seconds,
             max_tokens=handler._model_max_tokens(self.application.model), rank_then_check=conditional,
-            reserve_review=lambda: self._reserve_display_review(turn))
+            reserve_review=lambda: self._reserve_display_review(turn), ordered_rule_subjects=ordered_rule_subjects)
         if turn.cancel_event.is_set():
             raise asyncio.CancelledError()
         if isinstance(proposal, ClarifyDecision):
             from src.agent.scientific_session.decision_clarification import checked_clarification_question
             raise DecisionAdmissionError('request_clarification_required',
                 question=checked_clarification_question(proposal.question))
+        if ordinal_rules and (not isinstance(proposal, ToolDecision)
+                or proposal.tool_name != 'drug_likeness_assessment'
+                and not (proposal.tool_name == 'plan_goal' and proposal.arguments.get('dependency'))):
+            raise DecisionAdmissionError('request_clarification_required')
         if not isinstance(proposal, ToolDecision):
             if only_prediction or conditional:
                 raise DecisionAdmissionError('request_clarification_required')
@@ -1598,7 +1614,7 @@ class WebDecisionRuntime:
         if proposal.tool_name == 'plan_goal':
             from .goal_delivery import execute_chat_goal
             bound_row = ((card.canonical_smiles,) if card else
-                         (row['smiles'],) if row and list(subjects.values()) == [row['smiles']] else ())
+                         (row['smiles'],) if row and not ordinal_rules and list(subjects.values()) == [row['smiles']] else ())
             await execute_chat_goal(self, handler, sender, turn, destination,
                 referenced_smiles=bound_row, dependency=proposal.arguments.get('dependency'))
             return None
@@ -1774,6 +1790,8 @@ class WebDecisionRuntime:
         if self.full_web and turn.waiting is not None and tool_free_consultation_requested(turn.payload['message']):
             raise DecisionAdmissionError('consultation_requires_clarification')
         conditional_selection = False
+        ordinal_rules = False
+        table_rule_goal = None
         used_displayed_row = False
         quantity_prediction = None
         if self.full_web and turn.waiting is None:
@@ -2529,21 +2547,6 @@ class WebDecisionRuntime:
                     if await bind_candidate_workflow(self, handler, turn, envelope.query):
                         await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
                         return
-                if (turn.scientific_plan.missing_fields == ('smiles',) and envelope.reference is None
-                        and envelope.selection is None):
-                    from .property_comparison import descriptor_context, referenced_descriptor_row
-                    prior = descriptor_context(projection.history, envelope.session_id)
-                    try:
-                        row = referenced_descriptor_row(envelope.query, prior)
-                    except ValueError:
-                        raise DecisionAdmissionError('prediction_row_clarification_required') from None
-                    if row:
-                        bound = compiler.compile(f"{compile_query}\nSMILES: {row['smiles']}")
-                        if (bound.status == 'ready' and bound.canonical_smiles == row['smiles']
-                                and set(bound.required_tools) <= {'property_calculator', 'drug_likeness_assessment'}):
-                            turn.scientific_plan = bound
-                            projection.repeated_batch = prior['batch_property_evidence']
-                            used_displayed_row = True
             execution_payload = turn.payload if turn.tool_free_consultation else {**turn.payload, 'message': (
                 projection.query if (projection.property_explanation is not None
                                      or projection.mixed_execution_query is not None)
@@ -2553,25 +2556,44 @@ class WebDecisionRuntime:
                 execution_payload = {**turn.payload, 'message': (
                     quantity_prediction.prediction or quantity_prediction.pending_prediction)}
             # A flat workflow cannot bind a later check to the winner of an earlier comparison.
-            from .default_tool_selection import eligible_default_question, requests_ranked_rule_check, selection_subjects
+            from .default_tool_selection import requests_ranked_rule_check, selection_subjects, table_rule_operation
             if (not turn.tool_free_consultation and envelope.enable_tools and envelope.reference is None
-                    and envelope.selection is None
-                    and requests_ranked_rule_check(envelope.query)
+                    and envelope.selection is None and table_rule_operation(envelope.query, displayed=bool(table))
                     and (turn.scientific_plan is None or turn.scientific_plan.missing_fields == ('smiles',)
+                         or table.get('batch_property_evidence') and turn.scientific_plan.missing_capabilities == ('ranking',)
                          or turn.scientific_plan.status == 'ready' and
                          set(turn.scientific_plan.required_tools) <= {'property_calculator', 'drug_likeness_assessment'})):
                 subjects = selection_subjects(envelope.query)
-                conditional_selection = len(subjects) > 1
-                if not subjects and eligible_default_question(envelope.query):
+                conditional_selection = (len(subjects) > 1 and requests_ranked_rule_check(envelope.query)
+                                         and not (turn.scientific_plan and turn.scientific_plan.missing_capabilities))
+                if not subjects and table.get('batch_property_evidence'):
                     from .goal_delivery import execute_goal, inherit_property_batch
                     from .goal_planning import GoalState
                     from .goal_tools import GoalTools
                     state = GoalState(envelope.query)
                     inherit_property_batch(state, projection.history, envelope.session_id, GoalTools(self.registry))
-                    if state.previous:
-                        turn.goal = state
-                        await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
-                        return
+                    from src.agent.contracts.displayed_row import descriptor_positions
+                    positions = descriptor_positions(envelope.query, len(table['batch_property_evidence']['rows']))
+                    if positions and not state.previous:
+                        raise DecisionAdmissionError('scientific_reference_unavailable')
+                    if state.rank_subjects:
+                        ordinal_rules = bool(positions)
+                        if not ordinal_rules:
+                            table_rule_goal = state
+            if (not ordinal_rules and turn.scientific_plan and turn.scientific_plan.missing_fields == ('smiles',)
+                    and envelope.reference is None and envelope.selection is None):
+                from .property_comparison import referenced_descriptor_row
+                try:
+                    row = referenced_descriptor_row(envelope.query, table)
+                except ValueError:
+                    raise DecisionAdmissionError('prediction_row_clarification_required') from None
+                if row:
+                    bound = ScientificObligationCompiler().compile(f"{compile_query}\nSMILES: {row['smiles']}")
+                    if (bound.status == 'ready' and bound.canonical_smiles == row['smiles']
+                            and set(bound.required_tools) <= {'property_calculator', 'drug_likeness_assessment'}):
+                        turn.scientific_plan = bound
+                        projection.repeated_batch = table['batch_property_evidence']
+                        used_displayed_row = True
         await self.application._refresh_llm_config_from_env()
         self._credit(turn)
         async with self._model_request(turn):
@@ -2583,6 +2605,7 @@ class WebDecisionRuntime:
                 generation = turn.model_generation
                 projection = turn.scientific_projection
                 standalone_concept = False
+                table_rule_request = table_rule_goal is not None or ordinal_rules
                 if turn.tool_free_consultation:
                     await self._classify_tool_free_consultation(sender, turn, model, generation, handler._input_limit())
                 elif (self.full_web and turn.waiting is None and turn.scientific_plan is not None
@@ -2597,7 +2620,7 @@ class WebDecisionRuntime:
                             sender, turn, model, generation, handler._input_limit(), rejection=None):
                         turn.tool_free_consultation = True
                         turn.scientific_plan = None
-                elif (self.full_web and turn.waiting is None and not turn.repeat_evaluation
+                elif table_rule_request or (self.full_web and turn.waiting is None and not turn.repeat_evaluation
                         and envelope.reference is None and envelope.selection is None
                         and not quantity_prediction and not projection.concept_history and not projection.mixed_execution_query
                         and execution_payload['message'] == envelope.query and not is_concept_explanation(envelope.query)
@@ -2608,7 +2631,7 @@ class WebDecisionRuntime:
                     from src.agent.contracts.consultation_request import unbound_molecular_question
                     from src.agent.contracts.displayed_row import has_prediction_row
                     records = projection.readback_contexts
-                    if (not mentions_assay_concentration(envelope.query)
+                    if table_rule_request or (not mentions_assay_concentration(envelope.query)
                             # The ordinary selector binds numbered inputs against this session's table.
                             and not (initial_catalog.get('descriptors') and has_prediction_row(envelope.query))
                             and not asks_about_given_information(envelope.query,
@@ -2616,12 +2639,25 @@ class WebDecisionRuntime:
                                 prior_candidate_context=records.get('prior_candidate_context'))
                             and unbound_molecular_question(envelope.query)):
                         turn.selection_model_requests += 1
-                        standalone_concept = await self._classify_tool_free_consultation(sender, turn, model,
-                            generation, handler._input_limit(), rejection=None, independent=True)
+                        intent, _ = await self._request_consultation_intent(sender, turn, model,
+                            generation, handler._input_limit())
+                        standalone_concept = (not intent.unresolved and intent.kind == 'general_knowledge'
+                                              and intent.history_relation == 'none')
+                        if table_rule_request and not standalone_concept and (
+                                intent.unresolved or intent.kind not in ('scientific_execution', 'mixed')):
+                            projection.entry['descriptor_carry'] = table
+                            raise DecisionAdmissionError('table_rule_intent_unclear')
                         if standalone_concept:
+                            ordinal_rules = False
                             turn.tool_free_consultation = True
                             turn.scientific_plan = None
                             projection._retain_acknowledged_results()
+                # An available table supplies inputs only after the current turn's intent is resolved.
+                if table_rule_goal is not None and not turn.tool_free_consultation:
+                    turn.goal = table_rule_goal
+                    await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn),
+                                       model_held=True)
+                    return
                 if (self.full_web and turn.waiting is None and projection is not None
                         and not turn.tool_free_consultation
                         and projection.mixed_activity_discussion and projection.mixed_history_view is None):
@@ -2657,6 +2693,11 @@ class WebDecisionRuntime:
                                 projection.mixed_history_view = {'content': explanation, 'status': 'completed'}
                 base = self.application.ordinary_capability_base if self.semantic else None
                 capability_generation = self.application.capability_generation if self.semantic else None
+                if ordinal_rules:
+                    await self._apply_default_selection(handler, sender, turn,
+                        allocation_sender or _TurnSender(sender, turn), envelope, None, {},
+                        conditional=False, ordinal_rules=True)
+                    return
                 if (
                     self.full_web
                     and turn.waiting is None
