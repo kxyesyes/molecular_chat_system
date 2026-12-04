@@ -604,12 +604,12 @@ def test_named_endpoint_followup_selects_matching_molecule_in_composite_evidence
             'molecular_weight': 45.08, 'logp': -0.035}}], 'properties')]}
     evidence = accepted_candidate_evidence(result, 'composite query', SESSION)
     history = [{'candidate_evidence': evidence}]
-    answer = WebTurnProjection('刚才 CCO 的 hERG 预测值是多少？', SESSION, history).followup(enable_tools=True)
+    answer = WebTurnProjection('刚才 CCO 的 hERG 预测值是多少？', SESSION, history).read_admet('value', ['hERG'], [])
     assert answer['status'] == 'completed'
     assert 'CCO' in answer['content'] and '0.01059' in answer['content']
-    missing = WebTurnProjection('刚才 CCN 的 hERG 预测值是多少？', SESSION, history).followup(enable_tools=True)
+    missing = WebTurnProjection('刚才 CCN 的 hERG 预测值是多少？', SESSION, history).read_admet('value', ['hERG'], [])
     assert missing['status'] == 'not_calculated' and '0.01059' not in missing['content']
-    foreign = WebTurnProjection('刚才 CCO 的 hERG 预测值是多少？', 'foreign', history).followup(enable_tools=True)
+    foreign = WebTurnProjection('刚才 CCO 的 hERG 预测值是多少？', 'foreign', history).read_admet('value', ['hERG'], [])
     assert foreign['status'] == 'not_calculated' and '0.01059' not in foreign['content']
     extra = WebTurnProjection('刚才 CCO 的 hERG 预测值是多少？再预测 CCN 的 ADMET。', SESSION, history).followup(enable_tools=True)
     assert extra is None

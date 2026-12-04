@@ -284,6 +284,8 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     if not positions and len(rows) > 1 and operation not in ('compare', *ASSESSMENTS):
         return {'content': '想查看本批的哪个候选？请提供编号或结构。', 'status': 'needs_clarification'}
     positions = list(dict.fromkeys(positions or range(1, len(rows) + 1)))
+    if operation == 'value' and not any(_prediction(rows[i - 1]) for i in positions):
+        return {'content': '所选候选没有可核对的 ADMET 预测记录。', 'status': 'not_calculated'}
     if quoted_values and any(i not in positions or key not in endpoints for i, key in quoted_values):
         return {'content': '引用的数值与当前指定的候选或端点不对应，请核对。', 'status': 'needs_clarification'}
     if operation in ('compare', *PRIORITY_READS) and len(positions) < 2:

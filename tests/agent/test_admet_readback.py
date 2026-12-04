@@ -851,6 +851,24 @@ def test_home_model_read_clarifies_with_the_original_table_for_a_followup_select
     assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
+@pytest.mark.parametrize('question', ['刚才 OCC 的 DILI 预测值是多少？', '帮我看一下 OCC 在 DILI 那列的读数。'])
+def test_named_home_read_checks_the_record_before_reporting_a_model_score(evidence, tmp_path, question):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    evidence['candidates'][0]['admet']['endpoints']['DILI']['value'] = 1.317
+    model = ReadModel(dict(source='admet', field='value', endpoints=['DILI'], positions=[2],
+                           scope='existing', remaining=''))
+    store = SQLiteAgentStateStore(tmp_path / 'named-read.sqlite')
+    handler = make_web_handler([], store, model)
+    result, _ = run_web_turn(handler, question, [{'candidate_evidence': evidence}], 'owner')
+    assert result['status'] != 'completed', result['content']
+    assert '1.317' not in result['content'] and '0.40007' not in result['content']
+    assert len(model.calls) == 1
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
 def test_home_value_read_skips_out_of_range_legacy_classification(evidence):
     from src.web.web_business import WebTurnProjection
     evidence['candidates'] = evidence['candidates'][:1]

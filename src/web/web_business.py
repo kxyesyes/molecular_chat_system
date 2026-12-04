@@ -1872,31 +1872,6 @@ class WebTurnProjection:
             r'(?:是否|是不是)(?:意味着|说明|证明)(?:这个|该)分子'
             r'(?:一定|必然)(?:会)?(?:导致|引起|造成)(?:人体)?(?:肝损伤|肝毒性)[？?]'
             r'\s*还需要哪些实验(?:来)?验证[？?。]?', self.query.strip(), re.I)
-        named_endpoint_question = re.fullmatch(
-            r'(?:刚才|上一轮|上次)\s*(?P<smiles>\S+)\s*的\s*'
-            r'(?P<endpoint>[A-Za-z][A-Za-z0-9_-]{0,99})\s*预测值是多少[？?。]?',
-            self.query.strip(), re.I)
-        if named_endpoint_question and enable_tools:
-            from src.agent.candidate_evidence_followup import _canonical
-            evidence = self.history[-1].get('candidate_evidence') if self.history else None
-            canonical = _canonical(named_endpoint_question.group('smiles'))
-            if canonical and isinstance(evidence, dict) and evidence.get('session_id') == self.session_id:
-                for row in evidence.get('candidates', []):
-                    if (row.get('canonical_smiles') != canonical or not any(
-                            source.get('tool_name') == 'admet_predictor' and source.get('evidence_id')
-                            for source in row.get('sources', []))):
-                        continue
-                    endpoints = row.get('admet', {}).get('endpoints', {})
-                    matches = [(key, value) for key, value in endpoints.items()
-                               if key.casefold() == named_endpoint_question.group('endpoint').casefold()]
-                    if len(matches) == 1:
-                        key, endpoint = matches[0]
-                        unit = '' if endpoint['unit'] in ('', '-', 'unknown') else ' ' + endpoint['unit']
-                        self.entry['candidate_evidence'] = deepcopy(evidence)
-                        return {'content': f"`{canonical}` 的 `{key}` 模型预测值为 {endpoint['value']:.4g}{unit}。",
-                                'status': 'completed'}
-            return {'content': '上一轮没有该分子可核对的端点预测记录，请提供结构并重新预测。',
-                    'status': 'not_calculated'}
         endpoint_safety_question = re.fullmatch(
             r'(?:刚才|上一轮|上次)(?:的)?\s*'
             r'(?P<names>[A-Za-z][A-Za-z0-9_-]{0,99}(?:\s*(?:、|和|与|及|,)\s*'
