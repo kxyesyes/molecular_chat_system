@@ -8,6 +8,8 @@ from itertools import groupby
 
 
 _ENDPOINT = re.compile(r'[A-Za-z0-9_-]{1,100}')
+_NUMBER = r'[+−-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]{1,3})?'
+_NUMBER_IN_TEXT = re.compile(r'(?<![A-Za-z0-9_.+−-])' + _NUMBER + r'(?![A-Za-z0-9_]|\.[0-9])')
 _MODEL_SOURCE = re.compile(r'版本|来源|出处|模型(?:名|信息)|(?:哪[个种一款]*|什么)模型|'
                            r'\b(?:version|provenance|source|model name|(?:which|what) model)\b', re.I)
 PAIR_DIFFERENCES = ('subtract', 'absolute_difference')
@@ -47,6 +49,11 @@ READ_INSTRUCTION = (
     'choose a difference field: it already returns the winner. For a numeric read that also asks '
     'for interpretation, meaning or causes, add include_explanation:true. Do not drop either request. '
     'Only if asked for the producing model or version, include model_source_ref quoting that request verbatim. '
+    'For a user-quoted score include number_refs with {literal,position,endpoint} for each cited cell. '
+    'Copy the signed numeric token verbatim as a JSON string and use the original row number and exact endpoint ID. '
+    'Account for every decimal or scientific-notation token in the read request: '
+    'use {literal,role:"context"} for a hypothetical value or other number not presented as a recorded score. '
+    'Omit row numbers and tokens marked % or ％. Other stated rates belong to context. '
     'For signed change, choose subtract and add two named integer row references to this JSON: '
     'minuend (the value from which another is taken, the final value for a change) and '
     'subtrahend (the amount taken away, the starting value for a change). '
@@ -80,10 +87,48 @@ def whole_table_sort(query, table):
                 directions=['lower' if directions[0] in ('升序', '从低到高', '从小到大') else 'higher'], remaining='')
 
 
+def _valid_number_ref(ref):
+    return (isinstance(ref, dict) and isinstance(ref.get('literal'), str) and len(ref['literal']) <= 48
+            and _NUMBER_IN_TEXT.fullmatch(ref['literal']) is not None
+            and (set(ref) == {'literal', 'role'} and ref['role'] == 'context'
+                 or set(ref) == {'literal', 'position', 'endpoint'} and type(ref['position']) is int
+                 and isinstance(ref['endpoint'], str) and _ENDPOINT.fullmatch(ref['endpoint']) is not None))
+
+
+def nonpercentage_numbers(query):
+    from src.agent.contracts.displayed_row import without_displayed_row_references
+    query = without_displayed_row_references(query)
+    return {m[0] for m in _NUMBER_IN_TEXT.finditer(query)
+            if not query[m.end():].lstrip().startswith(('%', '％'))}
+
+
+def quoted_scores(query, refs):
+    """Bind copied number tokens before checking them against the selected table cells."""
+    tokens = nonpercentage_numbers(query)
+    quotes = {}
+    covered = set()
+    for ref in refs:
+        literal = ref['literal']
+        if literal not in tokens:
+            raise ValueError('请按原问题核对所引数字，百分比与模型分数需要区分。')
+        covered.add(literal)
+        if 'position' in ref:
+            cell = (ref['position'], ref['endpoint'])
+            value = Decimal(literal.replace('−', '-'))
+            if cell in quotes and quotes[cell] != value:
+                raise ValueError('同一候选端点对应多个不同的引用数值，请确认要核对哪一个。')
+            quotes[cell] = value
+    if any('.' in token or 'e' in token.lower() for token in tokens - covered):
+        raise ValueError('请确认问题中的数值对应哪一行、哪个端点，或说明它是另设的条件。')
+    return quotes
+
+
 def valid_admet_read(read):
-    return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'model_source_ref', 'judgment', 'directions', 'endpoint_refs'}
+    return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'model_source_ref', 'judgment', 'directions', 'endpoint_refs', 'number_refs'}
             == {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'}
             and read['source'] == 'admet' and read['field'] in READ_FIELDS
+            and ('number_refs' not in read or isinstance(read['number_refs'], list)
+                 and all(_valid_number_ref(ref) for ref in read['number_refs']))
             and ('judgment' not in read or read['field'] == 'assess_outcome'
                  and isinstance(read['judgment'], str) and 0 < len(read['judgment']) <= 180)
             and ('directions' not in read or read['field'] in ('compare', *PRIORITY_READS)
@@ -231,6 +276,8 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     if not positions and len(rows) > 1 and operation not in ('compare', *ASSESSMENTS):
         return {'content': '想查看本批的哪个候选？请提供编号或结构。', 'status': 'needs_clarification'}
     positions = list(dict.fromkeys(positions or range(1, len(rows) + 1)))
+    if quoted_values and any(i not in positions or key not in endpoints for i, key in quoted_values):
+        return {'content': '引用的数值与当前指定的候选或端点不对应，请核对。', 'status': 'needs_clarification'}
     if operation in ('compare', *PRIORITY_READS) and len(positions) < 2:
         return {'content': '比较需要至少两个候选。', 'status': 'needs_clarification'}
 
@@ -263,15 +310,19 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                 missing = True
             else:
                 kind, unit = detail['task_type'], detail['unit']
-                display = str(value) if full_precision or operation == 'threshold' else format(value, '.4g' if quoted_values else '.8g')
-                if quoted_values and key in quoted_values and float(display) != quoted_values[key]:
-                    lines.append(f'{key} 的引用数值与上一轮显示值 {display} 不一致。')
+                quote = (quoted_values or {}).get((i, key))
+                display = str(value) if full_precision or operation == 'threshold' or quote is not None else format(value, '.8g')
+                if quote is not None and quote not in (Decimal(str(value)), Decimal(format(value, '.4g')),
+                                                        Decimal(format(value, '.8g'))):
+                    lines.append(f'{key} 的引用数值与记录值 {display} 不一致。')
                     missing = True
                 else:
                     values.append((value, subject, (kind, unit, version)))
                     label = '分类预测' if kind == 'classification' else '回归预测'
                     suffix = f' {unit}' if unit != '-' else ''
                     lines.append(f'{key}（{label}）为 {display}{suffix}。')
+                    if quote is not None and quote != Decimal(str(value)):
+                        lines.append(f'引用值 {quote} 与舍入后的显示值一致。')
                     if operation == 'threshold':
                         threshold, hit = detail.get('threshold'), detail.get('hit')
                         if (kind == 'classification' and type(threshold) in (int, float)

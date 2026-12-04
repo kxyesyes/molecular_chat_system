@@ -120,6 +120,10 @@ def has_prediction_row(query):
     return _PREDICTION_ROW.search(query) is not None
 
 
+def without_displayed_row_references(query):
+    return _PREDICTION_ROW.sub(' ', query)
+
+
 def prediction_operation_text(query):
     """Row exclusions limit the inputs, independently of prohibitions on tools."""
     try:

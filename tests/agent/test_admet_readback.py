@@ -354,6 +354,77 @@ def test_home_cannot_apply_threshold_read_to_another_sessions_report(evidence, t
     assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
+@pytest.mark.parametrize('score,expected', [('0.81', 'partial'), ('0.40007', 'completed')])
+def test_home_checks_quoted_score_for_selected_candidate(evidence, tmp_path, score, expected):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    read = dict(source='admet', field='explain', positions=[2], endpoints=['DILI'],
+                scope='existing', remaining='', number_refs=[dict(literal=score, position=2, endpoint='DILI')])
+    model = ReadModel(read)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'quoted.sqlite'), model)
+    result, frames = run_web_turn(handler, f'第二项 DILI 我记成 {score}，可以理解为有 81.0% 的人会出问题吗？',
+                                  [{'candidate_evidence': evidence}], 'owner')
+    assert result['status'] == expected
+    assert all(s in result['content'] for s in ('CCN', '0.40007', '校准'))
+    assert ('不一致' in result['content']) == (score == '0.81')
+    assert 'CCO' not in result['content'] and '81.0%' not in result['content']
+    assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+def test_home_reads_prior_dili_probability_question_with_pi(evidence, tmp_path):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    row = evidence['candidates'][1]
+    row['admet']['endpoints']['DILI'].update(value=.85481, threshold=.5, hit=True)
+    evidence['candidates'] = [row]
+    read = dict(source='admet', field='threshold', positions=[1], endpoints=['DILI'], include_explanation=True,
+                scope='existing', remaining='', number_refs=[dict(literal='0.8548', position=1, endpoint='DILI')])
+    model = ReadModel(read)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'dili.sqlite'), model)
+    question = '刚才 DILI 的预测值 0.8548 是否意味着服用后有 85.48% 的概率发生药物性肝损伤？'
+    result, frames = run_web_turn(handler, question, [{'candidate_evidence': evidence}], 'owner')
+    assert result['status'] == 'completed' and all(s in result['content'] for s in ('0.85481', '舍入', '0.5', '校准'))
+    assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+@pytest.mark.parametrize('refs', [
+    [],
+    [dict(literal='0.81', role='context'), dict(literal='0.8', position=2, endpoint='DILI')],
+    [dict(literal='0.81', role='context'), dict(literal='81.5', position=2, endpoint='DILI')],
+    [dict(literal='0.81', role='context'), dict(literal='2', position=2, endpoint='DILI')],
+    [dict(literal='0.81', position=1, endpoint='DILI')],
+    [dict(literal='0.81', position=2, endpoint='hERG')],
+])
+def test_score_reference_must_bind_to_whole_user_token_and_requested_cell(evidence, refs):
+    from src.web.web_business import WebTurnProjection
+    query = '第2项 DILI 我记成 0.81，可以说是人体发生率 81.5% 吗？'
+    turn = WebTurnProjection(query, 'owner', [{'candidate_evidence': evidence}])
+    answer = turn.admet_read_result(dict(field='explain', endpoints=['DILI'], positions=[2], number_refs=refs))
+    assert answer['status'] == 'partial' and answer.get('awaiting_admet_clarification')
+
+
+def test_distinguishes_hypothetical_cutoff_from_quoted_score(evidence):
+    from src.web.web_business import WebTurnProjection
+    query = '假设界线是 0.81，第二项 DILI 记作 4.0007e-1，这一项的模型数值是多少？'
+    turn = WebTurnProjection(query, 'owner', [{'candidate_evidence': evidence}])
+    answer = turn.admet_read_result(dict(field='value', endpoints=['DILI'], positions=[2], number_refs=[
+        dict(literal='0.81', role='context'), dict(literal='4.0007e-1', endpoint='DILI', position=2)]))
+    assert answer['status'] == 'completed' and '0.40007' in answer['content'] and '0.81' not in answer['content']
+
+
+def test_swapped_quotes_are_checked_per_cell_in_display_order(evidence):
+    from src.web.web_business import WebTurnProjection
+    turn = WebTurnProjection('第二项 DILI 抄成 0.40008，第一项抄成 0.40007，请核对。',
+                             'owner', [{'candidate_evidence': evidence}])
+    answer = turn.admet_read_result(dict(field='value', endpoints=['DILI'], positions=[2, 1], number_refs=[
+        dict(literal='0.40008', position=2, endpoint='DILI'), dict(literal='0.40007', position=1, endpoint='DILI')]))
+    assert answer['status'] == 'partial' and answer['content'].count('不一致') == 2
+    text = answer['content']
+    assert text.index('CCN') < text.index('0.40007') < text.index('CCO') < text.index('0.40008')
+
+
 def test_requested_order_is_partial_until_the_direction_is_bound(evidence):
     from src.web.web_business import WebTurnProjection
     turn = WebTurnProjection('请按 DILI 从低到高，给出验证的先后顺序。', 'owner', [{'candidate_evidence': evidence}])
@@ -611,7 +682,7 @@ def test_numeric_difference_without_winner_still_answers_the_requested_operation
 def test_disputed_quoted_operand_cannot_support_a_difference_or_ranking(evidence):
     from src.agent.admet_readback import read_admet_evidence
     result = read_admet_evidence(evidence, 'owner', operation='subtract', positions=[2, 1],
-                                 endpoints=['DILI'], minuend=2, subtrahend=1, quoted_values={'DILI': 0.8})
+                                 endpoints=['DILI'], minuend=2, subtrahend=1, quoted_values={(2, 'DILI'): 0.8})
     assert result['status'] == 'partial' and '引用数值' in result['content']
     assert '记录值差' not in result['content'] and '最高' not in result['content']
 

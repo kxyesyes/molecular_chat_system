@@ -589,7 +589,12 @@ class WebTurnProjection:
     def admet_read_result(self, read, *, query=None):
         if 'field' not in read:
             return self._clarify_admet_read('请说明要查看的候选、ADMET 端点和所需结果。')
-        return self.read_admet(read['field'], read['endpoints'], read['positions'], query=query,
+        from src.agent.admet_readback import quoted_scores
+        try:
+            quotes = quoted_scores(self.query if query is None else query, read.get('number_refs', []))
+        except ValueError as exc:
+            return self._clarify_admet_read(str(exc))
+        return self.read_admet(read['field'], read['endpoints'], read['positions'], query=query, quoted_values=quotes,
                                minuend=read.get('minuend'), subtrahend=read.get('subtrahend'),
                                include_explanation=read.get('include_explanation', False),
                                model_source_ref=read.get('model_source_ref'),
@@ -1316,16 +1321,6 @@ class WebTurnProjection:
                          '预测值不是实验结论，未重新运行工具。')
             self.entry['candidate_evidence'] = deepcopy(evidence)
             return {'content': '\n'.join(lines), 'status': 'partial'}
-        endpoint_explanation = re.fullmatch(
-            r'(?:刚才|上一轮|上次)(?:的)?水?溶解度(?:\s*(?P<sol>[+-]?(?:\d+(?:\.\d+)?|\.\d+))'
-            r'\s*log\s*\(mol/L\))?\s*(?:和|与)\s*肝毒性'
-            r'(?:\s*(?P<dili>[+-]?(?:\d+(?:\.\d+)?|\.\d+)))?\s*分别代表什么[？?]\s*'
-            r'(?:能否将它们|这些能)当作实验值或人体发生肝损伤的概率(?:吗)?[？?。]?\s*', self.query.strip(), re.I)
-        if endpoint_explanation:
-            quoted = {name: float(endpoint_explanation.group(group))
-                      for name, group in (('Solubility_AqSolDB', 'sol'), ('DILI', 'dili'))
-                      if endpoint_explanation.group(group) is not None}
-            return self.read_admet('explain', ['Solubility_AqSolDB', 'DILI'], [], quoted_values=quoted)
         endpoint_question = re.fullmatch(
             r'(?:上一轮|刚才|上次)(?:的)?(?:ADMET\s*)?结果中\s*'
             r'(?P<names>(?:水?溶解度|肝毒性|DILI|hERG)'
@@ -1780,11 +1775,6 @@ class WebTurnProjection:
             r'(?:这个|该|刚才的)\s*hERG\s*(?:预测值|分数)(?:很|比较|较)?低[，,]\s*'
             r'(?:是不是|是否|能否)(?:说明|意味着|证明)\s*(?P<smiles>[^\s，,。？?]+)\s*'
             r'对(?:人体)?心脏(?:是)?安全(?:的)?[？?。]?', self.query.strip(), re.I)
-        herg_probability = re.fullmatch(
-            r'(?:刚才的|上一轮的)?\s*hERG\s*(?:预测值|分数)\s*(?P<score>\d+(?:\.\d+)?)\s*'
-            r'(?:是否|是不是|能否)(?:意味着|说明|证明)\s*(?P<smiles>[^\s，,。？?]+)\s*'
-            r'有\s*\d+(?:\.\d+)?\s*%\s*的概率(?:出现|发生|导致)(?:人体)?心脏毒性[？?。]?',
-            self.query.strip(), re.I)
         previous_evidence = self.history[-1].get('candidate_evidence') if self.history else None
         named_herg_safety = re.fullmatch(
             r'(?:这个|该)(?:数值|预测值|结果)(?:是否|是不是|意味着|能否)(?:说明|意味着|证明)?\s*'
@@ -1818,7 +1808,7 @@ class WebTurnProjection:
             herg_safety_question = re.fullmatch(
                 r'(?:这|这个|该)(?:个)?结果(?:是不是|是否|能否)(?:说明|意味着|证明)'
                 r'(?:它|该分子|这个分子)对心脏(?:是)?安全(?:的)?[？?。]?', self.query.strip())
-        if herg_safety_question or natural_herg_safety or herg_probability:
+        if herg_safety_question or natural_herg_safety:
             evidence = previous_evidence
             rows = evidence.get('candidates') if isinstance(evidence, dict) else None
             if (not isinstance(evidence, dict) or evidence.get('session_id') != self.session_id
@@ -1828,26 +1818,15 @@ class WebTurnProjection:
                                for source in rows[0].get('sources', []))):
                 return {'content': '无法确认上一轮单个分子的 hERG 预测记录，请重新提供结构并预测。',
                         'status': 'not_calculated'}
-            if natural_herg_safety or herg_probability:
+            if natural_herg_safety:
                 from src.agent.candidate_evidence_followup import _canonical
-                named_question = natural_herg_safety or herg_probability
-                if _canonical(named_question['smiles']) != rows[0]['canonical_smiles']:
+                if _canonical(natural_herg_safety['smiles']) != rows[0]['canonical_smiles']:
                     return {'content': '所问分子与上一轮 hERG 预测记录不一致，请核对结构。',
                             'status': 'not_calculated'}
             detail = rows[0].get('admet', {}).get('endpoints', {}).get('hERG')
             if not isinstance(detail, dict) or 'hit' not in detail or 'threshold' not in detail:
                 return {'content': '上一轮缺少可核对的 hERG 分类预测值或筛查阈值，无法判断。',
                         'status': 'partial'}
-            if herg_probability:
-                if float(herg_probability['score']) != float(f"{detail['value']:.4g}"):
-                    self.entry['candidate_evidence'] = deepcopy(evidence)
-                    return {'content': '所给预测值与上一轮记录不一致，请核对上一轮结果。',
-                            'status': 'not_calculated'}
-                self.entry['candidate_evidence'] = deepcopy(evidence)
-                return {'content': (f"不能。上一轮 `{rows[0]['canonical_smiles']}` 的 hERG 分类预测值为 {detail['value']:.4g}。"
-                        '这是模型分类分数，不能直接换算成人体发生心脏毒性的概率，也不是实测结果；'
-                        '应结合模型适用域、hERG 实验、暴露水平和其他安全性证据评估。'),
-                        'status': 'completed'}
             self.entry['candidate_evidence'] = deepcopy(evidence)
             state = '命中' if detail['hit'] else '未命中'
             return {'content': (f"不能。上一轮 `{rows[0]['canonical_smiles']}` 的 hERG 分类预测值为 "
@@ -1872,8 +1851,6 @@ class WebTurnProjection:
             r'(?:所以|那么)?\s*(?P<subject>[^，,。？?\s]{1,32})\s*有\s*'
             r'\d+(?:\.\d+)?\s*[%％]\s*的概率(?:会)?(?:引起|导致|造成)'
             r'(?:人体)?(?:肝损伤|肝毒性)吗[？?。]?', self.query.strip(), re.I)
-        from src.agent.contracts.concept_request import _DILI_SCORE_INTERPRETATION
-        scored_dili_probability = _DILI_SCORE_INTERPRETATION.fullmatch(self.query.strip())
         dili_validation_question = re.fullmatch(
             r'(?:刚才|上一轮|上次)(?:的)?\s*DILI\s*(?:分数|预测值)'
             r'(?:是否|是不是)(?:意味着|说明|证明)(?:这个|该)分子'
@@ -1943,7 +1920,7 @@ class WebTurnProjection:
                                       self.mixed_history_query or self.query.strip(), re.I)
         negative_liver_question = re.fullmatch(_NEGATIVE_LIVER_FOLLOWUP + r'[？?。]?',
                                                self.mixed_history_query or self.query.strip(), re.I)
-        if risk_question or risk_detail_question or scored_dili_question or dili_probability_question or scored_dili_probability or dili_validation_question or liver_question or negative_liver_question:
+        if risk_question or risk_detail_question or scored_dili_question or dili_probability_question or dili_validation_question or liver_question or negative_liver_question:
             evidence = self.history[-1].get('candidate_evidence') if self.history else None
             named_question = risk_question or risk_detail_question or scored_dili_question or dili_probability_question or liver_question
             subject = named_question.group('subject') if named_question and not negative_liver_question else None
@@ -1977,17 +1954,19 @@ class WebTurnProjection:
                     answer = self.read_admet('threshold', ['DILI'], [1], include_explanation=True)
                     answer['content'] += identity_notice
                     return answer
-                if scored_dili_question or dili_probability_question or scored_dili_probability or dili_validation_question:
+                if scored_dili_question:
+                    from decimal import Decimal
+                    answer = self.read_admet('threshold', ['DILI'], [1],
+                                             quoted_values={(1, 'DILI'): Decimal(scored_dili_question['score'])})
+                    answer['content'] += ' 该分类分数不能证明会或不会导致实验或临床肝损伤。' + identity_notice
+                    return answer
+                if dili_probability_question or dili_validation_question:
                     detail = admet.get('dili_risk')
                     if (isinstance(detail, dict) and any(source.get('tool_name') == 'admet_predictor'
                             and source.get('evidence_id') for source in row.get('sources', []))):
-                        scored = scored_dili_question or scored_dili_probability
-                        if scored and float(scored.group('score')) != float(f"{detail['value']:.4g}"):
-                            return {'content': f"所给数值与上一轮记录不一致；记录中的 DILI 分类预测值为 {detail['value']:.4g}。请核对后再问。" + identity_notice,
-                                    'status': 'partial'}
                         self.entry['candidate_evidence'] = deepcopy(evidence)
                         state = '命中' if detail['hit'] else '未命中'
-                        if dili_probability_question or scored_dili_probability:
+                        if dili_probability_question:
                             return {'content': f"上一轮 DILI 分类模型预测值为 {detail['value']:.4g}，筛查阈值为 {detail['threshold']:.4g}，{state}阈值。"
                                     '不能将模型分数直接视为人体发生肝损伤的概率，也不能在未核验校准情况时将其视为模型置信度；需结合剂量、暴露和实验数据判断。' + identity_notice,
                                     'status': 'completed'}
