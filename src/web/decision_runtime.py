@@ -1994,7 +1994,8 @@ class WebDecisionRuntime:
                     prior_projection = read_projection
                     catalog = {**catalog, 'bound_previous_table': True}
                 if card:
-                    catalog = {key: record for key, record in catalog.items() if key == 'properties'}
+                    record = catalog.get('properties') or catalog.get('descriptors', {}).get('selected_property_record')
+                    catalog = {'properties': record} if record else {}
                 elif previous_tables and not historical:
                     catalog = {**catalog, 'previous_tables': previous_tables}
                 if identities and not historical:
