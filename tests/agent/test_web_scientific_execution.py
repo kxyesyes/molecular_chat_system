@@ -1049,18 +1049,31 @@ def test_named_batch_compares_lipophilicity_from_computed_logp(web_handler):
     assert 'TPSA' not in complete['content'] and 'QED' not in complete['content']
 
 
-def test_batch_property_followup_reuses_verified_values(web_handler):
+def script_property_rank(web_handler, monkeypatch, field):
+    from tests.agent.test_result_readback import ReadModel
+    from tests.agent.test_displayed_science_intent import saved
+    reader = ReadModel(saved('descriptors', 'highest', field=field, detail='values'),
+                       {'extrema': [{'clause': 0, 'field': field, 'order': 'max'}]})
+    monkeypatch.setattr(web_handler.model, 'decide', reader.decide)
+
+
+@pytest.mark.parametrize('question', [
+    '刚才这两个分子中哪个的分子量更高？各是多少？',
+    '刚才两个分子中哪个分子量更大？再见。',
+])
+def test_batch_property_followup_reuses_verified_values(web_handler, monkeypatch, question):
     history = []
     session = 'property-followup'
     _, first_frames = run_web_turn(web_handler, '比较 CCO 和 CCN 的分子量和 logP。',
                                    history=history, session=session)
     assert result_of(first_frames)['status'] == 'completed'
-    _, frames = run_web_turn(web_handler, '刚才这两个分子中哪个的分子量更高？各是多少？',
-                             history=history, session=session)
+    script_property_rank(web_handler, monkeypatch, 'molecular_weight')
+    _, frames = run_web_turn(web_handler, question, history=history, session=session)
     complete = next(frame for frame in frames if frame['type'] == 'complete')
     assert complete['status'] == 'completed'
+    assert not result_of(frames)['tool_result_sequence']
     assert all(value in complete['content'] for value in ('CCO', 'CCN', '46.07', '45.08'))
-    assert 'CCO` 的计算分子量更高' in complete['content']
+    assert 'CCO` 的计算分子量最高' in complete['content']
 
 
 def test_oral_interpretation_preserves_actual_descriptor_evidence(web_handler):
@@ -1149,45 +1162,36 @@ def test_batch_lipinski_clarification_continues_with_selected_rows(web_handler, 
     assert not any(frame.get('event', {}).get('event') == 'tool_started' for frame in frames)
 
 
-def test_natural_candidate_lipophilicity_followup_uses_previous_turn(web_handler):
+@pytest.mark.parametrize('question', ['这两个候选哪个更亲脂？各是多少？',
+                                      '这两个分子哪个更亲脂？请根据刚才的 LogP 解释。'])
+def test_natural_candidate_lipophilicity_followup_uses_previous_turn(web_handler, monkeypatch, question):
     history = []
     session = 'candidate-lipophilicity'
     _, first = run_web_turn(web_handler, '比较 CCO 和 CCN 的分子量和 logP。',
                             history=history, session=session)
     assert result_of(first)['status'] == 'completed'
-    _, frames = run_web_turn(web_handler, '这两个候选哪个更亲脂？各是多少？',
-                             history=history, session=session)
+    script_property_rank(web_handler, monkeypatch, 'logp')
+    _, frames = run_web_turn(web_handler, question, history=history, session=session)
     complete = next(frame for frame in frames if frame['type'] == 'complete')
     assert complete['status'] == 'completed'
-    assert all(value in complete['content'] for value in ('CCO', 'CCN', '-0.001', '-0.035'))
-    assert '`CCO` 的计算LogP更高' in complete['content']
+    assert all(value in complete['content'] for value in ('CCO', 'CCN', '-0.0014', '-0.035')), complete['content']
+    assert '`CCO` 的计算logP最高' in complete['content']
+    assert not result_of(frames)['tool_result_sequence']
 
 
-def test_lipophilicity_followup_can_reference_previous_logp(web_handler):
-    history = []
-    session = 'lipophilicity-previous-logp'
-    _, first = run_web_turn(web_handler, '比较 CCO 和 CCN 的分子量和 logP。',
-                            history=history, session=session)
-    assert result_of(first)['status'] == 'completed'
-    _, frames = run_web_turn(web_handler, '这两个分子哪个更亲脂？请根据刚才的 LogP 解释。',
-                             history=history, session=session)
-    complete = next(frame for frame in frames if frame['type'] == 'complete')
-    assert complete['status'] == 'completed'
-    assert all(value in complete['content'] for value in ('CCO', 'CCN', '-0.001', '-0.035', '更高'))
-
-
-def test_equal_rounded_logp_does_not_claim_equal_exact_values(web_handler):
+def test_equal_rounded_logp_does_not_claim_equal_exact_values(web_handler, monkeypatch):
     structures = 'Cc1cc(O)cc(F)c1 和 CCc1cc(N)cc(OC)c1'
     history = []
     _, first = run_web_turn(web_handler, f'计算 {structures} 的分子量和 logP。',
                             history=history, session='rounding-followup')
     assert result_of(first)['status'] == 'completed'
+    script_property_rank(web_handler, monkeypatch, 'logp')
     _, frames = run_web_turn(web_handler, '刚才两个分子中哪个 LogP 更高？',
                              history=history, session='rounding-followup')
     complete = next(frame for frame in frames if frame['type'] == 'complete')
     assert complete['status'] == 'completed'
     assert '1.840' in complete['content'] and '原始' in complete['content']
-    assert '`CCc1cc(N)cc(OC)c1` 的计算LogP更高' in complete['content']
+    assert '`CCc1cc(N)cc(OC)c1` 的计算logP最高' in complete['content']
     assert '两者的计算LogP相同' not in complete['content']
 
 

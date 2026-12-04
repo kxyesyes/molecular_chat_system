@@ -7,6 +7,47 @@ import pytest
 from test_web_decision_runtime import ActualSocket, actual_app, chat_decision, cookie_for, result_of
 
 
+def test_reconnected_socket_explains_the_rank_it_published(actual_app):
+    from test_decision_loop import tool
+    from tests.agent.test_displayed_science_intent import descriptor_table, saved
+
+    async def respond(payload):
+        system = '\n'.join(m['content'] for m in payload['messages'] if m['role'] == 'system')
+        if 'review_descriptor_display' in system:
+            return tool('review_descriptor_display', {'extrema': [{'clause': 0, 'field': 'logp', 'order': 'max'}]}).model_dump()
+        if 'Resolve a reference to a previously displayed result' in system:
+            data = json.loads(payload['messages'][-1]['content'])
+            selected = (saved('descriptors', 'comparison_scope', detail='oral_absorption')
+                        if data['catalog']['descriptors'].get('last_comparison')
+                        else saved('descriptors', 'highest', field='logp', detail='values'))
+            return tool('read_displayed_result', selected).model_dump()
+        return chat_decision()
+
+    async def run():
+        async with actual_app(mode='pi', ordinary_policy='medchat-web-v1', respond=respond) as built:
+            cookie = await cookie_for(built.app)
+            owner = built.app.app.state.agent_session_store.resolve_and_touch(cookie)
+            table = descriptor_table()
+            table['batch_property_evidence']['session_id'] = owner
+            pointer = built.app.agent_state_store.save_research_readback(owner, table)
+            for question, expected in [('哪一个更偏向油相？把两个数都给我。', '最高'),
+                                       ('这个优势足以推断口服吸收更好吗？', '不能')]:
+                async with ActualSocket(built.app, cookie) as socket:
+                    await socket.ready()
+                    await socket.send({'type': 'restore_research_context', 'pointer': pointer})
+                    assert (await socket.receive())['available'] is True
+                    frames = await socket.turn({'message': question, 'enable_tools': True, 'enable_rag': False,
+                                                'result_format': 'summary_details_v1'})
+                    reply = frames[-1]
+                    assert reply['status'] == 'completed' and expected in reply['content'], reply['content']
+                    assert '`CCO` 的计算logP最高' in reply['content']
+                    assert not result_of(frames).get('tool_result_sequence')
+                    assert not any(f.get('event', {}).get('event') == 'tool_started' for f in frames)
+                    pointer = reply['metadata']['research_context']
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('restart', [False, True])
 def test_reconnect_recalls_only_the_displayed_owners_verified_batch(actual_app, restart):
     async def run():

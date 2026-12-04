@@ -118,10 +118,6 @@ _MODEL_HISTORY_CLAIM = re.compile(
 _PROPERTY_FOLLOWUP = (r'(?:请问)?(?:刚才|上一轮|之前)(?:的)?'
                       r'(?:(?:这|那)?两个分子中哪(?:一)?个(?:的)?\s*|哪(?:一)?个分子的)'
                       r'(?P<metric>log\s*p|分子量|亲脂性)\s*(?:更|较)(?P<direction>高|低|大|小)')
-_PROPERTY_FOLLOWUP_END = r'[？?。]?(?:\s*(?:依据是什么|各是多少)[？?。]?)?'
-_CANDIDATE_LIPOPHILICITY = (r'(?:请问)?(?:刚才|上一轮|之前)?(?:的)?(?:这|那)?两个(?:候选分子|候选|分子)(?:中)?'
-                            r'哪(?:一)?个更亲脂' + _PROPERTY_FOLLOWUP_END +
-                            r'(?:\s*(?:请)?(?:根据|基于)(?:刚才|上一轮)(?:的)?\s*log\s*p\s*(?:解释|说明)[。.!！?？]?)?')
 _LIVER_FOLLOWUP = (r'(?:这|该结果)(?:是否)?(?:意味着|说明|证明)(?P<subject>[^，,。？?]{1,32}?)'
                    r'(?:一定|必然)(?:会)?(?:导致|引起|造成)(?:肝损伤|肝毒性)')
 _NEGATIVE_LIVER_FOLLOWUP = (r'(?:这|该结果)(?:是否)?(?:意味着|说明|证明)(?:这个|该)分子'
@@ -141,6 +137,19 @@ def _bioavailability_comparison(query):
         r'(?:哪个|哪一个|哪种)(?:的)?(?:口服)?生物利用度(?:更|较)?(?:高|低|好|差)(?:吗|么)?)'
         r'[？?。.!！]?\s*(?:(?:请)?(?:给出|提供|列出)(?:大概|具体)?(?:数值|数据)[。.!！?？]?)?\s*',
         query, re.I) is not None
+
+
+def _has_supplied_structure(action):
+    from src.agent.tools.base_tool import BaseMolecularTool
+    from src.agent.tools.molecular_input import parse_molecular_smiles
+    from src.system.molecular_input_parser import MolecularInputInvalid
+    try:
+        return bool(parse_molecular_smiles(action, BaseMolecularTool('compound-request', '')))
+    except MolecularInputInvalid:
+        # The new task must report its own invalid input alongside the prior result.
+        return True
+    except ValueError:
+        return False
 
 
 def named_admet_request(query):
@@ -193,14 +202,23 @@ class WebTurnProjection:
         self.reverse_boundary = reverse_boundary
         self.concept_history = split_concept_prior_value(query)
         self.concept_calculation = None
-        mixed = re.fullmatch(rf'(?P<prior>{_PROPERTY_FOLLOWUP})[？?。；;，,]\s*'
-                             r'(?:再|然后|并且?)\s*(?P<new>.+)', query.strip(), re.I | re.S)
-        if mixed is None:
-            for pattern in (_LIVER_FOLLOWUP, _NEGATIVE_LIVER_FOLLOWUP):
-                mixed = re.fullmatch(rf'(?P<prior>{pattern})[？?。；;，,]\s*'
-                                     r'(?:再|然后|并且?)\s*(?P<new>.+)', query.strip(), re.I | re.S)
-                if mixed:
-                    break
+        from .result_readback import independent_read_clause
+        prior, action = independent_read_clause(query.strip())
+        mixed = None
+        self.mixed_property_read = None
+        # Only detach a new calculation with its own supplied structure. If it
+        # refers to the first answer, Pi needs both clauses to bind the subject.
+        rank = re.fullmatch(_PROPERTY_FOLLOWUP, prior, re.I) if action else None
+        liver = action and any(re.fullmatch(pattern, prior, re.I)
+                               for pattern in (_LIVER_FOLLOWUP, _NEGATIVE_LIVER_FOLLOWUP))
+        if (rank or liver) and _has_supplied_structure(action):
+            mixed = prior, action
+            if rank:
+                metric = re.sub(r'\s+', '', rank['metric']).casefold()
+                self.mixed_property_read = {
+                    'source': 'descriptors', 'operation': 'highest' if rank['direction'] in ('高', '大') else 'lowest',
+                    'field': 'molecular_weight' if metric == '分子量' else 'logp', 'detail': 'values',
+                    'positions': [], 'scope': 'existing', 'remaining': action}
         bioavailability_mixed = False
         docking_preparation_mixed = False
         self.mixed_activity_discussion = False
@@ -216,13 +234,12 @@ class WebTurnProjection:
                     and re.search(r'pIC50|活性|分类分数', candidate['prior'], re.I)
                     and (is_concept_explanation(candidate['prior'])
                          or isinstance(inspection, dict))):
-                mixed = candidate
+                mixed = candidate['prior'], candidate['new']
                 self.mixed_activity_discussion = True
                 if isinstance(inspection, dict):
                     inspected = evidence_followup.followup_answer(candidate['prior'], self.history, self.session_id)
                     activity_inspection_view = {'content': inspected.get('summary_answer', inspected['final_answer']),
                                                 'status': inspected['status']}
-        corrected_mixed_query = None
         if mixed is None:
             from src.agent.contracts.docking_intent import docking_preparation_consultation
             candidate = re.fullmatch(
@@ -233,13 +250,13 @@ class WebTurnProjection:
                 r'(?:\s*(?:和|与|及|、|[,，])\s*(?:log\s*p|TPSA|分子量|MW|QED|HBA|HBD))*'
                 r'[。.!！?？]?)\s*', query.strip(), re.I | re.S)
             if candidate and docking_preparation_consultation(candidate.group('prior')):
-                mixed = candidate
+                mixed = candidate['prior'], candidate['new']
                 docking_preparation_mixed = True
         if mixed is None:
             candidate = re.fullmatch(r'(?P<prior>.+?[？?])\s*(?:再|然后)\s*(?P<new>计算\s+.+)',
                                      query.strip(), re.I | re.S)
             if candidate and _bioavailability_comparison(candidate.group('prior')):
-                mixed = candidate
+                mixed = candidate['prior'], candidate['new']
                 bioavailability_mixed = True
         if mixed is None and self.history and self.history[-1].get('agent_used') is False:
             previous = re.fullmatch(r'(?P<prior>.+?[？?])\s*(?:再|然后)\s*(?P<new>计算\s+.+)',
@@ -248,11 +265,9 @@ class WebTurnProjection:
                 corrected = property_comparison.corrected_property_query(
                     query, [{'user': previous.group('new'), 'agent_used': False}])
                 if corrected != query:
-                    mixed = previous
-                    corrected_mixed_query = corrected
+                    mixed = previous['prior'], corrected
                     bioavailability_mixed = True
-        self.mixed_history_query = mixed.group('prior') if mixed else None
-        self.mixed_execution_query = (corrected_mixed_query or mixed.group('new')) if mixed else None
+        self.mixed_history_query, self.mixed_execution_query = mixed or (None, None)
         self.mixed_history_view = (
             {'content': _DOCKING_PREPARATION_ADVICE, 'status': 'completed'} if docking_preparation_mixed
             else {'content': _BIOAVAILABILITY_UNAVAILABLE, 'status': 'not_calculated'} if bioavailability_mixed
@@ -1535,34 +1550,6 @@ class WebTurnProjection:
             if structure_view.get('function_evidence') is not None:
                 self.entry['target_function_evidence'] = structure_view['function_evidence']
             return {'content': structure_view['content'], 'status': structure_view['status']}
-        absorption_comparison = re.fullmatch(
-            r'这是否意味着它一定比另一个分子更容易口服吸收[？?。]?', self.query.strip())
-        if absorption_comparison:
-            previous = self.history[-1] if self.history else {}
-            prior_query = previous.get('user', '')
-            prior = re.fullmatch(_PROPERTY_FOLLOWUP + _PROPERTY_FOLLOWUP_END, prior_query, re.I)
-            prior_candidate = re.fullmatch(_CANDIDATE_LIPOPHILICITY, prior_query, re.I)
-            evidence = previous.get('candidate_evidence')
-            rows = evidence.get('candidates') if isinstance(evidence, dict) else None
-            if ((not prior_candidate and (not prior or prior.group('metric').replace(' ', '').casefold() not in ('logp', '亲脂性')
-                                         or prior.group('direction') not in ('高', '大')))
-                    or not isinstance(evidence, dict) or evidence.get('session_id') != self.session_id
-                    or not isinstance(rows, list) or len(rows) != 2
-                    or any(not isinstance(row, dict) or not isinstance(row.get('canonical_smiles'), str)
-                           or not isinstance(row.get('properties'), dict)
-                           or type(row['properties'].get('logp')) not in (int, float)
-                           or not math.isfinite(row['properties']['logp'])
-                           or not any(source.get('tool_name') == 'property_calculator' and source.get('evidence_id')
-                                      for source in row.get('sources', [])) for row in rows)
-                    or rows[0]['properties']['logp'] == rows[1]['properties']['logp']):
-                return {'content': '无法确认上一轮比较所指的分子和有效 LogP 记录，请先重新比较。',
-                        'status': 'not_calculated'}
-            chosen = max(rows, key=lambda row: row['properties']['logp'])
-            self.entry['candidate_evidence'] = deepcopy(evidence)
-            return {'content': (f"不能。上一轮 `{chosen['canonical_smiles']}` 的计算 LogP 较高，"
-                    '但仅凭该描述符不能确定它比另一个分子更容易口服吸收。'
-                    '还需结合溶解度、溶出、离子化状态、渗透性及转运等证据；本轮未测量这些性质。'),
-                    'status': 'completed'}
         bbb_explanation = re.fullmatch(
             r'(?:刚才|上一轮|上次)(?:的)?(?:血脑屏障|BBB)(?:通透性)?'
             r'(?:预测分数|预测值|分类分数)(?:具体)?(?:是|代表|意味着)什么(?:意思)?[？?]'
@@ -1661,59 +1648,10 @@ class WebTurnProjection:
             values = '，'.join(f'{label} {format(props[key], precision)}{unit}'
                                for key, label, precision, unit in metrics)
             return {'content': f"`{rows[0]['canonical_smiles']}` 的计算值：{values}。", 'status': 'completed'}
-        comparison = re.fullmatch(_PROPERTY_FOLLOWUP + _PROPERTY_FOLLOWUP_END,
-                                  self.mixed_history_query or self.query.strip(), re.I)
-        candidate_question = self.mixed_history_query or self.query.strip()
-        candidate_oral = re.fullmatch(
-            r'(?P<comparison>' + _CANDIDATE_LIPOPHILICITY + r')\s*'
-            r'这(?:能|能够|是否能|能否)证明它(?:的)?口服吸收更好吗[？?。]?',
-            candidate_question, re.I)
-        candidate_lipophilicity = re.fullmatch(
-            _CANDIDATE_LIPOPHILICITY,
-            candidate_oral.group('comparison') if candidate_oral else candidate_question, re.I)
-        if comparison or candidate_lipophilicity:
-            is_logp = bool(candidate_lipophilicity) or re.sub(r'\s+', '', comparison.group('metric')).casefold() in ('logp', '亲脂性')
-            key, label, unit = ('logp', 'LogP', '') if is_logp else ('molecular_weight', '分子量', ' Da')
-            evidence, rows = self._prior_candidate_rows()
-            if (len(rows) != 2
-                    or any(not isinstance(row, dict) or not isinstance(row.get('canonical_smiles'), str)
-                           or not isinstance(row.get('properties'), dict)
-                           or type(row['properties'].get(key)) not in (int, float)
-                           or not math.isfinite(row['properties'][key])
-                           or not any(source.get('tool_name') == 'property_calculator'
-                                      and source.get('evidence_id') for source in row.get('sources', []))
-                           for row in rows)):
-                answer = {'content': f'无法确认上一轮两个分子的已验证{label}，请重新提供结构并计算。',
-                          'status': 'not_calculated'}
-                if self.mixed_history_query is not None:
-                    self.mixed_history_view = answer
-                    return None
-                return answer
-            values = [row['properties'][key] for row in rows]
-            raw = property_comparison.raw_descriptor_values(rows, key)
-            ordering = raw or values
-            precision = 3 if is_logp else 2
-            direction = '高' if candidate_lipophilicity else comparison.group('direction')
-            higher = direction in ('高', '大')
-            ambiguous = raw is None and values[0] == values[1]
-            if ordering[0] == ordering[1]:
-                conclusion = (f'两者显示的计算{label}相同；舍入精度不足以判断差异。' if ambiguous
-                              else f'两者的计算{label}相同。')
-            else:
-                chosen = 0 if (ordering[0] > ordering[1]) == higher else 1
-                basis = '按原始值比较，' if values[0] == values[1] else ''
-                conclusion = f"{basis}`{rows[chosen]['canonical_smiles']}` 的计算{label}更{direction}。"
-            self.entry['candidate_evidence'] = deepcopy(evidence)
-            answer = {'content': (f"`{rows[0]['canonical_smiles']}`：{values[0]:.{precision}f}{unit}；"
-                                  f"`{rows[1]['canonical_smiles']}`：{values[1]:.{precision}f}{unit}。{conclusion}"),
-                      'status': 'partial' if ambiguous else 'completed'}
-            if candidate_oral:
-                answer['content'] += ('不能仅凭计算 LogP 证明哪一个的口服吸收更好；'
-                                      '还需结合溶解度、溶出、离子化状态、渗透性及转运等证据。')
-            if self.mixed_history_query is not None:
-                self.mixed_history_view = answer
-                return None
-            return answer
+        if self.mixed_property_read:
+            from .displayed_science import read_displayed
+            self.mixed_history_view = read_displayed(self, self.mixed_property_read)
+            return None
         herg_comparison = re.fullmatch(
             r'(?:根据|基于)(?:刚才|上一轮|上次)(?:的)?结果[，,]\s*'
             r'(?:这两个|两个|两种)(?:分子|候选)(?:的)?\s*hERG\s*(?:预测|预测值)'
@@ -2168,7 +2106,7 @@ class WebTurnProjection:
 
     def _retain_acknowledged_results(self):
         """Keep accepted facts from this connection; pending actions belong to their original turn."""
-        self.entry.update(self.readback_facts(self.history, self.session_id))
+        self.entry.update(self.readback_facts(self.history, self.session_id, keep_comparison=self.acknowledgement))
         if self.history:
             previous = self.history[-1]
             for key in ('literature_research', 'literature_evidence', 'reverse_target_evidence'):
@@ -2181,7 +2119,7 @@ class WebTurnProjection:
                 self.entry['ranked_structure_record'] = deepcopy(cached)
 
     @staticmethod
-    def readback_facts(history, session_id):
+    def readback_facts(history, session_id, *, keep_comparison=True):
         """Project published facts and selection state, excluding pending decisions and permissions."""
         if not session_id or not history:
             return {}
@@ -2200,6 +2138,10 @@ class WebTurnProjection:
         if 'activity_evidence' in facts:
             facts.update({key: previous[key] for key in (
                 'activity_position', 'activity_display_order', 'activity_conversion', 'activity_brief') if key in previous})
+        comparison = previous.get('descriptor_comparison')
+        if (keep_comparison and comparison and comparison['table'][0] == session_id
+                and ('descriptor_carry' in facts or 'candidate_evidence' in facts)):
+            facts['descriptor_comparison'] = deepcopy(comparison)
         return facts
 
     def capture(self, result, *, context, reverse_count=10, reverse_restricted=False):

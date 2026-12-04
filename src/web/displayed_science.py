@@ -27,6 +27,8 @@ def read_prompt(catalog, *, repair=False):
         for operation in ('lowest', 'highest', 'values', 'difference'):
             shape('descriptors', operation, [1, 2] if operation == 'difference' else [], field=field)
         shape('descriptors', 'subtract', [1, 2], field=field, minuend=2, subtrahend=1)
+        if catalog['descriptors'].get('last_comparison'):
+            shape('descriptors', 'comparison_scope')
     if 'activity' in catalog:
         shape('activity', 'conversion', [2], unit='μM')
         shape('activity', 'inspect', [1])
@@ -42,6 +44,11 @@ def read_prompt(catalog, *, repair=False):
                'then copy any other requested operation into remaining. ' if repair else '')
             + 'Use one of these argument shapes, replacing example values with the ones requested: '
             + json.dumps(examples, ensure_ascii=False, separators=(',', ':'))
+            + ('. More lipophilic means higher logP. On highest/lowest add detail:"values" for the supporting '
+              'numbers. Use detail:"limits" when asked whether the ranking proves another outcome. For that '
+              'question about a previous ranking, choose comparison_scope when offered. On either read, '
+              'choose detail:"oral_absorption" specifically for interpreting oral absorption. A request to '
+              'retrieve or calculate another endpoint is a different operation.' if 'descriptors' in catalog else '')
             + ('. selection_basis explains why rows qualified or failed the displayed filter, including why '
                'selection changed. Use this when asked for a reason with supporting measurements. Those measurements '
                'are part of the same explanation; use an empty remaining. Use [] to explain the whole batch.'
@@ -116,6 +123,14 @@ def overlaps_property_rows(projection, molecules):
                 and set(molecules).intersection(row['smiles'] for row in rows))
 
 
+def comparison_table_ref(projection, context, order):
+    from .property_rows import table_identity
+    entry = projection.history[-1]
+    record = (context.get('batch_property_evidence') or context.get('property_evidence')
+              or entry.get('descriptor_candidates') or entry['candidate_evidence'])
+    return [projection.session_id, record['trace_id'], table_identity(record), order]
+
+
 def catalog(projection):
     previous = projection.history[-1]
     context, rows = descriptor_rows(projection)
@@ -125,6 +140,9 @@ def catalog(projection):
             'rows': [row['smiles'] for row in rows], 'fields': [k for k in FIELDS if any(k in row for row in rows)],
             'selected': context.get('property_evidence', {}).get('canonical_smiles'),
             'previous_field': context.get('descriptor_metric')}
+        comparison = previous.get('descriptor_comparison')
+        if comparison and comparison['table'] == comparison_table_ref(projection, context, result['descriptors']['rows']):
+            result['descriptors']['last_comparison'] = comparison['read']
         saved = previous.get('conditional_goal', {})
         batch = context.get('batch_property_evidence')
         condition = saved.get('condition')
@@ -193,6 +211,16 @@ def valid(read, offered):
         return False
     source, op = read['source'], read.get('operation')
     if source == 'descriptors':
+        if op == 'comparison_scope':
+            if 'detail' in read:
+                if read['detail'] not in ('limits', 'oral_absorption'):
+                    return False
+                keys.add('detail')
+            return bool(offered.get('last_comparison')) and not positions and set(read) == keys
+        if op in ('highest', 'lowest') and 'detail' in read:
+            if read['detail'] not in ('values', 'limits', 'oral_absorption'):
+                return False
+            keys.add('detail')
         if op == 'selection_basis':
             return 'filter' in offered and set(read) == keys
         if op == 'identity':
@@ -215,12 +243,14 @@ def valid(read, offered):
 
 
 def read_displayed(projection, read):
-    previous = projection.history[-1]
     source = read['source']
-    offered = catalog(projection).get(source)
+    offered = catalog(projection).get(source) if projection.history else None
     query = projection.query.removesuffix(read['remaining']) if read['remaining'] else projection.query
-    if offered is None or not valid(read, offered):
+    if offered is None:
+        return {'content': '无法确认本会话中对应的结果记录。', 'status': 'partial'}
+    if not valid(read, offered):
         return {'content': '请核对要读取的本批记录、序号和字段。', 'status': 'partial'}
+    previous = projection.history[-1]
     projection._retain_acknowledged_results()
     positions = read['positions']
     from .default_tool_selection import selection_subjects
@@ -328,6 +358,11 @@ def read_displayed(projection, read):
             result = _converted_activity(row, read['unit'], False)
         return {'status': result['status'], 'content': result['final_answer']}
     context, rows = descriptor_rows(projection)
+    interpreting = op == 'comparison_scope'
+    if interpreting:
+        prior = offered['last_comparison']
+        op, positions = prior['operation'], prior['positions']
+        read = {**read, 'field': prior['field'], 'detail': read.get('detail', 'limits')}
     if op == 'selection_basis':
         saved = previous['conditional_goal']
         condition = saved['condition']
@@ -355,7 +390,7 @@ def read_displayed(projection, read):
         op, field = 'values', metrics[0]
     else:
         field = read['field']
-    if op in ('lowest', 'highest'):
+    if op in ('lowest', 'highest') and not interpreting:
         from .descriptor_display_intent import extremum_basis
         if extremum_basis(query, field, 'min' if op == 'lowest' else 'max') is False:
             return {'status':'partial','content':'请确认要比较的性质，以及需要最大值还是最小值。',
@@ -367,10 +402,17 @@ def read_displayed(projection, read):
             return {'status': 'partial', 'content': '请指定要查看的分子序号或 SMILES。'}
     row_numbers = positions or range(1, len(rows) + 1)
     selected = [rows[i - 1] for i in row_numbers]
-    numeric = raw_descriptor_values(selected, field)
+    raw = raw_descriptor_values(selected, field)
+    numeric = raw
     if numeric is None:
         numeric = [row.get(field) for row in selected]
-        if any(not finite_number(value) for value in numeric) or op != 'values' and field == 'logp':
+        if any(not finite_number(value) for value in numeric):
+            return {'status': 'partial', 'content': '这批记录缺少该比较所需的原始数值。'}
+        if op in ('highest', 'lowest') and read.get('detail'):
+            extreme = (max if op == 'highest' else min)(numeric)
+            if numeric.count(extreme) > 1 and field not in ('hba', 'hbd', 'rotatable_bonds'):
+                return {'status': 'partial', 'content': f'极值候选显示的计算{FIELDS[field][0]}相同，舍入精度不足以判断差异。'}
+        elif op != 'values' and field == 'logp':
             return {'status': 'partial', 'content': '这批记录缺少该比较所需的原始数值。'}
     label, unit = FIELDS[field]
     if op in ('difference', 'subtract'):
@@ -388,6 +430,28 @@ def read_displayed(projection, read):
         extremum = (min if op == 'lowest' else max)(numeric)
         cells = [(i, value) for i, value in zip(row_numbers, numeric) if value == extremum]
         title = '最低' if op == 'lowest' else '最高'
+        projection.entry['descriptor_comparison'] = {
+            'table': comparison_table_ref(projection, context, order),
+            'read': dict(operation=op, field=field, positions=positions)}
+        if read.get('detail'):
+            entries = []
+            for i, row, value in zip(row_numbers, selected, numeric):
+                shown = row.get(field)
+                number = f'{value:.12g}{unit}'
+                if raw is not None and finite_number(shown) and field in ('logp', 'molecular_weight'):
+                    precision = 3 if field == 'logp' else 2
+                    number = f'{shown:.{precision}f}{unit}，原始值 {number}'
+                entries.append(f"第 {i} 项 `{row['smiles']}`（{number}）")
+            values = '、'.join(entries)
+            basis = '按原始值比较，' if raw is not None else '按显示值比较，'
+            winners = '、'.join(f"`{order[i - 1]}`" for i, _ in cells)
+            tie = '并列' if len(cells) > 1 else ''
+            content = f'{label}：{values}。{basis}{winners} 的计算{label}{tie}{title}。'
+            if read['detail'] == 'oral_absorption':
+                content += '仅凭该描述符不能确定哪个分子的口服吸收更好，还需溶解度、渗透性等证据。'
+            elif read['detail'] == 'limits':
+                content += f'这份记录只比较计算得到的{label}，不能单凭这项排序推断其他性质或实验表现。'
+            return {'status': 'completed', 'content': content}
     else:
         cells = list(zip(row_numbers, numeric))
         title = ''
