@@ -1116,7 +1116,7 @@ def test_metric_parser_allows_explanatory_trailing_text(query_text):
 def test_property_optimization_interpretation_is_not_an_unknown_metric(verb):
     query = ('请评估阿司匹林（SMILES: CC(=O)Oc1ccccc1C(=O)O）的理化性质和类药性，'
              f'并{verb}结果对后续优化的意义。')
-    plan = ScientificObligationCompiler().compile(query)
+    plan = review_interpretation(query, 'design_evidence_scope', [1], [2]).plan
     assert plan.status == 'ready'
     assert not plan.missing_capabilities
 
@@ -1126,6 +1126,15 @@ def test_optimization_interpretation_does_not_hide_unknown_metric():
     plan = ScientificObligationCompiler().compile(query)
     assert plan.status == 'rejected'
     assert 'metric:unreviewed' in plan.missing_capabilities
+
+
+@pytest.mark.parametrize('query', [
+    '计算 CCO 的分子量，然后生成两个新结构。',
+    '生成两个符合 Lipinski 的分子，并计算它们的分子量。',
+])
+def test_explicit_generation_is_never_reinterpreted_as_descriptor_advice(query):
+    from src.web.property_delivery import delivery_candidates
+    assert delivery_candidates(query, ScientificObligationCompiler().compile(query)) is None
 
 
 @pytest.mark.parametrize(

@@ -84,19 +84,21 @@ def scientific_display_answer(results, *, concise=False, metrics=None):
     return '\n'.join(lines)
 
 
+PROPERTY_COLUMNS = (
+    ('formula', '分子式', 'molecular_formula'),
+    ('mw', '分子量 (Da)', 'molecular_weight'),
+    ('logp', 'logP', 'logp'),
+    ('tpsa', 'TPSA (Å²)', 'tpsa'),
+    ('hbd', 'HBD', 'hbd'),
+    ('hba', 'HBA', 'hba'),
+    ('qed', 'QED', 'qed'),
+    ('rotatable_bonds', '可旋转键数', 'rotatable_bonds'),
+)
+
+
 def property_table(rows, metrics, *, original_positions=None):
     """Display verified (SMILES, properties) rows in their supplied order."""
-    columns = (
-        ('formula', '分子式', 'molecular_formula'),
-        ('mw', '分子量 (Da)', 'molecular_weight'),
-        ('logp', 'logP', 'logp'),
-        ('tpsa', 'TPSA (Å²)', 'tpsa'),
-        ('hbd', 'HBD', 'hbd'),
-        ('hba', 'HBA', 'hba'),
-        ('qed', 'QED', 'qed'),
-        ('rotatable_bonds', '可旋转键数', 'rotatable_bonds'),
-    )
-    selected = [column for column in columns if not metrics or column[0] in metrics]
+    selected = [column for column in PROPERTY_COLUMNS if not metrics or column[0] in metrics]
     lines = [
         '## 分子性质计算结果',
         '',

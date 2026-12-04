@@ -1460,10 +1460,9 @@ class WebDecisionRuntime:
                     from .web_business import UNVERIFIED_NAME_WARNING
                     if not any(warning != UNVERIFIED_NAME_WARNING for warning in business_view['warnings']):
                         business_view.update(status='completed', success=True, partial=False)
-        if web_projection and (web_projection.property_origin_requested or web_projection.missing_property_outputs):
+        if web_projection and web_projection.reviewed_delivery:
             from .property_delivery import finish_property_delivery
-            business_view = finish_property_delivery(result, business_view, plan.metrics,
-                origin=web_projection.property_origin_requested, missing=web_projection.missing_property_outputs)
+            business_view = finish_property_delivery(result, business_view, web_projection.reviewed_delivery)
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError()
         frames = await _prepare_result_frames(handler, result, False,
@@ -2542,9 +2541,9 @@ class WebDecisionRuntime:
                         if reviewed is None:
                             raise DecisionAdmissionError('request_clarification_required')
                         turn.scientific_plan = reviewed.plan
-                        projection.missing_property_outputs = reviewed.missing
-                        projection.property_origin_requested = reviewed.origin
-                        projection.property_explanation = reviewed.interpretation
+                        projection.reviewed_delivery = reviewed
+                        if not reviewed.design_question:
+                            projection.property_explanation = reviewed.interpretation
                         projection.property_explanation_question = reviewed.question
                         projection.property_bound_question |= reviewed.bound
                         if reviewed.interpretation:

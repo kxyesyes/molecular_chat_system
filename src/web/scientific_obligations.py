@@ -536,9 +536,6 @@ _METRIC_LIST_FILLER = frozenset(
     }
 )
 _METRIC_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_-]*|[\u4e00-\u9fff]+")
-OPTIMIZATION_INTERPRETATION = re.compile(
-    r'[，,]\s*并(?:指出|解释)结果对后续优化的意义(?=[。.!！?？]\s*$|\s*$)'
-)
 _BBB_REQUEST = re.compile(r'(?:血脑屏障|(?<![A-Za-z0-9_])BBB(?![A-Za-z0-9_]))\s*(?:通透性|渗透性|透过性|permeability|penetration)', re.I)
 _COLLOQUIAL_BBB = re.compile(
     r'(?:'
@@ -789,7 +786,6 @@ def _metric_list_is_explicit(query: str) -> bool:
 
 def _metric_list_has_unknown_token(query: str) -> bool:
     """Reject explicit metric lists instead of treating unknown terms as prose."""
-    query = OPTIMIZATION_INTERPRETATION.sub('', query)
     query = re.sub(r'([，,；;])\s*(?:列出|显示|给出)\s*(?:各自|分别)(?:的)?(?:结果|数值)'
                    r'(?=\s*[，,。；;！？!?]|\s*$)', r'\1', query)
     # A forward reference introduces the explicit structure list, not a metric.
