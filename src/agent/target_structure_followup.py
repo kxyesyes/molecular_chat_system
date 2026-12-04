@@ -59,16 +59,29 @@ def target_batch_followup(query, history, session_id):
             return None
         return {'content': '请说明这个编号指的是哪一项，或提供要查询的清单。', 'status': 'partial'}
     position = ordinal_number(question['number'])
-    topic = question.lastgroup if question.lastgroup in ('structure', 'function') else batch['topic']
-    return target_batch_row(batch, position, topic)
+    fields = {'structure': ['experimental'], 'function': ['function']}.get(question.lastgroup)
+    return read_target_batch(batch, [position], fields)
 
 
-def target_batch_row(batch, position, topic):
-    """Read one field from the published accession order without making a new lookup."""
-    if not 1 <= position <= len(batch['rows']):
+def target_batch_fields(batch):
+    """Older receipts stored only the most recent topic."""
+    return batch.get('fields') or ['experimental' if batch['topic'] == 'structure' else 'function']
+
+
+def read_target_batch(batch, positions, fields):
+    if not all(1 <= position <= len(batch['rows']) for position in positions):
         return {'content': f"本批只有 {len(batch['rows'])} 个靶点，请选择其中的编号。", 'status': 'partial',
                 'batch': batch}
-    row = batch['rows'][position - 1]
+    fields = fields or target_batch_fields(batch)
+    views = [_target_cell(batch['rows'][position - 1], field) for position in positions for field in fields]
+    topic = 'structure' if fields[-1] == 'experimental' else 'function'
+    return {'content': '\n\n'.join(view['content'] for view in views),
+            'status': 'completed' if all(view['status'] == 'completed' for view in views) else 'partial',
+            'batch': {**batch, 'fields': fields, 'topic': topic,
+                      'selected_position': positions[0] if len(positions) == 1 else None}}
+
+
+def _target_cell(row, topic):
     accession = row['uniprot_id']
     if row['status'] not in ('annotated', 'missing_annotation'):
         view = {'content': f"{accession}：{FUNCTION_LOOKUP_LIMITATIONS[row['status']]}。", 'status': 'partial'}
@@ -81,7 +94,7 @@ def target_batch_row(batch, position, topic):
         if row['example_pdb']:
             detail += f"，例如 {row['example_pdb']}"
         view = {'content': f'本批为 {accession} {detail}。', 'status': 'completed'}
-    return {**view, 'batch': {**batch, 'topic': topic}}
+    return view
 
 
 def accepted_target_function_evidence(result, session_id):

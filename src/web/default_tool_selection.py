@@ -61,6 +61,15 @@ def eligible_default_question(query):
                 and not is_concept_explanation(query))
 
 
+def bind_accession_rows(query, row_numbers):
+    """Use the displayed-row grammar for accessions already bound to a table."""
+    def replace(match):
+        position = row_numbers.get(match[1].upper())
+        return match[0] if position is None else f'第{position}项'
+
+    return _IDENTIFIER.sub(replace, query)
+
+
 def selection_subjects(query, *, referenced_smiles=(), for_read=False):
     """Explicit, whole user inputs take priority over already verified socket references."""
     if not for_read and not eligible_default_question(query):

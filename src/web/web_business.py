@@ -2153,7 +2153,7 @@ class WebTurnProjection:
         # explanation can carry both records, but cannot resume a pending action.
         facts = {}
         for key, fields in (
-            ('target_batch_evidence', ('session_id', 'evidence_id', 'rows', 'topic')),
+            ('target_batch_evidence', ('session_id', 'evidence_id', 'rows', 'topic', 'fields', 'selected_position')),
             ('target_function_evidence', ('session_id', 'uniprot_id', 'gene_symbol', 'function', 'source_url')),
             ('target_structure_evidence', ('session_id', 'trace_id', 'evidence_id', 'structures', 'selected_structure_id',
                                            'component', 'mechanism', 'binding_sites')),
