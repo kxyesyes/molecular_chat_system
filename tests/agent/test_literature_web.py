@@ -451,6 +451,36 @@ def test_published_list_selector_can_search_new_subject_or_compare_recorded_year
     assert requests[1:] == [('"caffeine"', 10), ('TITLE_ABS:"caffeine" sort_cited:y', 10)]
 
 
+def test_new_source_question_after_molecular_table_uses_one_pi_decision(tmp_path, monkeypatch):
+    from src.agent.contracts.decision import ToolDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import descriptor_history
+
+    calls, searches = [], []
+    class Planner:
+        async def decide(self, messages, **options):
+            calls.append(messages)
+            decision = ToolDecision(version='1', action='tool', tool_name='search_literature',
+                arguments={'delivery': 'list', 'query_ref': 'PRISMA 2020'}, purpose='find original publication')
+            return DecisionResponse(decision, None, 'lookup', {})
+
+    def search(self, query, *, limit):
+        searches.append(query)
+        return {'hit_count': 0, 'articles': []}
+
+    monkeypatch.setattr(EuropePMCClient, 'search', search)
+    history = descriptor_history()
+    history[0]['property_evidence']['tool_version'] = '1'
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'switch.sqlite'), model=Planner())
+    result, _ = run_web_turn(handler, '另一个问题，PRISMA 2020 是谁发表的？给我出处。', history, 'owner')
+    assert result['status'] == 'completed' and searches == ['PRISMA 2020']
+    assert len(calls) == 1 and 'search_literature' in calls[0][0]['content']
+    assert history[-1]['literature_evidence'] == {'session_id': 'owner', 'articles': []}
+
+
 def test_publication_year_ties_clear_old_focus_and_unique_winner_is_available_next_turn():
     from src.web.result_readback import available_reads
     from src.web.web_business import WebTurnProjection
@@ -470,14 +500,19 @@ def test_publication_year_ties_clear_old_focus_and_unique_winner_is_available_ne
     assert current['papers']['selected_pmid'] == '303'
     assert not available_reads(WebTurnProjection('它的摘要呢？', 'elsewhere', [view.entry]))
 
-def test_first_homepage_turn_can_find_sources_without_topic_keywords(tmp_path, monkeypatch):
+@pytest.mark.parametrize('first_question, title', [
+    ('PRISMA 2020 是谁报道的？给我出处。', 'PRISMA 2020'), ('查找：PRISMA 2020', 'PRISMA 2020'),
+    ('find PRISMA 2020', 'PRISMA 2020'),
+    ('查找：PRISMA 2020 explanation and elaboration', 'PRISMA 2020 explanation and elaboration'),
+])
+def test_first_homepage_turn_can_find_sources_without_topic_keywords(tmp_path, monkeypatch, first_question, title):
     from src.agent.contracts.decision import FinishDecision, ToolDecision
     from src.agent.decision_transport import DecisionResponse
     from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
     from src.literature.europe_pmc import EuropePMCClient
     from tests.agent.pi_web_support import make_web_handler, run_web_turn
 
-    questions = ('PRISMA 2020 是谁报道的？给我出处。', '先说说该怎么查 PRISMA 2020，暂时别查。', '这套指南一般怎么用？')
+    questions = (first_question, '先说说该怎么查 PRISMA 2020，暂时别查。', '这套指南一般怎么用？')
     class Planner:
         def __init__(self):
             self.calls = []
@@ -487,7 +522,7 @@ def test_first_homepage_turn_can_find_sources_without_topic_keywords(tmp_path, m
             if question == questions[0]:
                 assert '"name":"search_literature"' in messages[0]['content'].replace(' ', '')
                 decision = ToolDecision(version='1', action='tool', tool_name='search_literature',
-                    arguments={'delivery': 'list', 'query_ref': 'PRISMA 2020'}, purpose='find the requested sources')
+                    arguments={'delivery': 'list', 'query_ref': title}, purpose='find the requested sources')
             else:
                 decision = FinishDecision(version='1', action='finish', response_kind='chat', evidence_ids=[],
                                           text='可以先按名称搜索，再核对发表年份和文章标题。')
@@ -509,7 +544,7 @@ def test_first_homepage_turn_can_find_sources_without_topic_keywords(tmp_path, m
             assert history[-1]['literature_evidence']['articles'][0]['pmid'] == '123'
         else:
             assert '核对发表年份' in result['content'] and 'literature_evidence' not in history[-1]
-        assert requests == [('PRISMA 2020', 5)] and planner.calls == list(questions[:index+1])
+        assert requests == [(title, 5)] and planner.calls == list(questions[:index+1])
 
 def test_first_turn_publication_proposal_respects_permissions_and_query_binding(tmp_path, monkeypatch):
     from src.agent.contracts.decision import ToolDecision
@@ -533,6 +568,9 @@ def test_first_turn_publication_proposal_respects_permissions_and_query_binding(
             ('PRISMA 2020 是谁报道的？给我出处。', False),
             ('先说说 PRISMA 2020 该怎么查，别联网。', True),
             ('先说说 PRISMA 2020 的论文该怎么查，暂时别查。', True),
+            ('检索文献：PRISMA 2020，然后导出结果。', True),
+            ('find PRISMA 2020 and calculate the logP of CCO', True),
+            ('查找：PRISMA 2020', False),
             ('CONSORT 2010 是谁报道的？给我出处。', True)]):
         history = []
         result, _ = run_web_turn(handler, question, history, str(index), enable_tools=enabled)

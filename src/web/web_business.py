@@ -17,7 +17,7 @@ from . import property_comparison
 from .decision_request import SOCIAL_TURN
 from .property_constraints import generation_constraint_report
 from .ranked_target_structures import rank_followup_kind, ranked_structure_followup
-from .result_readback import clarify_paper_reference, displayed_papers, named_paper_reference
+from .result_readback import clarify_paper_reference, displayed_papers, named_paper_reference, publication_search_in_scope
 from .scientific_obligations import OPTIMIZATION_INTERPRETATION, descriptor_rank_read
 
 
@@ -977,9 +977,7 @@ class WebTurnProjection:
             self.query, re.I)
         if fulltext_request:
             if (len(re.findall(r'(?<![A-Za-z0-9_])PMID\s*[:：]?\s*[0-9]+', self.query, re.I)) != 1
-                    or re.search(r'(?:[，,。；;？?\n]|然后|并且|同时)\s*'
-                        r'(?:(?:请|再|并|然后|帮我|帮忙|给我|继续)\s*)*(?:计算|预测|运行|执行|生成|设计|对接)\s*',
-                        positive, re.I)):
+                    or not publication_search_in_scope(self.query)):
                 return None
             if not enable_tools:
                 return {'content': '当前工具未启用，无法检索开放全文。', 'status': 'partial'}
@@ -993,8 +991,7 @@ class WebTurnProjection:
             and re.search(r'这(?:两|些|个|篇)|上述|前述|刚才|该论文|论文中', self.query)
             and re.search(r'\bK[di]\b|抑制常数|结合常数|数值|实验条件|比较组', self.query, re.I))
         if fulltext_followup:
-            if re.search(r'(?:^|[。；;，,？?])\s*(?:(?:请|再|并|然后)\s*)*'
-                         r'(?:计算|预测|运行|执行|生成|设计|对接)\s*', self.query, re.I):
+            if not publication_search_in_scope(self.query):
                 return None
             if (not isinstance(evidence, dict) or not self.session_id or evidence.get('session_id') != self.session_id
                     or not isinstance(evidence.get('pmid'), str) or not re.fullmatch(r'[1-9][0-9]{0,11}', evidence['pmid'])
@@ -2011,15 +2008,11 @@ class WebTurnProjection:
     def literature_search_offer(self, enable_tools, positive):
         # This advertises an available capability. Only Pi's validated search proposal starts retrieval.
         from src.agent.contracts.concept_request import is_concept_explanation
-        from .result_readback import existing_only_requested
-        if is_concept_explanation(self.query) or existing_only_requested(self.query):
+        if is_concept_explanation(self.query) or not publication_search_in_scope(self.query):
             return None
         if not re.search(r'文献|论文|期刊|同行评审|一手证据|原始研究|'
                          r'\b(?:literature|papers?|publications?|peer.reviewed|primary studies|PubMed|Europe PMC)\b',
                          positive, re.I):
-            return None
-        if re.search(r'(?:^|[。；;，,]|并|再|然后)\s*(?:(?:请|再|并|然后)\s*)*'
-                     r'(?:计算|预测|运行|执行|生成|设计|对接)\s*', positive, re.I):
             return None
         if not enable_tools:
             return {'content': '当前工具未启用，本次未检索文献。', 'status': 'not_calculated'}

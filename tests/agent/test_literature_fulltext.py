@@ -414,6 +414,9 @@ def test_fulltext_followup_rejects_foreign_session_and_disabled_tools():
     disabled = WebTurnProjection(query, 'a', history).followup(enable_tools=False)
     assert '未启用' in disabled['content'] and not disabled.get('fulltext_pmid')
     assert WebTurnProjection(query + '请执行对接。', 'a', history).followup(enable_tools=True) is None
+    for mixed in (query + '然后导出结果。', '请阅读 PMID 123 的全文，然后导出结果。'):
+        assert WebTurnProjection(mixed, 'a', history).followup(enable_tools=True) is None
+
 
 
 def test_generic_number_followup_without_paper_context_is_not_intercepted():

@@ -283,7 +283,7 @@ def external_operation_requested(query):
         r'\b(?:email|send|delete|download|upload|export|shell|execute\s+code)\b', external_operations, re.I))
 
 
-def _coverage(query, steps, workflow, *, repeated_evaluation=False):
+def _coverage(query, steps, workflow, *, repeated_evaluation=False, allow_lookup=False):
     """Check all explicit operation families; no ignored trailing demands.
 
     This does not claim general natural-language understanding. Unknown action
@@ -330,15 +330,14 @@ def _coverage(query, steps, workflow, *, repeated_evaluation=False):
             continue
         raise ValueError('uncovered_web_obligation')
     # Detect later independent imperatives outside the bounded domain catalog.
-    action = (r'(?:计算|预测|评估|执行|运行|查询|查找|检索|搜索|处理|制作|生成|设计|优化|筛选|排序|'
-              r'calculate\b|predict\b|assess\b|execute\b|run\b|find\b|search\b|make\b|process\b|'
+    lookup = r'查询|查找|检索|搜索|find\b|search\b'
+    action = (r'(?:' + lookup + r'|计算|预测|评估|执行|运行|处理|制作|生成|设计|优化|筛选|排序|'
+              r'calculate\b|predict\b|assess\b|execute\b|run\b|make\b|process\b|'
               r'generate\b|design\b|rank\b|screen\b)')
     boundary = (r'[;；。\n]|\band\s+then\b|(?:[，,]|并且|并|然后|以及|\band\b)\s*'
                 r'(?=(?:请\s*|please\s+)?' + action + ')')
-    for clause in re.split(boundary, positive, flags=re.I):
-        clause = clause.strip()
-        if not clause:
-            continue
+    clauses = [c.strip() for c in re.split(boundary, positive, flags=re.I) if c.strip()]
+    for clause in clauses:
         if repeated_evaluation and clause == positive.strip():
             # The whole operation was already interpreted and checked against this
             # read-only workflow. Independent trailing imperatives still need coverage.
@@ -349,7 +348,16 @@ def _coverage(query, steps, workflow, *, repeated_evaluation=False):
             continue
         if tools == {'rag_search'} and _ordinary_knowledge_lookup(positive):
             continue
-        if re.match(r'(?:请)?(?:再|并|然后)?(?:计算|预测|评估|执行|运行|查询|查找|检索|搜索|处理|制作)|(?:please\s+)?(?:calculate|predict|assess|execute|run|find|search|make|process)\b', clause, re.I):
+        command = re.match(r'(?:请\s*|please\s+)?(?:再|并|然后)?(?:(?P<lookup>' + lookup + r')|'
+                           r'计算|预测|评估|执行|运行|处理|制作|(?:calculate|predict|assess|execute|run|make|process)\b)'
+                           r'\s*[:：]?\s*', clause, re.I)
+        if command:
+            subject = clause[command.end():]
+            if (allow_lookup and command['lookup'] and len(clauses) == 1 and subject
+                    and not _CONTROLLED_ACTION.search(subject)
+                    and not re.search(action + r'|[，,；;]|然后|并且|以及|\bthen\b', subject, re.I)):
+                # No compiled steps. Pi can propose a lookup or ask which source to use.
+                continue
             raise ValueError('uncovered_web_obligation')
     if unrouted_prediction:
         raise UnroutedPrediction(unrouted_prediction)
@@ -506,7 +514,7 @@ def compile_web_requirements(context, *, allowed_tools):
         policy = catalog.require('molecular_design')
     if policy is None:
         if not explanation:
-            _coverage(context.query, [], 'ordinary_chat')
+            _coverage(context.query, [], 'ordinary_chat', allow_lookup=caps.get('scientific_tools', True))
         plan = WorkflowPlan('ordinary_chat', [], {})
         dependencies = {}
     else:

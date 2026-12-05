@@ -75,6 +75,15 @@ def independent_read_clause(question):
     return question, ''
 
 
+def publication_search_in_scope(question):
+    from src.agent.scientific_session.web_requirements import external_operation_requested
+    from src.agent.planning.request_parsing import positive_intent_text
+    if existing_only_requested(question) or external_operation_requested(question) or independent_read_clause(question)[1]:
+        return False
+    return not re.search(r'(?:^|[。；;，,？?\n]|并且?|再|然后|同时)\s*(?:(?:请|再|并|然后|帮我|帮忙|给我|继续)\s*)*'
+                         r'(?:计算|预测|运行|执行|生成|设计|对接)\s*', positive_intent_text(question), re.I)
+
+
 def displayed_papers(previous, owner):
     """Expose the articles from either published search route in displayed order."""
     if not owner:
@@ -234,7 +243,7 @@ _PROMPT = (
 
 
 async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_tokens, input_budget,
-                         local_sources=(), review_tool=None):
+                         local_sources=(), review_tool=None, allow_search=False):
     response = await ModelProviderAdapter(model, mode).request(
         [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
         timeout_seconds, system_message={'role': 'system', 'content': prompt},
@@ -242,7 +251,7 @@ async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_t
     decision = response.decision
     if not response.success:
         return None
-    if 'papers' in local_sources and isinstance(decision, ToolDecision) and decision.tool_name == 'search_literature':
+    if (allow_search or 'papers' in local_sources) and isinstance(decision, ToolDecision) and decision.tool_name == 'search_literature':
         return decision
     if review_tool and isinstance(decision, ToolDecision) and decision.tool_name == review_tool:
         return decision.arguments
@@ -318,7 +327,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if contains_secret_material(question):
         return None
     catalog = dict(catalog)
-    allow_search = catalog.pop('allow_publication_search', False) and not existing_only_requested(question)
+    allow_search = catalog.pop('allow_publication_search', False) and publication_search_in_scope(question)
     repair = catalog.pop('repair_scientific_read', False)
     bound_previous = catalog.pop('bound_previous_table', False)
     focus_previous = catalog.pop('focus_previous_table', False)
@@ -344,13 +353,13 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                    'For earliest or latest among all displayed publications select source papers, field year, '
                    'operation lowest or highest, scope existing and remaining empty. Do not supply the winning row. '
                    'selected_pmid is the unique paper selected by the previous comparison, for an implicit follow-up. '
-                   'For unrelated work return {"route":"new_work"}.')
-        if allow_search:
-            from src.literature.research import SEARCH_PROPOSAL_INSTRUCTIONS
-            prompt += (' For an independently requested new biomedical publication search, propose the search directly. '
-                       'If the question limits you to the current list, only read that list. Never use a search to '
-                       'answer a hypothetical, an ambiguous reference, or just one part of a mixed request. '
-                       + SEARCH_PROPOSAL_INSTRUCTIONS)
+                   'If no offered operation covers the new work, return {"route":"new_work"}.')
+    if allow_search:
+        from src.literature.research import SEARCH_PROPOSAL_INSTRUCTIONS
+        prompt += (' For an independently requested new biomedical publication search, propose the search directly. '
+                   'If the question limits you to the current list, only read that list. Never use a search to '
+                   'answer a hypothetical, an ambiguous reference, or just one part of a mixed request. '
+                   + SEARCH_PROPOSAL_INSTRUCTIONS)
     if science and not only_science:
         prompt += ' ' + displayed_science.read_prompt(catalog, repair=repair)
     qualifier = table_qualifier(question) if science else None
@@ -382,7 +391,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
     read = await _read_decision(model, mode, prompt, payload,
         timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget,
-        local_sources=(displayed_science.SOURCES | {'papers', 'named_paper'}).intersection(catalog))
+        local_sources=(displayed_science.SOURCES | {'papers', 'named_paper'}).intersection(catalog), allow_search=allow_search)
     if isinstance(read, ToolDecision):
         from src.literature.research import research_plan
         plan = research_plan(question, read.arguments) if allow_search else None

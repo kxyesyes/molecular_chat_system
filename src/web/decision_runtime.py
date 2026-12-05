@@ -1983,7 +1983,7 @@ class WebDecisionRuntime:
                     worker_owner=turn.worker_owner)
             read = None
             if followup is None:
-                from .result_readback import (clarify_paper_reference, propose_read, read_result,
+                from .result_readback import (clarify_paper_reference, propose_read, publication_search_in_scope, read_result,
                                               repair_admet_refs, unbound_admet_fields)
                 card = envelope.selection is not None or envelope.reference is not None
                 read_question, next_action = independent_read_clause(envelope.query)
@@ -2029,8 +2029,8 @@ class WebDecisionRuntime:
                     repaired_read = False
                     async def resolve_read(question, available, *, needs_verified):
                         nonlocal repaired_read
-                        if ('papers' in available and question == envelope.query and envelope.enable_tools
-                                and not (card or historical or next_action or turn.tool_free_consultation)):
+                        if (question == envelope.query and envelope.enable_tools and not (card or historical or next_action
+                                or needs_verified or scoped_table or has_row_reference(question) or turn.tool_free_consultation)):
                             available = {**available, 'allow_publication_search': True}
                         candidate = await self._literature_model_request(handler, turn, propose_read, question,
                             available, timeout_seconds=30, max_tokens=400)
@@ -2080,12 +2080,8 @@ class WebDecisionRuntime:
                     elif new_work:
                         read = None
                         if ('papers' in catalog and envelope.enable_tools and not (card or historical or next_action
-                                or turn.tool_free_consultation) and read_question == envelope.query):
+                                or turn.tool_free_consultation) and read_question == envelope.query and publication_search_in_scope(envelope.query)):
                             followup = {'research_question': envelope.query, 'status': 'partial', 'optional_search': True}
-                        elif not card and not turn.tool_free_consultation:
-                            from src.agent.planning.request_parsing import positive_intent_text
-                            followup = projection.literature_search_offer(envelope.enable_tools,
-                                                                        positive_intent_text(envelope.query))
                     if read and read.pop('batch', None) == 'previous':
                         read_projection = prior_projection
                         historical = True
@@ -2727,8 +2723,8 @@ class WebDecisionRuntime:
                         and not (turn.tool_free_consultation or envelope.reference or envelope.selection
                                  or turn.scientific_plan or projection.mixed_execution_query or projection.concept_history)
                         and context.query == envelope.query):
-                    from .result_readback import existing_only_requested
-                    if not existing_only_requested(envelope.query):
+                    from .result_readback import publication_search_in_scope
+                    if publication_search_in_scope(envelope.query):
                         from .publication_search import search_publications
                         from src.literature.research import request_research_synthesis
 
