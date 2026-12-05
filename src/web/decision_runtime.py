@@ -2326,13 +2326,12 @@ class WebDecisionRuntime:
                             'passages': fulltext['passage_metadata']}
                         followup['content'] = f'已找到 [PMC 开放全文]({url})；未找到足以分析的正文段落。'
                         if passages:
-                            method = (kinetic_method_evidence(passages) if previous_fulltext
-                                      and re.search(r'\bKi\b', question, re.I)
-                                      and re.search(r'\bKd\b', question, re.I) else None)
+                            field = followup.get('fulltext_field')
+                            method = kinetic_method_evidence(passages) if field in (
+                                'kinetic_method', 'kinetic_method_and_values') else None
                             if method:
                                 quote = html.escape(method['quote']).replace('[', '［').replace(']', '］').replace('`', r'\`')
-                                pair = (kinetic_pair_evidence(passages, source_question)
-                                        if re.search(r'数值|分别|比较|哪个突变', envelope.query) else None)
+                                pair = kinetic_pair_evidence(passages, source_question) if field == 'kinetic_method_and_values' else None
                                 method_heading = next(item['heading'] for item in passages if item['offset'] == method['offset'])
                                 comparison = ''
                                 if pair and pair['heading'] == method_heading:

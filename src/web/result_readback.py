@@ -102,6 +102,9 @@ def named_paper_reference(question, evidence):
         return {'pmid': focus['pmid'], 'last_fields': focus['fields']}
 
 
+_FULLTEXT_FIELDS = ('passages', 'kinetic_method', 'kinetic_method_and_values')
+
+
 def available_reads(projection, *, separate_action=False):
     from src.agent.contracts.concept_request import is_concept_explanation
     if (not projection.session_id or projection.acknowledgement
@@ -169,6 +172,9 @@ def available_reads(projection, *, separate_action=False):
             table['last_read'] = {'fields': focus['fields']}
             if focus.get('pmid') in table['pmids']:
                 table['last_read']['pmid'] = focus['pmid']
+    fulltext = projection.fulltext_record()
+    if fulltext:
+        catalog['fulltext'] = {'pmid': fulltext['pmid'], 'pmcid': fulltext['pmcid'], 'fields': _FULLTEXT_FIELDS}
     rank = previous.get('reverse_target_evidence')
     if (isinstance(rank, dict) and rank.get('session_id') == projection.session_id and projection.reverse_boundary
             and not _fresh_molecule_reverse_request(question)):
@@ -242,7 +248,7 @@ async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_t
         read = decode_protocol_json(content, max_bytes=4096, max_depth=3)
     except DecisionProtocolError:
         return None
-    if not isinstance(read, dict):
+    if not isinstance(read, dict) or (read.get('source') == 'fulltext' and not isinstance(decision, ToolDecision)):
         return None
     return read
 
@@ -311,6 +317,16 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if any(key.startswith('list_') for key in catalog):
         prompt += (' A list_ source has original displayed row identities in its named table. '
                    'Select field identity and the requested original number from its ordinals.')
+    if 'fulltext' in catalog:
+        prompt += (' fulltext identifies the open article previously read in this session. To verify findings, '
+                   'methods or study details in that article, use a read_displayed_result tool decision with '
+                   'arguments {source:"fulltext", pmid:<catalog PMID>, field:<offered field>}. Choose passages '
+                   'for general questions, kinetic_method for how an inhibition constant was determined, and '
+                   'kinetic_method_and_values when measurements by group are also requested. This read makes '
+                   'a fresh source request with scope current. Use scope existing when the user wants only '
+                   'previously obtained information. For an ambiguous reference use {"route":"clarify"}. '
+                   'For editing, a new subject or a general explanation use '
+                   '{"route":"new_work"}. Never fetch just because a paper or scientific term is mentioned.')
     if 'named_paper' in catalog:
         prompt += (' named_paper is the explicitly supplied PMID, or the last selected record when last_fields is present. For an abstract summary '
                    'or citation metadata use action tool, tool_name read_displayed_result, source named_paper, '
@@ -365,7 +381,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
     read = await _read_decision(model, mode, prompt, payload,
         timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget,
-        local_sources=(displayed_science.SOURCES | {'papers', 'named_paper'}).intersection(catalog), allow_search=allow_search)
+        local_sources=(displayed_science.SOURCES | {'papers', 'named_paper', 'fulltext'}).intersection(catalog), allow_search=allow_search)
     if isinstance(read, ToolDecision):
         from src.literature.research import research_plan
         plan = research_plan(question, read.arguments) if allow_search else None
@@ -388,7 +404,14 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                             scope='existing', remaining='')
     if read is None:
         return None
-    if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or {'papers', 'named_paper'}.intersection(catalog)):
+    if read.get('source') == 'fulltext':
+        record = catalog.get('fulltext')
+        if (record and read.keys() <= {'source', 'pmid', 'field', 'scope', 'remaining'}
+                and read.get('pmid') == record['pmid'] and read.get('field') in _FULLTEXT_FIELDS
+                and read.get('scope', 'current') in ('current', 'existing', 'refresh') and read.get('remaining', '') == ''):
+            return {**read, 'remaining': ''}
+        return {'source': 'unresolved_read', 'remaining': ''}
+    if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or {'papers', 'named_paper', 'fulltext'}.intersection(catalog)):
         if ('descriptors' in catalog or 'papers' in catalog) and existing_only_requested(question):
             return {'source': 'unresolved_read', 'remaining': ''}
         if 'descriptors' in catalog and set(catalog) <= {'descriptors', 'previous_tables'}:
@@ -397,7 +420,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
             if conflict:
                 return conflict
         return {'source': 'new_work', 'remaining': ''}
-    if read == {'route': 'clarify'} and (science or 'named_paper' in catalog):
+    if read == {'route': 'clarify'} and (science or 'named_paper' in catalog or 'fulltext' in catalog):
         return {'source': 'unresolved_read', 'remaining': ''}
     previous = read.pop('batch', None) if isinstance(read, dict) else None
     if qualifier and not (previous or bound_previous or focus_previous) and read.get('source') in displayed_science.SOURCES:
@@ -604,6 +627,22 @@ def clarify_paper_reference(question, catalog):
 
 def read_result(projection, read, *, enable_tools, resolve_selection=None):
     source = read['source']
+    if source == 'fulltext':
+        record = projection.fulltext_record()
+        question = projection.query
+        if (not record or record['pmid'] != read.get('pmid') or read.get('field') not in _FULLTEXT_FIELDS
+                or set(_PMID.findall(question)) - {record['pmid']}
+                or set(re.findall(r'\bPMC[0-9][A-Z0-9_]*', question.upper(), re.ASCII)) - {record['pmcid']}):
+            return {'content': '缺少本会话可核对的全文证据，请先检索论文全文。', 'status': 'partial'}
+        if (not enable_tools or read.get('scope') == 'existing' or existing_only_requested(question)
+                or read.get('remaining') or not publication_search_in_scope(question)):
+            projection.entry['literature_fulltext'] = record
+            content = '本次未重新检索全文。' if enable_tools else '当前工具未启用，无法重新核对论文正文。'
+            return {'content': content, 'status': 'partial'}
+        origin = record['source_question']
+        return {'content': '全文证据暂不可用，尚未核对正文。', 'status': 'partial',
+                'fulltext_pmid': record['pmid'], 'fulltext_question': origin + '\n当前追问：' + question,
+                'fulltext_source_question': origin, 'fulltext_previous': record, 'fulltext_field': read['field']}
     if source == 'missing_descriptor_inputs':
         projection._retain_acknowledged_results()
         return {'status':'partial', 'content': '当前性质表中没有这些结构：' + '、'.join(read['subjects']) + '。'}

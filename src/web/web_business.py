@@ -984,29 +984,6 @@ class WebTurnProjection:
                 return {'content': '当前工具未启用，无法检索开放全文。', 'status': 'partial'}
             return {'content': '开放全文暂不可用，尚未核对正文。', 'status': 'partial',
                     'fulltext_pmid': fulltext_request[1], 'fulltext_question': self.query}
-        previous = self.history[-1] if self.history else None
-        evidence = previous.get('literature_fulltext') if isinstance(previous, dict) else None
-        fulltext_followup = (len(self.query) <= 300
-            and (isinstance(evidence, dict) or re.search(r'论文|全文|文章|文献', self.query))
-            and not re.match(r'\s*(?:请)?(?:分析|阅读|解读|总结)\s*PMID\b', self.query, re.I)
-            and re.search(r'这(?:两|些|个|篇)|上述|前述|刚才|该论文|论文中', self.query)
-            and re.search(r'\bK[di]\b|抑制常数|结合常数|数值|实验条件|比较组', self.query, re.I))
-        if fulltext_followup:
-            if not publication_search_in_scope(self.query):
-                return None
-            if (not isinstance(evidence, dict) or not self.session_id or evidence.get('session_id') != self.session_id
-                    or not isinstance(evidence.get('pmid'), str) or not re.fullmatch(r'[1-9][0-9]{0,11}', evidence['pmid'])
-                    or not isinstance(evidence.get('pmcid'), str) or not re.fullmatch(r'PMC[1-9][0-9]{0,11}', evidence['pmcid'])
-                    or not isinstance(evidence.get('passages'), list) or not evidence['passages']):
-                return {'content': '缺少本会话可核对的全文证据，请先检索论文全文。', 'status': 'partial'}
-            if not enable_tools:
-                return {'content': '当前工具未启用，无法重新核对论文正文。', 'status': 'partial'}
-            origin = evidence.get('source_question') or previous.get('user')
-            if not isinstance(origin, str) or not origin:
-                return {'content': '缺少原始全文问题，无法安全定位正文，请重新检索。', 'status': 'partial'}
-            return {'content': '全文证据暂不可用，尚未核对正文。', 'status': 'partial',
-                    'fulltext_pmid': evidence['pmid'], 'fulltext_question': origin + '\n当前追问：' + self.query,
-                    'fulltext_source_question': origin, 'fulltext_previous': deepcopy(evidence)}
         papers = displayed_papers(self.history[-1], self.session_id) if self.history else None
         has_paper_list = bool(papers and papers.get('candidates'))
         if not has_paper_list:
@@ -2185,6 +2162,18 @@ class WebTurnProjection:
     def _retain_target_lookup(self):
         self.entry.update(self._target_facts(self.history[-1], self.session_id))
 
+    def fulltext_record(self):
+        previous = self.history[-1] if self.history else {}
+        record = previous.get('literature_fulltext')
+        if (isinstance(record, dict) and self.session_id and record.get('session_id') == self.session_id
+                and isinstance(record.get('pmid'), str) and re.fullmatch(r'[1-9][0-9]{0,11}', record['pmid'])
+                and isinstance(record.get('pmcid'), str) and re.fullmatch(r'PMC[1-9][0-9]{0,11}', record['pmcid'])
+                and isinstance(record.get('passages'), list) and record['passages']):
+            origin = record.get('source_question') or previous.get('user')
+            if isinstance(origin, str) and origin:
+                return {**record, 'source_question': origin}
+        return None
+
     def _retain_acknowledged_results(self):
         """Keep accepted facts from this connection; pending actions belong to their original turn."""
         self.entry.update(self.readback_facts(self.history, self.session_id))
@@ -2194,6 +2183,9 @@ class WebTurnProjection:
                 record = previous.get(key)
                 if isinstance(record, dict) and record.get('session_id') == self.session_id:
                     self.entry[key] = deepcopy(record)
+            fulltext = self.fulltext_record()
+            if fulltext:
+                self.entry['literature_fulltext'] = deepcopy(fulltext)
             cached = previous.get('ranked_structure_record')
             if (isinstance(cached, dict) and self.entry.get('reverse_target_evidence')
                     and cached.get('ranked_record', {}).get('context') == self.entry['reverse_target_evidence']):
