@@ -182,7 +182,10 @@ def test_read_back_a_named_molecules_descriptor_without_recalculation(tmp_path):
         other, _ = await invoke(handler, sender, question.replace('乙醇', '乙酸'))
         assert other['status'] != 'completed' and '46.07' not in other['content']
     asyncio.run(run())
-    assert properties.calls == ['CCO'] and handler.model.messages == []
+    assert properties.calls == ['CCO']
+    reads = [json.loads(messages[-1]['content']) for messages in handler.model.messages]
+    assert len(reads) == 4
+    assert all(set(read['catalog']) == {'descriptors'} for read in reads)
 
 
 def test_descriptor_readback_does_not_cross_sessions_or_consume_a_new_operation():

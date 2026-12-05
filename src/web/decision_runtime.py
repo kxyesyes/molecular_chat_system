@@ -2018,12 +2018,14 @@ class WebDecisionRuntime:
                         if set(initial_catalog) in ({'activity'}, {'target_batch'}) or target_lookup_views:
                             protected_read = not simple_request
                         elif set(initial_catalog) == {'descriptors'}:
-                            from .property_comparison import descriptor_context
-                            batch = descriptor_context(projection.history, envelope.session_id).get('batch_property_evidence')
+                            from .property_comparison import DescriptorQuestion, descriptor_context
+                            context = descriptor_context(projection.history, envelope.session_id)
+                            local_read = context.get('batch_property_evidence') or (
+                                context.get('property_evidence') and DescriptorQuestion.parse(read_question))
                             from .displayed_science import descriptor_matches
                             new_subjects = any(not descriptor_matches(value, catalog['descriptors']['rows'])
                                                for value in selection_subjects(read_question).values())
-                            protected_read = not (new_subjects or batch and simple_request)
+                            protected_read = not (new_subjects or local_read and simple_request)
                     repaired_read = False
                     async def resolve_read(question, available, *, needs_verified):
                         nonlocal repaired_read
