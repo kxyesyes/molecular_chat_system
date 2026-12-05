@@ -18,11 +18,6 @@ from src.agent.planning.request_parsing import positive_intent_text
 
 
 _MAX_CANDIDATES = 32
-_RANKING_REQUEST = re.compile(r"(?:重新|再次|再)?\s*(?:排序|排名|重排|rank(?:ing)?)", re.I)
-_CANDIDATE_CONTEXT = re.compile(r"候选|分子|compound|candidate|molecule|ADMET|性质|evidence", re.I)
-_GENERATION = re.compile(r"生成|设计|优化|generate|design|optimi[sz]", re.I)
-_OTHER_RANKING_DOMAIN = re.compile(
-    r"反向|寻靶|候选靶点|活性|pIC50|IC50|\b(?:reverse|targets?|activity|potency)\b", re.I)
 _REUSE_REQUEST = re.compile(
     r"刚才|之前|上一轮|已返回|已有|重新排序|再次排序|重排|"
     r"\b(?:previous|prior|earlier|existing|returned|rerank|re-rank)\b", re.I)
@@ -350,36 +345,77 @@ def generated_candidate_ranking(evidence, session_id):
     return ranking if ranker_receipts else {}
 
 
-def ranking_followup_requested(query):
-    if not isinstance(query, str):
-        return False
-    positive = positive_intent_text(query)
-    return bool(_RANKING_REQUEST.search(positive)
-                and _CANDIDATE_CONTEXT.search(positive)
-                and _REUSE_REQUEST.search(positive)
-                and not _GENERATION.search(positive)
-                and not _OTHER_RANKING_DOMAIN.search(positive))
+def _has_source(row, tool):
+    return any(isinstance(source, dict) and source.get('tool_name') == tool and source.get('evidence_id')
+               for source in row.get('sources', []))
 
 
-def _merge(history, session_id):
-    merged = OrderedDict()
-    for entry in history if isinstance(history, list) else []:
-        evidence = entry.get("candidate_evidence") if isinstance(entry, dict) else None
-        if not isinstance(evidence, dict) or evidence.get("session_id") != session_id:
-            continue
-        for candidate in evidence.get("candidates", []):
-            canonical = candidate.get("canonical_smiles") if isinstance(candidate, dict) else None
-            if not canonical:
-                continue
-            current = merged.setdefault(canonical, {"canonical_smiles": canonical})
-            for key in ("properties", "admet"):
-                if isinstance(candidate.get(key), dict):
-                    current[key] = deepcopy(candidate[key])
-            for key in ("baseline_rank", "baseline_score"):
-                if key in candidate and key not in current:
-                    current[key] = candidate[key]
-            current.setdefault("sources", []).extend(deepcopy(candidate.get("sources", [])))
-    return list(merged.values())
+def admet_summary(row):
+    """Only compare counts from the same accepted prediction."""
+    if not _has_source(row, 'admet_predictor') or not isinstance(row.get('admet'), dict):
+        return None
+    total, risk = (_safe_number(row['admet'].get(k)) for k in ('total_endpoints', 'risk_count'))
+    if (total is None or risk is None or not 0 <= risk <= total or total <= 0
+            or int(total) != total or int(risk) != risk):
+        return None
+    return {'total_endpoints': int(total), 'risk_count': int(risk)}
+
+
+def saved_batch_review(record, session_id):
+    review = record.get('batch_review') if isinstance(record, dict) else None
+    if (session_id and isinstance(review, dict) and record.get('session_id') == review.get('session_id') == session_id
+            and review.get('trace_id') and record.get('trace_id') == review.get('prediction_trace_id')
+            and isinstance(review.get('rows'), list) and 2 <= len(review['rows']) <= _MAX_CANDIDATES):
+        return review
+    return None
+
+
+def attach_batch_admet(previous, current, session_id, *, batch_trace, selected_smiles):
+    """Carry the selected batch independently of the newly displayed single prediction."""
+    if (not session_id or not batch_trace or not isinstance(previous, dict) or not isinstance(current, dict)
+            or previous.get('session_id') != session_id or current.get('session_id') != session_id
+            or not current.get('trace_id') or current['trace_id'] == batch_trace):
+        return
+    predictions = current.get('candidates', [])
+    if len(predictions) != 1 or predictions[0].get('canonical_smiles') != selected_smiles:
+        return
+    summary = admet_summary(predictions[0])
+    if summary is None:
+        return
+    saved = saved_batch_review(previous, session_id)
+    if saved and saved['trace_id'] == batch_trace:
+        rows = deepcopy(saved['rows'])
+    elif previous.get('trace_id') == batch_trace:
+        candidates = previous.get('candidates', [])
+        if not 2 <= len(candidates) <= _MAX_CANDIDATES:
+            return
+        by_smiles = {c['canonical_smiles']: c for c in candidates}
+        order = previous.get('generated_order') if previous.get('generation_scope_verified') else None
+        if order is None:
+            order = list(by_smiles)
+        if len(order) != len(candidates) or set(order) != by_smiles.keys() or len(by_smiles) != len(candidates):
+            return
+        rows = []
+        for smiles in order:
+            candidate = by_smiles[smiles]
+            row = {'canonical_smiles': smiles}
+            if _has_source(candidate, 'property_calculator'):
+                row['properties'] = {k: v for k, v in candidate.get('properties', {}).items()
+                                     if _safe_number(v) is not None}
+            if _has_source(candidate, 'candidate_ranker') and type(candidate.get('baseline_rank')) is int:
+                row['baseline_rank'] = candidate['baseline_rank']
+            prior_summary = admet_summary(candidate)
+            if prior_summary is not None:
+                row['admet_summary'] = prior_summary
+            rows.append(row)
+    else:
+        return
+    for row in rows:
+        if row['canonical_smiles'] == selected_smiles:
+            row['admet_summary'] = summary
+            current['batch_review'] = {'session_id': session_id, 'trace_id': batch_trace,
+                                       'prediction_trace_id': current['trace_id'], 'rows': rows}
+            return
 
 
 def endpoint_explanation_followup(query, history, session_id):
@@ -527,38 +563,4 @@ def followup_answer(query, history, session_id):
                      '还需结合目标及生化活性、选择性、溶解度、渗透性、代谢稳定性、暴露和安全性数据综合判断；'
                      '本次未重新计算或预测。')
         return {'content': '\n'.join(lines), 'status': 'partial', 'reused_evidence': evidence}
-    if not ranking_followup_requested(query):
-        return None
-    prior = history[-1].get('candidate_evidence') if history else None
-    if generated_candidate_ranking(prior, session_id):
-        # Pi can interpret this batch's actual ranker receipt, including its weights.
-        # The fallback below reconstructs a review for older, separately collected observations.
-        return None
-    rows = _merge(history, session_id)
-    if not rows:
-        return {"final_answer": "缺少当前会话中可复核的候选证据；未重新生成或重新预测。",
-                "status": "not_calculated", "success": False}
-    rows.sort(key=lambda row: (row.get("baseline_rank", 10**9), row["canonical_smiles"]))
-    missing_admet = [row for row in rows if not isinstance(row.get("admet"), dict)]
-    lines = ["候选证据复核", "", "本次只复用当前会话已接受的性质、ADMET 和原始性质排序记录；未重新生成分子或调用预测工具。", "",
-             "| 候选 | 分子性质 | ADMET | 原有性质排序 |", "|---|---|---|---:|"]
-    for index, row in enumerate(rows, 1):
-        props = row.get("properties")
-        prop_text = (f"MW {props['molecular_weight']:.2f}；logP {props['logp']:.3f}"
-                     if props else "缺失")
-        admet = row.get("admet")
-        admet_text = (f"已返回，风险筛查 {admet['risk_count']:.0f}/{admet['total_endpoints']:.0f}"
-                      if admet and admet.get("risk_count") is not None and admet.get("total_endpoints") is not None
-                      else "缺失")
-        rank = row.get("baseline_rank", "未记录")
-        lines.append(f"| 候选 {index} `{row['canonical_smiles']}` | {prop_text} | {admet_text} | {rank} |")
-    if missing_admet:
-        lines.extend(["", "当前不能完成完整的 ADMET 加权重排：至少一个候选缺少可对应的 ADMET 证据。"
-                      "已有性质排序仅作为参考，不能把缺失证据当作低风险或零分。",
-                      "请先对缺少 ADMET 的候选执行预测，再要求基于完整证据重排。"])
-        status, success = "partial", False
-    else:
-        lines.extend(["", "所有候选均有可对应的 ADMET 汇总，但当前仅复核已记录证据；如需新的权重规则，请明确排序标准。"])
-        status, success = "completed", True
-    return {"final_answer": "\n".join(lines), "status": status, "success": success,
-            "partial": status == "partial"}
+    return None

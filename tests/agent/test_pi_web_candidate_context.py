@@ -239,6 +239,77 @@ def test_home_discusses_design_with_only_owned_calculations(actual_app, question
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('binding', ['card', 'row', 'standalone', 'old-card'])
+def test_home_selected_admet_keeps_only_its_originating_batch(actual_app, binding):
+    from src.agent.contracts import AgentContext, AgentResult
+    from src.agent.contracts.resolved_molecule import ResolvedScientificMolecule
+    from src.system.scientific_contracts import ToolProvenance, ToolResult
+    from src.system.scientific_status import RunOutcome
+    from tests.agent.ordinary_chat_fixtures import intent_http_response
+
+    question = '回头看整批，哪些候选已经有筛查摘要，哪些还有数据要补？'
+    deliveries = []
+
+    async def respond(payload):
+        prompt = '\n'.join(m['content'] for m in payload['messages'] if m['role'] == 'system')
+        if 'Classify the entire unchanged current request' in prompt:
+            assert 'originating batch (2 rows)' in prompt
+            return intent_http_response('general_knowledge', history_relation='prior_candidate_results')
+        marker = '. Immutable result requirements (not a tool sequence): '
+        if marker not in prompt:
+            return chat_decision(json.dumps({'route': 'new_work'}))
+        instruction = next(m['content'] for m in payload['messages'] if marker in m['content'])
+        requirements = json.loads(instruction.split(marker, 1)[1])
+        assert not requirements['steps']
+        record = requirements['request']['metadata']['prior_candidate_context']
+        assert [r['canonical_smiles'] for r in record['candidates']] == ['CCN']
+        rows = record['batch_review']
+        assert [r['canonical_smiles'] for r in rows] == ['CO', 'CCN']
+        assert rows[1]['admet_summary'] == {'total_endpoints': 49, 'risk_count': 3}
+        assert 'admet_summary' not in rows[0]
+        deliveries.append('只有第二个 CCN 有预测摘要，49 个端点中有 3 项命中筛查阈值。第一个 CO 缺少预测。')
+        return chat_decision(deliveries[-1])
+
+    async def run():
+        async with actual_app(ordinary_policy=None, respond=respond) as app:
+            async with ActualSocket(app.app, await cookie_for(app.app)) as socket:
+                await socket.ready()
+                sender, = app.app.decision_runtime.sockets
+                owner = sender.scope['agent_session_id']
+                def batch(trace, names):
+                    data = [{'smiles': name, 'properties': {'molecular_weight': 40, 'logp': 1}} for name in names]
+                    return accepted_candidate_evidence({'trace_id': trace, 'tool_result_sequence': [
+                        observation('property_calculator', data, 'props-' + trace)]}, '计算性质', owner)
+                old, current = batch('old', ['CCO', 'CCN']), batch('new', ['CO', 'CCN'])
+                table = {'session_id': owner, 'trace_id': 'new', 'evidence_id': 'props-new',
+                         'rows': [{'smiles': r['canonical_smiles'], **r['properties']} for r in current['candidates']]}
+                prior = [{'candidate_evidence': old}, {'candidate_evidence': current, 'batch_property_evidence': table}]
+                update = WebTurnProjection('补测 ADMET', owner, prior)
+                ctx = AgentContext(update.query, 'supplement', session_id=owner)
+                if binding in ('card', 'old-card'):
+                    ctx.resolved_molecule = ResolvedScientificMolecule(
+                        'new' if binding == 'card' else 'old', 'display', '1', 'obs', 'c2', 'CCN')
+                elif binding == 'row':
+                    ctx.metadata['selected_prediction'] = {'tool': 'admet_predictor', 'rows': {'2': 'CCN'},
+                                                          'row_count': 2, 'smiles': ['CCN']}
+                receipt = ToolResult.success_result('admet_predictor', [{'smiles': 'CCN', 'admet': {
+                    'total_endpoints': 49, 'risk_count': 3}}], quality={'validated': True, 'evidence_id': 'admet'},
+                    provenance=ToolProvenance('admet_predictor', input_digest='admet'))
+                update.capture(AgentResult('supplement', True, 'done', tool_results=[receipt],
+                               final_answer='done', outcome=RunOutcome.COMPLETED,
+                               metadata={'binding_profile': 'medchat-web-v1'}), context=ctx)
+                saved = WebTurnProjection.readback_facts([update.entry], owner)
+                if binding in ('standalone', 'old-card'):
+                    assert 'batch_review' not in saved['candidate_evidence']
+                    return
+                sender.scientific_memory[:] = [saved]
+                frames = await socket.turn({'message': question, 'enable_rag': False})
+                assert deliveries == [frames[-1].get('content')], (frames[-1], app.protocol_errors)
+                assert app.app.agent_state_store.get_tool_executions(result_of(frames)['trace_id']) == []
+                assert sender.scientific_memory[-1]['candidate_evidence'] == saved['candidate_evidence']
+    asyncio.run(run())
+
+
 def test_reviewed_ranking_consultation_binds_exact_message_and_never_grants_tools():
     from src.web.decision_request import DecisionAdmissionError
     query = '这两个为什么拉开了差距？'

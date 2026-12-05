@@ -1463,13 +1463,43 @@ def test_candidate_followup_reuses_evidence_and_reports_missing_admet_without_re
     first = accepted_candidate_evidence(design, "target design", SESSION)
     second = accepted_candidate_evidence(selected_admet, "selected candidate ADMET", SESSION)
 
-    answer = followup_answer(QUERY, [{"candidate_evidence": first}, {"candidate_evidence": second}], SESSION)
+    from src.agent.candidate_evidence_followup import attach_batch_admet
+    from src.web.web_business import WebTurnProjection
+    assert followup_answer(QUERY, [{"candidate_evidence": first}, {"candidate_evidence": second}], SESSION) is None
+    attach_batch_admet(first, second, SESSION, batch_trace='design-trace', selected_smiles='CCN')
+    turn = WebTurnProjection(QUERY, SESSION, [{'candidate_evidence': second}])
+    context = turn.implicit_records()['prior_candidate_context']
+    assert [r['canonical_smiles'] for r in context['candidates']] == ['CCN']
+    rows = context['batch_review']
+    assert [r['canonical_smiles'] for r in rows] == ['CCO', 'CCN']
+    assert 'admet_summary' not in rows[0]
+    assert rows[1]['admet_summary'] == {'total_endpoints': 49, 'risk_count': 3}
+    assert rows[0]['baseline_rank'] == 1 and rows[1]['properties']['molecular_weight'] == 45.08
 
-    assert answer is not None
-    assert answer["status"] == "partial"
-    assert "CCO" in answer["final_answer"] and "CCN" in answer["final_answer"]
-    assert "ADMET" in answer["final_answer"] and "缺失" in answer["final_answer"]
-    assert "未重新生成" in answer["final_answer"]
+
+def test_batch_review_cannot_join_shared_smiles_from_another_batch_or_session():
+    from src.agent.candidate_evidence_followup import attach_batch_admet
+    from src.web.web_business import WebTurnProjection
+    def batch(trace, smiles):
+        return accepted_candidate_evidence({'trace_id': trace, 'tool_result_sequence': [
+            observation('property_calculator', [{'smiles': s, 'properties': {
+                'molecular_weight': 40, 'logp': 1}} for s in smiles], 'prop-' + trace)]}, '性质', SESSION)
+    old, new = batch('old', ['CCO', 'CCN']), batch('new', ['CO', 'CCN'])
+    update = accepted_candidate_evidence({'trace_id': 'supplement', 'tool_result_sequence': [
+        observation('admet_predictor', [{'smiles': 'CCN', 'admet': {
+            'total_endpoints': 49, 'risk_count': 0}}], 'admet')]}, '补测', SESSION)
+    for trace, owner, subject in [('old', SESSION, 'CCN'), ('new', 'other', 'CCN'), ('new', SESSION, 'CO')]:
+        attach_batch_admet(new, update, owner, batch_trace=trace, selected_smiles=subject)
+        assert 'batch_review' not in update
+    attach_batch_admet(new, update, SESSION, batch_trace='new', selected_smiles='CCN')
+    history = [{'candidate_evidence': record} for record in (old, new, update)]
+    projection = WebTurnProjection('这批还差哪项？', SESSION, history)
+    rows = projection.implicit_records()['prior_candidate_context']['batch_review']
+    assert [r['canonical_smiles'] for r in rows] == ['CO', 'CCN']
+    assert rows[1]['admet_summary']['risk_count'] == 0
+    assert 'batch_review' not in WebTurnProjection(QUERY, SESSION, history[:2]).implicit_records()['prior_candidate_context']
+    assert not WebTurnProjection(QUERY, 'other', history).implicit_records()
+    assert 'batch_review' not in new and 'batch_review' not in old
 
 
 def generated_ranking_record(owner=SESSION):

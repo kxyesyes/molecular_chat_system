@@ -490,6 +490,12 @@ class WebTurnProjection:
         return {key: value for key, value in records.items() if value is not None}
 
     @cached_property
+    def batch_review(self):
+        from src.agent.candidate_evidence_followup import saved_batch_review
+        record = self.history[-1].get('candidate_evidence') if self.history else None
+        return saved_batch_review(record, self.session_id)
+
+    @cached_property
     def generated_ranking(self):
         from src.agent.candidate_evidence_followup import generated_candidate_ranking
         evidence = self.history[-1].get('candidate_evidence') if self.history else None
@@ -526,7 +532,9 @@ class WebTurnProjection:
                 ranking = self.generated_ranking[row['canonical_smiles']]
                 if ranking is not None:
                     row['ranking'] = ranking
-            elif 'baseline_rank' in candidate:
+            elif 'baseline_rank' in candidate and any(
+                    source.get('tool_name') == 'candidate_ranker' and source.get('evidence_id')
+                    for source in candidate.get('sources', []) if isinstance(source, dict)):
                 row['baseline_rank'] = candidate['baseline_rank']
             properties = candidate.get('properties')
             if isinstance(properties, dict) and any(
@@ -543,6 +551,8 @@ class WebTurnProjection:
                                           if not requested or name.casefold() in requested]}
             rows.append(row)
         context = {'scope': 'last_candidate_observations', 'candidates': rows}
+        if self.batch_review:
+            context['batch_review'] = deepcopy(self.batch_review['rows'])
         from src.agent.admet_readback import admet_read_catalog
         catalog = admet_read_catalog(evidence, self.session_id)
         if catalog:
@@ -2165,7 +2175,7 @@ class WebTurnProjection:
             facts['descriptor_carry'] = descriptors
         for key, fields in (
             ('activity_evidence', ('session_id', 'trace_id', 'query', 'smiles', 'observations')),
-            ('candidate_evidence', ('session_id', 'trace_id', 'query', 'candidates', 'generated_order', 'read_focus')),
+            ('candidate_evidence', ('session_id', 'trace_id', 'query', 'candidates', 'generated_order', 'read_focus', 'batch_review')),
         ):
             record = previous.get(key)
             if isinstance(record, dict) and record.get('session_id') == session_id:
@@ -2175,9 +2185,34 @@ class WebTurnProjection:
                 'activity_position', 'activity_display_order', 'activity_conversion', 'activity_brief') if key in previous})
         return facts
 
+    def _attach_selected_admet(self, context):
+        from src.agent.candidate_evidence_followup import attach_batch_admet
+        previous = self.history[-1].get('candidate_evidence')
+        current = self.entry['candidate_evidence']
+        card = context.resolved_molecule
+        if card is not None:
+            attach_batch_admet(previous, current, self.session_id,
+                               batch_trace=card.trace_id, selected_smiles=card.canonical_smiles)
+            return
+        selection = context.metadata.get('selected_prediction', {})
+        slots = selection.get('rows') or {}
+        if selection.get('tool') != 'admet_predictor' or len(slots) != 1:
+            return
+        table = property_comparison.descriptor_context(self.history, self.session_id).get('batch_property_evidence')
+        if not table or selection.get('row_count') != len(table['rows']):
+            return
+        for index, row in enumerate(table['rows'], 1):
+            if slots.get(str(index)) == row['smiles'] and selection.get('smiles') == [row['smiles']]:
+                attach_batch_admet(previous, current, self.session_id,
+                                   batch_trace=table['trace_id'], selected_smiles=row['smiles'])
+                return
+
     def capture(self, result, *, context, reverse_count=10, reverse_restricted=False):
         view = self._capture(result, context=context, reverse_count=reverse_count,
                              reverse_restricted=reverse_restricted)
+        if (self.history and len(result.tool_results) == 1 and result.tool_results[0].tool_name == 'admet_predictor'
+                and self.entry.get('candidate_evidence', {}).get('trace_id') == result.trace_id):
+            self._attach_selected_admet(context)
         selected_tool = getattr(context, 'metadata', {}).get('model_selected_tool')
         if (selected_tool and result.success and len(result.tool_results) == 1
                 and (not view or selected_tool == 'drug_likeness_assessment'

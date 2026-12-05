@@ -300,6 +300,13 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
             'a score gap; correct a reversed ordering or misquoted score. Score alone may not explain ties or '
             'the rank of candidates with missing evidence. Missing components are unavailable. '
             'The ADMET ranking component summarizes a prediction screen, not clinical safety or its probability. ')
+    if candidate_record.get('batch_review'):
+        candidate_context_guidance += (
+            'The current candidates describe the displayed single prediction. batch_review is its bound original '
+            'batch, in original order, including separate measurements or predictions only for their own rows. '
+            'Use that batch for group coverage questions and the current row for single-result follow-ups. '
+            'An absent ADMET summary is missing evidence; risk_count counts screening hits, not risk probability. '
+            'Prior ranks are historical. Do not report a new weighted ranking without its criteria and inputs. ')
     if candidate_record.get('admet_reads'):
         from src.agent.admet_readback import READ_INSTRUCTION
         candidate_context_guidance += READ_INSTRUCTION + ' For a broader consultation answer the complete request. '
