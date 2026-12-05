@@ -1145,7 +1145,14 @@ class ScientificSession:
                 if request_kind == 'chat':
                     if session.results or decision.evidence_ids:
                         raise DecisionBoundaryError('chat_evidence_forbidden')
-                    state.answer, state.outcome, state.stop_reason = decision.text, RunOutcome.COMPLETED, 'model_finished'
+                    from src.agent.contracts.retrieval_scope import publication_source_named
+                    if (policy.is_web and re.fullmatch(r'\s*(?:\{\s*\}|\[\s*\])\s*', decision.text)
+                            and publication_source_named(context.query)):
+                        # An empty collection in model prose is not a zero-hit search receipt.
+                        state.answer = '本次未检索文献，也未获得可核对的来源。'
+                        state.outcome, state.stop_reason = RunOutcome.NOT_CALCULATED, 'publication_search_not_performed'
+                    else:
+                        state.answer, state.outcome, state.stop_reason = decision.text, RunOutcome.COMPLETED, 'model_finished'
                 else:
                     state.task_acceptance = await acceptance(decision.evidence_ids)
                     state.answer = await owned(lambda: render_bound(resolver,

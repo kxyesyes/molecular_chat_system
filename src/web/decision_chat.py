@@ -1205,7 +1205,7 @@ async def _prepare_result_frames(handler, result, display_changed, *, websocket,
     sealed, and a display snapshot never acquires tool/continuation authority.
     """
     if getattr(websocket, 'result_format', None) != 'summary_details_v1':
-        if result.metadata.get('stop_reason') == 'publication_search_returned':
+        if result.metadata.get('stop_reason') in {'publication_search_returned', 'publication_search_not_performed'}:
             # Only published domain text belongs in this legacy view. The full run stays in its store.
             view = AgentResult(result.trace_id, result.success, result.final_answer, final_answer=result.final_answer,
                                outcome=result.outcome, partial=result.partial, metadata={'binding_profile': 'medchat-web-v1'})

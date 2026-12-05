@@ -133,20 +133,28 @@ def test_docking_preparation_with_extra_action_is_not_split():
     '检索布洛芬与阿司匹林口服生物利用度的文献，列出来源。',
     '请给出支持刚才两药口服生物利用度比较的具体数据和文献来源。',
 ])
-def test_literature_request_does_not_claim_molecular_index_is_literature(web_handler, query, monkeypatch):
+@pytest.mark.parametrize('empty_reply,tools_enabled,result_format', [
+    ('{}', True, None), (' [  ] ', True, None), ('{}', False, None), ('{}', True, 'summary_details_v1'),
+])
+def test_literature_request_does_not_claim_molecular_index_is_literature(
+        web_handler, query, monkeypatch, empty_reply, tools_enabled, result_format):
     from src.agent.decision_transport import DecisionResponse
+    from src.literature.europe_pmc import EuropePMCClient
 
     async def unavailable_search_plan(messages, **kwargs):
         assert messages[-1]['content'] == query
-        decision = FinishDecision(version='1', action='finish', response_kind='chat', text='{}', evidence_ids=[])
+        decision = FinishDecision(version='1', action='finish', response_kind='chat', text=empty_reply, evidence_ids=[])
         return DecisionResponse(decision, None, 'no-search-terms', {})
 
+    monkeypatch.setattr(EuropePMCClient, 'search', lambda *a, **kw: pytest.fail('no search was selected'))
     monkeypatch.setattr(web_handler.model, 'decide', unavailable_search_plan)
-    _, frames = run_web_turn(web_handler, query)
-    result = result_of(frames)
-    assert result['status'] == 'not_calculated'
-    assert not result['tool_result_sequence']
-    assert '文献' in result['display_answer'] and '未' in result['display_answer']
+    complete, frames = run_web_turn(web_handler, query, enable_tools=tools_enabled, result_format=result_format)
+    assert complete['status'] == 'not_calculated'
+    assert '文献' in complete['content'] and '未' in complete['content']
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+    if result_format is None:
+        result = result_of(frames)
+        assert result['status'] == complete['status'] and result['display_answer'] == complete['content']
 
 
 @pytest.mark.parametrize('query', [
