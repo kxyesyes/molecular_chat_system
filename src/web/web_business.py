@@ -614,7 +614,6 @@ class WebTurnProjection:
                    endpoint_refs=None, model_source_ref=None):
         from src.agent.admet_readback import (
             ENDPOINT_ALIASES, PAIR_DIFFERENCES, admet_read_catalog, bind_admet_endpoints, default_pair_order, read_admet_evidence,
-            requests_model_source,
         )
         from src.agent.candidate_evidence_followup import _canonical
         from src.agent.contracts.displayed_row import descriptor_positions, separate_row_subtraction
@@ -703,7 +702,7 @@ class WebTurnProjection:
                                      endpoints=endpoints, positions=positions, minuend=minuend, subtrahend=subtrahend,
                                      quoted_values=quoted_values, include_explanation=include_explanation,
                                      full_precision=bool(full_precision), values_only=bool(values_only),
-                                     include_model_source=requests_model_source(model_source_ref, positive),
+                                     include_model_source=bool(model_source_ref and model_source_ref in positive),
                                      judgment=judgment, directions=directions)
         if answer['status'] == 'needs_clarification':
             return self._clarify_admet_read(answer['content'])
@@ -2409,13 +2408,9 @@ class WebTurnProjection:
                 answer = (view or {}).get('final_answer', result.final_answer)
                 displayed = answer
                 if context.metadata['prior_candidate_context'].get('admet_reads') and answer.lstrip().startswith('{'):
-                    from src.agent.contracts.decision import DecisionProtocolError, decode_protocol_json
-                    from src.agent.admet_readback import valid_admet_read
-                    try:
-                        read = decode_protocol_json(answer, max_bytes=4096, max_depth=3)
-                    except DecisionProtocolError:
-                        read = None
-                    if isinstance(read, dict) and read.get('source') == 'admet':
+                    from src.agent.admet_readback import consultation_read, valid_admet_read
+                    read = consultation_read(answer)
+                    if read is not None:
                         if valid_admet_read(read) and not read['remaining']:
                             reply = self.admet_read_result(read)
                         else:

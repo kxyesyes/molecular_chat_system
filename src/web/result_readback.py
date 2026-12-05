@@ -1,14 +1,15 @@
 """Let Pi name a field and a displayed row. Only the server can resolve either."""
 import json
 import re
+import time
 
-from src.agent.contracts.decision import DecisionProtocolError, FinishDecision, ToolDecision, decode_protocol_json
+from src.agent.contracts.decision import ToolDecision
 from src.agent.contracts.retrieval_scope import (
     NEXT_READ_ACTION as _NEXT_ACTION, READ_CONDITION as _CONDITION, existing_only_requested,
     independent_read_clause, publication_search_in_scope,
 )
 from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, ordinal_number
-from src.agent.pi_runtime.provider import ModelProviderAdapter
+from src.agent.pi_runtime.provider import ModelProviderAdapter, review_arguments
 from src.agent.routing.reverse_request import _fresh_molecule_reverse_request
 from src.system.redaction import contains_secret_material
 from .decision_request import SOCIAL_TURN
@@ -247,22 +248,13 @@ async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_t
         return None
     if (allow_search or 'papers' in local_sources) and isinstance(decision, ToolDecision) and decision.tool_name == 'search_literature':
         return decision
-    if review_tool and isinstance(decision, ToolDecision) and decision.tool_name == review_tool:
-        return decision.arguments
     if local_sources and isinstance(decision, ToolDecision) and decision.tool_name == 'read_displayed_result':
         source = decision.arguments.get('source')
         if set(decision.arguments) != {'route'} and (not isinstance(source, str) or source not in local_sources):
             return None
-        content = json.dumps(decision.arguments, ensure_ascii=False)
-    elif isinstance(decision, FinishDecision) and decision.response_kind == 'chat' and not decision.evidence_ids:
-        content = decision.text
-    else:
-        return None
-    try:
-        read = decode_protocol_json(content, max_bytes=4096, max_depth=3)
-    except DecisionProtocolError:
-        return None
-    if not isinstance(read, dict) or (read.get('source') in ('fulltext', 'model_dataset') and not isinstance(decision, ToolDecision)):
+        review_tool = decision.tool_name
+    read = review_arguments(response, review_tool, max_bytes=4096, max_depth=3)
+    if read and read.get('source') in ('fulltext', 'model_dataset') and not isinstance(decision, ToolDecision):
         return None
     return read
 
@@ -317,7 +309,8 @@ def descriptor_subject_conflict(question, rows, *, existing_only):
     return None
 
 
-async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget):
+async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget, reserve_review=None):
+    deadline = time.monotonic() + timeout_seconds
     if contains_secret_material(question):
         return None
     catalog = dict(catalog)
@@ -569,7 +562,10 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         if not valid_admet_read(read):
             # Stay with the named table. Carry only a validated independent suffix.
             return {'source': 'admet', 'remaining': remaining}
-        return read  # Multirow ordinals and explicit structures are bound together by read_admet.
+        from src.agent.admet_readback import review_model_source
+        return await review_model_source(model, mode, read_part, read,
+            timeout_seconds=(deadline - time.monotonic()) / 2, max_tokens=max_tokens,
+            input_budget=input_budget, reserve=reserve_review)
     ordinals = source.get('ordinals')
     if ordinals is not None and read['position'] not in ordinals:
         return None

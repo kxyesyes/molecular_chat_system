@@ -721,18 +721,127 @@ def test_why_keeps_the_previous_endpoint_and_candidate_only_in_this_batch(eviden
 def test_admet_explanation_displays_provenance_only_on_request(evidence, query, source_ref, visible):
     from src.web.result_readback import read_result
     from src.web.web_business import WebTurnProjection
-    from tests.agent.test_readback_binding import propose
+    from src.web.result_readback import propose_read
+    from tests.agent.test_result_readback import ReadModel
     view = WebTurnProjection(query, 'owner', [{'candidate_evidence': evidence}])
     read = dict(source='admet', field='value', positions=[2], endpoints=['DILI'], include_explanation=True)
     if source_ref:
         read['model_source_ref'] = source_ref
-    bound = propose(query, read, {'admet': {'endpoints': ['DILI'], 'rows': ['CCO', 'CCN']}})
+    bound = asyncio.run(propose_read(ReadModel(read, {'display_producing_model': visible}), 'native', query,
+        {'admet': {'endpoints': ['DILI'], 'rows': ['CCO', 'CCN']}}, timeout_seconds=5, max_tokens=400, input_budget=None))
     assert bound and bound['field'] == 'value'
     answer = read_result(view, bound, enable_tools=False)
     assert answer['status'] == 'completed' and '校准' in answer['content']
     assert ('v-fixture' in answer['content']) is visible
     assert ('ADMET-AI' in answer['content']) is visible
     assert view.entry['candidate_evidence']['candidates'][1]['admet']['model_version'] == 'v-fixture'
+
+
+@pytest.mark.parametrize('utterance,reference,accepted', [
+    ('这些概率是哪套软件给的？','哪套软件给的',True),
+    ('“来源”这个词能换个说法吗？','来源',False),
+    ('先别说是谁算的。','是谁算的',False),
+], ids=['indirect', 'editing', 'declined'])
+def test_pi_resolves_optional_producing_model(evidence, utterance, reference, accepted):
+    from src.web.result_readback import propose_read, read_result
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_result_readback import ReadModel
+    question = '解释第二项的 DILI 分数。' + utterance
+    model = ReadModel(dict(source='admet', field='value', endpoints=['DILI'], positions=[2],
+                           include_explanation=True, model_source_ref=reference),
+                      {'display_producing_model': accepted})
+    view = WebTurnProjection(question, 'owner', [{'candidate_evidence': evidence}])
+    bound = asyncio.run(propose_read(model, 'native', question,
+        {'admet': {'endpoints': ['DILI'], 'rows': ['CCO','CCN']}}, timeout_seconds=5, max_tokens=400, input_budget=None))
+    reply = read_result(view, bound, enable_tools=False)
+    assert reply['status'] == 'completed' and '0.40007' in reply['content']
+    assert ('v-fixture' in reply['content']) is accepted
+    assert ('ADMET-AI' in reply['content']) is accepted
+
+
+@pytest.mark.parametrize('reference,approved', [('哪套软件给的',True), ('来源',False)])
+@pytest.mark.parametrize('wire', ['native', 'json'])
+@pytest.mark.parametrize('entry', ['consultation', 'table'])
+def test_web_read_uses_only_reviewed_model_metadata(actual_app, evidence, reference, approved, wire, entry):
+    question = '解释第二项的 DILI 分数。' + ('这些概率是哪套软件给的？' if approved else '“来源”这个词能换个说法吗？')
+    read = dict(source='admet', field='value', endpoints=['DILI'], positions=[2], scope='existing',
+                remaining='', include_explanation=True, model_source_ref=reference)
+    seen = []
+    async def decide(payload):
+        raw = payload['messages'][-1]['content']
+        if raw == question:
+            seen.append('consultation')
+            answer = read
+        elif 'catalog' in json.loads(raw):
+            seen.append('table')
+            assert 'admet' in json.loads(raw)['catalog']
+            answer = read
+        else:
+            assert json.loads(raw) == {'question': question, 'reference': reference}
+            seen.append('review')
+            answer = {'display_producing_model': approved}
+        return dict(version='1', action='finish', response_kind='chat', evidence_ids=[], text=json.dumps(answer))
+    async def run():
+        async with actual_app(ordinary_policy=None, wire=wire, respond=decide) as app:
+            async with ActualSocket(app.app, await cookie_for(app.app)) as socket:
+                await socket.ready()
+                sender, = app.app.decision_runtime.sockets
+                evidence['session_id'] = sender.scope['agent_session_id']
+                evidence['candidates'][0]['admet']['model_version'] = 'other-row-version'
+                if entry == 'table':
+                    evidence['read_focus'] = {'positions': [2], 'endpoints': ['DILI']}
+                sender.scientific_memory[:] = [{'candidate_evidence': evidence}]
+                frames = await socket.turn({'message': question, 'enable_rag':False})
+                assert seen == [entry, 'review']
+                assert '0.40007' in frames[-1]['content']
+                assert ('v-fixture' in frames[-1]['content']) is approved
+                assert 'other-row-version' not in frames[-1]['content']
+                assert len(app.calls) == 2 and not any(frame.get('tool_result_sequence') for frame in frames)
+                assert not app.claims and not app.protocol_errors
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['absent', 'unbound', 'budget', 'timeout', 'malformed', 'extra', 'numeric', 'tool'])
+def test_unverified_optional_metadata_preserves_the_score(evidence, case):
+    from src.agent.contracts.decision import ToolDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.web.result_readback import propose_read, read_result
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_result_readback import ReadModel
+    question = '解释第二项的 DILI 分数。可以知道是哪套软件给的吗？'
+    read = dict(source='admet', field='value', endpoints=['DILI'], positions=[2], include_explanation=True)
+    if case != 'absent':
+        read['model_source_ref'] = '问题中没有这几个字' if case == 'unbound' else '哪套软件给的'
+    response = {'malformed': [], 'extra': {'display_producing_model': True, 'version': 'invented'},
+                'numeric': {'display_producing_model': 1}, 'tool': DecisionResponse(ToolDecision(version='1',
+                    action='tool', tool_name='admet_predictor', arguments={}, purpose='redo'), None, 'review', {})}
+    class Model(ReadModel):
+        async def decide(self, messages, **options):
+            if case == 'timeout' and self.calls:
+                self.calls.append(messages)
+                raise asyncio.TimeoutError()
+            return await super().decide(messages, **options)
+    model = Model(read, response.get(case, {}))
+    bound = asyncio.run(propose_read(model, 'native', question,
+        {'admet': {'endpoints':['DILI'], 'rows':['CCO','CCN']}}, timeout_seconds=5, max_tokens=400,
+        input_budget=None, reserve_review=lambda: case != 'budget'))
+    reply = read_result(WebTurnProjection(question, 'owner', [{'candidate_evidence':evidence}]), bound, enable_tools=False)
+    assert '0.40007' in reply['content'] and 'v-fixture' not in reply['content'] and reply['status'] == 'completed'
+    assert len(model.calls) == (1 if case in ('absent','unbound','budget') else 2)
+
+
+def test_pi_can_confirm_attribution_with_a_named_review_decision():
+    from src.agent.admet_readback import review_model_source
+    from src.agent.contracts.decision import ToolDecision
+    from src.agent.decision_transport import DecisionResponse
+    from tests.agent.test_result_readback import ReadModel
+    model = ReadModel(DecisionResponse(ToolDecision(version='1', action='tool',
+        tool_name='review_model_attribution', arguments={'display_producing_model':True}, purpose='review display'),
+        None, 'review', {}))
+    read = {'model_source_ref':'who computed the scores'}
+    result = asyncio.run(review_model_source(model, 'native', 'Tell me who computed the scores.', read,
+        timeout_seconds=5, max_tokens=180, input_budget=None))
+    assert result == read and len(model.calls) == 1
 
 
 def test_acknowledgement_carries_admet_focus_only_for_its_owner(evidence):

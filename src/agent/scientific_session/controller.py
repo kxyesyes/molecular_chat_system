@@ -1155,6 +1155,13 @@ class ScientificSession:
                     raise DecisionBoundaryError('tool_not_authorized')
             return decision_tool_call(decision, call_id if self.runtime.mode == 'native' else state.decision_id)
 
+        def reserve_model():
+            check_deadline()
+            if state.intent_requests + state.model_requests >= self.runtime.max_model_requests:
+                return False
+            state.model_requests += 1
+            return True
+
         async def complete(decision):
             if isinstance(decision, ClarifyDecision):
                 state.waiting_for_input = True
@@ -1186,6 +1193,18 @@ class ScientificSession:
                         state.outcome, state.stop_reason = RunOutcome.NOT_CALCULATED, 'publication_search_not_performed'
                     else:
                         state.answer, state.outcome, state.stop_reason = decision.text, RunOutcome.COMPLETED, 'model_finished'
+                        prior = context.metadata.get('prior_candidate_context') or {}
+                        if policy.is_web and prior.get('admet_reads'):
+                            from src.agent.admet_readback import consultation_read, review_model_source, valid_admet_read
+                            read = consultation_read(decision.text)
+                            if read and valid_admet_read(read) and not read['remaining'] and 'model_source_ref' in read:
+                                checked = await review_model_source(self.runtime.model, self.runtime.mode, context.query, read,
+                                    timeout_seconds=min(30, (state.deadline - clock()) / 2),
+                                    max_tokens=context.metadata.get('decision_output_limit', 1500),
+                                    input_budget={'max_chars': context.metadata.get('decision_input_max_chars', 24000),
+                                                  'history_max_chars': 0, 'history': []}, reserve=reserve_model)
+                                await boundary()
+                                state.answer = json.dumps(checked, ensure_ascii=False, separators=(',', ':'))
                 else:
                     state.task_acceptance = await acceptance(decision.evidence_ids)
                     state.answer = await owned(lambda: render_bound(resolver,
@@ -1383,13 +1402,6 @@ class ScientificSession:
                     state.tool_budget_reserved += 1
                     publication_queries += 1
                     persist('dispatch')
-
-                def reserve_model():
-                    check_deadline()
-                    if state.intent_requests + state.model_requests >= self.runtime.max_model_requests:
-                        return False
-                    state.model_requests += 1
-                    return True
 
                 view = await asyncio.wait_for(publication_search(publication_plan, reserve_model, reserve_search),
                                               timeout=state.deadline - clock())

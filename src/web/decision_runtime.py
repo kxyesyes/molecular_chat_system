@@ -2080,10 +2080,12 @@ class WebDecisionRuntime:
                     repaired_read = False
                     async def resolve_read(question, available, *, needs_verified):
                         nonlocal repaired_read
+                        from functools import partial
+                        propose = partial(propose_read, reserve_review=lambda: self._reserve_display_review(turn))
                         if (question == envelope.query and envelope.enable_tools and not (card or historical or next_action
                                 or needs_verified or scoped_table or has_row_reference(question) or turn.tool_free_consultation)):
                             available = {**available, 'allow_publication_search': True}
-                        candidate = await self._literature_model_request(handler, turn, propose_read, question,
+                        candidate = await self._literature_model_request(handler, turn, propose, question,
                             available, timeout_seconds=30, max_tokens=400)
                         if not candidate and 'activity' in available:
                             from src.agent.evidence_followup import recorded_ranking_requested
@@ -2102,13 +2104,12 @@ class WebDecisionRuntime:
                                 return await self._literature_model_request(handler, turn, review_descriptor_scope,
                                     question, candidate['subjects'], available['descriptors']['rows'],
                                     timeout_seconds=seconds, max_tokens=200) or {'source':'unresolved_read','remaining':''}
-                            candidate = await self._literature_model_request(handler, turn, propose_read, question,
+                            candidate = await self._literature_model_request(handler, turn, propose, question,
                                 {**available, 'repair_scientific_read': True}, timeout_seconds=seconds, max_tokens=400)
                         if candidate and candidate['source'] == 'unbound_descriptor_inputs':
                             return {'source': 'unresolved_read', 'remaining': ''}
                         if (candidate and candidate.get('source') == 'descriptors'
                                 and candidate.get('operation') in ('lowest', 'highest')):
-                            from functools import partial
                             from .descriptor_display_intent import extremum_basis, verify_extrema
                             basis = question.removesuffix(candidate['remaining']) if candidate['remaining'] else question
                             order = 'min' if candidate['operation'] == 'lowest' else 'max'
