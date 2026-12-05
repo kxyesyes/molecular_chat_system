@@ -202,6 +202,7 @@ _INTENT_INSTRUCTION = (
     'from requested scientific execution or retrieval. Do not omit an extra clause. '
     'Use mixed or uncertain and unresolved=true when obligations are unresolved. '
     'A follow_up requires prior_ordinary_turn and actual eligible history. '
+    'This ordinary admission has no bound scientific record. Do not use prior_candidate_results. '
     'Do not answer the user, rewrite input, claim execution or propose tools. '
     'Trusted product/runtime facts (registration is not readiness): ')
 
@@ -1048,9 +1049,11 @@ class WebDecisionRuntime:
             {'role': 'system', 'content': _CONSULTATION_INTENT_INSTRUCTION +
              'Prior ordinary conversation exists: ' + str(ordinary_history).lower() +
              '. Accepted scientific records: ' + (', '.join(labels) or 'none') +
-             + ('. Use general_knowledge with history_relation=prior_candidate_results when the question '
-                'needs the offered candidate observations, including a recommendation based on those observations. '
-                'Choose none for an independent question. ' if candidate_context else
+             ('. For a read-only discussion that needs the offered candidate observations, use '
+              'general_knowledge with history_relation=prior_candidate_results. This includes design advice. '
+              'If another clause requests new work, classify that work as mixed or scientific_execution/retrieval '
+              'and preserve its reference to the candidates. Use none for a standalone question. '
+              if candidate_context else
                 '. Interpretation of an available record alone is general_knowledge with history_relation=none. ') +
              'Use prior_ordinary_turn only for a reference to an actual ordinary conversation.'},
             {'role': 'user', 'content': turn.payload['message']},
@@ -1072,7 +1075,8 @@ class WebDecisionRuntime:
         intent = response.intent
         if intent.history_relation == 'prior_candidate_results' and not candidate_context:
             raise DecisionAdmissionError('scientific_reference_unavailable')
-        if resolve_scope and (intent.kind != 'general_knowledge' or intent.history_relation == 'prior_ordinary_turn'):
+        if resolve_scope and (intent.kind not in {'general_knowledge', 'follow_up'}
+                              or intent.history_relation == 'prior_ordinary_turn'):
             return False
         if (intent.unresolved or intent.kind not in {
                 'general_knowledge', 'conversation', 'capability', 'follow_up'}

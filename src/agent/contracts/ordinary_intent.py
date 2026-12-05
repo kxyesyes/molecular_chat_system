@@ -26,9 +26,7 @@ class OrdinaryIntent(BaseModel):
     @model_validator(mode="after")
     def follow_up_needs_history(self):
         # Actual eligible history must be checked separately by server admission.
-        if self.kind == "follow_up" and self.history_relation != "prior_ordinary_turn":
-            raise ValueError("invalid_history_relation")
-        if self.history_relation == "prior_candidate_results" and self.kind != "general_knowledge":
+        if self.kind == "follow_up" and self.history_relation == "none":
             raise ValueError("invalid_history_relation")
         return self
 

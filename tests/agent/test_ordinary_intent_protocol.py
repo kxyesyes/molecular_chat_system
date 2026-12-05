@@ -64,8 +64,7 @@ def assert_safe_rejection(parse, raw, code):
 def test_all_kinds_relations_and_boolean_values(kind, relation, unresolved):
     module = contract()
     data = proposal(kind=kind, history_relation=relation, unresolved=unresolved)
-    if ((kind == "follow_up" and relation != "prior_ordinary_turn")
-            or (relation == "prior_candidate_results" and kind != "general_knowledge")):
+    if kind == "follow_up" and relation == "none":
         assert_safe_rejection(module.parse_ordinary_intent_json,
                               document(**data), "invalid_ordinary_intent")
         with pytest.raises(ValidationError):
