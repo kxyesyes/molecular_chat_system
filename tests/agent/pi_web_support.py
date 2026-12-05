@@ -77,6 +77,8 @@ class PlannedWebModel:
                     if identity and identity not in ids:
                         ids.append(identity)
             step = next((step for step in requirements['steps'] if step['name'] not in seen), None)
+            if local := requirements.get('metadata', {}).get('local_retrieval_step'):
+                step = {'name': local, 'tool_name': 'rag_search'}
             if step is not None:
                 decision = ToolDecision(version='1', action='tool', tool_name=step['tool_name'],
                     arguments={'step_ref': step['name']}, purpose='attempt compiled business obligation')

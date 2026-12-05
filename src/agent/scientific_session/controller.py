@@ -838,8 +838,12 @@ class ScientificSession:
         next_system_message = model_system_message
         admitted_query = getattr(self.runtime, 'admitted_activity_query', None)
 
+        first_web_response = getattr(self.runtime, 'first_web_response', None)
+        if first_web_response is not None:
+            self.runtime.first_web_response = None
+
         async def request_model(payload):
-            nonlocal review_draft, next_system_message
+            nonlocal review_draft, next_system_message, first_web_response
             await boundary()
             if binding:
                 state.task_acceptance = await acceptance()
@@ -867,6 +871,7 @@ class ScientificSession:
             if binding:
                 await boundary()
                 remaining = state.deadline - clock()
+            response = None
             try:
                 state.messages = project_messages(payload['messages'], mode=self.runtime.mode,
                                                   system_message=system_message)
@@ -879,7 +884,15 @@ class ScientificSession:
                     AgentErrorCode.INVALID_INPUT, 'Model decision input invalid',
                     {'reason': 'invalid_decision_messages'}), None,
                     {'mode': self.runtime.mode, 'request_attempts': 0})
-            else:
+            if response is None and first_web_response is not None:
+                trace, question, response = first_web_response
+                first_web_response = None
+                if (not binding or not policy.is_web or restored is not None or state.proposals
+                        or trace != context.trace_id or question != context.query
+                        or not (requirements.metadata.get('local_retrieval_step') and request_kind == 'chat'
+                                or required_tools == {'rag_search'} and request_kind == 'scientific')):
+                    raise DecisionBoundaryError('invalid_binding_admission')
+            elif response is None:
                 if admission_carry is not None:
                     remaining = state.deadline - clock()
                     if remaining <= 0:

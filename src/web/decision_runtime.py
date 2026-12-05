@@ -1485,6 +1485,49 @@ class WebDecisionRuntime:
         if not turn.allocation_timed_out:
             self._finish_compiled_turn(sender, turn, context, result)
 
+    async def _review_local_retrieval(self, handler, turn, envelope, prepared, step):
+        """Let Pi choose the local step, a clarification, or an ordinary answer."""
+        from src.agent.contracts.decision import ToolDecision
+        from src.agent.contracts.retrieval_scope import local_retrieval_in_scope
+        from src.agent.contracts.web_requirements import plain_json
+        from src.agent.pi_runtime.provider import ModelProviderAdapter
+        from src.agent.scientific_session.decision_history import history_prefix
+        from src.agent.scientific_session.decision_policy import decision_system_message
+
+        if turn.selection_model_requests >= self.max_model_requests:
+            raise DecisionAdmissionError('model_budget_exhausted')
+        permitted = (envelope.enable_rag and 'rag_search' not in prepared.requirements.forbidden_tools
+                     and local_retrieval_in_scope(envelope.query))
+        catalog = [{'name': 'rag_search', 'available': None if permitted else False,
+                    'arguments': {'step_ref': step}, 'description': 'Retrieve new records from the local index.'}]
+        prompt = decision_system_message('chat', set(), catalog, plain_json(prepared.requirements),
+                                         binding_profile=prepared.binding_profile)
+        prompt['content'] += (' Decide whether the user needs new local records, a clarification or a direct answer. '
+            'A source mentioned as a topic does not itself request retrieval. If a local lookup is requested, '
+            'select rag_search using the offered step_ref. The server enforces the retrieval switch. '
+            'Never claim a search has returned results before seeing its receipt.')
+        ctx = prepared.context
+        messages = history_prefix(prompt, envelope.query, ctx.memory, request_kind='chat')
+        timeout = min(60, self.timeout_seconds)
+        response = await asyncio.wait_for(ModelProviderAdapter(self.application.model, self.wire_mode).request(
+            messages, timeout, system_message=prompt,
+            temperature=ctx.temperature, max_tokens=ctx.metadata['decision_output_limit'],
+            input_budget={'max_chars': handler._input_limit(),
+                          'history_max_chars': ctx.metadata['decision_history_max_chars'], 'history': ctx.memory}),
+            timeout=timeout)
+        self._credit(turn)
+        if turn.cancel_event.is_set():
+            raise asyncio.CancelledError()
+        if not response.success:
+            from src.agent.decision_transport import model_failure_reason
+            raise DecisionAdmissionError(model_failure_reason(response.error))
+        if isinstance(response.decision, ToolDecision):
+            if response.decision.tool_name != 'rag_search' or response.decision.arguments != {'step_ref': step}:
+                raise DecisionAdmissionError('request_clarification_required')
+            if not permitted:
+                raise DecisionAdmissionError('rag_disabled' if not envelope.enable_rag else 'request_clarification_required')
+        return response
+
     async def _apply_default_selection(self, handler, sender, turn, destination, envelope, prepared, options,
                                        *, conditional, only_prediction=None):
         """Return the admitted Pi request, or deliver the explicitly selected read here."""
@@ -2538,6 +2581,7 @@ class WebDecisionRuntime:
                 generation = turn.model_generation
                 projection = turn.scientific_projection
                 standalone_concept = False
+                first_web_response = None
                 if turn.tool_free_consultation:
                     await self._classify_tool_free_consultation(sender, turn, model, generation, handler._input_limit())
                 elif (self.full_web and turn.waiting is None and turn.scientific_plan is not None
@@ -2656,7 +2700,10 @@ class WebDecisionRuntime:
                                            prediction_smiles=quantity_prediction.prediction_smiles)
                         only_prediction = None
                         try:
-                            prepared = prepare(execution_payload, **options)
+                            review_local = (self.full_web and turn.scientific_plan is None and not turn.tool_free_consultation
+                                and not (envelope.reference or envelope.selection) and envelope.query == execution_payload['message'])
+                            prepared = prepare(execution_payload, **options,
+                                **({'review_local_retrieval': True} if review_local else {}))
                         except DecisionAdmissionError as exc:
                             # Review the unchanged inferential question, never a browser selection.
                             # The classifier cannot authorize computation or resolve a candidate.
@@ -2681,7 +2728,14 @@ class WebDecisionRuntime:
                                 prepared = prepare(execution_payload, **options)
                             else:
                                 raise
-                        if (self.full_web and (only_prediction or prepared.request_kind == 'chat' and turn.scientific_plan is None
+                        if (self.full_web and prepared is not None
+                                and (step := prepared.requirements.metadata.get('local_retrieval_step'))):
+                            from src.agent.contracts.decision import ToolDecision
+                            response = await self._review_local_retrieval(handler, turn, envelope, prepared, step)
+                            if isinstance(response.decision, ToolDecision):
+                                prepared = prepare(execution_payload, **options)
+                            first_web_response = (turn.trace_id, envelope.query, response)
+                        elif (self.full_web and (only_prediction or prepared.request_kind == 'chat' and turn.scientific_plan is None
                                 or conditional_selection and prepared.required_tools <= {'property_calculator', 'drug_likeness_assessment'})
                                 and envelope.enable_tools and not turn.tool_free_consultation
                                 and ((envelope.reference is None) == (envelope.selection is None))
@@ -2740,6 +2794,7 @@ class WebDecisionRuntime:
                                 reserve_search=reserve_search)
                 loop = PiAgentRuntime(model, self.registry, self.store,
                     mode=self.wire_mode, config_generation=generation,
+                    **({'first_web_response': first_web_response} if first_web_response else {}),
                     **({'publication_search': publication_search} if publication_search else {}),
                     **({'admitted_activity_query': quantity_prediction.prediction}
                        if quantity_prediction and quantity_prediction.prediction else {}),

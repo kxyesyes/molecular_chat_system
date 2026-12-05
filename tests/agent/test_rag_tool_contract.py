@@ -595,3 +595,13 @@ def test_raw_metadata_views_cannot_bypass_validation_or_be_dropped(
     assert compat_calls == []
     assert tool.calls == 1
     assert (raw["error"] if kind == "error" else raw["artifacts"][0]) is view
+
+
+@pytest.mark.parametrize('question,eligible', [
+    ('查一下', False), ('Search the ChEMBL database for similar molecules.', False),
+    ('只在 PubMed 查论文，不要再查本地知识库。', False),
+    ('请在本地知识库查类似分子，不要再查 PubMed。', True),
+    ('本地知识库只看已有记录。', False),
+])
+def test_legacy_rag_hint_is_limited_to_the_bound_source(question, eligible):
+    assert RAGSearchTool().should_use(question) is eligible

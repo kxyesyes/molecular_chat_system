@@ -10,7 +10,7 @@ from src.agent.contracts.web_requirements import (
     WEB_PROFILE_REVISION, WEB_TOOLS, parse_web_requirements, plain_json, web_plan_digest,
 )
 from src.agent.contracts.concept_request import is_concept_explanation as _concept_explanation
-from src.agent.contracts.retrieval_scope import publication_source_named, unresolved_database_scope
+from src.agent.contracts.retrieval_scope import database_sources, publication_source_named, unresolved_database_scope
 from src.agent.orchestrators.base import WorkflowStep
 from src.agent.planning.compiler import PlanCompiler
 from src.agent.planning.task_planner import TaskPlanner, WorkflowPlan
@@ -660,7 +660,14 @@ def compile_web_requirements(context, *, allowed_tools):
                     raise ValueError('molecular_input_required')
         missing_lookup = _coverage(context.query, plan.steps, plan.workflow_name, repeated_evaluation=repeated_evaluation,
                                    publication_discovery=publication_discovery)
-        if missing_lookup:
+        if (context.metadata.get('review_local_retrieval') is True
+                and not context.active_skill and context.resolved_molecule is None
+                and policy.name == 'rag_search' and database_sources(positive_intent_text(context.query)) == {'local'}
+                and not missing_lookup and len(plan.steps) == 1):
+            # The source binds one possible action. A model choice is still needed before
+            # the same original request is compiled with the actual retrieval obligation.
+            plan, dependencies = WorkflowPlan('ordinary_chat', [], {'local_retrieval_step': plan.steps[0].name}), {}
+        elif missing_lookup:
             # An inferred target search did not cover the request. Keep the original question
             # for Pi without granting a target lookup or any molecular computation.
             plan, dependencies = WorkflowPlan('ordinary_chat', [], {}), {}

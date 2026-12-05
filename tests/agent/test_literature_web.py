@@ -634,6 +634,7 @@ def test_explicit_local_corpus_owns_paper_search(tmp_path, monkeypatch, rag_enab
     question = '只查本地知识库里的论文，主题是 PRISMA 2020。'
     result, frames = run_web_turn(handler, question, session='owner', enable_rag=rag_enabled, enable_tools=tools_enabled)
     assert service.calls == ([(question, 5)] if rag_enabled else [])
+    assert len(handler.model.messages) == 1
     if rag_enabled:
         assert result['status'] == 'completed'
         receipt = next(f for f in frames if f['type'] == 'agent_result')
@@ -736,6 +737,110 @@ def test_editorial_question_can_finish_in_one_ordinary_decision(tmp_path, monkey
     result, _ = run_web_turn(handler, question, session='owner', enable_rag=True)
     assert result['status'] == 'completed' and '实验方法' in result['content'] and model.calls == 1
     assert local.calls == []
+
+
+@pytest.mark.parametrize('rag_enabled', [True, False])
+@pytest.mark.parametrize('question', ['界面上的“本地知识库”五个字应该怎么翻译？', '只解释什么是 RAG。'])
+def test_local_corpus_mention_can_finish_without_retrieval(tmp_path, monkeypatch, rag_enabled, question):
+    from src.agent.contracts.decision import FinishDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.agent.tools.rag_search_tool import RAGSearchTool
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_rag_tool_contract import InjectedService, record
+
+    class Model:
+        calls = 0
+
+        async def decide(self, messages, **options):
+            self.calls += 1
+            assert messages[-1]['content'] == question
+            return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                text='这里指本地知识库。', evidence_ids=[]), None, 'definition', {})
+
+    monkeypatch.setattr(EuropePMCClient, 'search', lambda *a, **kw: pytest.fail('unexpected public search'))
+    model = Model()
+    service = InjectedService([record()])
+    handler = make_web_handler([RAGSearchTool(service)], SQLiteAgentStateStore(tmp_path / 'definition.sqlite'), model)
+    result, frames = run_web_turn(handler, question, session='owner', enable_rag=rag_enabled)
+    assert service.calls == []
+    assert result['status'] == 'completed' and result['content'] == '这里指本地知识库。'
+    assert model.calls == 1
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+@pytest.mark.parametrize('wire_mode', ['native', 'json'])
+def test_local_lookup_uses_current_question_after_an_ordinary_turn(tmp_path, wire_mode):
+    import asyncio
+    import json
+    import httpx
+    from src.agent.openai_compatible_model import OpenAICompatibleModel
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.agent.tools.rag_search_tool import RAGSearchTool
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_decision_transport_boundaries import wire
+    from tests.agent.test_rag_tool_contract import InjectedService, record
+
+    first = '界面上的“本地知识库”五个字应该怎么翻译？'
+    second = '那就在本地知识库里找一下 PRISMA 2020。'
+    questions = []
+    def respond(request):
+        messages = json.loads(request.content)['messages']
+        query = messages[-1]['content']
+        questions.append(query)
+        if query == first:
+            decision = dict(version='1', action='finish', response_kind='chat',
+                            text='可以写作 Local Knowledge Base。', evidence_ids=[])
+        else:
+            assert query == second
+            assert any(m['role'] == 'assistant' and 'Local Knowledge Base' in m['content'] for m in messages)
+            decision = dict(version='1', action='tool', tool_name='rag_search',
+                            arguments={'step_ref': 'rag_search'}, purpose='retrieve the local records')
+        return httpx.Response(200, json=wire(wire_mode, decision))
+
+    service = InjectedService([record()])
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    try:
+        model = OpenAICompatibleModel('test-key', 'test-model', 'https://example.invalid/v1', client=client)
+        handler = make_web_handler([RAGSearchTool(service)], SQLiteAgentStateStore(tmp_path / 'wire.sqlite'), model)
+        handler.decision_runtime.wire_mode = wire_mode
+        history = []
+        explained, _ = run_web_turn(handler, first, history, 'owner', enable_rag=False)
+        assert explained['status'] == 'completed' and not service.calls
+        retrieved, frames = run_web_turn(handler, second, history, 'owner', enable_rag=True, rag_count=2)
+        assert retrieved['status'] == 'completed' and questions == [first, second]
+        assert service.calls == [(second, 2)]
+        receipt = next(frame for frame in frames if frame['type'] == 'agent_result')
+        assert [row['tool_name'] for row in receipt['tool_result_sequence']] == ['rag_search']
+    finally:
+        asyncio.run(client.aclose())
+
+
+@pytest.mark.parametrize('question,tool,args', [
+    ('请查本地知识库。', 'search_literature', {'query_ref': 'PRISMA'}),
+    ('请查本地知识库。', 'rag_search', {'query': 'another subject'}),
+    ('请查本地知识库。', 'rag_search', {'step_ref': 'unrelated'}),
+    ('本地知识库是什么？只看已有记录。', 'rag_search', {'step_ref': 'rag_search'}),
+])
+def test_local_source_cannot_dispatch_another_action(tmp_path, monkeypatch, question, tool, args):
+    from src.agent.contracts.decision import ToolDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.agent.tools.rag_search_tool import RAGSearchTool
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_rag_tool_contract import InjectedService, record
+
+    class Model:
+        async def decide(self, messages, **options):
+            return DecisionResponse(ToolDecision(version='1', action='tool', tool_name=tool, arguments=args,
+                                                 purpose='lookup'), None, 'proposal', {})
+    monkeypatch.setattr(EuropePMCClient, 'search', lambda *a, **kw: pytest.fail('unexpected public search'))
+    service = InjectedService([record()])
+    handler = make_web_handler([RAGSearchTool(service)], SQLiteAgentStateStore(tmp_path / 'scope.sqlite'), Model())
+    result, _ = run_web_turn(handler, question, session='owner', enable_rag=True)
+    assert result['status'] != 'completed' and service.calls == []
 
 
 @pytest.mark.parametrize('question', [

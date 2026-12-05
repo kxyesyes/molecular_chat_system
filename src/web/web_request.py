@@ -41,7 +41,7 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
                         implicit_records=None,
                         descriptor_repeat_of=None, prediction_tool=None, prediction_smiles=(), prediction_rows=None,
                         prediction_row_count=None, target_accessions=None, repeat_evaluation=None, reviewed_card=None,
-                        describe_literal_structures=False):
+                        describe_literal_structures=False, review_local_retrieval=False):
     envelope = validate_request_envelope(payload, session_id=session_id, trace_id=trace_id,
                                         config_generation=config_generation)
     from src.agent.contracts.activity_training_request import requests_activity_training
@@ -104,6 +104,11 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
                       'decision_output_limit': max_output_tokens,
                       'decision_input_max_chars': input_max_chars,
                       'decision_history_max_chars': history_max_chars})
+        if review_local_retrieval:
+            from src.agent.contracts.retrieval_scope import database_sources
+            from src.agent.planning.request_parsing import positive_intent_text
+            if database_sources(positive_intent_text(query)) == {'local'}:
+                context.metadata['review_local_retrieval'] = True
         if repeat_evaluation is not None:
             repeat_evaluation.validate(envelope, molecular_input, selected)
             context.active_skill = 'comprehensive_evaluation'

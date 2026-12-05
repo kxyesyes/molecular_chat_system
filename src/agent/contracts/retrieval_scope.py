@@ -57,6 +57,21 @@ def existing_only_requested(question):
     return bool(_EXISTING.search(question))
 
 
+def _retrieval_restrictions_allow(question, other_corpus):
+    """A prohibition can name the other corpus without blocking the requested one."""
+    for clause in request_clauses(question):
+        for prohibition in _EXISTING.finditer(clause):
+            excluded = clause[prohibition.end():].strip(' \t\n\r。.!！?？,，;；')
+            if '联网' in prohibition[0] or not other_corpus.fullmatch(excluded):
+                return False
+    return True
+
+
+def local_retrieval_in_scope(question):
+    return (database_sources(positive_intent_text(question)) == {'local'}
+            and _retrieval_restrictions_allow(question, re.compile(_PUBLIC_PROVIDER, re.I)))
+
+
 def independent_read_clause(question):
     """Separate two explicit imperatives before presenting the read subject to Pi."""
     match = NEXT_READ_ACTION.search(question)
@@ -75,14 +90,8 @@ def publication_search_in_scope(question):
     if existing_only_requested(question):
         if not _PUBLICATION_SOURCE.search(positive):
             return False
-        for clause in request_clauses(question):
-            prohibition = _EXISTING.search(clause)
-            if prohibition:
-                # Only the exact excluded corpus can narrow this prohibition. Any other
-                # restriction, including an additional offline clause, still applies.
-                excluded = clause[prohibition.end():].strip(' \t\n\r。.!！?？,，;；')
-                if '联网' in prohibition[0] or not _LOCAL_CORPUS.fullmatch(excluded):
-                    return False
+        if not _retrieval_restrictions_allow(question, _LOCAL_CORPUS):
+            return False
     return not re.search(r'(?:^|[。；;，,？?\n]|并且?|再|然后|同时|\b(?:and|then|also)\b)\s*'
                          r'(?:(?:请|再|并|然后|帮我|帮忙|给我|继续|please\b)\s*)*'
                          + '(?:' + SCIENTIFIC_EXECUTION_ACTION + '|' + CONTROLLED_ACTION.pattern + ')', positive, re.I)
