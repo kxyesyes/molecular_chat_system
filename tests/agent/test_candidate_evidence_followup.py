@@ -176,6 +176,16 @@ def test_salt_followup_requires_same_session_and_actual_chloride():
     assert WebTurnProjection(question + '再预测 CCO 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 
+def named_dili_read(projection, subject, *, score=None, judgment=None):
+    read = dict(field='assess_outcome' if judgment else 'threshold', positions=[1], endpoints=['DILI'],
+                subject_ref=subject, include_explanation=not judgment)
+    if score:
+        read['number_refs'] = [dict(position=1, endpoint='DILI', literal=score)]
+    if judgment:
+        read['judgment'] = judgment
+    return projection.admet_read_result(read)
+
+
 def test_dili_percentage_followup_uses_the_previous_model_result():
     from src.web.web_business import WebTurnProjection
     smiles = 'Cn1c(=O)c2c(ncn2C)n(C)c1=O'
@@ -187,10 +197,11 @@ def test_dili_percentage_followup_uses_the_previous_model_result():
         observation('admet_predictor', data, 'a')]}, f'请预测咖啡因 SMILES: {smiles} 的 hERG 和 DILI。', SESSION)
     history = [{'candidate_evidence': evidence}]
     question = '所以咖啡因有 86% 的概率会引起人体肝损伤吗？'
-    answer = WebTurnProjection(question, SESSION, history).followup(enable_tools=True)
+    answer = named_dili_read(WebTurnProjection(question, SESSION, history), '咖啡因')
     assert all(text in answer['content'] for text in ('0.8632', '0.5', '模型', '不能', '人体'))
-    assert '咖啡因' not in WebTurnProjection(question.replace('咖啡因', '阿司匹林'), SESSION, history).followup(enable_tools=True)['content']
-    assert '0.8632' not in WebTurnProjection(question, 'foreign', history).followup(enable_tools=True)['content']
+    wrong = WebTurnProjection(question.replace('咖啡因', '阿司匹林'), SESSION, history)
+    assert '0.8632' not in named_dili_read(wrong, '阿司匹林')['content']
+    assert '0.8632' not in named_dili_read(WebTurnProjection(question, 'foreign', history), '咖啡因')['content']
     assert WebTurnProjection(question + '请预测 CCO 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 
@@ -967,15 +978,15 @@ def test_dili_followup_reuses_endpoint_value_and_recorded_threshold():
         }], 'admet-evidence')]}
     evidence = accepted_candidate_evidence(result, '预测乙醇（SMILES: CCO）的 ADMET。', SESSION)
     query = '刚才肝损伤风险提示的预测值和判定阈值分别是多少？这能证明乙醇会导致肝损伤吗？'
-    answer = WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    answer = named_dili_read(WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]), '乙醇')
     assert answer['status'] == 'completed'
     assert '0.72' in answer['content'] and '0.5' in answer['content']
     assert '不能证明' in answer['content'] and '预测' in answer['content']
     wrong = query.replace('乙醇', '阿司匹林')
-    assert WebTurnProjection(wrong, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)['status'] != 'completed'
+    assert named_dili_read(WebTurnProjection(wrong, SESSION, [{'candidate_evidence': evidence}]), '阿司匹林')['status'] != 'completed'
     result['tool_result_sequence'][0]['data'][0]['admet'].pop('risk_threshold')
     missing = accepted_candidate_evidence(result, '预测乙醇（SMILES: CCO）的 ADMET。', SESSION)
-    assert WebTurnProjection(query, SESSION, [{'candidate_evidence': missing}]).followup(enable_tools=True)['status'] != 'completed'
+    assert named_dili_read(WebTurnProjection(query, SESSION, [{'candidate_evidence': missing}]), '乙醇')['status'] != 'completed'
 
 
 def test_dili_score_question_uses_matching_prior_prediction():
@@ -988,13 +999,15 @@ def test_dili_score_question_uses_matching_prior_prediction():
     evidence = accepted_candidate_evidence(result, '预测乙醇（CCO）的 ADMET。', SESSION)
     history = [{'candidate_evidence': evidence}]
     query = 'DILI 的 0.8548 是不是说明乙醇一定会导致肝损伤？'
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    judgment = '一定会导致肝损伤'
+    answer = named_dili_read(WebTurnProjection(query, SESSION, history), '乙醇', score='0.8548', judgment=judgment)
     assert answer['status'] == 'completed'
-    assert all(term in answer['content'] for term in ('0.8548', '0.5', '分类', '不能证明'))
+    assert all(term in answer['content'] for term in ('0.8548', '0.5', '分类', '不能', judgment))
     assert '概率' not in answer['content'] and '罕见' not in answer['content']
-    for wrong in (query.replace('乙醇', '阿司匹林'), query.replace('0.8548', '0.2')):
-        assert WebTurnProjection(wrong, SESSION, history).followup(enable_tools=True)['status'] == 'partial'
-    assert WebTurnProjection(query, SESSION, []).followup(enable_tools=True)['status'] == 'partial'
+    for subject, score in [('阿司匹林', '0.8548'), ('乙醇', '0.2')]:
+        wrong = WebTurnProjection(query.replace('乙醇', subject).replace('0.8548', score), SESSION, history)
+        assert named_dili_read(wrong, subject, score=score, judgment=judgment)['status'] == 'partial'
+    assert named_dili_read(WebTurnProjection(query, SESSION, []), '乙醇', score='0.8548', judgment=judgment)['status'] == 'partial'
     assert WebTurnProjection(query + '再预测 CCN 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 

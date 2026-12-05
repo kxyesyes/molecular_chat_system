@@ -131,6 +131,23 @@ _BIOAVAILABILITY_UNAVAILABLE = ('无法仅凭理化性质或 Lipinski 规则比�
     '并核对相应制剂、剂量和口服与静脉给药的药代研究。')
 
 
+def _label_matches_input_structure(subject, query, row):
+    from src.agent.tools.base_tool import BaseMolecularTool
+    from src.system.molecular_input_parser import parse_molecular_inputs
+    try:
+        parsed = parse_molecular_inputs(query, BaseMolecularTool('risk_followup', ''))
+    except ValueError:
+        return False
+    if len(parsed) != 1 or parsed[0].canonical_smiles != row.get('canonical_smiles'):
+        return False
+    structure = re.escape(parsed[0].smiles)
+    labeled_structure = (r'(?:预测|分析|计算)\s*' + re.escape(subject) +
+        r'\s*(?:（\s*(?:(?i:SMILES)\s*[:：=]\s*)?' + structure + r'\s*）|'
+        r'\(\s*(?:(?i:SMILES)\s*[:：=]\s*)?' + structure + r'\s*\)|'
+        r'(?i:SMILES)\s*[:：=]\s*' + structure + r'(?=$|[\s，,。；;]))')
+    return re.search(labeled_structure, query) is not None
+
+
 def _bioavailability_comparison(query):
     subject = r'[\u4e00-\u9fffA-Za-z0-9-]{2,30}?'
     return re.fullmatch(
@@ -594,12 +611,23 @@ class WebTurnProjection:
             quotes = quoted_scores(self.query if query is None else query, read.get('number_refs', []))
         except ValueError as exc:
             return self._clarify_admet_read(str(exc))
-        return self.read_admet(read['field'], read['endpoints'], read['positions'], query=query, quoted_values=quotes,
+        subject = read.get('subject_ref')
+        if subject:
+            from src.agent.planning.request_parsing import positive_intent_text
+            evidence, rows = self._prior_candidate_rows()
+            if (subject not in positive_intent_text(self.query if query is None else query)
+                    or len(rows) != 1 or read['positions'] not in ([], [1])
+                    or not _label_matches_input_structure(subject, evidence.get('query', ''), rows[0])):
+                return self._clarify_admet_read('无法确认所给名称对应的记录，请指定候选编号或结构。')
+        answer = self.read_admet(read['field'], read['endpoints'], read['positions'], query=query, quoted_values=quotes,
                                minuend=read.get('minuend'), subtrahend=read.get('subtrahend'),
                                include_explanation=read.get('include_explanation', False),
                                model_source_ref=read.get('model_source_ref'),
                                judgment=read.get('judgment'), directions=read.get('directions'),
                                endpoint_refs=read.get('endpoint_refs'))
+        if subject and answer['status'] == 'completed':
+            answer['content'] += ' ' + UNVERIFIED_NAME_WARNING
+        return answer
 
     def _clarify_admet_read(self, message):
         evidence, rows = self._prior_candidate_rows()
@@ -1790,19 +1818,6 @@ class WebTurnProjection:
             r'(?:里|中)?(?:有哪些风险提示|有什么风险提示|风险提示是什么)[？?。]'
             r'(?:\s*(?:这|该结果)能证明(?P<subject>[^，,。？?]{1,32})有肝毒性吗[？?]?)?',
             self.mixed_history_query or self.query.strip(), re.I)
-        risk_detail_question = re.fullmatch(
-            r'(?:刚才|上一轮|上次)(?:的)?肝损伤风险提示的预测值和判定阈值分别是多少[？?]'
-            r'\s*这能证明(?P<subject>[^，,。？?]{1,32}?)会导致肝损伤吗[？?。]?',
-            self.mixed_history_query or self.query.strip(), re.I)
-        scored_dili_question = re.fullmatch(
-            r'DILI\s*的\s*(?P<score>\d+(?:\.\d+)?)\s*(?:是不是|是否|能否)'
-            r'(?:说明|意味着|证明)(?P<subject>[^，,。？?]{1,32}?)'
-            r'(?:一定|必然)(?:会)?(?:导致|引起|造成)(?:肝损伤|肝毒性)[？?。]?',
-            self.query.strip(), re.I)
-        dili_probability_question = re.fullmatch(
-            r'(?:所以|那么)?\s*(?P<subject>[^，,。？?\s]{1,32})\s*有\s*'
-            r'\d+(?:\.\d+)?\s*[%％]\s*的概率(?:会)?(?:引起|导致|造成)'
-            r'(?:人体)?(?:肝损伤|肝毒性)吗[？?。]?', self.query.strip(), re.I)
         named_endpoint_question = re.fullmatch(
             r'(?:刚才|上一轮|上次)\s*(?P<smiles>\S+)\s*的\s*'
             r'(?P<endpoint>[A-Za-z][A-Za-z0-9_-]{0,99})\s*预测值是多少[？?。]?',
@@ -1863,27 +1878,15 @@ class WebTurnProjection:
                                       self.mixed_history_query or self.query.strip(), re.I)
         negative_liver_question = re.fullmatch(_NEGATIVE_LIVER_FOLLOWUP + r'[？?。]?',
                                                self.mixed_history_query or self.query.strip(), re.I)
-        if risk_question or risk_detail_question or scored_dili_question or dili_probability_question or liver_question or negative_liver_question:
+        if risk_question or liver_question or negative_liver_question:
             evidence = self.history[-1].get('candidate_evidence') if self.history else None
-            named_question = risk_question or risk_detail_question or scored_dili_question or dili_probability_question or liver_question
+            named_question = risk_question or liver_question
             subject = named_question.group('subject') if named_question and not negative_liver_question else None
             if (isinstance(evidence, dict) and evidence.get('session_id') == self.session_id
                     and len(evidence.get('candidates', [])) == 1):
                 row = evidence['candidates'][0]
                 if subject and subject not in {'这个分子', '该分子', '它'}:
-                    from src.agent.tools.base_tool import BaseMolecularTool
-                    from src.system.molecular_input_parser import parse_molecular_inputs
-                    try:
-                        parsed = parse_molecular_inputs(evidence['query'], BaseMolecularTool('risk_followup', ''))
-                    except ValueError:
-                        parsed = []
-                    structure = re.escape(parsed[0].smiles) if len(parsed) == 1 else ''
-                    labeled_structure = (r'(?:预测|分析|计算)\s*' + re.escape(subject) +
-                        r'\s*(?:（\s*(?:(?i:SMILES)\s*[:：=]\s*)?' + structure + r'\s*）|'
-                        r'\(\s*(?:(?i:SMILES)\s*[:：=]\s*)?' + structure + r'\s*\)|'
-                        r'(?i:SMILES)\s*[:：=]\s*' + structure + r'(?=$|[\s，,。；;]))')
-                    if (len(parsed) != 1 or parsed[0].canonical_smiles != row.get('canonical_smiles')
-                            or not re.search(labeled_structure, evidence['query'])):
+                    if not _label_matches_input_structure(subject, evidence.get('query', ''), row):
                         answer = {'content': '无法确认上一轮该分子的 ADMET 风险证据，请重新提供结构并预测。',
                                   'status': 'partial'}
                         if self.mixed_history_query is not None:
@@ -1893,20 +1896,6 @@ class WebTurnProjection:
                 identity_notice = (' ' + UNVERIFIED_NAME_WARNING
                                    if subject and subject not in {'这个分子', '该分子', '它'} else '')
                 admet = row.get('admet', {})
-                if risk_detail_question:
-                    answer = self.read_admet('threshold', ['DILI'], [1], include_explanation=True)
-                    answer['content'] += identity_notice
-                    return answer
-                if scored_dili_question:
-                    from decimal import Decimal
-                    answer = self.read_admet('threshold', ['DILI'], [1],
-                                             quoted_values={(1, 'DILI'): Decimal(scored_dili_question['score'])})
-                    answer['content'] += ' 该分类分数不能证明会或不会导致实验或临床肝损伤。' + identity_notice
-                    return answer
-                if dili_probability_question:
-                    answer = self.read_admet('threshold', ['DILI'], [1], include_explanation=True)
-                    answer['content'] += identity_notice
-                    return answer
                 names, count = admet.get('risk_names'), admet.get('risk_count')
                 if (isinstance(names, list) and count == len(names)
                         and any(source.get('tool_name') == 'admet_predictor' and source.get('evidence_id')

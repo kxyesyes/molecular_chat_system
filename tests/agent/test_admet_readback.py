@@ -309,6 +309,41 @@ def test_home_uses_pi_for_recorded_endpoint_threshold(question, evidence, tmp_pa
     assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
 
 
+@pytest.mark.parametrize(('question', 'subject', 'literal', 'expected'), [
+    ('DILI 的 0.40008 是不是说明乙醇一定会导致肝损伤？', '乙醇', '0.40008', 'completed'),
+    ('乙醇这条肝损伤信号过线了吗，能拿来当人体发病概率吗？', '乙醇', None, 'completed'),
+    ('所以乙醇有 40% 的概率会引起人体肝损伤吗？', '乙醇', None, 'completed'),
+    ('DILI 的 0.40007 是不是说明乙醇一定会导致肝损伤？', '乙醇', '0.40007', 'partial'),
+    ('DILI 的 0.40008 是不是说明阿司匹林一定会导致肝损伤？', '阿司匹林', '0.40008', 'partial'),
+])
+def test_home_binds_named_threshold_question_to_its_record(evidence, tmp_path, question, subject, literal, expected):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    evidence['candidates'] = evidence['candidates'][:1]
+    evidence['query'] = '预测乙醇（SMILES: CCO）的 ADMET。'
+    evidence['candidates'][0]['admet']['endpoints']['DILI'].update(threshold=.5, hit=False)
+    history = [{'candidate_evidence': evidence}]
+    read = dict(source='admet', field='threshold', positions=[1], endpoints=['DILI'], subject_ref=subject,
+                include_explanation=True, scope='existing', remaining='')
+    if literal:
+        read['number_refs'] = [dict(position=1, endpoint='DILI', literal=literal)]
+    assert WebTurnProjection(question, 'owner', history).followup(enable_tools=True) is None
+    model = ReadModel(read)
+    store = SQLiteAgentStateStore(tmp_path / 'named.sqlite')
+    handler = make_web_handler([], store, model)
+    answer, _ = run_web_turn(handler, question, history, 'owner')
+    assert answer['status'] == expected, answer
+    if expected == 'completed':
+        assert all(term in answer['content'] for term in ('CCO', '0.40008', '0.5', '未命中', '不能', '校准'))
+    elif subject == '阿司匹林':
+        assert '0.40008' not in answer['content'] and 'CCO' not in answer['content']
+    else:
+        assert '不一致' in answer['content'] and '未命中' not in answer['content']
+    assert len(model.calls) == 1 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
 def test_threshold_followup_reuses_endpoint_with_each_rows_own_cutoff(evidence, tmp_path):
     from src.agent.persistence import SQLiteAgentStateStore
     from tests.agent.pi_web_support import make_web_handler, run_web_turn

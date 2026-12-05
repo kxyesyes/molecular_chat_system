@@ -31,7 +31,9 @@ READ_INSTRUCTION = (
     'compare for extrema or ordering, absolute_difference for how far apart two scores are. '
     'A question asking what decision the evidence supports is an ADMET read, even if every value is known. '
     'Use threshold for the recorded screening cutoff or whether the score crossed it. This includes the score. '
-    'If asked what a hit establishes, include_explanation must be true. '
+    'If asked what a hit establishes, include_explanation must be true. For threshold or outcome questions about a molecule '
+    'identified by a name, copy the full molecule name verbatim into subject_ref; omit it for pronouns, '
+    'structures and ordinal references. Do not silently substitute the current row for an unfamiliar name. '
     'Do not select a cutoff, precompute the decision or infer clinical outcomes. '
     'For whether these predictions establish an actual outcome, choose assess_outcome and add judgment, '
     'a short verbatim phrase from the question naming that outcome. If asked how to validate it or '
@@ -121,9 +123,12 @@ def quoted_scores(query, refs):
 
 
 def valid_admet_read(read):
-    return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'model_source_ref', 'judgment', 'directions', 'endpoint_refs', 'number_refs'}
+    return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'model_source_ref', 'judgment', 'directions', 'endpoint_refs', 'number_refs', 'subject_ref'}
             == {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'}
             and read['source'] == 'admet' and read['field'] in READ_FIELDS
+            and ('subject_ref' not in read or read['field'] in ('threshold', 'assess_outcome')
+                 and isinstance(read['subject_ref'], str)
+                 and 0 < len(read['subject_ref'].strip()) <= 80)
             and ('number_refs' not in read or isinstance(read['number_refs'], list)
                  and all(_valid_number_ref(ref) for ref in read['number_refs']))
             and ('judgment' not in read or read['field'] == 'assess_outcome'
@@ -282,7 +287,6 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     scores = {key: [] for key in endpoints}
     explanations = {}
     explain = operation == 'explain' or include_explanation
-    explain_outcome = operation == 'assess_outcome' and include_explanation
     row_blocks = {}
     for i in positions:
         row = rows[i - 1]
@@ -295,7 +299,9 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
             lines.append(f'预测模型：ADMET-AI {version}。' if version else '记录中缺少模型版本。')
         for key, values in scores.items():
             detail = prediction.get('endpoints', {}).get(key)
-            if ((operation == 'threshold' or explain_outcome) and detail is None and key == 'DILI'
+            quote = (quoted_values or {}).get((i, key))
+            assess_score = operation == 'assess_outcome' and (include_explanation or quote is not None)
+            if ((operation == 'threshold' or assess_score) and detail is None and key == 'DILI'
                     and isinstance(prediction.get('dili_risk'), dict)):
                 # Older accepted reports kept this classification in a dedicated record.
                 detail = {**prediction['dili_risk'], 'task_type': 'classification', 'unit': '-'}
@@ -308,7 +314,6 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                 missing = True
             else:
                 kind, unit = detail['task_type'], detail['unit']
-                quote = (quoted_values or {}).get((i, key))
                 display = str(value) if full_precision or operation == 'threshold' or quote is not None else format(value, '.8g')
                 if quote is not None and quote not in (Decimal(str(value)), Decimal(format(value, '.4g')),
                                                         Decimal(format(value, '.8g'))):
@@ -321,7 +326,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                     lines.append(f'{key}（{label}）为 {display}{suffix}。')
                     if quote is not None and quote != Decimal(str(value)):
                         lines.append(f'引用值 {quote} 与舍入后的显示值一致。')
-                    if operation == 'threshold' or (explain_outcome and kind == 'classification'):
+                    if operation == 'threshold' or (assess_score and kind == 'classification'):
                         threshold, hit = detail.get('threshold'), detail.get('hit')
                         if (kind == 'classification' and type(threshold) in (int, float)
                                 and 0 <= threshold <= 1 and type(hit) is bool and hit == (value >= threshold)):
