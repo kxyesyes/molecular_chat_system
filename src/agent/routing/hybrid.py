@@ -38,9 +38,6 @@ WORKFLOW_TOOLS = MappingProxyType(
     }
 )
 
-SMILES_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9])(?:[BCNOPSFIK]|Cl|Br)[A-Za-z0-9@+\-\[\]\(\)=#./\\]{2,}(?![A-Za-z])"
-)
 MOLECULAR_INPUT_SKILLS = frozenset(
     {
         "activity_prediction",
