@@ -137,6 +137,33 @@ def test_oral_lead_followup_uses_only_same_session_accepted_property_evidence():
     assert WebTurnProjection(question + '请预测 CCO 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 
+def test_candidate_numeric_receipt_survives_paraphrases_and_narrow_initial_display():
+    props = {'molecular_weight': 46.07, 'logp': -.001, 'tpsa': 20.23, 'hbd': 1,
+             'hba': 1, 'rotatable_bonds': 0, 'qed': .407}
+    raw = {'tpsa': 20.234, 'qed': .40681}
+    result = {'trace_id': 'calc', 'tool_result_sequence': [observation('property_calculator', [
+        {'smiles': 'CCO', 'properties': props, 'raw_properties': raw}], 'calc-receipt')]}
+    for question in ('只看分子量', '给我 TPSA、HBD、HBA。',
+                     '把拓扑极性表面积、能给出氢键和能接受氢键的数量都记下。'):
+        evidence = accepted_candidate_evidence(result, question, SESSION)
+        row = evidence['candidates'][0]
+        assert row['properties'] == props
+        assert row['raw_properties'] == raw
+        assert row['sources'][0]['evidence_id'] == 'calc-receipt'
+
+
+def test_descriptor_receipts_preserve_missing_cells_and_latest_precision():
+    props = {'molecular_weight': 46.07, 'logp': 0.0, 'hbd': False, 'hba': 1.5,
+             'rotatable_bonds': 0, 'tpsa': float('nan'), 'qed': 1.1}
+    data = [{'smiles': 'CCO', 'properties': props, 'raw_properties': {'logp': .0003, 'qed': .5}}]
+    observation1 = observation('property_calculator', data, 'p1')
+    latest = observation('property_calculator', [{'smiles': 'OCC', 'properties': props}], 'p2')
+    result = {'trace_id': 'calc', 'tool_result_sequence': [observation1, latest]}
+    row, = accepted_candidate_evidence(result, '', SESSION)['candidates']
+    assert row['properties'] == {'molecular_weight': 46.07, 'logp': 0, 'rotatable_bonds': 0}
+    assert 'raw_properties' not in row
+
+
 def test_oral_followup_preserves_requested_hydrogen_bond_counts_only():
     from src.web.web_business import WebTurnProjection
     rows = [{'smiles': smiles, 'properties': {'molecular_weight': mw, 'logp': logp, 'hbd': hbd, 'hba': hba}}
@@ -146,11 +173,27 @@ def test_oral_followup_preserves_requested_hydrogen_bond_counts_only():
     question = '根据刚才的计算，这两者哪个更适合作为口服先导物？请解释依据，并说明还缺少哪些关键数据。'
     answer = outcome(WebTurnProjection(question, SESSION, [{'candidate_evidence': evidence}]), '口服先导', ['activity', 'solubility'])
     assert '氢键受体数 1；氢键供体数 1' in answer['content'] and '氢键受体数 2；氢键供体数 1' in answer['content']
-    unrequested = accepted_candidate_evidence(result, '比较 CCO 和 CCN 的分子量、logP。', SESSION)
-    assert 'hbd' not in unrequested['candidates'][0]['properties']
-    assert 'hba' not in unrequested['candidates'][0]['properties']
-    limited_answer = outcome(WebTurnProjection(question, SESSION, [{'candidate_evidence': unrequested}]), '口服先导', ['activity', 'solubility'])
+    from src.agent.contracts import AgentContext, AgentResult
+    from src.system.scientific_contracts import ToolProvenance, ToolResult
+    from src.system.scientific_status import RunOutcome
+    original = WebTurnProjection('比较 CCO 和 CCN 的分子量、logP。', SESSION, [])
+    receipt = ToolResult.success_result('property_calculator', rows, quality={'validated': True, 'evidence_id': 'p'},
+                                        provenance=ToolProvenance('property_calculator', input_digest='p'))
+    original.capture(AgentResult('t', True, 'done', tool_results=[receipt], final_answer='done',
+                     outcome=RunOutcome.COMPLETED, metadata={'binding_profile': 'medchat-web-v1'}),
+                     context=AgentContext(original.query, 't', session_id=SESSION, metadata={'metrics': ['mw', 'logp']}))
+    narrow = original.entry['candidate_evidence']
+    assert narrow['displayed_descriptor_fields'] == ['molecular_weight', 'logp']
+    assert narrow['candidates'][0]['properties'] == evidence['candidates'][0]['properties']
+    projection = WebTurnProjection(question, SESSION, [{'candidate_evidence': narrow}])
+    limited_answer = outcome(projection, '口服先导', ['activity', 'solubility'])
     assert '氢键' not in limited_answer['content']
+    assert '46.07' in limited_answer['content']
+    from src.web.displayed_science import read_displayed
+    specific = read_displayed(WebTurnProjection('第二个能接受几个氢键？', SESSION, [{'candidate_evidence': narrow}]),
+                              dict(source='descriptors', operation='values', field='hba',
+                                   positions=[2], scope='existing', remaining=''))
+    assert 'CCN' in specific['content'] and '氢键受体数' in specific['content'] and '2' in specific['content']
 
 
 def test_oral_lead_followup_understands_natural_wording_without_hiding_new_actions():

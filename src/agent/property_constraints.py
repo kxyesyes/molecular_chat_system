@@ -47,6 +47,27 @@ def finite_number(value):
         return False
 
 
+def recorded_descriptor_cells(row):
+    """Copy numeric cells from a calculator receipt, retaining its raw precision separately."""
+    reported = row['properties']
+    def continuous(values, key):
+        value = values.get(key)
+        if finite_number(value) and (key != 'tpsa' or value >= 0) and (key != 'qed' or 0 <= value <= 1):
+            return value
+        return None
+
+    cells = {key: value for key in _DISPLAY_DIGITS if (value := continuous(reported, key)) is not None}
+    for key in ('hba', 'hbd', 'rotatable_bonds'):
+        count = reported.get(key)
+        if finite_number(count) and count >= 0 and count == int(count):
+            cells[key] = int(count)
+    raw = row.get('raw_properties')
+    if isinstance(raw, dict):
+        cells['raw_properties'] = {key: value for key in _DISPLAY_DIGITS
+                                   if key in cells and (value := continuous(raw, key)) is not None}
+    return cells
+
+
 def requested_property_bounds(query):
     bounds, unknown = [], []
     if not isinstance(query, str):

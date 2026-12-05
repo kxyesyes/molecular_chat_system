@@ -2077,6 +2077,13 @@ class WebTurnProjection:
     def capture(self, result, *, context, reverse_count=10, reverse_restricted=False):
         view = self._capture(result, context=context, reverse_count=reverse_count,
                              reverse_restricted=reverse_restricted)
+        metrics = getattr(context, 'metadata', {}).get('metrics')
+        if metrics:
+            fields = ['molecular_weight' if metric == 'mw' else metric for metric in metrics]
+            for key in ('property_evidence', 'batch_property_evidence', 'candidate_evidence'):
+                record = self.entry.get(key)
+                if record and record.get('trace_id') == result.trace_id and record.get('session_id') == self.session_id:
+                    self.entry[key] = dict(record, displayed_descriptor_fields=fields)
         selected_tool = getattr(context, 'metadata', {}).get('model_selected_tool')
         if (selected_tool and result.success and len(result.tool_results) == 1
                 and (not view or selected_tool == 'drug_likeness_assessment'

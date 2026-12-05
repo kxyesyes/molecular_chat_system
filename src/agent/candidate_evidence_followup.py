@@ -14,6 +14,7 @@ from collections import OrderedDict
 from rdkit import Chem
 
 from src.agent.persistence.redaction import contains_secret_material
+from src.agent.property_constraints import recorded_descriptor_cells
 from src.agent.planning.request_parsing import positive_intent_text
 
 
@@ -231,25 +232,15 @@ def accepted_candidate_evidence(result, query, session_id):
                     properties = value.get("properties")
                     if not isinstance(properties, dict):
                         continue
-                    mw, logp = (_safe_number(properties.get(key)) for key in ("molecular_weight", "logp"))
-                    if mw is None or logp is None:
+                    cells = recorded_descriptor_cells(value)
+                    if not {'molecular_weight', 'logp'} <= cells.keys():
                         continue
-                    row["properties"] = {"molecular_weight": mw, "logp": logp}
-                    raw = value.get("raw_properties")
-                    if isinstance(raw, dict):
-                        row["raw_properties"] = {key: raw[key] for key in ("molecular_weight", "logp")
-                                                 if _safe_number(raw.get(key)) is not None}
-                    tpsa = _safe_number(properties.get('tpsa'))
-                    if tpsa is not None and isinstance(query, str) and re.search(r'(?<![A-Za-z0-9_])TPSA(?![A-Za-z0-9_])', query, re.I):
-                        row['properties']['tpsa'] = tpsa
-                    for key, pattern in (
-                        ('hbd', r'(?<![A-Za-z0-9_])HBD(?![A-Za-z0-9_])|氢键(?:供体|供受体)'),
-                        ('hba', r'(?<![A-Za-z0-9_])HBA(?![A-Za-z0-9_])|氢键(?:受体|供受体|供体(?:数|数量)?(?:和|与|、)受体)'),
-                    ):
-                        count = _safe_number(properties.get(key))
-                        if (isinstance(query, str) and re.search(pattern, query, re.I)
-                                and count is not None and count >= 0 and count == int(count)):
-                            row['properties'][key] = int(count)
+                    raw = cells.pop('raw_properties', None)
+                    if raw is None:
+                        row.pop('raw_properties', None)
+                    else:
+                        row['raw_properties'] = raw
+                    row['properties'] = cells
                 else:
                     admet = value.get("admet")
                     if not isinstance(admet, dict):

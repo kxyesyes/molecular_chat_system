@@ -48,7 +48,9 @@ def read_prompt(catalog, *, repair=False):
             + json.dumps(examples, ensure_ascii=False, separators=(',', ':'))
             + (' For a question about what the recorded descriptors establish about a different outcome, '
                'use assess_outcome and quote that outcome from this question in judgment. Use [] for the batch. '
-               'If the user restricts the basis, include fields listing just those descriptor IDs in requested order. '
+               'On an open-ended assessment omit fields to keep the original table columns. For an explicitly '
+               'narrower or different basis include fields in requested order. Any field in the available catalog '
+               'can be read even if the earlier display omitted it. '
                'For a directly comparable descriptor use highest/lowest instead. When the requested prediction '
                'is in the ADMET table, read its recorded endpoints. Do not substitute descriptors for that evidence. '
                + CHECK_INSTRUCTION
@@ -132,11 +134,15 @@ def overlaps_property_rows(projection, molecules):
                 and set(molecules).intersection(row['smiles'] for row in rows))
 
 
+def descriptor_record(projection, context):
+    entry = projection.history[-1]
+    return (context.get('batch_property_evidence') or context.get('property_evidence')
+            or entry.get('descriptor_candidates') or entry['candidate_evidence'])
+
+
 def comparison_table_ref(projection, context, order):
     from .property_rows import table_identity
-    entry = projection.history[-1]
-    record = (context.get('batch_property_evidence') or context.get('property_evidence')
-              or entry.get('descriptor_candidates') or entry['candidate_evidence'])
+    record = descriptor_record(projection, context)
     return [projection.session_id, record['trace_id'], table_identity(record), order]
 
 
@@ -149,6 +155,9 @@ def catalog(projection):
             'rows': [row['smiles'] for row in rows], 'fields': [k for k in FIELDS if any(k in row for row in rows)],
             'selected': context.get('property_evidence', {}).get('canonical_smiles'),
             'previous_field': context.get('descriptor_metric')}
+        displayed = descriptor_record(projection, context).get('displayed_descriptor_fields')
+        if isinstance(displayed, list):
+            result['descriptors']['displayed_fields'] = [field for field in displayed if field in result['descriptors']['fields']]
         comparison = previous.get('descriptor_comparison')
         if comparison and comparison['table'] == comparison_table_ref(projection, context, result['descriptors']['rows']):
             result['descriptors']['last_comparison'] = comparison['read']
@@ -382,7 +391,7 @@ def read_displayed(projection, read):
             return {'status': 'partial', 'content': '请确认希望由这些性质判断什么。'}
         named_fields = ['molecular_weight' if metric == 'mw' else metric
                         for metric in explicit_descriptor_metrics(positive.replace(read['judgment'], ''))]
-        fields = read.get('fields', named_fields or offered['fields'])
+        fields = read.get('fields', named_fields or offered.get('displayed_fields', offered['fields']))
         if any(key not in FIELDS for key in fields):
             return {'status': 'partial', 'content': '本批性质表无法核对所指定的全部判断依据。'}
         if named_fields and set(fields) != set(named_fields):

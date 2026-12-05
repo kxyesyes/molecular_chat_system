@@ -627,6 +627,35 @@ def test_model_can_point_to_a_verbatim_separate_clause_after_an_em_dash():
     assert read and read['remaining'] == rest
 
 
+def test_home_can_read_a_previously_hidden_column_without_widening_the_default_report(tmp_path):
+    from src.agent.contracts import AgentContext, AgentResult
+    from src.system.scientific_contracts import ToolProvenance, ToolResult
+    from src.system.scientific_status import RunOutcome
+    from src.web.web_business import WebTurnProjection
+    rows = [{'smiles': smiles, 'properties': {'molecular_weight': mw, 'logp': logp, 'tpsa': area,
+             'hbd': 1, 'hba': 1}, 'raw_properties': {'tpsa': area}}
+            for smiles, mw, logp, area in [('CCO', 46.07, -.001, 20.23), ('CCN', 45.08, -.035, 26.02)]]
+    turn = WebTurnProjection('比较 CCO 和 CCN 的分子量和 logP。', 'owner', [])
+    receipt = ToolResult.success_result('property_calculator', rows, quality={'validated': True, 'evidence_id': 'p'},
+                                        provenance=ToolProvenance('property_calculator', input_digest='p'))
+    turn.capture(AgentResult('calc', True, 'done', tool_results=[receipt], final_answer='done',
+                 outcome=RunOutcome.COMPLETED, metadata={'binding_profile': 'medchat-web-v1'}),
+                 context=AgentContext(turn.query, 'calc', session_id='owner', metadata={'metrics': ['mw', 'logp']}))
+    model = ReadModel(saved('descriptors', 'assess_outcome', judgment='适合优先推进', checks=['activity']),
+                      saved('descriptors', 'values', [2], field='tpsa'))
+    store = SQLiteAgentStateStore(tmp_path / 'captured.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [turn.entry]
+    summary, _ = run_web_turn(handler, '这两项记录能看出哪一个适合优先推进吗？', history, 'owner')
+    assert summary['status'] == 'partial' and all(x in summary['content'] for x in ('46.07', '45.08'))
+    assert all(x not in summary['content'] for x in ('TPSA', '氢键'))
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    answer, _ = run_web_turn(handler, '第二行，描述极性表面积的那个数给我就好。', history, 'owner')
+    assert answer['status'] == 'completed' and all(x in answer['content'] for x in ('CCN', '26.02', 'Å²'))
+    assert all(x not in answer['content'] for x in ('logP', '分子量', '氢键', 'CCO'))
+    assert len(model.calls) == 2 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
 def test_composite_candidate_evidence_can_read_properties_without_acquiring_execution_authority(tmp_path):
     prior = {'candidate_evidence':{'session_id':'owner','trace_id':'mix','candidates':[
         {'canonical_smiles':'CCN', 'properties':{'molecular_weight':45.08,'logp':-.035},
