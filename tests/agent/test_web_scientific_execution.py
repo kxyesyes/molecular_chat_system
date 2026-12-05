@@ -806,6 +806,101 @@ def test_property_clarification_does_not_inherit_across_boundaries():
     assert WebTurnProjection('CCN', 'owner', history + [{'user': '其他问题'}]).execution_query() == 'CCN'
 
 
+def test_multifield_read_keeps_the_question_until_a_row_is_chosen(web_handler):
+    history = []
+
+    def turn(message):
+        complete, frames = run_web_turn(web_handler, message, history, 'choice-owner')
+        return complete['content'], result_of(frames)['tool_result_sequence']
+
+    _, calls = turn('计算 CCO、CCN、CO 的分子量、LogP、TPSA 和 HBD。')
+    assert len(calls) == 1
+    prompt, calls = turn('这个分子的 TPSA 和 HBD 是多少？')
+    assert calls == [] and all(s in prompt for s in ('1. CCO', '2. CCN', '3. CO'))
+    warning, calls = turn('第八个')
+    assert calls == [] and '3' in warning
+    answer, calls = turn('第二个')
+    assert calls == [] and 'CCN' in answer and '26.02' in answer and '氢键供体数' in answer
+    assert 'CCO' not in answer and '分子量' not in answer
+    answer, calls = turn('第一个')
+    assert calls == [] and 'CCO' in answer and '20.23' in answer and '氢键供体数' in answer
+
+
+@pytest.mark.parametrize('reply', ['NCC', '就看排在正中间的那一个吧'])
+def test_pi_can_bind_an_unfamiliar_multifield_question_and_row_reply(tmp_path, reply):
+    from src.agent.decision_transport import DecisionResponse
+
+    class ChoiceModel(PlannedWebModel):
+        async def decide(self, messages, **kwargs):
+            system = messages[0]['content']
+            if system.startswith('Resolve a reference') and '翻出极性面积' in messages[-1]['content']:
+                decision = ToolDecision(version='1', action='tool', tool_name='read_displayed_result',
+                    purpose='read two columns for the referenced molecule',
+                    arguments={'source': 'descriptors', 'operation': 'values', 'positions': [],
+                               'fields': ['tpsa', 'hbd'], 'remaining': ''})
+            elif system.startswith('Resolve a reference') and '其余照旧' in messages[-1]['content']:
+                table = json.loads(messages[-1]['content'])['catalog']['descriptors']
+                decision = ToolDecision(version='1', action='tool', tool_name='read_displayed_result',
+                    purpose='read the same columns for another row',
+                    arguments={'source': 'descriptors', 'operation': 'values', 'positions': [1],
+                               'fields': table['previous_fields'], 'remaining': ''})
+            elif system.startswith('Interpret the entire latest reply'):
+                decision = FinishDecision(version='1', action='finish', response_kind='chat', evidence_ids=[],
+                    text=json.dumps({'action': 'select', 'request_ref': reply, 'selector': 'middle'}))
+            else:
+                return await super().decide(messages, **kwargs)
+            return DecisionResponse(decision, None, 'choice-model', {})
+
+    handler = make_web_handler([PropertyCalculator()], SQLiteAgentStateStore(tmp_path / 'choice.sqlite'), model=ChoiceModel())
+    try:
+        history = []
+        run_web_turn(handler, '计算 CCO、CCN、CO 的 TPSA 和 HBD。', history, 'owner')
+        question, frames = run_web_turn(handler, '帮我从刚才那张表里给它翻出极性面积和供氢数。', history, 'owner')
+        assert '2. CCN' in question['content'] and result_of(frames)['tool_result_sequence'] == []
+        answer, frames = run_web_turn(handler, reply, history, 'owner')
+        assert result_of(frames)['tool_result_sequence'] == []
+        assert 'CCN' in answer['content'] and '26.02' in answer['content'] and '氢键供体数 1' in answer['content']
+        answer, frames = run_web_turn(handler, '改看第一个，其余照旧。', history, 'owner')
+        assert result_of(frames)['tool_result_sequence'] == []
+        assert 'CCO' in answer['content'] and '20.23' in answer['content'] and '氢键供体数 1' in answer['content']
+    finally:
+        handler.agent_system.tool_registry.close()
+
+
+def test_descriptor_choice_is_local_to_the_current_question_and_batch(web_handler, monkeypatch):
+    from src.agent.decision_transport import DecisionResponse
+    model = web_handler.decision_runtime.application.model
+    decide = model.decide
+
+    async def respond(messages, **kwargs):
+        if messages[0]['content'].startswith('Interpret the entire latest reply'):
+            payload = json.loads(messages[-1]['content'])
+            assert payload['pending_request']['operation'] == 'read_displayed_values'
+            assert payload['pending_candidate_reply'] == '取消'
+            decision = FinishDecision(version='1', action='finish', response_kind='chat', evidence_ids=[],
+                                      text=json.dumps({'action': 'cancel', 'request_ref': '取消'}))
+            return DecisionResponse(decision, None, 'cancel', {})
+        return await decide(messages, **kwargs)
+
+    monkeypatch.setattr(model, 'decide', respond)
+    history = []
+    run_web_turn(web_handler, '计算 CCO、CCN 的 TPSA 和 HBD。', history, 'first')
+    run_web_turn(web_handler, '这个分子的 TPSA 和 HBD 是多少？', history, 'first')
+    assert history[-1]['descriptor_choice']['pending']
+    foreign = list(history)
+    other, _ = run_web_turn(web_handler, '第二个', foreign, 'other')
+    assert '26.02' not in other['content'] and 'descriptor_choice' not in foreign[-1]
+    cancelled, frames = run_web_turn(web_handler, '取消', history, 'first')
+    assert '取消' in cancelled['content'] and result_of(frames)['tool_result_sequence'] == []
+    assert 'descriptor_choice' not in history[-1]
+    run_web_turn(web_handler, '这个分子的 TPSA 和 HBD 是多少？', history, 'first')
+    assert history[-1]['descriptor_choice']['pending']
+    _, frames = run_web_turn(web_handler, '计算 CCC 和 CO 的 TPSA 和 HBD。', history, 'first')
+    call, = result_of(frames)['tool_result_sequence']
+    assert [row['smiles'] for row in call['data']] == ['CCC', 'CO']
+    assert 'descriptor_choice' not in history[-1]
+
+
 @pytest.mark.parametrize('query,expected,excluded', [
     ('请计算 CCO 的 LogP。', ('logP',), ('TPSA', '分子量', 'QED')),
     ('计算 CCO 的分子量和 TPSA。', ('分子量', 'TPSA'), ('logP', 'QED')),

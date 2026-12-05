@@ -1916,6 +1916,10 @@ class WebDecisionRuntime:
                         if (choice and choice['position'] == table_question['position'] and not choice['remaining']
                                 and choice['scope'] == 'current'):
                             followup = await settle_owned_call(lambda: read_table(choice['source']), worker_owner=turn.worker_owner)
+            if (followup is None and projection.history and 'descriptor_choice' in projection.history[-1]
+                    and envelope.selection is None and envelope.reference is None):
+                from .displayed_science import resume_descriptor_choice
+                followup = await resume_descriptor_choice(self, handler, turn, projection)
             from .result_readback import (available_reads, independent_read_clause, previous_batch_requested,
                                           prior_catalog_projection, table_qualifier)
             initial_catalog = available_reads(projection) if followup is None and not (

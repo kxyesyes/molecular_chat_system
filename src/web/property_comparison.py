@@ -215,7 +215,7 @@ def recorded_descriptor(query, history, session_id, *, selected_smiles=None):
         subject, key = selected_smiles or question.subject, question.metric
         if subject is None and not question.prior:
             return None
-    elif rows and context.get('descriptor_metric'):
+    elif rows and context.get('descriptor_metric') in ('logp', 'molecular_weight'):
         subject = query.rstrip('。！？!?')
         key = context['descriptor_metric']
     else:
