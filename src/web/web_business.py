@@ -1015,8 +1015,6 @@ class WebTurnProjection:
             missing_list = clarify_paper_reference(self.query, {})
             if missing_list:
                 return missing_list
-        # With external tools disabled, an owned abstract is still available to Pi.
-        if enable_tools or not has_paper_list:
             literature_offer = self.literature_search_offer(enable_tools, positive)
             if literature_offer and not named_paper_reference(self.query, papers):
                 return literature_offer
@@ -2103,6 +2101,38 @@ class WebTurnProjection:
             lines.append('当前工具未启用，无法检索缺少的字段。')
         answer['content'] = '\n\n'.join(lines)
         return answer
+
+    def compare_publication_years(self, operation):
+        evidence = displayed_papers(self.history[-1], self.session_id) if self.history else None
+        if not evidence or not evidence.get('candidates'):
+            return {'status': 'partial', 'content': '缺少本会话可核对的文献列表。'}
+        retained = deepcopy(evidence)
+        retained.pop('last_read', None)
+        self.entry['literature_research'] = retained
+        dated, missing = [], []
+        for index, row in enumerate(evidence['candidates'], 1):
+            year = str(row.get('year', ''))
+            if re.fullmatch(r'[1-9][0-9]{3}', year):
+                dated.append((year, index, row.get('pmid')))
+            else:
+                missing.append(f'第 {index} 篇')
+        lines = []
+        if dated:
+            earliest = operation == 'lowest'
+            year = (min if earliest else max)(row[0] for row in dated)
+            winners = [(index, pmid) for candidate_year, index, pmid in dated if candidate_year == year]
+            matches = []
+            for index, pmid in winners:
+                reference = ''
+                if isinstance(pmid, str) and re.fullmatch(r'[1-9][0-9]{0,11}', pmid):
+                    reference = f'（PMID {pmid}）'
+                    if len(winners) == 1 and not missing:
+                        retained['last_read'] = {'pmid': pmid}
+                matches.append(f'第 {index} 篇{reference}')
+            lines.append(f"本次清单中已知的{'最早' if earliest else '最晚'}发表年份为 {year} 年，" + '、'.join(matches) + '。')
+        if missing:
+            lines.append('、'.join(missing) + '缺少发表年份，无法参与比较。')
+        return {'status': 'partial' if missing else 'completed', 'content': ' '.join(lines)}
 
     def read_paper(self, index, fields=('abstract',), *, fetch=False, refresh=False, evidence=None):
         if evidence is None and self.history:

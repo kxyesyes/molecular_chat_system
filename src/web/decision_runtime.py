@@ -1976,9 +1976,6 @@ class WebDecisionRuntime:
                         activity_history=activity_history,
                         resolve_selection=resolve_selection if envelope.selection is not None else None),
                     worker_owner=turn.worker_owner)
-            if followup and followup.get('research_question') and 'papers' in initial_catalog:
-                # A new search and a read of a published article can use the same vocabulary.
-                followup = None
             read = None
             if followup is None:
                 from .result_readback import (clarify_paper_reference, propose_read, read_result,
@@ -2027,6 +2024,9 @@ class WebDecisionRuntime:
                     repaired_read = False
                     async def resolve_read(question, available, *, needs_verified):
                         nonlocal repaired_read
+                        if ('papers' in available and question == envelope.query and envelope.enable_tools
+                                and not (card or historical or next_action or turn.tool_free_consultation)):
+                            available = {**available, 'allow_publication_search': True}
                         candidate = await self._literature_model_request(handler, turn, propose_read, question,
                             available, timeout_seconds=30, max_tokens=400)
                         if not candidate and 'activity' in available:
@@ -2068,8 +2068,11 @@ class WebDecisionRuntime:
                                 return {'source':'unresolved_read','remaining':''}
                         return candidate or ({'source':'unresolved_read','remaining':''} if needs_verified or absent else None)
                     read = await resolve_read(read_question, catalog, needs_verified=protected_read)
-                    new_work = bool(read and read['source'] == 'new_work')
-                    if new_work:
+                    new_work = bool(read and read['source'] in ('new_work', 'publication_search'))
+                    if read and read['source'] == 'publication_search':
+                        followup = {'research_question': envelope.query, 'status': 'partial', **read['plan']}
+                        read = None
+                    elif new_work:
                         read = None
                         if not card and not turn.tool_free_consultation:
                             from src.agent.planning.request_parsing import positive_intent_text
@@ -2161,7 +2164,7 @@ class WebDecisionRuntime:
                 elif historical and available_reads(projection):
                     projection._retain_acknowledged_results()
                     followup = {'content': '没有可核对的上一批记录。', 'status': 'partial'}
-            if followup and followup.get('research_question'):
+            if followup and followup.get('research_question') and 'query' not in followup:
                 from src.literature.research import request_search_plan
                 await self.application._refresh_llm_config_from_env()
                 self._credit(turn)

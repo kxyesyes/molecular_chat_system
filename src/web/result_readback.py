@@ -17,7 +17,7 @@ _NEXT_ACTION = re.compile(r'[？?。!！；;，,]\s*(?:然后|接着|另外|同�
                           r'提交|运行|启动|calculate|predict|evaluate|check|search|generate|run|submit).*)$',
                           re.I | re.S)
 _CONDITION = re.compile(r'条件|如果|假设|假如|只有|若|\b(?:if|unless|assuming)\b', re.I)
-_EXISTING = re.compile(r'(?:只|仅)(?:根据|用|使用|看|读|基于|依据)?(?:已有|现有|缓存|记录)|'
+_EXISTING = re.compile(r'(?:只|仅)(?:根据|用|使用|看|读|基于|依据)?(?:已有|现有|缓存|记录|刚才|刚刚|上面|本次清单)|'
                        r'(?:请勿|不要|别|不必|不用|无需|禁止|不得|不)(?:再|重新|额外)?(?:联网|查|刷新|搜|检索|请求)|'
                        r'\b(?:only (?:use |using )?(?:existing|cached)|without (?:fetching|refreshing|searching)|'
                        r"(?:do not|don't|no) (?:fetch|refresh|search|look up|retriev))", re.I)
@@ -172,11 +172,13 @@ def available_reads(projection, *, separate_action=False):
                                  'smiles': descriptor.get('canonical_smiles')}
     if papers and isinstance(papers.get('candidates'), list) and papers['candidates']:
         catalog['papers'] = {'field': 'abstract', 'fields': ['abstract', 'publication_types'],
-                             'positions': len(papers['candidates']),
+                             'year_operations': ['lowest', 'highest'], 'positions': len(papers['candidates']),
                              'pmids': [row['pmid'] for row in papers['candidates']]}
         focus = papers.get('last_read')
         table = catalog['papers']
-        if isinstance(focus, dict) and _valid_fields(focus.get('fields'), table['fields']):
+        if isinstance(focus, dict) and focus.keys() == {'pmid'} and focus['pmid'] in table['pmids']:
+            table['selected_pmid'] = focus['pmid']
+        elif isinstance(focus, dict) and _valid_fields(focus.get('fields'), table['fields']):
             table['last_read'] = {'fields': focus['fields']}
             if focus.get('pmid') in table['pmids']:
                 table['last_read']['pmid'] = focus['pmid']
@@ -236,6 +238,8 @@ async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_t
     decision = response.decision
     if not response.success:
         return None
+    if 'papers' in local_sources and isinstance(decision, ToolDecision) and decision.tool_name == 'search_literature':
+        return decision
     if review_tool and isinstance(decision, ToolDecision) and decision.tool_name == review_tool:
         return decision.arguments
     if local_sources and isinstance(decision, ToolDecision) and decision.tool_name == 'read_displayed_result':
@@ -310,6 +314,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if contains_secret_material(question):
         return None
     catalog = dict(catalog)
+    allow_search = catalog.pop('allow_publication_search', False) and not _EXISTING.search(question)
     repair = catalog.pop('repair_scientific_read', False)
     bound_previous = catalog.pop('bound_previous_table', False)
     focus_previous = catalog.pop('focus_previous_table', False)
@@ -332,8 +337,16 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                    'what was studied, publication_types for the database classification, or both if requested. '
                    'last_read names the previously requested fields and, when bound, the selected PMID in this list. '
                    'For a correction or implicit continuation keep the fields or paper the user has not changed. '
-                   'For an independent new search instead of a read of an article already listed, '
-                   'return {"route":"new_work"}. Never select an earlier paper to answer a different topic.')
+                   'For earliest or latest among all displayed publications select source papers, field year, '
+                   'operation lowest or highest, scope existing and remaining empty. Do not supply the winning row. '
+                   'selected_pmid is the unique paper selected by the previous comparison, for an implicit follow-up. '
+                   'For unrelated work return {"route":"new_work"}.')
+        if allow_search:
+            from src.literature.research import SEARCH_PROPOSAL_INSTRUCTIONS
+            prompt += (' For an independently requested new biomedical publication search, propose the search directly. '
+                       'If the question limits you to the current list, only read that list. Never use a search to '
+                       'answer a hypothetical, an ambiguous reference, or just one part of a mixed request. '
+                       + SEARCH_PROPOSAL_INSTRUCTIONS)
     if science and not only_science:
         prompt += ' ' + displayed_science.read_prompt(catalog, repair=repair)
     qualifier = table_qualifier(question) if science else None
@@ -366,6 +379,12 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     read = await _read_decision(model, mode, prompt, payload,
         timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget,
         local_sources=(displayed_science.SOURCES | {'papers', 'named_paper'}).intersection(catalog))
+    if isinstance(read, ToolDecision):
+        from src.literature.research import research_plan
+        plan = research_plan(question, read.arguments) if allow_search else None
+        if plan and plan.get('query'):
+            return {'source': 'publication_search', 'plan': plan, 'remaining': ''}
+        return {'source': 'unresolved_read', 'remaining': ''}
     if set(catalog) == {'admet'}:
         from src.agent.admet_readback import whole_table_sort
         sort = whole_table_sort(question, catalog['admet'])
@@ -383,7 +402,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if read is None:
         return None
     if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or {'papers', 'named_paper'}.intersection(catalog)):
-        if 'descriptors' in catalog and _EXISTING.search(question):
+        if ('descriptors' in catalog or 'papers' in catalog) and _EXISTING.search(question):
             return {'source': 'unresolved_read', 'remaining': ''}
         if 'descriptors' in catalog and set(catalog) <= {'descriptors', 'previous_tables'}:
             conflict = descriptor_subject_conflict(question, catalog['descriptors']['rows'],
@@ -452,6 +471,11 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         from src.agent.admet_readback import valid_admet_read
         if read.get('scope') not in ('existing', 'current'):
             return None
+    elif read['source'] == 'papers' and read.get('field') == 'year':
+        if (set(read) != {'source', 'field', 'operation', 'scope', 'remaining'} or read['remaining']
+                or read['scope'] != 'existing' or read['operation'] not in source.get('year_operations', ())
+                or _PMID.search(question) or _explicit_positions(question, source['positions'])):
+            return None
     elif read['source'] == 'rank_list':
         if (set(read) != {'source', 'field', 'count', 'include_sources', 'scope', 'remaining'}
                 or read['field'] != 'rows' or type(read['count']) is not int
@@ -498,7 +522,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         if previous and not bound_previous:
             read['batch'] = previous
         return None if displayed_science.FRESH.search(positive_intent_text(read_part)) else read
-    if read['source'] == 'rank_list':
+    if read['source'] == 'rank_list' or read['source'] == 'papers' and read.get('field') == 'year':
         return read
     if read['source'] == 'admet':
         if not valid_admet_read(read):
@@ -615,6 +639,8 @@ def read_result(projection, read, *, enable_tools, resolve_selection=None):
         if read.get('remaining') and query.endswith(read['remaining']):
             query = query[:-len(read['remaining'])]
         return projection.admet_read_result(read, query=query)
+    if source == 'papers' and read.get('field') == 'year':
+        return projection.compare_publication_years(read['operation'])
     position = read['position']
     if source == 'named_paper':
         return projection.read_named_paper(read['pmid'], read.get('fields') or [read['field']], read['scope'],

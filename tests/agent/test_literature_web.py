@@ -384,3 +384,86 @@ def test_web_runtime_uses_configured_model_for_selected_abstract(monkeypatch, tm
     assert len(model.calls) == 3 and 'Journal Article' in complete['content']
     assert '研究考察了激酶相互作用' in complete['content'] and 'pubmed.ncbi.nlm.nih.gov/456/' in complete['content']
     assert '核对' in complete['content']
+
+def test_published_list_selector_can_search_new_subject_or_compare_recorded_years(tmp_path, monkeypatch):
+    from src.agent.contracts.decision import ToolDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+
+    class Planner:
+        def __init__(self):
+            self.calls = []
+            self.tool = 'read_displayed_result'
+            self.arguments = {}
+
+        async def decide(self, messages, **kwargs):
+            self.calls.append(messages[-1]['content'])
+            decision = ToolDecision(version='1', action='tool', tool_name=self.tool,
+                                    arguments=self.arguments, purpose='resolve the requested work')
+            return DecisionResponse(decision, None, 'paper-plan', {})
+
+    requests = []
+    def search(self, query, *, limit):
+        requests.append((query, limit))
+        if limit == 10:
+            return {'hit_count': 0, 'articles': []}
+        return {'hit_count': 1, 'articles': [{'pmid': '505', 'title': 'New result', 'year': '2023',
+                'url': 'https://pubmed.ncbi.nlm.nih.gov/505/', 'publication_types': [], 'abstract': None}]}
+
+    monkeypatch.setattr(EuropePMCClient, 'search', search)
+    history = [{'literature_evidence': {'session_id': 'owner', 'articles': [
+        {'pmid': pmid, 'title': title, 'year': year}
+        for pmid, title, year in [('101', 'First listed', '2024'), ('202', 'Early A', '2009'),
+                                  ('303', 'Early B', '2009'), ('404', 'Undated', '年份未返回')]]}}]
+    planner = Planner()
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'discover.sqlite'), model=planner)
+    planner.arguments = {'source':'papers', 'field':'year', 'operation':'lowest', 'scope':'existing', 'remaining':''}
+    result, _ = run_web_turn(handler, '只用刚才列出的那些，哪篇最早？', history, 'owner', enable_tools=False)
+    assert '2009' in result['content'] and all(pmid in result['content'] for pmid in ('202','303'))
+    assert '第 4 篇' in result['content'] and result['status'] == 'partial'
+    assert len(planner.calls) == 1 and not requests
+    planner.tool = 'search_literature'
+    planner.arguments = {'delivery':'list', 'query_ref':'CONSORT 2010'}
+    result, _ = run_web_turn(handler, '另一个问题，帮我找 CONSORT 2010 的出处，给我书目。', history, 'owner')
+    assert result['status'] == 'completed' and 'New result' in result['content']
+    assert len(planner.calls) == 2 and requests == [('CONSORT 2010', 5)]
+    assert [row['pmid'] for row in history[-1]['literature_evidence']['articles']] == ['505']
+    for question, enabled in [('只用已有记录，别联网再查 CONSORT 2010。', True),
+                              ('只用刚才那份，CONSORT 2010 是哪年的？', True),
+                              ('重新去找 CONSORT 2010 的出处。', False),
+                              ('换个话题，去查 PRISMA 2020 的出处。', True)]:
+        result, _ = run_web_turn(handler, question, history, 'owner', enable_tools=enabled)
+        assert requests == [('CONSORT 2010', 5)] and result['status'] != 'completed'
+    planner.tool = 'read_displayed_result'
+    planner.arguments = {'source': 'papers', 'field': 'year', 'operation': 'highest', 'scope': 'existing', 'remaining': ''}
+    result, _ = run_web_turn(handler, '看手头这份，最近的是哪篇？', history, 'owner')
+    assert result['status'] == 'completed' and '2023' in result['content'] and '505' in result['content']
+    assert len(requests) == 1
+
+    planner.tool = 'search_literature'
+    planner.arguments = {'delivery': 'evidence', 'terms': ['caffeine'], 'title_terms': []}
+    result, _ = run_web_turn(handler, '换个话题，查查咖啡因的证据并解释。', history, 'owner')
+    assert result['status'] == 'partial' and 'Europe PMC' in result['content'] and '0 条匹配记录' in result['content']
+    assert requests[1:] == [('"caffeine"', 10), ('TITLE_ABS:"caffeine" sort_cited:y', 10)]
+
+
+def test_publication_year_ties_clear_old_focus_and_unique_winner_is_available_next_turn():
+    from src.web.result_readback import available_reads
+    from src.web.web_business import WebTurnProjection
+
+    rows = [{'pmid': '101', 'title': 'A', 'year': '2012'},
+            {'pmid': '202', 'title': 'B', 'year': '2012'},
+            {'pmid': '303', 'title': 'C', 'year': '2020'}]
+    old = {'literature_research': {'session_id': 's', 'candidates': rows, 'attempts': [],
+           'last_read': {'pmid': '303', 'reference': 'pmid', 'fields': ['abstract']}}}
+    view = WebTurnProjection('哪篇最早？', 's', [old])
+    assert view.compare_publication_years('lowest')['status'] == 'completed'
+    tied = available_reads(WebTurnProjection('它的摘要呢？', 's', [view.entry]))
+    assert 'named_paper' not in tied and 'last_read' not in tied['papers']
+    view = WebTurnProjection('最晚的是？', 's', [view.entry])
+    assert view.compare_publication_years('highest')['status'] == 'completed'
+    current = available_reads(WebTurnProjection('它的摘要呢？', 's', [view.entry]))
+    assert current['papers']['selected_pmid'] == '303'
+    assert not available_reads(WebTurnProjection('它的摘要呢？', 'elsewhere', [view.entry]))
