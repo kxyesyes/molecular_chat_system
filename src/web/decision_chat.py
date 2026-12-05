@@ -1039,7 +1039,7 @@ def _result_frame(handler, result, display_changed, *, business_view=None,
             and result.tool_results
               and all(item.tool_name == 'property_calculator' and not item.warnings
                       for item in result.tool_results)):
-        display_answer = scientific_display_answer(result.tool_results)
+        display_answer = scientific_display_answer(result.tool_results, metrics=result.metadata.get('metrics'))
         if display_answer:
             # Keep final_answer as the authoritative structured audit payload.
             # The extra field is presentation-only and is consumed by Web.

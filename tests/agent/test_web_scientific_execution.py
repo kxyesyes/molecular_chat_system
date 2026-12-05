@@ -1363,6 +1363,8 @@ def test_invalid_batch_structure_reports_position_without_partial_calculation(we
 
 
 @pytest.mark.parametrize('original,reply,position,replacement,order', [
+    ('请计算 C1CC 的分子量、logP 和 TPSA。', '那个环没写完，换 C1CC1 接着来。',
+     1, 'C1CC1', ['C1CC1']),
     ('请比较 CCO 和 C1CC 的分子量、logP 和 TPSA。', '第二个改成 CCN，再算一次。', 2, 'CCN', ['CCO', 'CCN']),
     ('请比较 CCO 和 C1CC 的分子量、logP 和 TPSA。', '第二个写错了，应该是 C1CC1，请继续比较。',
      2, 'C1CC1', ['CCO', 'C1CC1']),
@@ -1371,7 +1373,7 @@ def test_invalid_batch_structure_reports_position_without_partial_calculation(we
     ('请计算 C1CCC1、C1CC、CCO 的分子量、logP 和 TPSA，并比较结果。', '中间那行用 CCN，照原要求继续。',
      2, 'CCN', ['C1CCC1', 'CCN', 'CCO']),
 ])
-def test_correcting_invalid_batch_row(tmp_path, original, reply, position, replacement, order):
+def test_correcting_invalid_property_row(tmp_path, original, reply, position, replacement, order):
     from src.agent.decision_transport import DecisionResponse
     class Model(PlannedWebModel):
         async def decide(self, messages, **kwargs):
@@ -1430,13 +1432,13 @@ def test_correcting_unclosed_ring_single_structure_resumes_properties(web_handle
 
 
 def test_single_structure_correction_does_not_hide_additional_requests():
-    from src.web.property_comparison import corrected_property_query
+    from src.web.web_business import WebTurnProjection
     previous = [{'user': '请计算 C1CC 的分子量和 LogP。', 'agent_used': False}]
     correction = '更正为 C1CC1，请继续原来的计算。'
-    assert corrected_property_query(correction, previous) == '请计算 C1CC1 的分子量和 LogP。'
     extended = correction + '再预测活性。'
-    assert corrected_property_query(extended, previous) == extended
-    assert corrected_property_query(correction, [{'user': '请计算 CCO 的 LogP。', 'agent_used': True}]) == correction
+    for query, history in [(correction, previous), (extended, previous),
+                           (correction, [{'user': '请计算 CCO 的 LogP。', 'agent_used': True}])]:
+        assert WebTurnProjection(query, 'session', history).execution_query() == query
 
 
 def test_batch_correction_does_not_override_valid_or_additional_requests():

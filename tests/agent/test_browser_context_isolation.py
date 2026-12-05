@@ -10,7 +10,7 @@ from src.agent.persistence import SQLiteAgentStateStore
 from src.agent.routing.hybrid import HybridSkillRouter
 from src.agent.tools.drug_likeness_assessment import DrugLikenessAssessment
 from src.agent.tools.property_calculator import PropertyCalculator
-from tests.agent.pi_web_support import cleanup_web_handlers, make_web_handler, run_web_turn
+from tests.agent.pi_web_support import AskForOperation, cleanup_web_handlers, make_web_handler, run_web_turn
 from tests.agent.test_browser_evidence_followup import (
     ASPIRIN, CAFFEINE, FOLLOWUP, SyntheticActivity, prediction,
 )
@@ -31,12 +31,12 @@ class RecordingProperties(PropertyCalculator):
         return super().execute(query)
 
 
-def make_handler(tmp_path):
+def make_handler(tmp_path, model=None):
     properties = RecordingProperties()
     activity = SyntheticActivity([prediction(ASPIRIN, 4.8)])
     handler = make_web_handler(tools={properties.name: properties, activity.name: activity,
         "drug_likeness_assessment": DrugLikenessAssessment()},
-        store=SQLiteAgentStateStore(tmp_path / "agent.sqlite"))
+        store=SQLiteAgentStateStore(tmp_path / "agent.sqlite"), model=model)
     return handler, properties, activity
 
 
@@ -99,13 +99,88 @@ def test_unbound_call_cannot_read_preexisting_property_context(tmp_path, mode):
 
 @pytest.mark.parametrize("mode", ["neither", "session-only", "history-only", "empty-session"])
 def test_rejected_property_correction_cannot_resume_without_explicit_socket_context(tmp_path, mode):
-    handler, properties, _ = make_handler(tmp_path)
+    model = AskForOperation()
+    handler, properties, _ = make_handler(tmp_path, model)
     history = []
     context = context_for(mode, history)
     turn(handler, "计算 SMILES C1CC 的性质。", **context)
     answer = turn(handler, f"更正为 {ASPIRIN}，请继续。", **context)
-    assert "要执行的计算" in answer
+    assert answer == model.question
+    request, = model.selections
+    assert request['subjects'] == {'smiles:1': ASPIRIN}
     assert properties.calls == []
+
+
+def test_informal_structure_correction_waits_for_a_requested_operation(tmp_path):
+    model = AskForOperation()
+    handler, properties, activity = make_handler(tmp_path, model)
+    context = dict(conversation_history=[], session_id='new-owner')
+    answer = turn(handler, '这个才对，CCO。', **context)
+    assert answer == model.question and not properties.calls and not activity.calls
+    request, = model.selections
+    assert request['query'] == '这个才对，CCO。' and request['subjects'] == {'smiles:1': 'CCO'}
+    assert 'descriptor_table' not in request
+    answer = turn(handler, '用 CCO 再算一次分子量。', **context)
+    assert len(properties.calls) == 1 and 'CCO' in properties.calls[0]
+    assert '46.07' in answer and not activity.calls
+
+
+def test_clarified_operation_uses_the_last_offered_structure(tmp_path):
+    model = AskForOperation({'intent': 'clarify'}, {'intent': 'apply'})
+    handler, properties, activity = make_handler(tmp_path, model)
+    history = []
+    options = dict(conversation_history=history, session_id='clarified-operation')
+    assert turn(handler, '这个才对，CCO。', **options) == AskForOperation.question
+    assert turn(handler, '就那个。', **options) == AskForOperation.question
+    assert not properties.calls
+    answer = turn(handler, '只要分子量。', **options)
+    assert '46.07' in answer and 'logP' not in answer
+    assert len(properties.calls) == 1 and 'CCO' in properties.calls[0] and not activity.calls
+    assert history[-1]['user'] == '只要分子量。' and 'pending_operation' not in history[-1]
+    assert model.operation_replies[-1] == dict(question=model.question, smiles='CCO', operation_reply='只要分子量。')
+
+
+@pytest.mark.parametrize('reply,expected', [
+    ('计算 CCN 的分子量。', '45.08'), ('计算 SMILES: C1CC 的分子量。', None),
+])
+def test_new_structure_supersedes_operation_question(tmp_path, reply, expected):
+    model = AskForOperation()
+    handler, properties, _ = make_handler(tmp_path, model)
+    history = []
+    options = dict(conversation_history=history, session_id='owner')
+    turn(handler, '这个才对，CCO。', **options)
+    answer = turn(handler, reply, **options)
+    assert not model.operation_replies and 'pending_operation' not in history[-1]
+    if expected:
+        assert expected in answer and len(properties.calls) == 1 and 'CCN' in properties.calls[0]
+    else:
+        assert not properties.calls and 'SMILES' in answer
+
+
+def test_cancel_and_other_session_cannot_resume_offered_subject(tmp_path):
+    model = AskForOperation({'intent': 'other'})
+    handler, properties, activity = make_handler(tmp_path, model)
+    history = []
+    run_web_turn(handler, '这个才对，CCO。', history, 'owner')
+    foreign = [dict(history[-1])]
+    frame, _ = run_web_turn(handler, '只要分子量。', foreign, 'different')
+    assert frame['status'] == 'rejected' and not model.operation_replies
+    run_web_turn(handler, '这件事先取消。', history, 'owner')
+    assert 'pending_operation' not in history[-1]
+    frame, _ = run_web_turn(handler, '只要分子量。', history, 'owner')
+    assert frame['status'] == 'rejected' and not properties.calls and not activity.calls
+
+
+def test_rule_check_on_clarified_structure_uses_the_registered_rules_tool(tmp_path):
+    handler, properties, activity = make_handler(tmp_path, AskForOperation({'intent': 'apply'}))
+    history = []
+    run_web_turn(handler, '这个才对，CCO。', history, 'rules-owner')
+    done, frames = run_web_turn(handler, '查一下它的 Lipinski 五规则。', history, 'rules-owner')
+    assert done['status'] == 'completed', done
+    result = next(frame for frame in frames if frame.get('type') == 'agent_result')
+    call, = result['tool_result_sequence']
+    assert call['tool_name'] == 'drug_likeness_assessment' and call['data'][0]['smiles'] == 'CCO'
+    assert not properties.calls and not activity.calls
 
 
 @pytest.mark.parametrize("mode", ["neither", "session-only", "history-only", "empty-session"])

@@ -11,7 +11,7 @@ from src.agent.planning.request_parsing import wants_admet, wants_activity
 from src.agent.planning.task_planner import TaskPlanner
 from src.agent.tools.property_calculator import PropertyCalculator
 from src.agent.tools.drug_likeness_assessment import DrugLikenessAssessment
-from tests.agent.pi_web_support import cleanup_web_handlers, make_web_handler, run_web_turn
+from tests.agent.pi_web_support import AskForOperation, cleanup_web_handlers, make_web_handler, run_web_turn
 from tests.agent.pi_web_support import PlannedWebModel as NoScienceModel, WebSocket as Socket
 
 
@@ -41,13 +41,13 @@ class UnavailableAdmet:
         return {"success": False, "status": "unavailable", "message": "offline ADMET unavailable", "data": None}
 
 
-def make_handler(tmp_path):
+def make_handler(tmp_path, model=None):
     properties, admet = RecordingProperties(), UnavailableAdmet()
     handler = make_web_handler(tools={
         properties.name: properties, admet.name: admet,
         "drug_likeness_assessment": DrugLikenessAssessment(),
     },
-        store=SQLiteAgentStateStore(tmp_path / "agent.sqlite"))
+        store=SQLiteAgentStateStore(tmp_path / "agent.sqlite"), model=model)
     return handler, properties, admet
 
 
@@ -140,10 +140,12 @@ def test_invalid_smiles_correction_recovers_only_immediate_property_task(tmp_pat
 
 
 def test_correction_with_new_instruction_never_overrides_it_with_old_task(tmp_path):
-    from src.web.property_comparison import corrected_property_query
-    history = [{"user": "计算 SMILES C1CC 的性质", "agent_used": False}]
+    handler, properties, _ = make_handler(tmp_path)
+    history = []
+    turn(handler, "计算 SMILES C1CC 的性质", history)
     query = "更正为 CCO，不要计算性质，只解释结构。"
-    assert corrected_property_query(query, history) == query
+    turn(handler, query, history)
+    assert properties.calls == []
 
 
 def test_named_comparison_does_not_relabel_an_unrelated_previous_molecule(tmp_path):
@@ -249,10 +251,14 @@ def test_review_negated_name_case_through_native_chat_turns(tmp_path):
     "不要计算 SMILES C1CC 的性质。",
     "Explain molecular properties of SMILES C1CC without calculating them.",
 ])
-def test_correction_does_not_recover_mixed_unsupported_or_negated_operation(prior):
-    from src.web.property_comparison import corrected_property_query
+def test_correction_does_not_recover_mixed_unsupported_or_negated_operation(prior, tmp_path):
+    model = AskForOperation()
+    handler, properties, _ = make_handler(tmp_path, model)
+    history = []
+    turn(handler, prior, history)
     query = f"更正为 {ASPIRIN}，请继续。"
-    assert corrected_property_query(query, [{"user": prior, "agent_used": False}]) == query
+    assert turn(handler, query, history) == model.question
+    assert properties.calls == []
 
 
 @pytest.mark.parametrize("prior", [
@@ -261,7 +267,11 @@ def test_correction_does_not_recover_mixed_unsupported_or_negated_operation(prio
     "对 SMILES C1CC 计算分子性质。",
     "Calculate molecular weight and logP for SMILES C1CC.",
 ])
-def test_correction_recovers_positive_pure_property_intent(prior):
-    from src.web.property_comparison import corrected_property_query
+def test_correction_recovers_positive_pure_property_intent(prior, tmp_path):
+    handler, properties, _ = make_handler(tmp_path)
+    history = []
+    turn(handler, prior, history)
     query = f"更正为 {ASPIRIN}，请继续。"
-    assert corrected_property_query(query, [{"user": prior, "agent_used": False}]) == prior.replace("C1CC", ASPIRIN)
+    answer = turn(handler, query, history)
+    assert len(properties.calls) == 1 and ASPIRIN in properties.calls[0]
+    assert '180.16' in answer

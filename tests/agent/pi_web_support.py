@@ -24,6 +24,24 @@ from src.web.scientific_references import ScientificReferenceService
 _HANDLERS = []
 
 
+def scripted_structure_reply(messages):
+    """Model decisions for the single-input recovery scenarios in these fixtures."""
+    if 'structure_reply' not in (messages[-1].get('content') or ''):
+        return None
+    payload = json.loads(messages[-1]['content'])
+    replies = {
+        '更正为 CCO，请继续': 'CCO',
+        '更正为 SMILES: CCO，请继续计算分子量和 LogP。': 'CCO',
+        '更正为 C1CC1，请继续原来的计算。': 'C1CC1',
+        '更正为 CC(=O)Oc1ccccc1C(=O)O，请继续。': 'CC(=O)Oc1ccccc1C(=O)O',
+    }
+    replacement = replies.get(payload['structure_reply'])
+    decision = (dict(intent='supply', position=1, smiles_ref=replacement)
+                if replacement and payload.get('invalid_position') == 1 else dict(intent='other'))
+    return FinishDecision(version='1', action='finish', response_kind='chat',
+                          text=json.dumps(decision), evidence_ids=[])
+
+
 class PlannedWebModel:
     """Propose each immutable compiled step once; Pi still owns the loop."""
     accepts_repeat = False
@@ -35,6 +53,9 @@ class PlannedWebModel:
         pytest.fail('scientific presentation must not invoke model prose generation')
 
     async def decide(self, messages, **kwargs):
+        structure = scripted_structure_reply(messages)
+        if structure is not None:
+            return DecisionResponse(structure, None, 'structure-reply-fixture', {})
         if 'offered_count' in (messages[-1].get('content') or ''):
             return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
                 text='repeat' if self.accepts_repeat else 'other', evidence_ids=[]), None, 'repeat-review',
@@ -75,6 +96,31 @@ class PlannedWebModel:
         except Exception as exc:
             self.errors.append(exc)
             raise
+
+
+class AskForOperation(PlannedWebModel):
+    question = '请说明想用这个结构做什么计算？'
+
+    def __init__(self, *operation_decisions):
+        super().__init__()
+        self.selections = []
+        self.operation_decisions = iter(operation_decisions)
+        self.operation_replies = []
+
+    async def decide(self, messages, **kwargs):
+        from src.agent.contracts.decision import ClarifyDecision
+        if 'operation_reply' in (messages[-1].get('content') or ''):
+            self.operation_replies.append(json.loads(messages[-1]['content']))
+            reply = FinishDecision(version='1', action='finish', response_kind='chat',
+                text=json.dumps(next(self.operation_decisions)), evidence_ids=[])
+            return DecisionResponse(reply, None, 'bind-operation', {})
+        if 'catalog' in (messages[-1].get('content') or ''):
+            payload = json.loads(messages[-1]['content'])
+            self.selections.append(payload)
+            clarify = ClarifyDecision(version='1', action='clarify', question=self.question,
+                                      missing_fields=['operation'])
+            return DecisionResponse(clarify, None, 'clarify-operation', {})
+        return await super().decide(messages, **kwargs)
 
 
 class WebSocket:

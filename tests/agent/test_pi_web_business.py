@@ -52,6 +52,10 @@ def test_failed_serialization_cannot_publish_captured_scientific_authority(actua
 
 
 async def compiled_decision(payload):
+    from tests.agent.pi_web_support import scripted_structure_reply
+    structure = scripted_structure_reply(payload['messages'])
+    if structure is not None:
+        return structure.model_dump()
     marker = '. Immutable result requirements (not a tool sequence): '
     prompt = next(m['content'] for m in payload['messages'] if marker in (m.get('content') or ''))
     requirements = json.loads(prompt.split(marker, 1)[1])
