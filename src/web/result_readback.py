@@ -267,7 +267,33 @@ def descriptor_subject_conflict(question, rows, *, existing_only):
     return None
 
 
-async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget):
+async def repair_assessment_basis(model, mode, question, read, offered, **limits):
+    """Rebind just the columns of a read. Rows, table, outcome and remaining work stay fixed."""
+    phrases = list(dict.fromkeys(item['quote'] for item in read['basis']))
+    if any(phrase not in question for phrase in phrases):
+        return None
+    prompt = ('每个短语描述候选分子的一项测量。把 phrase_ids 中的每一个编号映射为一个列名，'
+              '背景信息、用户排除的指标或无法判断的短语填 null。判断氢键角色时看候选分子本身：'
+              '能提供氢原子的位点是供体，能接受该氢键的位点是受体。'
+              '调用 review_descriptor_basis。arguments 的唯一键是 choices，值是编号到单个列名的对象。'
+              '每个编号只能取一个标量，遵循输入编号，无需返回行号、数值或解释。')
+    phrase_ids = {str(i): phrase for i, phrase in enumerate(phrases, 1)}
+    payload = {'question': question, 'judgment': read['judgment'], 'phrase_ids': phrase_ids,
+               'columns': {key: displayed_science.FIELDS[key][0] for key in offered['fields']}}
+    reply = await _read_decision(model, mode, prompt, payload, review_tool='review_descriptor_basis', **limits)
+    choices = reply.get('choices') if isinstance(reply, dict) and set(reply) == {'choices'} else None
+    if not isinstance(choices, dict) or choices.keys() != phrase_ids.keys():
+        return None
+    basis = [{'field': choices[i], 'quote': phrase} for i, phrase in phrase_ids.items() if choices[i] is not None]
+    if not basis:
+        return None
+    corrected = dict(read, basis=basis)
+    if displayed_science.valid(corrected, offered) and displayed_science.assessment_matches_question(corrected, question):
+        return corrected
+    return None
+
+
+async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget, reserve_basis_review=None):
     if contains_secret_material(question):
         return None
     catalog = dict(catalog)
@@ -391,6 +417,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         return None
     if read['source'] in displayed_science.SOURCES:
         if not displayed_science.valid(read, source):
+            if read['source'] == 'descriptors' and read.get('operation') == 'assess_outcome':
+                return {'source': 'unresolved_read', 'remaining': ''}
             return None
     elif read['source'] == 'admet':
         from src.agent.admet_readback import valid_admet_read
@@ -433,6 +461,16 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                                                   existing_only=previous or bound_previous or qualifier or remaining)
             if conflict:
                 return conflict
+        if (read['source'] == 'descriptors' and read['operation'] == 'assess_outcome'
+                and not displayed_science.assessment_matches_question(read, read_part)):
+            if (read['judgment'] in read_part and read['basis'] and reserve_basis_review is not None
+                    and reserve_basis_review()):
+                read = await repair_assessment_basis(model, mode, read_part, read, source,
+                    timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+            else:
+                read = None
+            if read is None:
+                return {'source': 'unresolved_read', 'remaining': ''}
         if previous and not bound_previous:
             read['batch'] = previous
         return None if displayed_science.FRESH.search(positive_intent_text(read_part)) else read

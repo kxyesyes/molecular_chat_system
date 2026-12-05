@@ -24,8 +24,9 @@ def read_prompt(catalog, *, repair=False):
         field = next(iter(catalog['descriptors']['fields']), 'molecular_weight')
         shape('descriptors', 'values', [1], field=field)
         shape('descriptors', 'identity', [1])
-        shape('descriptors', 'assess_outcome', judgment='<verbatim outcome>', checks=[])
-        shape('descriptors', 'assess_outcome', judgment='<verbatim outcome>', fields=[field], checks=[])
+        shape('descriptors', 'assess_outcome', judgment='<verbatim outcome>', basis=[], checks=[])
+        shape('descriptors', 'assess_outcome', judgment='<verbatim outcome>',
+              basis=[{'field': field, 'quote': '<verbatim criterion>'}], checks=[])
         if 'filter' in catalog['descriptors']:
             shape('descriptors', 'selection_basis', [2])
         for operation in ('lowest', 'highest'):
@@ -57,10 +58,14 @@ def read_prompt(catalog, *, repair=False):
                'logp measures lipophilicity, qed is a drug-likeness descriptor, rotatable_bonds counts rotors. '
                'For a question about what the recorded descriptors establish about a different outcome, '
                'use assess_outcome and quote that outcome from this question in judgment. Use [] for the batch. '
-               'On an open-ended assessment omit fields to keep the original table columns. For an explicitly '
-               'narrower or different basis, fields is required even for a single criterion. Supply only the '
-               'requested descriptor IDs in order. Any field in the available catalog '
-               'can be read even if the earlier display omitted it. '
+               'basis describes what the CURRENT judgment should use. Use [] to keep the original display '
+               'for an unrestricted assessment. For a restricted assessment put each requested column '
+               'and the exact words naming it in basis, in the requested order. Interpret paraphrases by '
+               'meaning. Select one column for each distinct criterion. Hydrogen-bond donation (供体, HBD) '
+               'and acceptance (受体, HBA) are independent criteria: choose both only if the user asks for both. '
+               'Do not reuse one phrase for extra related columns. Background observations, a previous task, '
+               'and excluded columns are not criteria. '
+               'All fields in the available catalog are eligible even when the first display omitted them. '
                'For a directly comparable descriptor use highest/lowest instead. When the requested prediction '
                'is in the ADMET table, read its recorded endpoints. Do not substitute descriptors for that evidence. '
                + CHECK_INSTRUCTION
@@ -240,11 +245,14 @@ def valid(read, offered):
     source, op = read['source'], read.get('operation')
     if source == 'descriptors':
         if op == 'assess_outcome':
-            fields = read.get('fields', offered['fields'])
-            return (set(read) - {'checks', 'fields'} == keys | {'judgment'}
-                    and isinstance(fields, list) and bool(fields)
-                    and all(isinstance(key, str) and key in offered['fields'] for key in fields)
-                    and len(fields) == len(set(fields)) and isinstance(read['judgment'], str)
+            basis = read.get('basis')
+            if (not isinstance(basis, list) or len(basis) > len(offered['fields'])
+                    or not all(isinstance(item, dict) and set(item) == {'field', 'quote'}
+                               and item['field'] in offered['fields'] and isinstance(item['quote'], str)
+                               and 0 < len(item['quote'].strip()) <= 180 for item in basis)):
+                return False
+            return (set(read) - {'checks'} == keys | {'judgment', 'basis'}
+                    and len({item['field'] for item in basis}) == len(basis) and isinstance(read['judgment'], str)
                     and 0 < len(read['judgment'].strip()) <= 180 and valid_checks(read.get('checks', [])))
         if op == 'comparison_scope':
             if 'detail' in read:
@@ -275,6 +283,27 @@ def valid(read, offered):
             and set(read) == keys | {'fields'}
             and isinstance(fields, list) and 0 < len(fields) <= 2 and all(k in offered['fields'] for k in fields)
             and len(set(fields)) == len(fields))
+
+
+def assessment_matches_question(read, question):
+    """Verify the quoted outcome and each proposed criterion against this part of the turn."""
+    from src.agent.planning.request_parsing import positive_intent_text
+    from .scientific_obligations import explicit_descriptor_metrics
+
+    positive = positive_intent_text(question)
+    if read['judgment'] not in question or read['judgment'] not in positive:
+        return False
+    fields_by_quote = {}
+    for item in read['basis']:
+        quote = item['quote']
+        if quote not in question or quote not in positive:
+            return False
+        fields_by_quote.setdefault(quote, set()).add(item['field'])
+    for quote, fields in fields_by_quote.items():
+        named = {'molecular_weight' if key == 'mw' else key for key in explicit_descriptor_metrics(quote)}
+        if (named and named != fields) or (not named and len(fields) != 1):
+            return False
+    return True
 
 
 def read_displayed(projection, read):
@@ -394,18 +423,9 @@ def read_displayed(projection, read):
         return {'status': result['status'], 'content': result['final_answer']}
     context, rows = descriptor_rows(projection)
     if op == 'assess_outcome':
-        from src.agent.planning.request_parsing import positive_intent_text
-        from .scientific_obligations import explicit_descriptor_metrics
-        positive = positive_intent_text(query)
-        if read['judgment'] not in positive:
-            return {'status': 'partial', 'content': '请确认希望由这些性质判断什么。'}
-        named_fields = ['molecular_weight' if metric == 'mw' else metric
-                        for metric in explicit_descriptor_metrics(positive.replace(read['judgment'], ''))]
-        fields = read.get('fields', named_fields or offered.get('displayed_fields', offered['fields']))
-        if any(key not in FIELDS for key in fields):
-            return {'status': 'partial', 'content': '本批性质表无法核对所指定的全部判断依据。'}
-        if named_fields and set(fields) != set(named_fields):
-            return {'status': 'partial', 'content': '请核对用于判断的描述符。'}
+        if not assessment_matches_question(read, query):
+            return {'status': 'partial', 'content': '请核对希望判断的结局及其描述符依据。'}
+        fields = [item['field'] for item in read['basis']] or offered.get('displayed_fields', offered['fields'])
         lines = []
         for i in positions or range(1, len(rows) + 1):
             row = rows[i - 1]
@@ -414,7 +434,7 @@ def read_displayed(projection, read):
                 label, unit = FIELDS[key]
                 if finite_number(row.get(key)):
                     values.append(f'{label} {row[key]:.12g}{unit}')
-                elif named_fields or 'fields' in read:
+                elif read['basis']:
                     values.append(f'{label} 缺少记录')
             lines.append(f"第 {i} 项 `{row['smiles']}`：" + ('；'.join(values) or '缺少可核对的描述符') + '。')
         checks = read.get('checks', [])

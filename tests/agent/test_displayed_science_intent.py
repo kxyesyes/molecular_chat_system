@@ -18,6 +18,8 @@ def descriptor_table():
 
 
 def saved(table, operation, positions=(), **options):
+    if table == 'descriptors' and operation == 'assess_outcome':
+        options.setdefault('basis', [])
     return {'source': table, 'operation': operation, 'positions': list(positions),
             'scope': 'existing', 'remaining': '', **options}
 
@@ -67,6 +69,35 @@ def test_missing_preference_asks_for_a_criterion_without_prescribing_an_experime
     assert '实测' not in view['content']
 
 
+@pytest.mark.parametrize('repair', ['none', 'rebind', 'unknown', 'widen', 'change_row'])
+def test_home_assesses_only_the_current_basis_after_an_unrelated_descriptor_mention(tmp_path, repair):
+    query = '上一页已经谈过 logP。这次只凭能给出氢键的位点个数，能判断谁更适合先做实验吗？'
+    criterion = '能给出氢键的位点个数'
+    criterion_column = {'field': 'hbd', 'quote': criterion}
+    read = saved('descriptors', 'assess_outcome', judgment='谁更适合先做实验',
+                 basis=[criterion_column], checks=['activity'])
+    decisions = [read]
+    if repair != 'none':
+        decisions = [dict(read, basis=[criterion_column, {'field': 'hba', 'quote': criterion}]),
+                     {'rebind': {'choices': {'1': 'hbd'}}, 'widen': {'choices': {'1': None}},
+                      'change_row': {'choices': {'1': 'hbd'}, 'positions': [2]},
+                      'unknown': {'choices': {'1': 'absent_field'}}}[repair]]
+    model = ReadModel(*decisions)
+    store = SQLiteAgentStateStore(tmp_path / 'basis.sqlite')
+    handler = make_web_handler([], store, model)
+    table = descriptor_table()
+    for row, count in zip(table['batch_property_evidence']['rows'], (1, 0)):
+        row.update(hbd=count, hba=1)
+    reply, _ = run_web_turn(handler, query, [table], 'owner')
+    assert len(model.calls) == len(decisions) and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    if repair not in ('none', 'rebind'):
+        assert reply['status'] != 'completed' and 'CCO' not in reply['content'] and 'CCN' not in reply['content']
+        return
+    assert reply['status'] == 'partial' and 'CCO' in reply['content'] and 'CCN' in reply['content']
+    assert '氢键供体数 1' in reply['content'] and '氢键供体数 0' in reply['content']
+    assert all(label not in reply['content'] for label in ('logP', '分子量', '氢键受体数'))
+
+
 def test_outcome_read_requires_an_owned_table_and_a_quote_from_this_question():
     from src.web.displayed_science import read_displayed
     from src.web.web_business import WebTurnProjection
@@ -79,12 +110,37 @@ def test_outcome_read_requires_an_owned_table_and_a_quote_from_this_question():
     reply = read_displayed(WebTurnProjection(query, 'owner', [descriptor_table()]), read)
     assert '45.08' in reply['content'] and '46.07' not in reply['content']
     restricted = WebTurnProjection('只看第二项的 logP，能支持体内暴露更好吗？', 'owner', [descriptor_table()])
-    reply = read_displayed(restricted, dict(read, fields=['logp']))
+    scoped = dict(read, basis=[{'field': 'logp', 'quote': 'logP'}])
+    reply = read_displayed(restricted, scoped)
     assert '-0.035' in reply['content'] and '45.08' not in reply['content']
-    reply = read_displayed(restricted, read)
-    assert '-0.035' in reply['content'] and '45.08' not in reply['content']
-    conflict = read_displayed(restricted, dict(read, fields=['molecular_weight']))
-    assert '45.08' not in conflict['content'] and '核对' in conflict['content']
+    for invalid in (dict(read, basis=[{'field': 'molecular_weight', 'quote': 'logP'}]),
+                    dict(read, basis=[{'field': 'logp', 'quote': '前一批的依据'}]),
+                    {key: value for key, value in read.items() if key != 'basis'}):
+        conflict = read_displayed(restricted, invalid)
+        assert '45.08' not in conflict['content'] and '-0.035' not in conflict['content'] and '核对' in conflict['content']
+
+
+def test_assessment_keeps_requested_order_and_marks_a_missing_cell_on_the_current_row():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+
+    table = descriptor_table()
+    table['batch_property_evidence']['rows'][0].update(hbd=1, hba=1)
+    table['batch_property_evidence']['rows'][1]['hba'] = 0
+    query = '用氢键供体和受体数看第二项：能支持体内暴露更好吗？'
+    basis = [{'field': field, 'quote': '氢键供体和受体数'} for field in ('hbd', 'hba')]
+    read = saved('descriptors', 'assess_outcome', [2], judgment='体内暴露更好', basis=basis)
+    view = read_displayed(WebTurnProjection(query, 'owner', [table]), read)
+    assert 'CCN' in view['content'] and 'CCO' not in view['content']
+    assert '氢键供体数 缺少记录；氢键受体数 0' in view['content']
+    paraphrase = query.replace('氢键供体和受体数', '能给出氢键的位置数')
+    duplicated = dict(read, basis=[dict(item, quote='能给出氢键的位置数') for item in basis])
+    view = read_displayed(WebTurnProjection(paraphrase, 'owner', [table]), duplicated)
+    assert '核对' in view['content'] and '氢键受体数 0' not in view['content']
+    new_table = descriptor_table()
+    for history, owner in (([table, new_table], 'owner'), ([table], 'other')):
+        reply = read_displayed(WebTurnProjection(query, owner, history), read)
+        assert '氢键受体数 0' not in reply['content'] and 'CCN' not in reply['content']
 
 
 @pytest.mark.parametrize(('question', 'read', 'status', 'term'), [
@@ -637,8 +693,8 @@ def test_descriptor_read_examples_distinguish_requested_values_identity_and_judg
     assert any(len(row['positions']) == 1 and row['field'] == 'tpsa' for row in cells)
     assert all('field' not in row for row in examples if row['operation'] == 'identity')
     judgments = [row for row in examples if row['operation'] == 'assess_outcome']
-    assert any('fields' not in row for row in judgments)
-    assert any(row.get('fields') == ['tpsa'] for row in judgments)
+    assert any(row.get('basis') == [] for row in judgments)
+    assert any([part['field'] for part in row['basis']] == ['tpsa'] for row in judgments)
 
 
 def test_home_can_read_a_previously_hidden_column_without_widening_the_default_report(tmp_path):

@@ -22,7 +22,7 @@ def property_rank(projection, field='logp', operation='highest', detail='values'
 def outcome(projection, judgment, checks):
     from src.web.displayed_science import read_displayed
     return read_displayed(projection, dict(source='descriptors', operation='assess_outcome', positions=[],
-                                           scope='existing', remaining='', judgment=judgment, checks=checks))
+                                           scope='existing', remaining='', judgment=judgment, basis=[], checks=checks))
 
 
 def test_hydrophobic_comparison_reuses_only_current_session_calculated_logp():
