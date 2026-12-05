@@ -1122,13 +1122,28 @@ def test_oral_interpretation_does_not_guess_ambiguous_evidence(web_handler, monk
     assert len(reader.calls) == 2 and not result_of(frames)['tool_result_sequence']
 
 
-def test_property_recall_does_not_invent_unrequested_tpsa(web_handler):
+def test_property_recall_uses_unshown_tpsa_only_when_the_original_receipt_contains_it(web_handler):
     history = []
-    session = 'oral-missing-tpsa'
-    run_web_turn(web_handler, '计算 CCO 的 LogP。', history=history, session=session)
-    complete, frames = run_web_turn(web_handler,
-        '刚才该分子的 LogP 和 TPSA 分别是多少？请引用实际计算值。', history=history, session=session)
-    assert '无法确认' in complete['content']
+    session = 'descriptor-recall'
+    first, frames = run_web_turn(web_handler, '计算 CCO 的 LogP。', history=history, session=session)
+    receipt, = result_of(frames)['tool_result_sequence']
+    assert receipt['tool_name'] == 'property_calculator'
+    assert 'TPSA' not in first['content']
+    measured = receipt['data'][0]['properties']
+    question = '刚才该分子的 LogP 和 TPSA 分别是多少？请引用实际计算值。'
+    answer, frames = run_web_turn(web_handler, question, history=history, session=session)
+    assert answer['status'] == 'completed'
+    assert f"logP {measured['logp']:.3f}" in answer['content']
+    assert f"TPSA {measured['tpsa']:.2f} Å²" in answer['content']
+    assert not result_of(frames)['tool_result_sequence']
+
+    from copy import deepcopy
+    old = deepcopy(history[-1]['candidate_evidence'])
+    row, = old['candidates']
+    del row['properties']['tpsa']
+    row.get('raw_properties', {}).pop('tpsa', None)
+    answer, frames = run_web_turn(web_handler, question, history=[{'candidate_evidence': old}], session=session)
+    assert '无法确认' in answer['content'] and f"{measured['tpsa']:.2f}" not in answer['content']
     assert not result_of(frames)['tool_result_sequence']
 
 
