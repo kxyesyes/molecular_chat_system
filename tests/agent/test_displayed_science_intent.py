@@ -98,6 +98,25 @@ def test_home_assesses_only_the_current_basis_after_an_unrelated_descriptor_ment
     assert all(label not in reply['content'] for label in ('logP', '分子量', '氢键受体数'))
 
 
+@pytest.mark.parametrize('choice', ['hbd', None])
+def test_basis_review_can_change_only_the_conflicting_criterion(monkeypatch, choice):
+    import asyncio
+    from src.web import result_readback
+    phrase = '能给出氢键的位点个数'
+    question = f'只凭 logP 和{phrase}能确定谁先做实验吗？'
+    logp = {'field': 'logp', 'quote': 'logP'}
+    donor = {'field': 'hbd', 'quote': phrase}
+    read = saved('descriptors', 'assess_outcome', judgment='谁先做实验',
+                 basis=[logp, donor, {'field': 'hba', 'quote': phrase}])
+    async def decide(model, mode, prompt, payload, **limits):
+        assert payload['phrase_ids'] == {'1': phrase}
+        return {'choices': {'1': choice}}
+    monkeypatch.setattr(result_readback, '_read_decision', decide)
+    result = asyncio.run(result_readback.repair_assessment_basis(
+        None, 'native', question, read, {'fields': ['logp', 'hbd', 'hba']}))
+    assert result == (dict(read, basis=[logp, donor]) if choice else None)
+
+
 def test_outcome_read_requires_an_owned_table_and_a_quote_from_this_question():
     from src.web.displayed_science import read_displayed
     from src.web.web_business import WebTurnProjection

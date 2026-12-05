@@ -269,8 +269,12 @@ def descriptor_subject_conflict(question, rows, *, existing_only):
 
 async def repair_assessment_basis(model, mode, question, read, offered, **limits):
     """Rebind just the columns of a read. Rows, table, outcome and remaining work stay fixed."""
-    phrases = list(dict.fromkeys(item['quote'] for item in read['basis']))
-    if any(phrase not in question for phrase in phrases):
+    groups = {}
+    for item in read['basis']:
+        groups.setdefault(item['quote'], []).append(item)
+    phrases = [quote for quote, items in groups.items()
+               if not displayed_science.assessment_matches_question(dict(read, basis=items), question)]
+    if not phrases or any(phrase not in question for phrase in phrases):
         return None
     prompt = ('每个短语描述候选分子的一项测量。把 phrase_ids 中的每一个编号映射为一个列名，'
               '背景信息、用户排除的指标或无法判断的短语填 null。判断氢键角色时看候选分子本身：'
@@ -284,9 +288,18 @@ async def repair_assessment_basis(model, mode, question, read, offered, **limits
     choices = reply.get('choices') if isinstance(reply, dict) and set(reply) == {'choices'} else None
     if not isinstance(choices, dict) or choices.keys() != phrase_ids.keys():
         return None
-    basis = [{'field': choices[i], 'quote': phrase} for i, phrase in phrase_ids.items() if choices[i] is not None]
-    if not basis:
+    if any(not isinstance(field, str) for field in choices.values()):
         return None
+    replacements = {phrase: choices[i] for i, phrase in phrase_ids.items()}
+    basis, replaced = [], set()
+    for item in read['basis']:
+        quote = item['quote']
+        if quote in replacements:
+            if quote in replaced:
+                continue
+            item = {'field': replacements[quote], 'quote': quote}
+            replaced.add(quote)
+        basis.append(item)
     corrected = dict(read, basis=basis)
     if displayed_science.valid(corrected, offered) and displayed_science.assessment_matches_question(corrected, question):
         return corrected
