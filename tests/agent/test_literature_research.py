@@ -24,6 +24,18 @@ def _review_response(messages):
         text=json.dumps(value), evidence_ids=[]), None, 'review', {})
 
 
+def test_list_search_binds_the_complete_supplied_query_and_explicit_study_filter():
+    from src.literature.research import research_plan
+    question = '给我论文原始列表，允许综述；原样查：PRISMA 2020'
+    assert research_plan(question, {'delivery': 'list', 'query_ref': 'PRISMA 2020'}) == {
+        'query': 'PRISMA 2020', 'primary_only': False, 'delivery': 'list'}
+    for ref in ('PRISMA', '2020', 'PRISMA 2021', 'PRISMA 2020 OR CONSORT'):
+        assert research_plan(question, {'delivery': 'list', 'query_ref': ref}) is None
+    plan = research_plan('帮我找咖啡因相关论文，只要原始研究。',
+                         {'delivery': 'list', 'terms': ['caffeine'], 'title_terms': [], 'primary_ref': '原始研究'})
+    assert plan == {'query': '"caffeine"', 'primary_only': True, 'delivery': 'list'}
+
+
 def test_search_proposal_preserves_explicit_identifiers_and_bounds_fields():
     proposal = {'terms': ['EGFR', 'T790M', 'ATP', 'erlotinib'], 'title_terms': ['T790M', 'ATP']}
     assert build_search_query(QUESTION, proposal) == '"EGFR" AND TITLE:"T790M" AND TITLE:"ATP" AND "erlotinib"'
@@ -280,7 +292,7 @@ def test_natural_research_request_is_read_only_and_preserves_full_question():
     from src.web.web_business import WebTurnProjection
     query = '请检索原始研究文献，分析 EGFR T790M 对厄洛替尼直接结合亲和力和 ATP 竞争的影响，提供可核验的论文来源。'
     result = WebTurnProjection(query, 's', []).followup(enable_tools=True)
-    assert result['research_question'] == query and result['primary_only'] is True
+    assert result['research_question'] == query and 'primary_only' not in result
     disabled = WebTurnProjection(query, 's', []).followup(enable_tools=False)
     assert disabled['status'] != 'completed' and not disabled.get('research_question')
     mixed = query + '请计算 CCO 的 LogP。'
@@ -292,7 +304,7 @@ def test_subject_first_literature_request_preserves_question_and_requires_tools(
     query = ('请检索 EGFR 抑制剂厄洛替尼的晶体结构研究文献，列出论文题目、年份、PMID 和来源，'
              '并概括摘要支持的主要结论；没有核验的实验数值请明确说明。')
     result = WebTurnProjection(query, 's', []).followup(enable_tools=True)
-    assert result['research_question'] == query and result['primary_only'] is False
+    assert result['research_question'] == query and 'primary_only' not in result
     assert not WebTurnProjection(query, 's', []).followup(enable_tools=False).get('research_question')
     assert WebTurnProjection(query + '再预测 CCO 的活性。', 's', []).followup(enable_tools=True) is None
 
@@ -307,7 +319,7 @@ def test_natural_literature_requests_use_research_pipeline(query):
     from src.web.web_business import WebTurnProjection
     result = WebTurnProjection(query, 's', []).followup(enable_tools=True)
     assert result['research_question'] == query
-    assert result['primary_only'] == ('原始' in query)
+    assert 'primary_only' not in result
     assert not WebTurnProjection(query, 's', []).followup(enable_tools=False).get('research_question')
     assert WebTurnProjection(query + '再预测 CCO 的活性。', 's', []).followup(enable_tools=True) is None
 
@@ -463,7 +475,7 @@ def test_primary_search_filters_before_limit_and_does_not_stop_at_first_candidat
                 result = {'claims': [{'pmid': pmid, 'text': '有实验结果。',
                                       'quote': 'The mutant increases ATP affinity'}]}
             else:
-                result = {'terms': ['EGFR', 'T790M', 'ATP'], 'title_terms': ['T790M']}
+                result = {'terms': ['EGFR', 'T790M', 'ATP'], 'title_terms': ['T790M'], 'primary_ref': '原始研究'}
             return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
                 text=json.dumps(result, ensure_ascii=False), evidence_ids=[]), None, 'research', {})
     def search(self, query, **kwargs):
@@ -504,7 +516,7 @@ def test_final_query_budget_accounts_for_filters_and_field_prefixes(monkeypatch,
 
     terms = ["EGFR", "ATP"] + [str(i) * width for i in range(6)]
     # The proposal has eight terms, the assembled searches include publication filters.
-    proposal = {"terms": terms, "title_terms": []}
+    proposal = {"terms": terms, "title_terms": [], "primary_ref": "原始研究"}
     async def propose(model, mode, question, **kwargs):
         return research.research_plan(question, proposal)
     calls = []

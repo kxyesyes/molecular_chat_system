@@ -971,47 +971,6 @@ class WebTurnProjection:
         positive = positive_intent_text(self.query)
         if _bioavailability_comparison(positive):
             return {'content': _BIOAVAILABILITY_UNAVAILABLE, 'status': 'not_calculated'}
-        literature_keywords = re.fullmatch(
-            r'\s*(?:请)?(?:检索|搜索|查询)文献\s*[:：]\s*([A-Za-z0-9][A-Za-z0-9 ._+()"-]*)\s*',
-            self.query, re.I)
-        if literature_keywords:
-            if not enable_tools:
-                return {'content': '当前工具未启用，本次未检索文献。', 'status': 'not_calculated'}
-            from src.literature.europe_pmc import EuropePMCClient
-            from src.target_search.remote_clients import BoundedJsonClient, RemoteSourceError
-            try:
-                with BoundedJsonClient(operation_timeout=15, timeout=(3, 7), max_attempts=2) as http:
-                    result = EuropePMCClient(http).search(literature_keywords[1].strip())
-            except RemoteSourceError as exc:
-                if exc.code == 'invalid_request':
-                    return {'content': f'检索式无效，请将关键词缩短到 {EuropePMCClient.MAX_QUERY_LENGTH} 个字符以内再试。',
-                            'status': 'not_calculated'}
-                return {'content': '文献检索暂不可用，请稍后重试。', 'status': 'partial'}
-            from src.system.scientific_public_data import public_scientific_data
-            from src.literature.summary_evidence import prepare_abstract
-            lines = [f"Europe PMC 返回 {result['hit_count']} 条匹配记录，以下为已返回的 PubMed 条目："]
-            stored = []
-            for index, article in enumerate(result['articles'], 1):
-                title = article['title']
-                if public_scientific_data(title)[1]:
-                    title = f"PubMed {article['pmid']}（标题请查看原文）"
-                title = html.escape(title).replace('[', '［').replace(']', '］').replace('`', r'\`')
-                year = article['year'] or '年份未返回'
-                kinds = publication_type_label(article)
-                lines.append(f"{index}. [{title}]({article['url']})（{year}；{kinds}）")
-                abstract = article.get('abstract') or ''
-                words = abstract.split()
-                excerpt = ' '.join(words[:20]) + ('…' if len(words) > 20 else '')
-                if public_scientific_data(excerpt)[1]:
-                    excerpt = ''
-                stored.append({'pmid': article['pmid'], 'title': title, 'year': year, 'types': kinds,
-                               'url': article['url'], 'excerpt': excerpt,
-                               'summary_source': prepare_abstract(article)})
-            if not result['articles']:
-                lines.append('本次未返回可核验的 PubMed 条目。')
-            self.entry['literature_evidence'] = {'session_id': self.session_id, 'articles': stored}
-            lines.append('检索匹配不代表文章支持某个具体结论；需核对研究类型、内容及实验条件。')
-            return {'content': '\n'.join(lines), 'status': 'completed'}
         fulltext_request = re.fullmatch(
             r'\s*(?:请)?(?:获取|查阅|检索|查找|分析|阅读|解读|总结)\s*PMID\s*[:：]?\s*'
             r'([1-9][0-9]{0,11})\s*的(?:开放|论文)?全文(?:[，,。；;？?][\s\S]{0,600})?\s*',
@@ -2066,7 +2025,34 @@ class WebTurnProjection:
         if not enable_tools:
             return {'content': '当前工具未启用，本次未检索文献。', 'status': 'not_calculated'}
         return {'content': '文献证据暂不可用，本次未生成有来源的结论。', 'status': 'partial',
-                'research_question': self.query, 'primary_only': '原始' in positive}
+                'research_question': self.query}
+
+    def paper_list(self, result):
+        from src.system.scientific_public_data import public_scientific_data
+        from src.literature.summary_evidence import prepare_abstract
+        lines = [f"Europe PMC 返回 {result['hit_count']} 条匹配记录，以下为已返回的 PubMed 条目："]
+        stored = []
+        for index, article in enumerate(result['articles'], 1):
+            title = article['title']
+            if public_scientific_data(title)[1]:
+                title = f"PubMed {article['pmid']}（标题请查看原文）"
+            title = html.escape(title).replace('[', '［').replace(']', '］').replace('`', r'\`')
+            year = article['year'] or '年份未返回'
+            kinds = publication_type_label(article)
+            lines.append(f"{index}. [{title}]({article['url']})（{year}；{kinds}）")
+            abstract = article.get('abstract') or ''
+            words = abstract.split()
+            excerpt = ' '.join(words[:20]) + ('…' if len(words) > 20 else '')
+            if public_scientific_data(excerpt)[1]:
+                excerpt = ''
+            stored.append({'pmid': article['pmid'], 'title': title, 'year': year, 'types': kinds,
+                           'url': article['url'], 'excerpt': excerpt,
+                           'summary_source': prepare_abstract(article)})
+        if not result['articles']:
+            lines.append('本次未返回可核验的 PubMed 条目。')
+        self.entry['literature_evidence'] = {'session_id': self.session_id, 'articles': stored}
+        lines.append('检索匹配不代表文章支持某个具体结论；需核对研究类型、内容及实验条件。')
+        return {'content': '\n'.join(lines), 'status': 'completed'}
 
     def read_named_paper(self, pmid, fields, scope, enable_tools, question, *, evidence=None):
         from src.literature.summary_evidence import prepare_abstract

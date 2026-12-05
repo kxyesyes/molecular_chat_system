@@ -19,45 +19,99 @@ def _review_response(messages, pmid_fields=('abstract',)):
         text=json.dumps(value), evidence_ids=[]), None, 'review', {})
 
 
-def test_explicit_literature_keywords_return_linked_records(monkeypatch):
+def test_homepage_list_plan_preserves_query_order_and_skips_synthesis(monkeypatch, tmp_path):
+    from src.agent.contracts.decision import ToolDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
     from src.literature.europe_pmc import EuropePMCClient
-    monkeypatch.setattr(EuropePMCClient, 'search', lambda self, query: {'hit_count': 1, 'articles': [
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+
+    class Planner:
+        def __init__(self):
+            self.calls = []
+            self.arguments = {}
+
+        async def decide(self, messages, **kwargs):
+            self.calls.append(messages[-1]['content'])
+            decision = ToolDecision(version='1', action='tool', tool_name='search_literature',
+                arguments=self.arguments, purpose='list the matching records')
+            return DecisionResponse(decision, None, 'list-plan', {})
+
+    requests = []
+    def search(self, query, *, limit=5):
+        requests.append((query, limit))
+        return {'hit_count': 2, 'articles': [
+            {'pmid': pmid, 'title': title, 'year': '2021', 'publication_types': ['Journal Article'],
+             'url': f'https://pubmed.ncbi.nlm.nih.gov/{pmid}/', 'abstract': abstract}
+            for pmid, title, abstract in [('222', 'First result', None), ('101', 'Second result', 'A complete abstract.')]]}
+    monkeypatch.setattr(EuropePMCClient, 'search', search)
+    planner = Planner()
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'list.sqlite'), model=planner)
+    cases = [
+        ('检索文献：PRISMA 2020', {'query_ref': 'PRISMA 2020'}, 'PRISMA 2020'),
+        ('请用 PRISMA 2020 找论文，只列书目就够了。', {'query_ref': 'PRISMA 2020'}, 'PRISMA 2020'),
+        ('咖啡因的论文给我一份书目，只要原始研究。', {'terms': ['caffeine'], 'title_terms': [], 'primary_ref': '原始研究'},
+         '("caffeine") AND PUB_TYPE:research-article NOT PUB_TYPE:review'),
+    ]
+    for index, (question, arguments, _) in enumerate(cases, 1):
+        history = []
+        planner.arguments = {'delivery': 'list', **arguments}
+        answer, _ = run_web_turn(handler, question, history, f'session-{index}')
+        assert planner.calls == [case[0] for case in cases[:index]]
+        assert requests == [(case[2], 5) for case in cases[:index]] and answer['status'] == 'completed'
+        assert answer['content'].index('First result') < answer['content'].index('Second result')
+        assert [r['pmid'] for r in history[-1]['literature_evidence']['articles']] == ['222', '101']
+
+
+def run_keyword_list(tmp_path, query, keywords, history=None, owner='s', **options):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    model = ReadModel({'delivery': 'list', 'query_ref': keywords})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'list.sqlite'), model)
+    result, _ = run_web_turn(handler, query, history if history is not None else [], owner, **options)
+    return result
+
+
+def test_explicit_literature_keywords_return_linked_records(monkeypatch, tmp_path):
+    from src.literature.europe_pmc import EuropePMCClient
+    monkeypatch.setattr(EuropePMCClient, 'search', lambda self, query, **kwargs: {'hit_count': 1, 'articles': [
         {'pmid': '18227510', 'title': 'ATP affinity', 'year': '2008', 'abstract': None,
          'publication_types': ['Journal Article'], 'url': 'https://pubmed.ncbi.nlm.nih.gov/18227510/'}]})
-    result = WebTurnProjection('检索文献：EGFR T790M ATP', 's', []).followup(enable_tools=True)
+    result = run_keyword_list(tmp_path, '检索文献：EGFR T790M ATP', 'EGFR T790M ATP')
     assert 'ATP affinity' in result['content'] and 'https://pubmed.ncbi.nlm.nih.gov/18227510/' in result['content']
     assert '2008' in result['content'] and '不代表' in result['content']
 
 
-def test_explicit_search_reports_local_query_limit():
+def test_explicit_search_reports_local_query_limit(tmp_path):
     query = '检索文献：' + 'a' * 513
-    result = WebTurnProjection(query, 's', []).followup(enable_tools=True)
+    result = run_keyword_list(tmp_path, query, 'a' * 513)
     assert result and result['status'] == 'not_calculated'
     assert '512' in result['content'] and '暂不可用' not in result['content']
 
 
-def test_literature_search_respects_tool_permission_and_reports_failure(monkeypatch):
+def test_literature_search_respects_tool_permission_and_reports_failure(monkeypatch, tmp_path):
     from src.literature.europe_pmc import EuropePMCClient
     from src.target_search.remote_clients import RemoteSourceError
-    def fail(self, query):
+    def fail(self, query, **kwargs):
         raise RemoteSourceError('EuropePMC', 'timeout', retryable=True)
     monkeypatch.setattr(EuropePMCClient, 'search', fail)
     query = '检索文献：EGFR T790M ATP'
-    disabled = WebTurnProjection(query, 's', []).followup(enable_tools=False)
+    disabled = run_keyword_list(tmp_path, query, 'EGFR T790M ATP', enable_tools=False)
     assert '未' in disabled['content'] and disabled['status'] != 'completed'
-    failure = WebTurnProjection(query, 's', []).followup(enable_tools=True)
+    failure = run_keyword_list(tmp_path, query, 'EGFR T790M ATP')
     assert '暂不可用' in failure['content'] and failure['status'] != 'completed'
 
 
-def test_literature_title_that_looks_like_path_does_not_hide_all_results(monkeypatch):
+def test_literature_title_that_looks_like_path_does_not_hide_all_results(monkeypatch, tmp_path):
     from src.literature.europe_pmc import EuropePMCClient
     from src.system.scientific_public_data import public_scientific_data
-    monkeypatch.setattr(EuropePMCClient, 'search', lambda self, query: {'hit_count': 2, 'articles': [
+    monkeypatch.setattr(EuropePMCClient, 'search', lambda self, query, **kwargs: {'hit_count': 2, 'articles': [
         {'pmid': '123', 'title': 'EGFR /T790M/C797S inhibitors', 'year': '2026', 'abstract': None,
          'publication_types': ['Journal Article'], 'url': 'https://pubmed.ncbi.nlm.nih.gov/123/'},
         {'pmid': '456', 'title': 'Kinase affinity study', 'year': '2025', 'abstract': None,
          'publication_types': ['Journal Article'], 'url': 'https://pubmed.ncbi.nlm.nih.gov/456/'}]})
-    content = WebTurnProjection('检索文献：EGFR T790M ATP', 's', []).followup(enable_tools=True)['content']
+    content = run_keyword_list(tmp_path, '检索文献：EGFR T790M ATP', 'EGFR T790M ATP')['content']
     assert 'Kinase affinity study' in content and '123' in content
     assert not public_scientific_data(content)[1]
 
@@ -69,19 +123,18 @@ def test_open_ended_literature_request_offers_the_original_question_to_pi():
     assert answer['status'] != 'completed'
 
 
-def test_literature_ordinal_uses_only_owned_search_results(monkeypatch):
+def test_literature_ordinal_uses_only_owned_search_results(monkeypatch, tmp_path):
     from src.literature.europe_pmc import EuropePMCClient
-    monkeypatch.setattr(EuropePMCClient, 'search', lambda self, query: {'hit_count': 2, 'articles': [
+    monkeypatch.setattr(EuropePMCClient, 'search', lambda self, query, **kwargs: {'hit_count': 2, 'articles': [
         {'pmid': '123', 'title': 'First study', 'year': '2025', 'abstract': 'First abstract.',
          'publication_types': ['Review'], 'url': 'https://pubmed.ncbi.nlm.nih.gov/123/'},
         {'pmid': '456', 'title': 'Second study', 'year': '2024',
          'abstract': 'This study investigates kinase interactions in a cellular model.',
          'publication_types': ['Journal Article'], 'url': 'https://pubmed.ncbi.nlm.nih.gov/456/'}]})
-    projection = WebTurnProjection('检索文献：EGFR kinase', 'session-a', [])
-    result = projection.followup(enable_tools=True)
+    history = []
+    result = run_keyword_list(tmp_path, '检索文献：EGFR kinase', 'EGFR kinase', history, 'session-a')
     assert '1.' in result['content'] and '2.' in result['content']
     query = '第二篇是什么类型的文章？它的摘要研究了什么？'
-    history = [projection.entry]
     answer = WebTurnProjection(query, 'session-a', history).read_paper(2, ['publication_types', 'abstract'])
     assert 'Second study' in answer['content'] and '456' in answer['content']
     assert 'Journal Article' in answer['content'] and 'This study investigates' in answer['content']
@@ -305,6 +358,10 @@ def test_web_runtime_uses_configured_model_for_selected_abstract(monkeypatch, tm
         def __init__(self): self.calls = []
         async def decide(self, messages, **kwargs):
             self.calls.append(messages)
+            if 'Decide whether the complete user question' in messages[0]['content']:
+                return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                    text=json.dumps({'delivery': 'list', 'query_ref': 'EGFR kinase'}), evidence_ids=[]),
+                    None, 'list', {})
             if 'previously displayed result' in messages[0]['content']:
                 return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
                     text=json.dumps({'source': 'papers', 'fields': ['publication_types', 'abstract'],
@@ -314,7 +371,7 @@ def test_web_runtime_uses_configured_model_for_selected_abstract(monkeypatch, tm
                 'quote': 'This study investigates kinase interactions'}]}, ensure_ascii=False)
             return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
                 text=text, evidence_ids=[]), None, 'literature-1', {})
-    monkeypatch.setattr(EuropePMCClient, 'search', lambda self, query: {'hit_count': 1, 'articles': [
+    monkeypatch.setattr(EuropePMCClient, 'search', lambda self, query, **kwargs: {'hit_count': 1, 'articles': [
         {'pmid': '456', 'title': 'A kinase study', 'year': '2024',
          'abstract': 'This study investigates kinase interactions in a cellular model.',
          'publication_types': ['Journal Article'], 'url': 'https://pubmed.ncbi.nlm.nih.gov/456/'}]})
@@ -324,6 +381,6 @@ def test_web_runtime_uses_configured_model_for_selected_abstract(monkeypatch, tm
     run_web_turn(handler, '检索文献：EGFR kinase', history=history, session='s')
     complete, _ = run_web_turn(handler, '第一篇是什么类型的文章？它的摘要研究了什么？',
                                history=history, session='s')
-    assert len(model.calls) == 2 and 'Journal Article' in complete['content']
+    assert len(model.calls) == 3 and 'Journal Article' in complete['content']
     assert '研究考察了激酶相互作用' in complete['content'] and 'pubmed.ncbi.nlm.nih.gov/456/' in complete['content']
     assert '核对' in complete['content']

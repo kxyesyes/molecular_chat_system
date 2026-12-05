@@ -2200,10 +2200,29 @@ class WebDecisionRuntime:
             if followup is not None:
                 turn.scientific_update = [projection.entry]
                 destination = allocation_sender or _TurnSender(sender, turn)
-                if followup.get('research_question'):
-                    from src.literature.europe_pmc import EuropePMCClient
+                if followup.get('delivery') == 'list' and followup.get('research_question'):
+                    from src.literature.europe_pmc import EuropePMCClient, fetch_publications
+                    from src.target_search.remote_clients import RemoteSourceError
+                    query = followup['query']
+                    if followup['primary_only']:
+                        query = f'({query}) AND PUB_TYPE:research-article NOT PUB_TYPE:review'
+                    try:
+                        result = await settle_owned_call(lambda: fetch_publications(query, limit=5, timeout_seconds=15),
+                                                         worker_owner=turn.worker_owner)
+                    except RemoteSourceError as exc:
+                        if exc.code == 'invalid_request':
+                            followup = {'content': f'检索式无效，请将关键词缩短到 {EuropePMCClient.MAX_QUERY_LENGTH} 个字符以内再试。',
+                                        'status': 'not_calculated'}
+                        else:
+                            followup = {'content': '文献检索暂不可用，请稍后重试。', 'status': 'partial'}
+                    else:
+                        if turn.cancel_event.is_set():
+                            raise asyncio.CancelledError()
+                        followup = projection.paper_list(result)
+                elif followup.get('research_question'):
+                    from src.literature.europe_pmc import EuropePMCClient, fetch_publications
                     from src.literature.research import request_research_synthesis, select_research_sources
-                    from src.target_search.remote_clients import BoundedJsonClient, RemoteSourceError
+                    from src.target_search.remote_clients import RemoteSourceError
                     question = followup['research_question']
                     search_query = followup.get('query')
                     if search_query:
@@ -2221,11 +2240,10 @@ class WebDecisionRuntime:
                                 search_issue = (f'加入字段和筛选条件后的检索式超过 {EuropePMCClient.MAX_QUERY_LENGTH} 个字符，'
                                                 '这次检索未发送。可减少关键词后重试。')
                                 continue
-                            def retrieve_literature():
-                                with BoundedJsonClient(operation_timeout=20, timeout=(3, 7), max_attempts=2) as http:
-                                    return EuropePMCClient(http).search(candidate_query, limit=10)
                             try:
-                                literature = await settle_owned_call(retrieve_literature, worker_owner=turn.worker_owner)
+                                literature = await settle_owned_call(
+                                    lambda: fetch_publications(candidate_query, limit=10, timeout_seconds=20),
+                                    worker_owner=turn.worker_owner)
                             except RemoteSourceError as exc:
                                 search_issue = ('检索参数无效，请精简关键词后重试。' if exc.code == 'invalid_request'
                                                 else '文献服务暂不可用，请稍后重试。')

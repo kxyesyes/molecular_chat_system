@@ -3,7 +3,7 @@ from html import unescape
 from html.parser import HTMLParser
 import re
 
-from src.target_search.remote_clients import RemoteSourceError
+from src.target_search.remote_clients import BoundedJsonClient, RemoteSourceError
 
 
 class _TextExtractor(HTMLParser):
@@ -80,3 +80,8 @@ class EuropePMCClient:
                              'publication_types': types, 'url': f'https://pubmed.ncbi.nlm.nih.gov/{pmid}/',
                              'pmcid': pmcid, 'open_access': result.get('isOpenAccess') == 'Y', 'doi': doi})
         return {'hit_count': payload['hitCount'], 'articles': articles}
+
+
+def fetch_publications(query, *, limit, timeout_seconds):
+    with BoundedJsonClient(operation_timeout=timeout_seconds, timeout=(3, 7), max_attempts=2) as http:
+        return EuropePMCClient(http).search(query, limit=limit)

@@ -220,42 +220,43 @@ def test_keyword_paper_search_uses_same_order_and_full_abstract_for_ordinal_read
     from src.web.result_readback import available_reads
     from src.web.web_business import WebTurnProjection
     requested = []
-    def search(client, query):
+    def search(client, query, **kwargs):
         requested.append(query)
         return {'hit_count': 2, 'articles': [
             {'pmid': pmid, 'title': title, 'year': '2020', 'publication_types': ['Journal Article'],
              'url': f'https://pubmed.ncbi.nlm.nih.gov/{pmid}/', 'abstract': f'This study examined {title}.'}
             for pmid, title in [('202', 'First result'), ('101', 'Second result')]]}
     monkeypatch.setattr(EuropePMCClient, 'search', search)
-    first = WebTurnProjection('检索文献：EGFR kinase', 'owner', [])
-    assert 'First result' in first.followup(enable_tools=True)['content']
-    second = WebTurnProjection('第二篇论文的摘要说了什么？', 'owner', [first.entry])
+    query = '检索文献：EGFR kinase'
+    history = []
+    model = ReadModel({'delivery': 'list', 'query_ref': 'EGFR kinase'}, read('papers', 'abstract', 2), {})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'keywords.sqlite'), model)
+    first, _ = run_web_turn(handler, query, history, 'owner')
+    assert 'First result' in first['content']
+    record = history[-1]
+    second = WebTurnProjection('第二篇论文的摘要说了什么？', 'owner', [record])
     assert available_reads(second)['papers']['pmids'] == ['202', '101']
     result = second.read_paper(2)
     assert result['summary_source']['abstract'] == 'This study examined Second result.'
     assert '101' in result['content'] and '202' not in result['content']
     assert requested == ['EGFR kinase']
-    foreign = WebTurnProjection(second.query, 'other', [first.entry])
+    foreign = WebTurnProjection(second.query, 'other', [record])
     assert 'papers' not in available_reads(foreign)
     assert foreign.read_paper(2)['status'] == 'partial'
-    history = []
-    model = ReadModel(read('papers', 'abstract', 2), {})
-    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'keywords.sqlite'), model)
-    run_web_turn(handler, first.query, history, 'owner')
     paraphrase, _ = run_web_turn(handler, '把列表里排第二的论文摘要给我讲讲。', history, 'owner')
     assert 'Second result' in paraphrase['content'] and '101' in paraphrase['content']
 
     unresolved = ReadModel({}, read('papers', 'abstract', 2), {})
     other_handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'unresolved.sqlite'), unresolved)
-    saved = [first.entry]
+    saved = [record]
     clarified, _ = run_web_turn(other_handler, '把列表里排第二的论文摘要给我讲讲。', saved, 'owner')
     assert clarified['status'] == 'partial' and '2 篇' in clarified['content']
     assert '101' in clarified['content'] and '202' in clarified['content']
-    assert saved[-1].get('literature_evidence') == first.entry['literature_evidence']
-    assert len(unresolved.calls) == 1 and requested == ['EGFR kinase', 'EGFR kinase']
+    assert saved[-1].get('literature_evidence') == record['literature_evidence']
+    assert len(unresolved.calls) == 1 and requested == ['EGFR kinase']
     confirmed, _ = run_web_turn(other_handler, '总结 PMID 101 的摘要', saved, 'owner')
     assert '101' in confirmed['content'] and '202' not in confirmed['content']
-    assert requested == ['EGFR kinase', 'EGFR kinase']
+    assert requested == ['EGFR kinase']
 
 
 def test_mixed_read_and_new_execution_keep_both_parts(tmp_path):

@@ -4,7 +4,7 @@ import html
 import logging
 import re
 
-from src.agent.contracts.decision import DecisionProtocolError, FinishDecision, decode_protocol_json
+from src.agent.contracts.decision import DecisionProtocolError, FinishDecision, ToolDecision, decode_protocol_json
 from src.agent.pi_runtime.provider import ModelProviderAdapter
 from src.system.redaction import contains_secret_material
 from src.literature.summary_evidence import prepare_abstract, validate_summary
@@ -43,6 +43,8 @@ def build_search_query(question, proposal):
 
 
 def research_plan(question, proposal):
+    if not isinstance(question, str) or not question.strip() or len(question) > 4000 or contains_secret_material(question):
+        return None
     if proposal == {'route': 'other'}:
         return {'other': True}
     if not isinstance(proposal, dict):
@@ -54,9 +56,30 @@ def research_plan(question, proposal):
     if primary_ref is not None and (not isinstance(primary_ref, str) or len(primary_ref) > 80
                                     or primary_ref not in positive):
         return None
-    query = build_search_query(question, proposal)
+    delivery = proposal.pop('delivery', 'evidence')
+    if delivery not in ('list', 'evidence'):
+        return None
+    literal_chars = r'[A-Za-z0-9 ._+"()\-]+'
+    literal = re.search(r'[:：]\s*(' + literal_chars + r')\s*$', positive) if delivery == 'list' else None
+    if delivery == 'list' and set(proposal) == {'query_ref'}:
+        query = proposal['query_ref']
+        if (not isinstance(query, str) or not query.strip() or query != query.strip() or len(query) > len(positive)
+                or not re.fullmatch(literal_chars, query) or not re.search(r'[A-Za-z0-9]', query)
+                or literal and query != literal[1].strip()
+                or not re.search(r'(?<![A-Za-z0-9_])' + re.escape(query) + r'(?![A-Za-z0-9_])', positive)):
+            return None
+        anchors = _question_identifiers(re.sub(r'\bEurope PMC\b', '', positive, flags=re.I))
+        if not set(anchors).issubset(_question_identifiers(query)):
+            return None
+    elif literal:
+        return None  # A supplied search expression must reach Europe PMC intact.
+    else:
+        query = build_search_query(question, proposal)
     if query:
-        return {'query': query, 'primary_only': bool(primary_ref) if primary_ref is not None else '原始' in positive}
+        plan = {'query': query, 'primary_only': bool(primary_ref)}
+        if delivery == 'list':
+            plan['delivery'] = delivery
+        return plan
     return None
 
 
@@ -69,8 +92,12 @@ async def request_search_plan(model, mode, question, *, timeout_seconds=45, max_
         'from published studies now. For explanation, hypothetical search, excluded search, reading an existing '
         'article/list, or independent additional work the search cannot deliver, return {"route":"other"}. '
         'Otherwise create a Europe PMC search proposal. Do not answer the question. '
-        'Return a finish decision with response_kind chat, empty evidence_ids, and text containing only JSON: '
-        '{"terms":["term"],"title_terms":["term"],"primary_ref":""}. Use 2 to 8 concise English biomedical terms. '
+        'Use action tool with tool_name search_literature. Choose delivery list for bibliographic matches '
+        'or an explicit keyword search, and evidence for a request to interpret evidence from studies. '
+        'For translated or inferred terms use arguments {"delivery":"list|evidence","terms":["term"],'
+        '"title_terms":[],"primary_ref":""}. For list delivery with an explicitly supplied query string, '
+        'use query_ref copied verbatim in place of terms and title_terms. Include its complete wording '
+        'and operators. Do not include conversational instructions. Use 1 to 8 concise English search terms. '
         'Set primary_ref to the verbatim phrase that affirmatively requests primary studies/first-hand evidence, '
         'or leave it empty when reviews are allowed or the publication type is unspecified. '
         'Include every explicit scientific identifier in the question and translate named drugs when clear. '
@@ -82,13 +109,17 @@ async def request_search_plan(model, mode, question, *, timeout_seconds=45, max_
     response = await ModelProviderAdapter(model, mode).request(
         [{'role': 'user', 'content': question}], timeout_seconds, system_message=system,
         temperature=0, max_tokens=max_tokens, input_budget=input_budget)
-    if not response.success or not isinstance(response.decision, FinishDecision) or response.decision.response_kind != 'chat':
-        logger.info('Literature query proposal unavailable: model did not return a chat finish')
+    decision = response.decision
+    if not response.success:
         return None
-    try:
-        proposal = decode_protocol_json(response.decision.text, max_bytes=4096, max_depth=5)
-    except DecisionProtocolError:
-        logger.info('Literature query proposal unavailable: invalid JSON')
+    if isinstance(decision, ToolDecision) and decision.tool_name == 'search_literature':
+        proposal = decision.arguments
+    elif isinstance(decision, FinishDecision) and decision.response_kind == 'chat' and not decision.evidence_ids:
+        try:
+            proposal = decode_protocol_json(decision.text, max_bytes=4096, max_depth=5)
+        except DecisionProtocolError:
+            return None
+    else:
         return None
     result = research_plan(question, proposal)
     if result is None:
