@@ -1206,13 +1206,17 @@ def test_oral_interpretation_does_not_guess_ambiguous_evidence(web_handler):
     assert '无法' in complete['content'] or '多个' in complete['content']
 
 
-def test_property_recall_uses_the_displayed_tpsa_when_original_request_only_named_logp(web_handler, monkeypatch):
+@pytest.mark.parametrize('initial, requested_tpsa', [('计算 CCO 的 LogP。', False), ('计算 CCO 的 LogP 和 TPSA。', True)])
+def test_property_recall_uses_verified_calculator_cells(web_handler, monkeypatch, initial, requested_tpsa):
     history = []
-    session = 'oral-missing-tpsa'
-    first, frames = run_web_turn(web_handler, '计算 CCO 的 LogP。', history=history, session=session)
-    assert 'logP' in first['content'] and 'TPSA' in first['content'] and '20.23' in first['content']
+    session = 'property-recall-receipt'
+    first, frames = run_web_turn(web_handler, initial, history=history, session=session)
+    assert 'CCO' in first['content'] and 'logP' in first['content']
+    if requested_tpsa:
+        assert 'TPSA' in first['content'] and '20.23' in first['content']
     observation, = result_of(frames)['tool_result_sequence']
-    assert 'tpsa' in observation['data'][0]['properties']
+    row, = observation['data']
+    assert row['smiles'] == 'CCO' and row['properties']['tpsa'] == 20.23
     reader = script_descriptor_values(monkeypatch, web_handler, ['logp', 'tpsa'])
     complete, frames = run_web_turn(web_handler,
         '刚才该分子的 LogP 和 TPSA 分别是多少？请引用实际计算值。', history=history, session=session)
