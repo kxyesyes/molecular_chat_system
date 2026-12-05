@@ -436,6 +436,71 @@ def test_requested_order_is_partial_until_the_direction_is_bound(evidence):
     assert answer['status'] == 'completed' and '候选 2 CCN → 候选 1 CCO' in answer['content']
 
 
+@pytest.mark.parametrize('endpoint,question,limit', [
+    ('BBB_Martins', '解释第二项的 BBB_Martins。这能告诉我实际通过屏障的比例吗？', '实测通透率'),
+    ('Bioavailability_Ma', '第二项的 Bioavailability_Ma 能换成服药后吸收了百分之多少吗？', '百分比'),
+])
+def test_home_explains_classification_from_the_chosen_row(evidence, tmp_path, endpoint, question, limit):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    for row, value in zip(evidence['candidates'], (.811, .327)):
+        row['admet']['endpoints'][endpoint] = dict(value=value, unit='-', task_type='classification',
+                                                   source='admet_ai_model')
+    read = dict(source='admet', field='explain', endpoints=[endpoint], scope='existing', remaining='')
+    model = ReadModel(dict(read, positions=[2]), dict(read, positions=[1]))
+    store = SQLiteAgentStateStore(tmp_path / 'classification.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [{'candidate_evidence': evidence}]
+    for query, smiles, value, excluded in [(question, 'CCN', '0.327', '0.811'),
+            (f'换看第一个的 {endpoint}，这个分数该怎么理解？', 'CCO', '0.811', '0.327')]:
+        answer, _ = run_web_turn(handler, query, history, 'owner')
+        assert answer['status'] == 'completed' and all(term in answer['content'] for term in
+            (smiles, value, '分类', limit)), answer
+        assert excluded not in answer['content']
+        assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    assert len(model.calls) == 2
+
+
+def test_choosing_a_row_resumes_the_pending_score_explanation(evidence, tmp_path):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    for row, value in zip(evidence['candidates'], (.811, .327)):
+        row['admet']['endpoints']['Bioavailability_Ma'] = dict(value=value, unit='-', task_type='classification')
+    read = dict(source='admet', field='explain', endpoints=['Bioavailability_Ma'], positions=[2],
+                scope='existing', remaining='')
+    model = ReadModel(read, {**read, 'endpoints': []})
+    store = SQLiteAgentStateStore(tmp_path / 'pending.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [{'candidate_evidence': evidence}]
+    first, _ = run_web_turn(handler, 'Bioavailability_Ma 的预测值具体是什么意思？能直接当作口服生物利用度百分比吗？',
+                            history, 'owner')
+    assert first['status'] == 'partial' and '哪个候选' in first['content'] and '0.327' not in first['content']
+    second, _ = run_web_turn(handler, '第二个', history, 'owner')
+    assert second['status'] == 'completed' and all(word in second['content'] for word in ('CCN', '0.327', '百分比'))
+    table = json.loads(model.calls[1][-1]['content'])['catalog']['admet']
+    assert table['previous_operation']['field'] == 'explain' and table['focus']['endpoints'] == ['Bioavailability_Ma']
+    assert all(not store.get_tool_executions(turn.trace_id) for turn in handler.web_turns)
+
+
+@pytest.mark.parametrize('detail', [None, {'value': .327, 'unit': '%', 'task_type': 'classification'},
+                                    {'value': .327, 'unit': '-', 'task_type': 'regression'},
+                                    {'value': 1.327, 'unit': '-', 'task_type': 'classification'}])
+def test_classification_explanation_never_borrows_another_rows_score(evidence, detail):
+    from src.agent.admet_readback import read_admet_evidence
+    endpoint = 'Bioavailability_Ma'
+    first, second = evidence['candidates']
+    first['admet']['endpoints'][endpoint] = dict(value=.811, unit='-', task_type='classification')
+    if detail:
+        second['admet']['endpoints'][endpoint] = detail
+    view = read_admet_evidence(evidence, 'owner', operation='explain', endpoints=[endpoint], positions=[2])
+    assert view['status'] == 'partial' and 'CCN' in view['content']
+    assert all(term not in view['content'] for term in ('0.811', '0.327', '1.327', '百分比需要'))
+
+
 def test_bbb_short_name_uses_the_returned_model_column_and_keeps_the_preference(evidence):
     from src.web.web_business import WebTurnProjection
     for row, value in zip(evidence['candidates'], (.61, .32)):
@@ -1090,3 +1155,126 @@ def test_home_semantic_read_and_ellipsis_share_candidate_and_endpoint(evidence, 
         assert all(term in answer['content'] for term in expected)
         assert not any(frame.get('tool_result_sequence') for frame in frames)
     assert len(model.calls) == 3
+
+
+def test_home_reads_unavailable_endpoints_from_each_selected_row(evidence, tmp_path):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    rows = evidence['candidates']
+    rows[1]['admet']['invalid_endpoints'] = []
+    rows.append(dict(deepcopy(rows[1]), canonical_smiles='CO'))
+    del rows[2]['admet']['invalid_endpoints']  # Older receipt without a validity inventory.
+    evidence['read_focus'] = {'positions': [2], 'endpoints': ['DILI']}
+    read = dict(source='admet', field='unavailable', positions=[], endpoints=[], scope='existing', remaining='')
+    model = ReadModel({**read, 'row_ref': {'quote': '每个候选', 'selector': 'all'}}, read)
+    store = SQLiteAgentStateStore(tmp_path / 'availability.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [{'candidate_evidence': evidence}]
+    try:
+        result, _ = run_web_turn(handler, '把每个候选没法采用的那几项分别说说。', history, 'owner')
+        assert result['status'] == 'partial', result
+        blocks = result['content'].split('候选 ')[1:]
+        assert len(blocks) == 3
+        assert 'CCO' in blocks[0] and 'Half_Life_Obach' in blocks[0] and '超出物理范围' in blocks[0]
+        assert 'CCN' in blocks[1] and '未记录' in blocks[1] and 'Half_Life_Obach' not in blocks[1]
+        assert 'CO' in blocks[2] and '缺少' in blocks[2]
+        assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+        result, _ = run_web_turn(handler, '基于刚才的结果，哪些预测不可用？请分别列出 CCN 和 CCO 的端点，不要补造数值。', history, 'owner')
+        assert result['status'] == 'completed' and result['content'].index('CCN') < result['content'].index('CCO')
+        assert len(model.calls) == 2
+        assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    finally:
+        handler.agent_system.tool_registry.close()
+
+
+def test_unavailable_distinguishes_rejected_outputs_from_missing_measurements():
+    from src.agent.admet_readback import admet_read_catalog, read_admet_evidence
+    raw = dict(smiles='CCO', admet=dict(total_endpoints=2, risk_count=0, risk_endpoint_ids=[], endpoints={
+        'DILI': dict(source='admet_ai_model', value=None, task_type='classification', unit='-'),
+        'Half_Life_Obach': dict(source='admet_ai_model', validity='out_of_range')}))
+    evidence = accepted_candidate_evidence(dict(trace_id='t', tool_result_sequence=[
+        observation('admet_predictor', [raw], 'a')]), 'ADMET', 'owner')
+    assert set(admet_read_catalog(evidence, 'owner')['endpoints']) == {'DILI', 'Half_Life_Obach'}
+    def read(columns, owner='owner'):
+        return read_admet_evidence(evidence, owner, operation='unavailable', positions=[1], endpoints=columns)
+    assert 'DILI' in read([])['content'] and 'Half_Life_Obach' in read([])['content']
+    assert '未返回' in read(['DILI'])['content'] and '超出物理范围' not in read(['DILI'])['content']
+    assert '超出物理范围' in read(['Half_Life_Obach'])['content']
+    assert read([], 'another')['status'] == 'not_calculated'
+
+
+def test_availability_uses_only_the_latest_batch_and_its_recorded_inventory(evidence):
+    from src.agent.admet_readback import admet_read_catalog
+    from src.web.web_business import WebTurnProjection
+
+    latest = deepcopy(evidence)
+    latest['trace_id'] = 'new-batch'
+    latest['candidates'] = [latest['candidates'][1]]
+    row = latest['candidates'][0]
+    row['admet'] = {'endpoints': {}, 'invalid_endpoints': []}
+    read = dict(source='admet', field='unavailable', endpoints=[], positions=[], scope='existing', remaining='')
+    history = [{'candidate_evidence': record} for record in (evidence, latest)]
+    view = WebTurnProjection('这次有哪些结果要跳过？', 'owner', history)
+    assert admet_read_catalog(latest, 'owner')['endpoints'] == []
+    answer = view.admet_read_result(read)
+    assert answer['status'] == 'completed'
+    assert 'CCN' in answer['content'] and '未记录' in answer['content'] and 'Half_Life_Obach' not in answer['content']
+    row['admet'] = {'missing_endpoints': ['DILI']}
+    view = WebTurnProjection(view.query, 'owner', history)
+    projected = view.model_candidate_context(implicit=True)['candidates'][0]['admet']
+    assert projected['missing_endpoints'] == ['DILI'] and 'invalid_endpoints' not in projected
+    row['sources'] = []
+    assert WebTurnProjection(view.query, 'owner', history).admet_read_result(read)['status'] == 'not_calculated'
+
+
+@pytest.mark.parametrize(('question', 'field', 'columns', 'expected'), [
+    ('这个分子的预测半衰期是多少？', 'value', ['Half_Life_Obach'], ('3.25', 'hr')),
+    ('它在体内大约多久剩一半？', 'value', ['Half_Life_Obach'], ('3.25', 'hr')),
+    ('刚才的 hERG 和 DILI 数值分别代表什么？可以直接当作人体发生心脏毒性和肝损伤的概率吗？',
+     'explain', ['hERG', 'DILI'], ('0.125', '0.40008', '通道阻断', '肝损伤', '校准')),
+    ('这两栏，一个跟肝有关，另一个跟心脏离子通道有关，能据此说人会出问题吗？',
+     'explain', ['DILI', 'hERG'], ('0.40008', '0.125', '肝损伤', '通道阻断', '校准')),
+])
+def test_home_reads_endpoint_questions_through_pi(evidence, tmp_path, question, field, columns, expected):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    evidence['candidates'] = evidence['candidates'][:1]
+    prediction = evidence['candidates'][0]['admet']
+    prediction['invalid_endpoints'] = []
+    prediction['endpoints'].update(Half_Life_Obach=dict(value=3.25, unit='hr', task_type='regression'),
+                                   hERG=dict(value=.125, unit='-', task_type='classification'))
+    read = dict(source='admet', field=field, endpoints=columns, positions=[], scope='existing', remaining='')
+    model = ReadModel(read)
+    store = SQLiteAgentStateStore(tmp_path / 'endpoint.sqlite')
+    handler = make_web_handler([], store, model)
+    try:
+        answer, _ = run_web_turn(handler, question, [{'candidate_evidence': evidence}], 'owner')
+        assert answer['status'] == 'completed' and all(term in answer['content'] for term in ('CCO', *expected)), answer
+        assert len(model.calls) == 1
+        assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    finally:
+        handler.agent_system.tool_registry.close()
+
+
+def test_explaining_two_columns_does_not_select_a_molecule(evidence):
+    from src.web.web_business import WebTurnProjection
+    read = dict(source='admet', field='explain', endpoints=['DILI', 'hERG'], positions=[2], scope='existing', remaining='')
+    history = [{'candidate_evidence': evidence}]
+    question = '这个分子的 DILI 和 hERG 怎么理解？'
+    reply = WebTurnProjection(question, 'owner', history).admet_read_result(read)
+    assert reply.get('awaiting_admet_clarification') and '0.40007' not in reply['content']
+    evidence['read_focus'] = {'positions': [1], 'endpoints': ['DILI']}
+    focused = WebTurnProjection(question, 'owner', history).admet_read_result(read)
+    assert 'CCO' in focused['content'] and 'CCN' not in focused['content']
+
+
+def test_summary_only_receipt_cannot_establish_whether_a_prediction_was_calculated(evidence):
+    from src.agent.admet_readback import read_admet_evidence
+    evidence['candidates'][1]['admet'] = {'risk_count': 1, 'risk_names': ['saved marker']}
+    answer = read_admet_evidence(evidence, 'owner', operation='value', endpoints=['DILI'], positions=[2])
+    assert answer['status'] == 'partial' and 'DILI 未返回可核对的预测值' in answer['content']
+    assert '0.40008' not in answer['content']

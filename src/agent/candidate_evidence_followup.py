@@ -151,6 +151,7 @@ def admet_readback_fields(admet):
         threshold = _safe_number(admet.get('risk_threshold'))
         endpoint_records = {}
         invalid_endpoints = []
+        missing_endpoints = []
         if len(endpoints) <= 100:
             for key, endpoint in endpoints.items():
                 if (not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', key)
@@ -163,6 +164,7 @@ def admet_readback_fields(admet):
                 unit = endpoint.get('unit')
                 task, category = endpoint.get('task_type'), endpoint.get('category')
                 if number is None or not isinstance(unit, str) or len(unit) > 80:
+                    missing_endpoints.append(key)
                     continue
                 record = {'value': number, 'unit': unit, 'task_type': task}
                 dataset_url = endpoint.get('dataset_url')
@@ -177,6 +179,8 @@ def admet_readback_fields(admet):
                 endpoint_records[key] = record
             prediction['endpoints'] = endpoint_records
             prediction['invalid_endpoints'] = invalid_endpoints
+            if missing_endpoints:
+                prediction['missing_endpoints'] = missing_endpoints
         dili = [(key, endpoints[key]) for key in endpoints if 'DILI' in key.upper()
                 and isinstance(endpoints[key], dict)]
         if threshold is not None and 0 <= threshold <= 1 and len(dili) == 1:
@@ -412,94 +416,6 @@ def _merge(history, session_id):
                     current[key] = candidate[key]
             current.setdefault("sources", []).extend(deepcopy(candidate.get("sources", [])))
     return list(merged.values())
-
-
-def endpoint_explanation_followup(query, history, session_id):
-    """Explain a single molecule's previously validated hERG and DILI scores."""
-    unavailable = re.fullmatch(
-        r'\s*基于刚才的结果[，,]哪些预测不可用[？?]请分别列出\s*'
-        r'(?P<first>\S+)\s+和\s+(?P<second>\S+)\s*的端点[，,]不要补造数值[。.!！]?\s*', query)
-    if unavailable:
-        evidence = history[-1].get('candidate_evidence') if history else None
-        rows = evidence.get('candidates') if isinstance(evidence, dict) else None
-        requested = [_canonical(unavailable.group(key)) for key in ('first', 'second')]
-        if (not session_id or not isinstance(evidence, dict) or evidence.get('session_id') != session_id
-                or not evidence.get('trace_id') or not isinstance(rows, list)
-                or None in requested or len(set(requested)) != 2):
-            return {'content': '无法确认上一轮对应分子的 ADMET 记录；未重新计算。', 'status': 'not_calculated'}
-        selected = [next((row for row in rows if isinstance(row, dict)
-                          and row.get('canonical_smiles') == name), None) for name in requested]
-        if any(not row or not isinstance(row.get('admet'), dict)
-               or not isinstance(row['admet'].get('invalid_endpoints'), list)
-               or not any(isinstance(source, dict) and source.get('tool_name') == 'admet_predictor'
-                          and source.get('evidence_id') for source in row.get('sources', []))
-               for row in selected):
-            return {'content': '无法确认上一轮对应分子的 ADMET 记录；未重新计算。', 'status': 'not_calculated'}
-        lines = []
-        for row in selected:
-            endpoints = row['admet']['invalid_endpoints']
-            detail = '、'.join(endpoints) if endpoints else '未记录超出物理范围的端点'
-            lines.append(f"`{row['canonical_smiles']}`：{detail}。")
-        lines.append('列出的端点因模型输出超出物理范围而不可用；未重新计算。')
-        return {'content': '\n\n'.join(lines), 'status': 'completed', 'reused_evidence': evidence}
-    half_life = re.fullmatch(
-        r'\s*(?:这个|该|刚才的|上一轮的)(?:分子)?的?\s*(?:预测)?半衰期(?:是)?多少[？?。]?\s*', query)
-    if half_life:
-        evidence = history[-1].get('candidate_evidence') if history else None
-        rows = evidence.get('candidates', []) if isinstance(evidence, dict) and session_id and evidence.get('session_id') == session_id else []
-        if len(rows) != 1 or not isinstance(rows[0].get('admet'), dict):
-            return {'content': '无法确认上一轮唯一分子的 ADMET 结果，请指定分子并先完成预测；未重新计算。',
-                    'status': 'not_calculated'}
-        row = rows[0]
-        admet = row['admet']
-        name = row['canonical_smiles']
-        if 'Half_Life_Obach' in admet.get('invalid_endpoints', []):
-            text = f'分子 `{name}` 的半衰期模型输出超出物理范围，预测不可用；未重新计算。'
-            status = 'partial'
-        else:
-            endpoint = admet.get('endpoints', {}).get('Half_Life_Obach')
-            value = _safe_number(endpoint.get('value')) if isinstance(endpoint, dict) else None
-            if value is None or value < 0 or endpoint.get('unit') != 'hr' or endpoint.get('task_type') != 'regression':
-                text = f'分子 `{name}` 的可用半衰期预测未返回或无法核对；未重新计算。'
-                status = 'not_calculated'
-            else:
-                text = f'分子 `{name}` 的模型预测半衰期为 {value:.6g} 小时；这是预测值，不是实验测定结果。未重新计算。'
-                status = 'completed'
-        return {'content': text, 'status': status, 'reused_evidence': evidence}
-    match = re.fullmatch(
-        r'\s*(?:刚才|上一轮|上次)(?:的)?\s*(?:hERG\s*(?:和|与|、)\s*DILI|'
-        r'DILI\s*(?:和|与|、)\s*hERG)\s*(?:数值|预测值|结果)'
-        r'(?:分别)?(?:代表什么|意味着什么|是什么意思)[？?。]'
-        r'(?:\s*(?:可以|能否|是否)(?:直接)?(?:当作|视为)人体(?:发生)?'
-        r'(?:心脏毒性(?:和|与|、)肝损伤|肝损伤(?:和|与|、)心脏毒性)的概率吗?[？?。]?)?\s*',
-        query, re.I)
-    if not match:
-        return None
-    evidence = history[-1].get('candidate_evidence') if history else None
-    rows = evidence.get('candidates') if isinstance(evidence, dict) else None
-    if (not isinstance(evidence, dict) or evidence.get('session_id') != session_id
-            or not evidence.get('trace_id') or not isinstance(rows, list) or len(rows) != 1
-            or not any(source.get('tool_name') == 'admet_predictor' and source.get('evidence_id')
-                       for source in rows[0].get('sources', []) if isinstance(source, dict))):
-        return {'content': '无法确认上一轮单个分子的 ADMET 预测记录，请重新提供结构并预测。',
-                'status': 'not_calculated'}
-    row = rows[0]
-    endpoints = row.get('admet', {}).get('endpoints', {})
-    lines = [f"分子：`{row['canonical_smiles']}`。"]
-    missing = False
-    for key in ('hERG', 'DILI'):
-        endpoint = endpoints.get(key)
-        value = _safe_number(endpoint.get('value')) if isinstance(endpoint, dict) else None
-        if (value is None or not 0 <= value <= 1 or endpoint.get('task_type') != 'classification'):
-            lines.append(f'{key}：上一轮未返回可核对的分类预测值。')
-            missing = True
-            continue
-        meaning = 'hERG 通道阻断' if key == 'hERG' else '药物性肝损伤'
-        lines.append(f'{key}：{value:.4g}，是{meaning}的模型分类预测分数。')
-    lines.append('这些分数不能直接当作人体发生心脏毒性或肝损伤的概率；'
-                 '应结合模型适用域、剂量和暴露水平及相关实验和临床证据判断。')
-    return {'content': '\n\n'.join(lines), 'status': 'partial' if missing else 'completed',
-            'reused_evidence': evidence}
 
 
 def followup_answer(query, history, session_id):
