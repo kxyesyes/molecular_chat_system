@@ -200,11 +200,8 @@ async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_t
     if review_tool and isinstance(decision, ToolDecision) and decision.tool_name == review_tool:
         return decision.arguments
     if local_view and isinstance(decision, ToolDecision) and decision.tool_name == 'request_new_work':
-        from src.agent.planning.request_parsing import positive_intent_text
-        ref = decision.arguments.get('request_ref')
-        if (set(decision.arguments) == {'request_ref'} and isinstance(ref, str) and 0 < len(ref.strip()) <= 500
-                and ref in payload['question'] and ref in positive_intent_text(payload['question'])):
-            return {'route': 'new_work'}
+        if set(decision.arguments) == {'request_ref'}:
+            return {'route': 'new_work', 'request_ref': decision.arguments['request_ref']}
         return {'route': 'clarify'}
     if local_view and isinstance(decision, ToolDecision) and decision.tool_name == 'read_displayed_result':
         source = decision.arguments.get('source')
@@ -284,10 +281,10 @@ async def review_display_intent(model, mode, question, read, **limits):
     reply = await _read_decision(model, mode, prompt, {'question': question, 'proposed_view': read},
                                  review_tool='review_display_intent', **limits)
     if reply == {'intent': 'read_existing'}:
-        return read
-    if reply == {'intent': 'new_work'} and not _EXISTING.search(question):
-        return {'source': 'new_work', 'remaining': ''}
-    return {'source': 'unresolved_read', 'remaining': ''}
+        return 'read_existing'
+    if reply == {'intent': 'new_work'}:
+        return 'new_work'
+    return None
 
 
 async def repair_assessment_basis(model, mode, question, read, offered, **limits):
@@ -383,8 +380,23 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
             return sort
     if read is None:
         return None
-    if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or 'papers' in catalog):
-        if 'descriptors' in catalog and _EXISTING.search(question):
+    if read.get('route') == 'new_work' and (science or 'papers' in catalog):
+        if set(read) == {'route', 'request_ref'}:
+            from src.agent.planning.request_parsing import positive_intent_text
+            ref = read['request_ref']
+            if (not science or not isinstance(ref, str) or not 0 < len(ref.strip()) <= 500
+                    or ref not in question or ref not in positive_intent_text(question)
+                    or bound_previous or focus_previous or reserve_review is None or not reserve_review()):
+                return {'source': 'unresolved_read', 'remaining': ''}
+            before, _, after = question.partition(ref)
+            current = re.split(r'[。！？!?\n]|\.(?=\s|$)', before)[-1] + ref + after
+            if _EXISTING.search(current):
+                return {'source': 'unresolved_read', 'remaining': ''}
+            intent = await review_display_intent(model, mode, question, read,
+                timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+            if intent != 'new_work':
+                return {'source': 'unresolved_read', 'remaining': ''}
+        elif set(read) != {'route'} or 'descriptors' in catalog and _EXISTING.search(question):
             return {'source': 'unresolved_read', 'remaining': ''}
         if 'descriptors' in catalog and set(catalog) <= {'descriptors', 'previous_tables'}:
             conflict = descriptor_subject_conflict(question, catalog['descriptors']['rows'],
@@ -514,8 +526,12 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                 return None
             if remaining or not reserve_review():
                 return {'source': 'unresolved_read', 'remaining': ''}
-            return await review_display_intent(model, mode, read_part, read,
+            intent = await review_display_intent(model, mode, read_part, read,
                 timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+            if intent == 'new_work' and not (previous or bound_previous or focus_previous or _EXISTING.search(read_part)):
+                return {'source': 'new_work', 'remaining': ''}
+            if intent != 'read_existing':
+                return {'source': 'unresolved_read', 'remaining': ''}
         return read
     if read['source'] == 'rank_list':
         return read

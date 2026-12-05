@@ -591,6 +591,39 @@ def test_past_calculation_mention_allows_reading_the_current_value(tmp_path):
     assert len(model.calls) == 2 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
 
 
+@pytest.mark.parametrize('ref,intent,expected', [
+    ('你提过可以重新计算', 'read_existing', 'unresolved_read'),
+    ('完全不在本轮的要求', 'new_work', 'unresolved_read'),
+    ('核对第二项', 'new_work', 'unresolved_read'),
+    ('请独立跑一遍复核', 'new_work', 'new_work'),
+])
+def test_fresh_proposal_requires_current_evidence_of_intent(ref, intent, expected):
+    import asyncio
+    from src.agent.contracts.decision import ToolDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.web.result_readback import propose_read
+
+    question = ('上一轮只用已有记录。这次请独立跑一遍复核第二行的 logP。' if ref == '请独立跑一遍复核' else
+                '你提过可以重新计算。我这次只想看现有表里第二项的 logP。')
+    if ref == '核对第二项':
+        question = '只用已有记录核对第二项的 logP。'
+    class Model(ReadModel):
+        async def decide(self, messages, **kwargs):
+            if self.calls:
+                return await super().decide(messages, **kwargs)
+            self.calls.append(messages)
+            decision = ToolDecision(version='1', action='tool', tool_name='request_new_work',
+                                    arguments={'request_ref': ref}, purpose='判定本轮操作')
+            return DecisionResponse(decision, None, 'proposal', {})
+    model = Model({'intent': intent})
+    reply = asyncio.run(propose_read(model, 'native', question,
+        {'descriptors': {'fields': ['logp'], 'rows': ['CCO', 'CCN']}}, timeout_seconds=3,
+        max_tokens=400, input_budget={'max_chars': 8000, 'history_max_chars': 0, 'history': []},
+        reserve_review=lambda: True))
+    assert reply == {'source': expected, 'remaining': ''}
+    assert len(model.calls) == (1 if ref in ('完全不在本轮的要求', '核对第二项') else 2)
+
+
 def test_versioned_read_cannot_take_over_a_new_calculation(tmp_path):
     from src.web.result_readback import propose_read
     import asyncio

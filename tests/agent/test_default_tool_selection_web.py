@@ -102,7 +102,8 @@ def test_homepage_separates_reading_a_previous_value_from_an_independent_run(act
                                                                positions=[2], field='logp', remaining='')
                 return dict(version='1', action='tool', tool_name=name, arguments=args, purpose='解析本轮请求')
             if 'proposed_view' in request:
-                return chat_decision(json.dumps({'intent': 'read_existing'}))
+                intent = 'new_work' if request['question'] == repeat else 'read_existing'
+                return chat_decision(json.dumps({'intent': intent}))
             return dict(version='1', action='tool', tool_name='property_calculator', purpose='计算指定分子的性质',
                         arguments={'subject_ids': list(request['subjects'])})
         async with actual_app(ordinary_policy=None, respond=respond) as bundle:
