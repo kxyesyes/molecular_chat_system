@@ -22,15 +22,14 @@ def pending_prediction(query, owner, trace_id):
 def pending_property_repair(query, owner, trace_id):
     """Record the one bad row of an otherwise intact descriptor list after rejection."""
     from .scientific_obligations import requested_descriptor_metrics
-    if (not owner or not trace_id or contains_secret_material(query) or not readonly_operation_text(query)
-            or not requested_descriptor_metrics(query) or set(named_analysis_tools(query)) - {'property_calculator'}):
+    positive = readonly_operation_text(query)
+    if (not owner or not trace_id or contains_secret_material(query) or not positive
+            or not requested_descriptor_metrics(positive) or set(named_analysis_tools(query)) - {'property_calculator'}):
         return None
     parser = BaseMolecularTool('property_row', '')
     invalid = []
     try:
         fields = molecular_input_fields(query, parser)
-        if len(fields) < 2:
-            return None
         for position, value in enumerate(fields, 1):
             try:
                 parse_molecular_smiles('SMILES: ' + value, parser)
@@ -126,7 +125,9 @@ async def resolve_structure_reply(runtime, handler, turn, projection):
         payload = dict(original_request=original, structure_reply=reply)
         if repair:
             payload.update(original_rows=pending['fields'], invalid_position=pending['position'])
-            instruction = ('If the reply only corrects the invalid row and asks or implies continuing the '
+            instruction = ('Verify that the requested calculation is an affirmative descriptor operation. '
+                'If an independent action would be silently dropped, choose other. '
+                'If the reply only corrects the invalid row and asks or implies continuing the '
                 'original calculation, return {"intent":"supply","position":<original row number>,'
                 '"smiles_ref":"exact complete structure from reply"}. Respect explicit row selection. '
                 'Do not change other rows, metrics or operations. ')

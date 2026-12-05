@@ -10,29 +10,7 @@ from dataclasses import dataclass
 
 from src.agent.planning.request_parsing import positive_intent_text, restricted_properties
 from src.agent.property_constraints import LIPINSKI_LIMITS, finite_number, lipinski_checks
-from src.agent.utils.validators import InputValidator
 from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, displayed_row_position
-
-
-def _pure_property_operation(query, smiles):
-    """Recognize a complete positive descriptor intent, not a keyword subset.
-
-    Recovery is deliberately narrower than normal routing. Any extra action,
-    negation, or unsupported prose needs a new explicit request from the user.
-    """
-    molecule = r"(?:SMILES\s*[:：]?\s*)?" + re.escape(smiles)
-    field = (r"(?:分子性质|理化性质|基本性质|性质|分子量|logp|tpsa|hba|hbd|qed|mw|"
-             r"molecular\s+weight|(?:molecular\s+)?properties)")
-    fields = field + r"(?:\s*(?:和|与|及|、|[,，]|and\b)\s*" + field + r")*"
-    action = r"(?:计算|分析|评估|查看)"
-    intent = (
-        r"(?:请\s*)?(?:只|仅)?(?:"
-        + action + r"\s*" + molecule + r"\s*(?:的)?\s*" + fields
-        + r"|(?:对|为)\s*" + molecule + r"\s*" + action + r"\s*" + fields + r")"
-        + r"|(?:please\s+)?(?:calculate|compute|assess|analyze)\s+"
-        + fields + r"\s+(?:for|of)\s+" + molecule
-    )
-    return re.fullmatch(r"\s*(?:" + intent + r")\s*[。.]?\s*", query, re.I) is not None
 
 
 def _adjacent_molecule_label(query, smiles):
@@ -274,44 +252,6 @@ def is_bare_structure_correction(query, smiles):
                   + re.escape(smiles)
                   + r"\s*(?:[,，]\s*)?(?:(?:请)?继续(?:(?:原来|之前|原先)的计算)?|(?:please\s+)?continue)?[。.]?\s*")
     return re.fullmatch(correction, query, re.I) is not None
-
-
-def corrected_property_query(query, history):
-    """Resume a narrowly specified, immediately rejected property request."""
-    if not history or not re.match(r"\s*(?:更正为|纠正为|correct(?:ed)?\s+to\b)", query, re.I):
-        return query
-    current = InputValidator().analyze_molecular_input(query)
-    if len(current.valid_smiles) != 1 or current.blocks_execution:
-        return query
-    # Explicit new instructions always win. Only an otherwise bare correction
-    # (optionally "please continue") may inherit the rejected operation.
-    if not is_bare_structure_correction(query, current.valid_smiles[0]):
-        return query
-    previous = history[-1]
-    old_query = previous.get("user", "")
-    old = InputValidator().analyze_molecular_input(old_query)
-    if previous.get("agent_used") is not False:
-        return query
-    if len(old.potential_smiles) == 1 and old.blocks_execution:
-        old_smiles = old.potential_smiles[0]
-    else:
-        match = re.match(r"\s*(?:请\s*)?(?:只|仅)?(?:计算|分析|评估|查看)\s+"
-                         r"(?P<smiles>[^\s，,。；;]+)\s*的\s*", old_query, re.I)
-        if not match or not _pure_property_operation(old_query, match['smiles']):
-            return query
-        from src.agent.tools.base_tool import BaseMolecularTool
-        from src.agent.tools.molecular_input import parse_molecular_smiles
-        from src.system.molecular_input_parser import MolecularInputInvalid
-        old_smiles = match['smiles']
-        try:
-            parse_molecular_smiles('SMILES: ' + old_smiles, BaseMolecularTool('property-correction', ''))
-        except MolecularInputInvalid:
-            pass
-        else:
-            return query
-    if not _pure_property_operation(old_query, old_smiles):
-        return query
-    return old_query.replace(old_smiles, current.valid_smiles[0])
 
 
 def deictic_property_match(query):

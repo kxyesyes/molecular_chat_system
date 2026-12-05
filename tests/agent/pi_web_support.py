@@ -24,6 +24,24 @@ from src.web.scientific_references import ScientificReferenceService
 _HANDLERS = []
 
 
+def scripted_structure_reply(messages):
+    """Model decisions for the single-input recovery scenarios in these fixtures."""
+    if 'structure_reply' not in (messages[-1].get('content') or ''):
+        return None
+    payload = json.loads(messages[-1]['content'])
+    replies = {
+        '更正为 CCO，请继续': 'CCO',
+        '更正为 SMILES: CCO，请继续计算分子量和 LogP。': 'CCO',
+        '更正为 C1CC1，请继续原来的计算。': 'C1CC1',
+        '更正为 CC(=O)Oc1ccccc1C(=O)O，请继续。': 'CC(=O)Oc1ccccc1C(=O)O',
+    }
+    replacement = replies.get(payload['structure_reply'])
+    decision = (dict(intent='supply', position=1, smiles_ref=replacement)
+                if replacement and payload.get('invalid_position') == 1 else dict(intent='other'))
+    return FinishDecision(version='1', action='finish', response_kind='chat',
+                          text=json.dumps(decision), evidence_ids=[])
+
+
 class PlannedWebModel:
     """Propose each immutable compiled step once; Pi still owns the loop."""
     accepts_repeat = False
@@ -35,6 +53,9 @@ class PlannedWebModel:
         pytest.fail('scientific presentation must not invoke model prose generation')
 
     async def decide(self, messages, **kwargs):
+        structure = scripted_structure_reply(messages)
+        if structure is not None:
+            return DecisionResponse(structure, None, 'structure-reply-fixture', {})
         if 'offered_count' in (messages[-1].get('content') or ''):
             return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
                 text='repeat' if self.accepts_repeat else 'other', evidence_ids=[]), None, 'repeat-review',

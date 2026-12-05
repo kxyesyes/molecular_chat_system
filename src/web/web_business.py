@@ -214,7 +214,6 @@ class WebTurnProjection:
                     inspected = evidence_followup.followup_answer(candidate['prior'], self.history, self.session_id)
                     activity_inspection_view = {'content': inspected.get('summary_answer', inspected['final_answer']),
                                                 'status': inspected['status']}
-        corrected_mixed_query = None
         if mixed is None:
             from src.agent.contracts.docking_intent import docking_preparation_consultation
             candidate = re.fullmatch(
@@ -233,18 +232,8 @@ class WebTurnProjection:
             if candidate and _bioavailability_comparison(candidate.group('prior')):
                 mixed = candidate
                 bioavailability_mixed = True
-        if mixed is None and self.history and self.history[-1].get('agent_used') is False:
-            previous = re.fullmatch(r'(?P<prior>.+?[？?])\s*(?:再|然后)\s*(?P<new>计算\s+.+)',
-                                    self.history[-1].get('user', '').strip(), re.I | re.S)
-            if previous and _bioavailability_comparison(previous.group('prior')):
-                corrected = property_comparison.corrected_property_query(
-                    query, [{'user': previous.group('new'), 'agent_used': False}])
-                if corrected != query:
-                    mixed = previous
-                    corrected_mixed_query = corrected
-                    bioavailability_mixed = True
         self.mixed_history_query = mixed.group('prior') if mixed else None
-        self.mixed_execution_query = (corrected_mixed_query or mixed.group('new')) if mixed else None
+        self.mixed_execution_query = mixed.group('new') if mixed else None
         self.mixed_history_view = (
             {'content': _DOCKING_PREPARATION_ADVICE, 'status': 'completed'} if docking_preparation_mixed
             else {'content': _BIOAVAILABILITY_UNAVAILABLE, 'status': 'not_calculated'} if bioavailability_mixed
@@ -397,8 +386,7 @@ class WebTurnProjection:
             if smiles in pending['candidates']:
                 self.contextual_property = True
                 return f"计算 {smiles} 的 {pending['metrics']}。"
-        query = property_comparison.corrected_property_query(self.query, self.history)
-        resolved = property_comparison.contextual_property_query(query, self.history, self.session_id)
+        resolved = property_comparison.contextual_property_query(self.query, self.history, self.session_id)
         self.contextual_property = resolved != self.query
         return resolved
 
