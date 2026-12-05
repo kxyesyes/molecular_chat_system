@@ -731,8 +731,8 @@ class WebTurnProjection:
                                      judgment=judgment, directions=directions)
         if answer['status'] == 'needs_clarification':
             reply = self._clarify_admet_read(answer['content'])
-            if operation == 'value' and endpoints and not positions and len(rows) > 1 and not unresolved:
-                self.entry['candidate_evidence']['read_focus'] = {'endpoints': endpoints, 'positions': []}
+            if operation in ('value', 'explain') and endpoints and not positions and len(rows) > 1 and not unresolved:
+                self.entry['candidate_evidence']['read_focus'] = {'endpoints': endpoints, 'positions': [], 'field': operation}
             return reply
         if unresolved:
             answer['content'] += '\n请核对是否还要使用这些指标：' + '、'.join(unresolved) + '。'
@@ -1569,49 +1569,6 @@ class WebTurnProjection:
                     '但仅凭该描述符不能确定它比另一个分子更容易口服吸收。'
                     '还需结合溶解度、溶出、离子化状态、渗透性及转运等证据；本轮未测量这些性质。'),
                     'status': 'completed'}
-        bbb_explanation = re.fullmatch(
-            r'(?:刚才|上一轮|上次)(?:的)?(?:血脑屏障|BBB)(?:通透性)?'
-            r'(?:预测分数|预测值|分类分数)(?:具体)?(?:是|代表|意味着)什么(?:意思)?[？?]'
-            r'\s*(?:(?:能否|能不能|请)?说明(?:该|这个)?(?:结果|预测)(?:的)?(?:局限|限制|不确定性)[？?。]?)?',
-            self.query.strip(), re.I)
-        if bbb_explanation:
-            evidence, rows = self._prior_candidate_rows()
-            if len(rows) == 1:
-                row = rows[0]
-                endpoint = row.get('admet', {}).get('endpoints', {}).get('BBB_Martins')
-                if (isinstance(row.get('canonical_smiles'), str) and isinstance(endpoint, dict)
-                        and endpoint.get('task_type') == 'classification'
-                        and type(endpoint.get('value')) in (int, float)
-                        and math.isfinite(endpoint['value']) and 0 <= endpoint['value'] <= 1
-                        and any(source.get('tool_name') == 'admet_predictor' and source.get('evidence_id')
-                                for source in row.get('sources', []))):
-                    self.entry['candidate_evidence'] = deepcopy(evidence)
-                    return {'content': (f"上一轮 `{row['canonical_smiles']}` 的血脑屏障模型分类分数为 {endpoint['value']:.4g}。"
-                            '这是模型预测，不是实测通透率，也不能直接作为人体脑暴露或临床效果的概率。'
-                            '本次未评估该结构是否处于模型适用域；结果受训练数据和模型误差影响。'
-                            '可结合适当的血脑屏障相关体外实验、转运体信息及必要的体内药代实验验证。'),
-                            'status': 'completed'}
-            return {'content': '上一轮没有可核对的单一分子血脑屏障分类预测记录，请提供结构并重新预测。',
-                    'status': 'not_calculated'}
-        bioavailability_question = re.fullmatch(
-            r'Bioavailability_Ma\s*的预测值(?:具体)?是什么意思[？?]\s*'
-            r'能(?:否|不能|直接)?(?:直接)?当作口服生物利用度百分比吗[？?。]?',
-            self.query.strip(), re.I)
-        if bioavailability_question:
-            evidence, rows = self._prior_candidate_rows()
-            if len(rows) == 1:
-                row = rows[0]
-                endpoint = row.get('admet', {}).get('endpoints', {}).get('Bioavailability_Ma')
-                if (isinstance(endpoint, dict) and endpoint.get('task_type') == 'classification'
-                        and any(source.get('tool_name') == 'admet_predictor' and source.get('evidence_id')
-                                for source in row.get('sources', []))):
-                    self.entry['candidate_evidence'] = deepcopy(evidence)
-                    return {'content': (f"上一轮 Bioavailability_Ma 的模型分类输出为 {endpoint['value']:.4g}。"
-                            '这是分类预测分数，不能直接当作口服生物利用度百分比或实验测量值；'
-                            '具体分类标签含义应结合该端点的数据定义，模型输出也不能替代药代实验。'),
-                            'status': 'completed'}
-            return {'content': '上一轮没有可核对的 Bioavailability_Ma 分类预测记录，无法解释具体数值。',
-                    'status': 'not_calculated'}
         oral_followup = re.fullmatch(
             r'(?:(?:根据|基于)(?:刚才|上一轮)(?:的)?结果[，,]\s*'
             r'(?:(?:能否|可以否)断定(?:这个|该)分子口服吸收良好|'

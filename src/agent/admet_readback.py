@@ -160,10 +160,17 @@ def requests_model_source(reference, positive_query):
 
 
 _KNOWN = {
+    'BBB_Martins': ('classification', '血脑屏障通透性', '-'),
+    'Bioavailability_Ma': ('classification', '口服生物利用度', '-'),
     'DILI': ('classification', '药物性肝损伤', '-'),
     'hERG': ('classification', 'hERG 通道阻断', '-'),
     'Solubility_AqSolDB': ('regression', '水溶解度', 'log(mol/L)'),
     'Half_Life_Obach': ('regression', '半衰期', 'hr'),
+}
+
+_CLASSIFICATION_LIMITS = {
+    'BBB_Martins': '实测通透率和人体脑暴露需要独立实验验证。这条记录未提供该分子的模型适用域评估。',
+    'Bioavailability_Ma': '口服生物利用度百分比需要药代实验测定，不能用该分类分数换算。',
 }
 
 
@@ -377,7 +384,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                 if explain:
                     name = _KNOWN.get(key, (None, key, None))[1]
                     if kind == 'classification':
-                        explanations[key] = f'{name}的分类分数是模型输出。'
+                        explanations[key] = f'{name}的分类分数是模型输出。' + _CLASSIFICATION_LIMITS.get(key, '')
                         explanations['calibration'] = '该端点记录未提供概率校准证据，不能由此推断人体事件发生概率。'
                     else:
                         explanations[key] = f'{name}的回归值是模型对该端点的数值估计，实验测量需要单独核实。'

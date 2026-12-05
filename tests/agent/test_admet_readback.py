@@ -436,6 +436,71 @@ def test_requested_order_is_partial_until_the_direction_is_bound(evidence):
     assert answer['status'] == 'completed' and '候选 2 CCN → 候选 1 CCO' in answer['content']
 
 
+@pytest.mark.parametrize('endpoint,question,limit', [
+    ('BBB_Martins', '解释第二项的 BBB_Martins。这能告诉我实际通过屏障的比例吗？', '实测通透率'),
+    ('Bioavailability_Ma', '第二项的 Bioavailability_Ma 能换成服药后吸收了百分之多少吗？', '百分比'),
+])
+def test_home_explains_classification_from_the_chosen_row(evidence, tmp_path, endpoint, question, limit):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    for row, value in zip(evidence['candidates'], (.811, .327)):
+        row['admet']['endpoints'][endpoint] = dict(value=value, unit='-', task_type='classification',
+                                                   source='admet_ai_model')
+    read = dict(source='admet', field='explain', endpoints=[endpoint], scope='existing', remaining='')
+    model = ReadModel(dict(read, positions=[2]), dict(read, positions=[1]))
+    store = SQLiteAgentStateStore(tmp_path / 'classification.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [{'candidate_evidence': evidence}]
+    for query, smiles, value, excluded in [(question, 'CCN', '0.327', '0.811'),
+            (f'换看第一个的 {endpoint}，这个分数该怎么理解？', 'CCO', '0.811', '0.327')]:
+        answer, _ = run_web_turn(handler, query, history, 'owner')
+        assert answer['status'] == 'completed' and all(term in answer['content'] for term in
+            (smiles, value, '分类', limit)), answer
+        assert excluded not in answer['content']
+        assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    assert len(model.calls) == 2
+
+
+def test_choosing_a_row_resumes_the_pending_score_explanation(evidence, tmp_path):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    for row, value in zip(evidence['candidates'], (.811, .327)):
+        row['admet']['endpoints']['Bioavailability_Ma'] = dict(value=value, unit='-', task_type='classification')
+    read = dict(source='admet', field='explain', endpoints=['Bioavailability_Ma'], positions=[2],
+                scope='existing', remaining='')
+    model = ReadModel(read, {**read, 'endpoints': []})
+    store = SQLiteAgentStateStore(tmp_path / 'pending.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [{'candidate_evidence': evidence}]
+    first, _ = run_web_turn(handler, 'Bioavailability_Ma 的预测值具体是什么意思？能直接当作口服生物利用度百分比吗？',
+                            history, 'owner')
+    assert first['status'] == 'partial' and '哪个候选' in first['content'] and '0.327' not in first['content']
+    second, _ = run_web_turn(handler, '第二个', history, 'owner')
+    assert second['status'] == 'completed' and all(word in second['content'] for word in ('CCN', '0.327', '百分比'))
+    table = json.loads(model.calls[1][-1]['content'])['catalog']['admet']
+    assert table['previous_operation']['field'] == 'explain' and table['focus']['endpoints'] == ['Bioavailability_Ma']
+    assert all(not store.get_tool_executions(turn.trace_id) for turn in handler.web_turns)
+
+
+@pytest.mark.parametrize('detail', [None, {'value': .327, 'unit': '%', 'task_type': 'classification'},
+                                    {'value': .327, 'unit': '-', 'task_type': 'regression'},
+                                    {'value': 1.327, 'unit': '-', 'task_type': 'classification'}])
+def test_classification_explanation_never_borrows_another_rows_score(evidence, detail):
+    from src.agent.admet_readback import read_admet_evidence
+    endpoint = 'Bioavailability_Ma'
+    first, second = evidence['candidates']
+    first['admet']['endpoints'][endpoint] = dict(value=.811, unit='-', task_type='classification')
+    if detail:
+        second['admet']['endpoints'][endpoint] = detail
+    view = read_admet_evidence(evidence, 'owner', operation='explain', endpoints=[endpoint], positions=[2])
+    assert view['status'] == 'partial' and 'CCN' in view['content']
+    assert all(term not in view['content'] for term in ('0.811', '0.327', '1.327', '百分比需要'))
+
+
 def test_bbb_short_name_uses_the_returned_model_column_and_keeps_the_preference(evidence):
     from src.web.web_business import WebTurnProjection
     for row, value in zip(evidence['candidates'], (.61, .32)):

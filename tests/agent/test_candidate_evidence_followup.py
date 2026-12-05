@@ -629,20 +629,21 @@ def test_bbb_explanation_uses_only_previous_same_session_prediction():
                 'source': 'admet_ai_model'}}}}], 'admet')]}
     evidence = accepted_candidate_evidence(result, '预测 CCO 的血脑屏障通透性', SESSION)
     query = '刚才的血脑屏障预测分数是什么意思？能否说明该结果的局限？'
+    read = dict(field='explain', endpoints=['BBB_Martins'], positions=[], endpoint_refs={'BBB_Martins': '血脑屏障'})
     history = [{'candidate_evidence': evidence}]
     projection = WebTurnProjection(query, SESSION, history)
-    answer = projection.followup(enable_tools=True)
+    answer = projection.admet_read_result(read)
     assert answer['status'] == 'completed'
     assert all(word in answer['content'] for word in ('CCO', '0.811', '分类', '实测', '适用域', '实验'))
-    assert projection.entry['candidate_evidence'] == evidence
-    foreign = WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)
+    assert projection.entry['candidate_evidence']['candidates'] == evidence['candidates']
+    foreign = WebTurnProjection(query, 'foreign', history).admet_read_result(read)
     assert foreign['status'] == 'not_calculated' and '0.811' not in foreign['content']
-    missing = WebTurnProjection(query, SESSION, []).followup(enable_tools=True)
+    missing = WebTurnProjection(query, SESSION, []).admet_read_result(read)
     assert missing['status'] == 'not_calculated' and '0.811' not in missing['content']
     multiple = deepcopy(evidence)
     multiple['candidates'].append(deepcopy(multiple['candidates'][0]))
-    ambiguous = WebTurnProjection(query, SESSION, [{'candidate_evidence': multiple}]).followup(enable_tools=True)
-    assert ambiguous['status'] == 'not_calculated'
+    ambiguous = WebTurnProjection(query, SESSION, [{'candidate_evidence': multiple}]).admet_read_result(read)
+    assert ambiguous['status'] == 'partial' and '0.811' not in ambiguous['content']
     assert WebTurnProjection(query + '再计算 CCN 的 logP。', SESSION, history).followup(enable_tools=True) is None
 
 
@@ -949,11 +950,12 @@ def test_bioavailability_followup_distinguishes_classification_from_percentage()
                 'category': 'Absorption', 'source': 'admet_ai_model'}}}}], 'admet-evidence')]}
     evidence = accepted_candidate_evidence(result, '预测 CCO 的 ADMET', SESSION)
     query = 'Bioavailability_Ma 的预测值具体是什么意思？能直接当作口服生物利用度百分比吗？'
-    answer = WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    read = dict(field='explain', endpoints=['Bioavailability_Ma'], positions=[])
+    answer = WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]).admet_read_result(read)
     assert answer['status'] == 'completed'
     assert '0.8729' in answer['content'] and '分类' in answer['content']
     assert '不能' in answer['content'] and '百分比' in answer['content']
-    assert WebTurnProjection(query, SESSION, []).followup(enable_tools=True)['status'] == 'not_calculated'
+    assert WebTurnProjection(query, SESSION, []).admet_read_result(read)['status'] == 'not_calculated'
     assert WebTurnProjection(query + '再预测 CCN 的活性。', SESSION, []).followup(enable_tools=True) is None
 
 
