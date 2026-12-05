@@ -293,8 +293,13 @@ async def review_display_intent(model, mode, question, catalog, **limits):
                       and set(catalog) <= {'descriptors', 'previous_tables'}
                       and not descriptor_positions(question, len(descriptors['rows'])))
     if can_repeat:
+        from src.agent.planning.request_parsing import positive_intent_text
         from .default_tool_selection import selection_subjects
-        can_repeat = not selection_subjects(question, for_read=True)
+        from .scientific_obligations import explicit_descriptor_metrics
+        named_fields = {'molecular_weight' if metric == 'mw' else metric
+                        for metric in explicit_descriptor_metrics(positive_intent_text(question))}
+        can_repeat = (not selection_subjects(question, for_read=True)
+                      and (not named_fields or named_fields == set(repeat_fields)))
     if can_repeat:
         payload['focused_property_fields'] = repeat_fields
         prompt += (' For new_work also specify reuse: "focused_properties" when the user wants another execution '

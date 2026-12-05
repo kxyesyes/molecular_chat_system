@@ -15,6 +15,7 @@ from src.agent import evidence_followup
 from src.agent.contracts import RunOutcome
 from . import property_comparison
 from .decision_request import SOCIAL_TURN
+from .displayed_science import FIELDS, focused_property_fields
 from .property_constraints import generation_constraint_report
 from .ranked_target_structures import rank_followup_kind, ranked_structure_followup
 from .result_readback import displayed_papers
@@ -750,13 +751,13 @@ class WebTurnProjection:
             explicit_metric = command['metric']
         prior = property_comparison.descriptor_context(self.history, self.session_id)
         evidence = prior.get('property_evidence')
-        fields = property_comparison.focused_property_fields(prior)
+        fields = focused_property_fields(prior)
         if explicit_metric:
             fields = ['logp' if explicit_metric.lower().startswith('log') else 'molecular_weight']
         if not evidence or not fields:
             return False
         self.repeated_batch = prior.get('batch_property_evidence')
-        labels = ' 和 '.join('分子量' if field == 'molecular_weight' else 'LogP' for field in fields)
+        labels = ' 和 '.join(FIELDS[field][0] for field in fields)
         if selected_card:
             self.property_calculation_query = f'只计算所选分子的{labels}。'
             self.descriptor_repeat_of = evidence['trace_id']
@@ -2124,9 +2125,9 @@ class WebTurnProjection:
                 # The prior ordering still resolves follow-up ordinals. This turn
                 # physically published a new single-molecule calculation.
                 self.entry['batch_property_evidence'] = dict(self.repeated_batch, superseded_by_single=True)
-                metrics = current.get('requested_metrics', [])
-                if len(metrics) == 1:
-                    self.entry['descriptor_metric'] = {'mw': 'molecular_weight', 'logp': 'logp'}[metrics[0]]
+                fields = focused_property_fields({'property_evidence': current})
+                if len(fields) == 1:
+                    self.entry['descriptor_metric'] = fields[0]
         if (self.acknowledgement and result.outcome == RunOutcome.COMPLETED and not result.tool_results
                 and context is not None and context.resolved_molecule is None
                 and not result.metadata.get('waiting_for_input')):
@@ -2550,8 +2551,7 @@ class WebTurnProjection:
             self.entry['agent_used'] = True
             if properties is not None:
                 metrics = context.metadata.get('metrics', ())
-                if (context.metadata.get('required_tools') == ['property_calculator']
-                        and metrics and set(metrics) <= {'mw', 'logp'}):
+                if context.metadata.get('required_tools') == ['property_calculator'] and metrics:
                     properties['requested_metrics'] = list(metrics)
                 self.entry['property_evidence'] = properties
             batch_properties = property_comparison.accepted_batch_property_evidence(raw, query, self.session_id)
@@ -2846,7 +2846,7 @@ class WebTurnProjection:
                 from .scientific_obligations import requested_descriptor_metrics
                 from src.agent.planning.request_parsing import positive_intent_text
                 metrics = requested_descriptor_metrics(positive_intent_text(context.query))
-                if metrics and set(metrics) <= {'mw', 'logp'}:
+                if metrics:
                     properties['requested_metrics'] = list(metrics)
             self.entry['property_evidence'] = properties
         activity = evidence_followup.accepted_activity_evidence(eligible, query, self.session_id)

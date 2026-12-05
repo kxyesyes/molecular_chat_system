@@ -678,6 +678,7 @@ def test_reviewed_execution_binds_the_table_before_reusing_an_ordinal(batch, exp
     ('CO', '沿用刚才那个结构和项目，另跑一份数值供我交叉核对。', 'unresolved_read'),
     ('CCN', '用 CCO 另跑一份数值。', 'unresolved_read'),
     ('CCN', '改用第一项另跑一份数值。', 'unresolved_read'),
+    ('CCN', '沿用同一结构改算 TPSA。', 'unresolved_read'),
 ])
 def test_only_a_current_implicit_focus_can_repeat_the_displayed_properties(selected, question, expected):
     import asyncio

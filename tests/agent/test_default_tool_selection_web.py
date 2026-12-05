@@ -143,7 +143,8 @@ def test_homepage_separates_reading_a_previous_value_from_an_independent_run(act
     asyncio.run(run())
 
 
-def test_homepage_repeats_only_the_focused_calculation_and_honors_clarification(actual_app):
+@pytest.mark.parametrize(('field', 'label'), [('logp', 'logP'), ('tpsa', 'TPSA')])
+def test_homepage_repeats_only_the_focused_calculation_and_honors_clarification(actual_app, field, label):
     request = '沿用刚才那个结构和项目，另跑一份数值供我交叉核对。'
     offers = []
     async def respond(payload):
@@ -156,7 +157,7 @@ def test_homepage_repeats_only_the_focused_calculation_and_honors_clarification(
             if question == '重新算一次':
                 return chat_decision('{"route":"clarify"}')
             return dict(version='1', action='tool', tool_name='read_displayed_result', purpose='读第二行',
-                        arguments=dict(source='descriptors', operation='values', positions=[2], field='logp', remaining=''))
+                        arguments=dict(source='descriptors', operation='values', positions=[2], field=field, remaining=''))
         if 'available_tables' in message:
             offers.append(message)
             return chat_decision('{"intent":"new_work","reuse":"focused_properties","batch":"current"}'
@@ -170,15 +171,16 @@ def test_homepage_repeats_only_the_focused_calculation_and_honors_clarification(
                 await socket.ready()
                 first = result_of(await socket.turn({'message': 'CCO 和 CCN，谁更重？'}))
                 assert first['status'] == 'completed', first['final_answer']
-                focus = result_of(await socket.turn({'message': '从现有结果抄下第二项的 logP。'}))
+                focus = result_of(await socket.turn({'message': f'从现有结果抄下第二项的 {label}。'}))
                 assert focus['status'] == 'completed' and 'CCN' in focus['final_answer']
                 assert not bundle.app.agent_state_store.get_tool_executions(focus['trace_id'])
                 fresh = result_of(await socket.turn({'message': request}))
                 assert fresh['status'] == 'completed', (fresh['final_answer'], offers)
                 receipt, = fresh['tool_result_sequence']
                 assert receipt['tool_name'] == 'property_calculator' and [r['smiles'] for r in receipt['data']] == ['CCN']
+                assert fresh['metadata']['metrics'] == [field], fresh['metadata']
                 assert len(bundle.app.agent_state_store.get_tool_executions(fresh['trace_id'])) == 1
-                assert [offer['focused_property_fields'] for offer in offers] == [['logp']]
+                assert [offer['focused_property_fields'] for offer in offers] == [[field]]
                 unclear = result_of(await socket.turn({'message': '重新算一次'}))
                 assert unclear['status'] == 'partial' and not bundle.app.agent_state_store.get_tool_executions(unclear['trace_id'])
     asyncio.run(run())

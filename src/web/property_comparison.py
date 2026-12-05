@@ -91,19 +91,6 @@ def descriptor_context(history, session_id):
     return records
 
 
-def focused_property_fields(context):
-    focused = context.get('property_evidence')
-    if not focused:
-        return []
-    metric = context.get('descriptor_metric')
-    if metric in ('molecular_weight', 'logp'):
-        return [metric]
-    metrics = focused.get('requested_metrics') or []
-    if not all(key in ('mw', 'logp') for key in metrics):
-        return []
-    return ['molecular_weight' if key == 'mw' else key for key in metrics]
-
-
 def referenced_descriptor_row(query, context):
     """Resolve a single ordinal in the original displayed order."""
     batch = context.get('batch_property_evidence')

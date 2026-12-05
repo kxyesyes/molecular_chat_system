@@ -5,7 +5,7 @@ from decimal import Decimal
 from src.agent.contracts.displayed_row import descriptor_positions, displayed_row_position
 from src.agent.property_constraints import finite_number
 from src.agent.contracts.outcome_evidence import CHECK_INSTRUCTION, suggested_checks, valid_checks
-from .property_comparison import descriptor_context, focused_property_fields, raw_descriptor_values, signed_descriptor_difference, subtraction_rows
+from .property_comparison import descriptor_context, raw_descriptor_values, signed_descriptor_difference, subtraction_rows
 
 FIELDS = {'molecular_weight': ('分子量', ' Da'), 'logp': ('logP', ''), 'tpsa': ('TPSA', ' Å²'),
           'hba': ('氢键受体数', ''), 'hbd': ('氢键供体数', ''), 'qed': ('QED', ''),
@@ -164,6 +164,17 @@ def comparison_table_ref(projection, context, order):
     from .property_rows import table_identity
     record = descriptor_record(projection, context)
     return [projection.session_id, record['trace_id'], table_identity(record), order]
+
+
+def focused_property_fields(context):
+    focused = context.get('property_evidence')
+    if not focused:
+        return []
+    metric = context.get('descriptor_metric')
+    if metric:
+        return [metric] if metric in FIELDS else []
+    fields = ['molecular_weight' if key == 'mw' else key for key in focused.get('requested_metrics', ())]
+    return fields if all(field in FIELDS for field in fields) else []
 
 
 def catalog(projection):
