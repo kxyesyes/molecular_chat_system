@@ -101,12 +101,19 @@ class PlannedWebModel:
 class AskForOperation(PlannedWebModel):
     question = '请说明想用这个结构做什么计算？'
 
-    def __init__(self):
+    def __init__(self, *operation_decisions):
         super().__init__()
         self.selections = []
+        self.operation_decisions = iter(operation_decisions)
+        self.operation_replies = []
 
     async def decide(self, messages, **kwargs):
         from src.agent.contracts.decision import ClarifyDecision
+        if 'operation_reply' in (messages[-1].get('content') or ''):
+            self.operation_replies.append(json.loads(messages[-1]['content']))
+            reply = FinishDecision(version='1', action='finish', response_kind='chat',
+                text=json.dumps(next(self.operation_decisions)), evidence_ids=[])
+            return DecisionResponse(reply, None, 'bind-operation', {})
         if 'catalog' in (messages[-1].get('content') or ''):
             payload = json.loads(messages[-1]['content'])
             self.selections.append(payload)

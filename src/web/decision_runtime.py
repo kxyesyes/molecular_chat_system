@@ -290,6 +290,7 @@ class _Turn:
     docking_result: dict | None = None
     scientific_projection: object = None
     scientific_plan: ScientificPlan | None = None
+    clarified_operation_smiles: str | None = None
     expected_model_generation: str | None = None
     repeat_evaluation: object = None
     repeatable_result: bool = False
@@ -1151,7 +1152,9 @@ class WebDecisionRuntime:
             turn.scientific_update = [{'user': turn.payload.get('message', ''), 'agent_used': False}]
             if pending:
                 turn.scientific_update[0]['pending_named_admet'] = pending
-            if reason == 'descriptor_row_out_of_range':
+            if (reason == 'descriptor_row_out_of_range' or (
+                    reason == 'request_clarification_required' and turn.scientific_projection is not None
+                    and 'pending_operation' in turn.scientific_projection.entry)):
                 turn.scientific_update = [turn.scientific_projection.entry]
         if self.semantic:
             record = (turn.intent_journal.snapshot() if turn.intent_journal is not None else
@@ -1508,6 +1511,7 @@ class WebDecisionRuntime:
 
         query = envelope.query
         projection = turn.scientific_projection
+        payload = {**turn.payload, 'message': query}
         if projection.acknowledgement or SOCIAL_TURN.fullmatch(query) or not eligible_default_question(query):
             if prediction_operation_text(query) is None:
                 raise DecisionAdmissionError('prediction_row_clarification_required')
@@ -1583,14 +1587,18 @@ class WebDecisionRuntime:
             raise asyncio.CancelledError()
         if isinstance(proposal, ClarifyDecision):
             from src.agent.scientific_session.decision_clarification import checked_clarification_question
-            raise DecisionAdmissionError('request_clarification_required',
-                question=checked_clarification_question(proposal.question))
+            question = checked_clarification_question(proposal.question)
+            if (question and proposal.missing_fields == ['operation'] and not (envelope.reference or envelope.selection)
+                    and len(explicit) == 1 and len(stated_smiles) == 1 and explicit == subjects and not table):
+                projection.entry['pending_operation'] = dict(session_id=envelope.session_id, trace_id=turn.trace_id,
+                                                            smiles=stated_smiles[0], question=question)
+            raise DecisionAdmissionError('request_clarification_required', question=question)
         if not isinstance(proposal, ToolDecision):
             if only_prediction or conditional:
                 raise DecisionAdmissionError('request_clarification_required')
             if (stated_smiles and not (envelope.reference or envelope.selection)
                     and prepared is not None and prepared.request_kind == 'chat'):
-                return prepare_web_request(turn.payload, describe_literal_structures=True, **options)
+                return prepare_web_request(payload, describe_literal_structures=True, **options)
             return prepared
         if card and proposal.tool_name not in PREDICTION_SKILLS:
             if not self.references.get(envelope.reference, session_id=envelope.session_id):
@@ -1604,7 +1612,8 @@ class WebDecisionRuntime:
             raise DecisionAdmissionError('request_clarification_required')
         if proposal.tool_name == 'plan_goal':
             from .goal_delivery import execute_chat_goal
-            bound_row = ((card.canonical_smiles,) if card else
+            bound_row = ((turn.clarified_operation_smiles,) if turn.clarified_operation_smiles else
+                         (card.canonical_smiles,) if card else
                          (row['smiles'],) if row and list(subjects.values()) == [row['smiles']] else ())
             await execute_chat_goal(self, handler, sender, turn, destination,
                 referenced_smiles=bound_row, dependency=proposal.arguments.get('dependency'))
@@ -1628,11 +1637,11 @@ class WebDecisionRuntime:
                 await destination.send_text(frame)
             return None
         if proposal.tool_name in PREDICTION_SKILLS:
-            return prepare_web_request(turn.payload, prediction_tool=proposal.tool_name,
+            return prepare_web_request(payload, prediction_tool=proposal.tool_name,
                 prediction_smiles=tuple(proposal.arguments['smiles']), prediction_rows=row_smiles,
                 prediction_row_count=row_count, reviewed_card=card, **options)
         if proposal.tool_name == 'target_database_search':
-            return prepare_web_request(turn.payload, target_accessions=proposal.arguments['uniprot_ids'], **options)
+            return prepare_web_request(payload, target_accessions=proposal.arguments['uniprot_ids'], **options)
         inputs = dict(proposal.arguments)
         metrics = inputs.pop('metrics', ())
         projection.display_extrema = inputs.pop('display_extrema', ())
@@ -1909,15 +1918,33 @@ class WebDecisionRuntime:
             table_question = projection.history[-1].get('row_read_pending') if projection.history else None
             followup = None
             repaired_plan = None
-            if (envelope.enable_tools and not (envelope.reference or envelope.selection or turn.tool_free_consultation)
-                    and projection.history and ('pending_named_admet' in projection.history[-1]
-                                                 or 'pending_property_repair' in projection.history[-1])):
-                from .structure_clarification import resolve_structure_reply
-                followup = await resolve_structure_reply(self, handler, turn, projection)
-                if followup and 'repaired_property' in followup:
-                    projection, repaired_plan = followup['repaired_property']
-                    turn.scientific_projection = projection
-                    followup = None
+            if envelope.enable_tools and projection.history and not (
+                    envelope.reference or envelope.selection or turn.tool_free_consultation):
+                previous = projection.history[-1]
+                if 'pending_operation' in previous:
+                    from .structure_clarification import resolve_operation_reply
+                    followup = await resolve_operation_reply(self, handler, turn, projection)
+                    if followup and 'subject_smiles' in followup:
+                        query = f"{envelope.query}\nSMILES: {followup['subject_smiles']}"
+                        try:
+                            validate_question(query, handler._input_limit())
+                        except InputBudgetExceeded:
+                            raise DecisionAdmissionError('input_budget_exceeded') from None
+                        envelope = validate_request_envelope({**turn.payload, 'message': query},
+                            session_id=envelope.session_id, trace_id=turn.trace_id)
+                        turn.clarified_operation_smiles = followup['subject_smiles']
+                        projection = WebTurnProjection(query, envelope.session_id, projection.history,
+                                                       reverse_boundary=projection.reverse_boundary)
+                        projection.entry['user'] = turn.payload['message']
+                        turn.scientific_projection = projection
+                        followup = None
+                elif 'pending_named_admet' in previous or 'pending_property_repair' in previous:
+                    from .structure_clarification import resolve_structure_reply
+                    followup = await resolve_structure_reply(self, handler, turn, projection)
+                    if followup and 'repaired_property' in followup:
+                        projection, repaired_plan = followup['repaired_property']
+                        turn.scientific_projection = projection
+                        followup = None
             if envelope.selection is None and followup is None:
                 def read_table(selected_table=None, selected_position=None, read_question=None):
                     return read_molecular_row(projection, getattr(sender, '_ligand_preflight', None),
@@ -2531,7 +2558,9 @@ class WebDecisionRuntime:
                             safely_displayed=True)
                     return
             compile_query = envelope.query if turn.tool_free_consultation else projection.execution_query()
+            clarified_tools = set(named_analysis_tools(compile_query)) if turn.clarified_operation_smiles else set()
             if not quantity_prediction and not turn.tool_free_consultation and (_should_compile_scientific_plan(envelope)
+                    or clarified_tools and clarified_tools <= {'property_calculator', 'drug_likeness_assessment'}
                     or ((projection.contextual_property or projection.property_bound_question or projection.concept_calculation is not None or projection.property_explanation is not None
                          or projection.property_comparison_requested or projection.mixed_execution_query is not None)
                         and envelope.enable_tools
