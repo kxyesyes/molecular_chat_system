@@ -25,7 +25,7 @@ from src.agent.contracts.descriptor_request import (
     DRUG_LIKENESS_REQUEST as _DRUG_LIKENESS_REQUEST, PREDICT_ACTION as _PREDICT_ACTION,
     PROFILE_ACTION as _PROFILE_ACTION, PROPERTY_REQUEST as _PROPERTY_REQUEST, descriptor_topic_without_action,
 )
-from src.agent.planning.request_parsing import positive_intent_text, without_past_result_actions
+from src.agent.planning.request_parsing import SCIENTIFIC_EXECUTION_ACTION, positive_intent_text, without_past_result_actions
 from src.agent.tools.base_tool import BaseMolecularTool
 from src.agent.tools.molecular_input import (
     MolecularInputMissing,
@@ -740,6 +740,17 @@ def _unreviewed_metric_capabilities(query: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(capabilities))
 
 
+def _unreviewed_metrics_for_admission(query: str) -> tuple[str, ...]:
+    capabilities = _unreviewed_metric_capabilities(query)
+    if capabilities == ("metric:unreviewed",) and not requested_descriptor_metrics(query):
+        from src.agent.scientific_session.decision_inputs import has_explicit_molecule
+        # An unknown word after "report" or "and" is relevant only after a scientific
+        # operation or molecular input establishes what kind of work is requested.
+        if not re.search(SCIENTIFIC_EXECUTION_ACTION, query, re.I) and not has_explicit_molecule(query):
+            return ()
+    return capabilities
+
+
 def _metric_list_is_explicit(query: str) -> bool:
     for introducer in _METRIC_LIST_INTRODUCER.finditer(query):
         # Action verbs such as "计算" often precede the property noun and
@@ -1137,7 +1148,7 @@ class ScientificObligationCompiler:
         from src.agent.utils.validators import InputValidator
         if (re.search(r'综合评价|全面评价', positive)
                 and re.search(r'反向寻靶|潜在靶点', positive)
-                and not (set(_unreviewed_metric_capabilities(positive))
+                and not (set(_unreviewed_metrics_for_admission(positive))
                     - {'metric:activity', 'metric:pic50'})):
             return False
         if (_explicit_admet_request(positive)
@@ -1152,7 +1163,7 @@ class ScientificObligationCompiler:
             return False
         if (looks_like_design(query)
                 and not _explicit_admet_request(query)
-                and not _unreviewed_metric_capabilities(query)):
+                and not _unreviewed_metrics_for_admission(query)):
             # The molecular-design planner owns generated-property bindings
             # and verifies numeric bounds. A property noun must not divert
             # that multi-step request into this single-molecule compiler.
@@ -1171,7 +1182,7 @@ class ScientificObligationCompiler:
             # Exclusions and restarts belong to the full Web planner's shared
             # positive/forbidden contract. This small profile must not count a
             # prohibited endpoint as a requested capability or bypass that gate.
-            unsupported = _unreviewed_metric_capabilities(positive) + tuple(
+            unsupported = _unreviewed_metrics_for_admission(positive) + tuple(
                 capability for capability in _unsupported_capabilities(positive)
                 if capability != 'admet' or not _explicit_admet_request(positive))
             if not unsupported:
@@ -1196,7 +1207,7 @@ class ScientificObligationCompiler:
             _PROFILE_ACTION.search(query)
             and (
                 requested_descriptor_metrics(query)
-                or _unreviewed_metric_capabilities(query)
+                or _unreviewed_metrics_for_admission(query)
                 or _explicit_admet_request(query)
             )
         )
