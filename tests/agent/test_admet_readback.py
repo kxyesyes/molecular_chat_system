@@ -540,7 +540,15 @@ def test_numeric_difference_without_winner_still_answers_the_requested_operation
     from src.web.web_business import WebTurnProjection
     turn = WebTurnProjection('只给数值：第2个减第1个 DILI 是多少，不用比较谁高。',
                              'owner', [{'candidate_evidence': evidence}])
-    result = turn.read_admet('subtract', ['DILI'], [2, 1], minuend=2, subtrahend=1)
+    from src.web.result_readback import propose_read, read_result
+    from tests.agent.test_result_readback import ReadModel
+    model = ReadModel(dict(source='admet', field='subtract', endpoints=['DILI'], positions=[2, 1],
+                           minuend=2, subtrahend=1, values_only=True))
+    bound = asyncio.run(propose_read(model, 'native', turn.query,
+        {'admet': {'endpoints': ['DILI'], 'rows': ['CCO', 'CCN']}},
+        timeout_seconds=5, max_tokens=400, input_budget=None))
+    result = read_result(turn, bound, enable_tools=False)
+    assert len(model.calls) == 1
     assert result['status'] == 'completed'
     assert '= -0.00001。' in result['content']
     assert '最高' not in result['content'] and '最低' not in result['content']
@@ -721,18 +729,127 @@ def test_why_keeps_the_previous_endpoint_and_candidate_only_in_this_batch(eviden
 def test_admet_explanation_displays_provenance_only_on_request(evidence, query, source_ref, visible):
     from src.web.result_readback import read_result
     from src.web.web_business import WebTurnProjection
-    from tests.agent.test_readback_binding import propose
+    from src.web.result_readback import propose_read
+    from tests.agent.test_result_readback import ReadModel
     view = WebTurnProjection(query, 'owner', [{'candidate_evidence': evidence}])
     read = dict(source='admet', field='value', positions=[2], endpoints=['DILI'], include_explanation=True)
     if source_ref:
         read['model_source_ref'] = source_ref
-    bound = propose(query, read, {'admet': {'endpoints': ['DILI'], 'rows': ['CCO', 'CCN']}})
+    bound = asyncio.run(propose_read(ReadModel(read, {'display_producing_model': visible}), 'native', query,
+        {'admet': {'endpoints': ['DILI'], 'rows': ['CCO', 'CCN']}}, timeout_seconds=5, max_tokens=400, input_budget=None))
     assert bound and bound['field'] == 'value'
     answer = read_result(view, bound, enable_tools=False)
     assert answer['status'] == 'completed' and '校准' in answer['content']
     assert ('v-fixture' in answer['content']) is visible
     assert ('ADMET-AI' in answer['content']) is visible
     assert view.entry['candidate_evidence']['candidates'][1]['admet']['model_version'] == 'v-fixture'
+
+
+@pytest.mark.parametrize('utterance,reference,accepted', [
+    ('这些概率是哪套软件给的？','哪套软件给的',True),
+    ('“来源”这个词能换个说法吗？','来源',False),
+    ('先别说是谁算的。','是谁算的',False),
+], ids=['indirect', 'editing', 'declined'])
+def test_pi_resolves_optional_producing_model(evidence, utterance, reference, accepted):
+    from src.web.result_readback import propose_read, read_result
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_result_readback import ReadModel
+    question = '解释第二项的 DILI 分数。' + utterance
+    model = ReadModel(dict(source='admet', field='value', endpoints=['DILI'], positions=[2],
+                           include_explanation=True, model_source_ref=reference),
+                      {'display_producing_model': accepted})
+    view = WebTurnProjection(question, 'owner', [{'candidate_evidence': evidence}])
+    bound = asyncio.run(propose_read(model, 'native', question,
+        {'admet': {'endpoints': ['DILI'], 'rows': ['CCO','CCN']}}, timeout_seconds=5, max_tokens=400, input_budget=None))
+    reply = read_result(view, bound, enable_tools=False)
+    assert reply['status'] == 'completed' and '0.40007' in reply['content']
+    assert ('v-fixture' in reply['content']) is accepted
+    assert ('ADMET-AI' in reply['content']) is accepted
+
+
+@pytest.mark.parametrize('reference,approved', [('哪套软件给的',True), ('来源',False)])
+@pytest.mark.parametrize('wire', ['native', 'json'])
+@pytest.mark.parametrize('entry', ['consultation', 'table'])
+def test_web_read_uses_only_reviewed_model_metadata(actual_app, evidence, reference, approved, wire, entry):
+    question = '解释第二项的 DILI 分数。' + ('这些概率是哪套软件给的？' if approved else '“来源”这个词能换个说法吗？')
+    read = dict(source='admet', field='value', endpoints=['DILI'], positions=[2], scope='existing',
+                remaining='', include_explanation=True, model_source_ref=reference)
+    seen = []
+    async def decide(payload):
+        raw = payload['messages'][-1]['content']
+        if raw == question:
+            seen.append('consultation')
+            answer = read
+        elif 'catalog' in json.loads(raw):
+            seen.append('table')
+            assert 'admet' in json.loads(raw)['catalog']
+            answer = read
+        else:
+            assert json.loads(raw) == {'question': question, 'reference': reference}
+            seen.append('review')
+            answer = {'display_producing_model': approved}
+        return dict(version='1', action='finish', response_kind='chat', evidence_ids=[], text=json.dumps(answer))
+    async def run():
+        async with actual_app(ordinary_policy=None, wire=wire, respond=decide) as app:
+            async with ActualSocket(app.app, await cookie_for(app.app)) as socket:
+                await socket.ready()
+                sender, = app.app.decision_runtime.sockets
+                evidence['session_id'] = sender.scope['agent_session_id']
+                evidence['candidates'][0]['admet']['model_version'] = 'other-row-version'
+                if entry == 'table':
+                    evidence['read_focus'] = {'positions': [2], 'endpoints': ['DILI']}
+                sender.scientific_memory[:] = [{'candidate_evidence': evidence}]
+                frames = await socket.turn({'message': question, 'enable_rag':False})
+                assert seen == [entry, 'review']
+                assert '0.40007' in frames[-1]['content']
+                assert ('v-fixture' in frames[-1]['content']) is approved
+                assert 'other-row-version' not in frames[-1]['content']
+                assert len(app.calls) == 2 and not any(frame.get('tool_result_sequence') for frame in frames)
+                assert not app.claims and not app.protocol_errors
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('case', ['absent', 'unbound', 'budget', 'timeout', 'malformed', 'extra', 'numeric', 'tool'])
+def test_unverified_optional_metadata_preserves_the_score(evidence, case):
+    from src.agent.contracts.decision import ToolDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.web.result_readback import propose_read, read_result
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_result_readback import ReadModel
+    question = '解释第二项的 DILI 分数。可以知道是哪套软件给的吗？'
+    read = dict(source='admet', field='value', endpoints=['DILI'], positions=[2], include_explanation=True)
+    if case != 'absent':
+        read['model_source_ref'] = '问题中没有这几个字' if case == 'unbound' else '哪套软件给的'
+    response = {'malformed': [], 'extra': {'display_producing_model': True, 'version': 'invented'},
+                'numeric': {'display_producing_model': 1}, 'tool': DecisionResponse(ToolDecision(version='1',
+                    action='tool', tool_name='admet_predictor', arguments={}, purpose='redo'), None, 'review', {})}
+    class Model(ReadModel):
+        async def decide(self, messages, **options):
+            if case == 'timeout' and self.calls:
+                self.calls.append(messages)
+                raise asyncio.TimeoutError()
+            return await super().decide(messages, **options)
+    model = Model(read, response.get(case, {}))
+    bound = asyncio.run(propose_read(model, 'native', question,
+        {'admet': {'endpoints':['DILI'], 'rows':['CCO','CCN']}}, timeout_seconds=5, max_tokens=400,
+        input_budget=None, reserve_review=lambda: case != 'budget'))
+    reply = read_result(WebTurnProjection(question, 'owner', [{'candidate_evidence':evidence}]), bound, enable_tools=False)
+    assert '0.40007' in reply['content'] and 'v-fixture' not in reply['content'] and reply['status'] == 'completed'
+    assert len(model.calls) == (1 if case in ('absent','unbound','budget') else 2)
+
+
+def test_pi_can_confirm_attribution_with_a_named_review_decision():
+    from src.agent.admet_readback import review_model_source
+    from src.agent.contracts.decision import ToolDecision
+    from src.agent.decision_transport import DecisionResponse
+    from tests.agent.test_result_readback import ReadModel
+    model = ReadModel(DecisionResponse(ToolDecision(version='1', action='tool',
+        tool_name='review_model_attribution', arguments={'display_producing_model':True}, purpose='review display'),
+        None, 'review', {}))
+    read = {'model_source_ref':'who computed the scores'}
+    result = asyncio.run(review_model_source(model, 'native', 'Tell me who computed the scores.', read,
+        timeout_seconds=5, max_tokens=180, input_budget=None))
+    assert result == read and len(model.calls) == 1
 
 
 def test_acknowledgement_carries_admet_focus_only_for_its_owner(evidence):
@@ -746,11 +863,85 @@ def test_acknowledgement_carries_admet_focus_only_for_its_owner(evidence):
     assert 'candidate_evidence' not in WebTurnProjection.readback_facts([selected.entry], 'other')
 
 
+@pytest.mark.parametrize('focus', [False, True], ids=['consultation', 'table'])
+@pytest.mark.parametrize('phrasing,format_fields,expected', [
+    ('保存的每一位照抄给我，别截短。', {'precision': 'stored'}, '0.4000712345678912'),
+    ('不用完整精度，别显示那么多位。', {}, '0.40007123'),
+    ('给我小数点后四位就行。', {'precision': 4}, '0.4001'),
+], ids=['stored', 'declined', 'decimal-places'])
+def test_current_turn_selects_the_display_precision(actual_app, evidence, focus, phrasing, format_fields, expected):
+    question = '第二项 DILI，' + phrasing
+    value = 0.4000712345678912
+    read = dict(source='admet', field='value', endpoints=['DILI'], positions=[2],
+                scope='existing', remaining='', **format_fields)
+    async def respond(payload):
+        return chat_decision(json.dumps(read))
+    async def run():
+        async with actual_app(ordinary_policy=None, respond=respond) as app:
+            async with ActualSocket(app.app, await cookie_for(app.app)) as socket:
+                await socket.ready()
+                sender, = app.app.decision_runtime.sockets
+                evidence['session_id'] = sender.scope['agent_session_id']
+                evidence['candidates'][1]['admet']['endpoints']['DILI']['value'] = value
+                if focus:
+                    evidence['read_focus'] = {'positions': [2], 'endpoints': ['DILI']}
+                sender.scientific_memory[:] = [{'candidate_evidence': evidence}]
+                frames = await socket.turn({'message': question, 'enable_rag': False})
+                assert frames[-1]['status'] == 'completed', frames[-1]['content']
+                assert f'为 {expected}。' in frames[-1]['content']
+                assert 'CCN' in frames[-1]['content'] and 'CCO' not in frames[-1]['content']
+                retained = sender.scientific_memory[-1]['candidate_evidence']['candidates']
+                assert retained[1]['admet']['endpoints']['DILI']['value'] == value
+                assert len(app.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('precision', [True, -1, 17, 2.5, '4', {}, None])
+def test_read_rejects_invalid_precision(precision):
+    from src.agent.admet_readback import valid_admet_read
+    read = dict(source='admet', field='value', positions=[1], endpoints=['DILI'],
+                scope='existing', remaining='', precision=precision)
+    assert not valid_admet_read(read)
+
+
+def test_read_uses_original_cells_for_a_formatted_difference(evidence):
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    query = '第二项减去第一项，整段只给账面上的数字。'
+    read = dict(source='admet', field='subtract', positions=[2, 1], endpoints=['DILI'],
+                scope='existing', remaining='', minuend=2, subtrahend=1, precision=4, values_only=True)
+    evidence['candidates'][0]['admet']['endpoints']['DILI']['value'] = 0.400049
+    evidence['candidates'][1]['admet']['endpoints']['DILI']['value'] = 0.400051
+    view = WebTurnProjection(query, 'owner', [{'candidate_evidence': evidence}])
+    answer = read_result(view, read, enable_tools=False)
+    assert '= 0.0000。' in answer['content']
+    assert '最高' not in answer['content']
+
+
+@pytest.mark.parametrize('selection,expected', [
+    (dict(mention=2, position=2, endpoint='DILI'), '第二项为 0.400071234。'),
+    (dict(mention=2, position=3, endpoint='DILI'), '第二项为 0.400071。'),
+    (dict(mention=2, position=2, endpoint='hERG'), '第二项为 0.400071。'),
+])
+def test_matching_rounded_scores_need_a_verified_cell_and_mention(evidence, selection, expected):
+    from src.agent.admet_readback import format_prediction_prose
+    from tests.agent.test_result_readback import ReadModel
+    rows = evidence['candidates']
+    rows[0]['admet']['endpoints']['DILI']['value'] = 0.400071213
+    rows[1]['admet']['endpoints']['DILI']['value'] = 0.400071234
+    model = ReadModel(dict(precision='stored', cells=[selection]))
+    answer = '假设界限为 0.400071。第二项为 0.400071。'
+    result = asyncio.run(format_prediction_prose(model, 'native', '把第二项的每位照抄给我。', answer, rows,
+        timeout_seconds=3, max_tokens=250, input_budget=None, reserve=None))
+    assert result == '假设界限为 0.400071。' + expected
+    assert len(model.calls) == 1
+
+
 def test_explicit_ordinal_wins_over_incorrect_model_row_and_honors_full_precision(evidence):
     from src.web.web_business import WebTurnProjection
     evidence['candidates'][1]['admet']['endpoints']['DILI']['value'] = .4000712345678912
     turn = WebTurnProjection('第二个的 DILI 是多少？保留完整精度。', 'owner', [{'candidate_evidence': evidence}])
-    answer = turn.read_admet('value', ['DILI'], [1])
+    answer = turn.read_admet('value', ['DILI'], [1], precision='stored')
     assert '.4000712345678912' in answer['content'] and 'CCO' not in answer['content']
 
 
@@ -814,7 +1005,7 @@ def test_explicit_values_only_format_omits_comparison(evidence):
     from src.web.web_business import WebTurnProjection
     turn = WebTurnProjection('按第二个、第一个的顺序，只列 DILI 数值，不要比较。', 'owner',
                              [{'candidate_evidence': evidence}])
-    answer = turn.read_admet('compare', ['DILI'], [2, 1])
+    answer = turn.read_admet('compare', ['DILI'], [2, 1], values_only=True)
     assert all(term in answer['content'] for term in ('0.40007', '0.40008'))
     assert not any(term in answer['content'] for term in ('最高', '最低'))
 
@@ -824,7 +1015,7 @@ def test_values_only_keeps_explicit_endpoint_sort(evidence, direction, labels):
     from src.web.web_business import WebTurnProjection
     turn = WebTurnProjection(f'所有候选按 DILI {direction}排列，只列出数值。', 'owner',
                              [{'candidate_evidence': evidence}])
-    answer = turn.read_admet('compare', ['DILI'], [1, 2], directions=['lower' if direction == '升序' else 'higher'])
+    answer = turn.read_admet('compare', ['DILI'], [1, 2], values_only=True, directions=['lower' if direction == '升序' else 'higher'])
     assert answer['status'] == 'completed'
     assert answer['content'].index(f'候选 {labels[0]}') < answer['content'].index(f'候选 {labels[1]}')
     assert direction in answer['content'] and not any(term in answer['content'] for term in ('最高', '最低'))

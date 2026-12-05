@@ -101,27 +101,16 @@ def verify_herg_sources():
     return {'content': content, 'status': 'partial', 'source_record': record}
 
 
-def model_source_followup(query, session_id, history, *, enable_tools):
-    match = re.fullmatch(
-        r'\s*(?:请)?(?:核查|核实|查证)(?:刚才|上一轮)(?:这个|的)?\s*hERG\s*'
-        r'模型的训练标签定义(?:和|与|及)原始文献[，,]\s*(?:给出|提供)可访问来源[。.?？]?'
-        r'(?:\s*找不到就说未核实[，,]\s*不要凭经验补\s*IC50\s*截点[，,]\s*也不要重新预测[。.]?)?\s*',
-        query, re.I)
-    if not match:
-        return None
+def linked_herg_prediction(session_id, history):
+    from src.agent.admet_readback import prediction_has_dataset
     evidence = history[-1].get('candidate_evidence') if history else None
-    rows = (evidence.get('candidates', []) if isinstance(evidence, dict)
-            and session_id and evidence.get('session_id') == session_id and evidence.get('trace_id') else [])
-    linked = [row for row in rows if row.get('admet', {}).get('model_version') == '1.4.0'
-        and row.get('admet', {}).get('endpoints', {}).get('hERG', {}).get('dataset_url') == HERG_URL
-        and any(source.get('tool_name') == 'admet_predictor' and source.get('evidence_id')
-                for source in row.get('sources', []))]
-    if not rows or len(linked) != len(rows):
-        return {'content': '当前会话缺少可追溯到该 hERG 模型的数据集来源记录；训练标签和原始文献未核实。'
-                '本次未重新预测，也未用其他模型的资料代替。', 'status': 'partial'}
-    if not enable_tools:
-        return {'content': '当前工具未启用，本次未检索来源；训练标签和原始文献未核实。', 'status': 'partial',
-                'reused_evidence': evidence}
-    result = verify_herg_sources()
-    result['reused_evidence'] = evidence
-    return result
+    if prediction_has_dataset(evidence, session_id, endpoint='hERG', version='1.4.0', url=HERG_URL):
+        return evidence
+
+
+def verified_dataset_record(previous, prediction, session_id):
+    saved = previous.get('model_source_evidence')
+    if (prediction and isinstance(saved, dict) and saved.get('session_id') == session_id
+            and saved.get('prediction_trace_id') == prediction['trace_id'] and saved.get('dataset_url') == HERG_URL
+            and saved.get('dataset_status') == 'verified' and isinstance(saved.get('content'), str)):
+        return saved

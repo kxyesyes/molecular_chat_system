@@ -20,7 +20,6 @@ from src.agent.contracts import (
     AgentResult, CandidateSet, ObservationStatus, RunOutcome,
     AgentErrorCode, AgentExecutionError,
 )
-from src.agent.routing.hybrid import SMILES_PATTERN
 from src.agent.runtime.allocation import (
     AllocationScope, AllocationStopped,
     DEFAULT_ALLOCATION_TIMEOUT_SECONDS, DEFAULT_ALLOCATION_PROGRESS_SECONDS,
@@ -873,71 +872,6 @@ class ChatHandler:
             "message": message
         }))
 
-    @staticmethod
-    def _route_clarification(route_decision) -> str:
-        if not route_decision or not route_decision.requires_confirmation:
-            return ""
-        reasons = " ".join(route_decision.reasons)
-        if "target_clarification_required" in route_decision.reasons:
-            from src.agent.contracts.target_request import TARGET_CLARIFICATION
-
-            return TARGET_CLARIFICATION
-        if "target_reference_required" in route_decision.reasons:
-            return "请提供已确认的靶点名称或 UniProt 标识；当前没有可绑定的排名靶点，不能猜测或运行对接。"
-        if "target_subtype_clarification_required" in route_decision.reasons:
-            return "请明确要查询的具体靶点亚型或 UniProt 标识；不同亚型的结构不能混用。本次未生成分子或运行对接。"
-        if "invalid SMILES" in reasons:
-            return (
-                "你提供的 SMILES 无效，请检查并更正结构后重试。"
-                "本次未进行科学计算，没有计算 LogP、QED、pIC50 或 binding energy（结合能）。"
-            )
-        if "SMILES validation is unavailable" in reasons:
-            return (
-                "当前无法使用科学验证组件校验 SMILES，请稍后重试。"
-                "本次未进行科学计算，没有计算 LogP、QED、pIC50 或 binding energy（结合能）。"
-            )
-        if "SMILES" in reasons:
-            return (
-                "要进行真实、可追溯的分子性质计算，请提供该分子的有效 "
-                "SMILES。收到结构后，系统会调用 RDKit 计算，而不会由语言模型"
-                "猜测数值。"
-            )
-        if route_decision.selected_skill == "docking_simulation":
-            return "请提供明确的配体 SMILES/文件、受体结构及对接口袋参数（center/size）；输入不足，本次未运行对接。"
-        return ""
-
-    @staticmethod
-    def _molecular_input_clarification(molecular_input) -> str:
-        if not molecular_input.blocks_execution:
-            return ""
-        if molecular_input.validation_available:
-            return (
-                "你提供的 SMILES 无效，请检查并更正结构后重试。"
-                "本次未进行科学计算，没有计算 LogP、QED、pIC50 或 binding energy（结合能）。"
-            )
-        return (
-            "当前无法使用科学验证组件校验 SMILES，请稍后重试。"
-            "本次未进行科学计算，没有计算 LogP、QED、pIC50 或 binding energy（结合能）。"
-        )
-
-    @staticmethod
-    def _should_use_legacy_rag(message: str) -> bool:
-        lower = message.lower()
-        return bool(SMILES_PATTERN.search(message)) or any(
-            marker in lower
-            for marker in (
-                "smiles",
-                "相似分子",
-                "类似分子",
-                "知识库",
-                "检索",
-                "搜索",
-                "rag",
-                "similar molecule",
-                "knowledge base",
-            )
-        )
-    
     def _format_rag_context(self, molecules: List[Dict[str, Any]]) -> str:
         return prompt_builder.format_budgeted_rag_context(
             molecules, config=self.config, formatter=format_rag_context,

@@ -767,7 +767,8 @@ def prepare_with_intent(envelope, assessment, intent, *, history, capability_sna
             # Task1 does not revalidate instances: validate the exact plain fields,
             # including constructed/copied instances, with its strict schema.
             proposal = OrdinaryIntent.model_validate(dict(vars(intent)), strict=True)
-            if (proposal.unresolved or proposal.kind in {'mixed', 'uncertain'}
+            if (proposal.unresolved or proposal.history_relation == 'prior_candidate_results'
+                    or proposal.kind in {'mixed', 'uncertain'}
                     or (proposal.history_relation == 'prior_ordinary_turn' and not kept)):
                 raise DecisionAdmissionError('request_clarification_required')
             intent_kind = proposal.kind

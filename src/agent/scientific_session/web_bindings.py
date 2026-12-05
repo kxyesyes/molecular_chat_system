@@ -162,6 +162,9 @@ class WebBindingResolver:
             self._reply_molecules(self._input_journal.context(turn).query)
 
     def _reply_molecules(self, query):
+        if self.requirements.request['metadata'].get('local_search_topic_required') is True:
+            # A reply is text for the pending search. Validate it if Pi chooses retrieval.
+            return None
         steps = self.requirements.steps
         # Only a direct molecular-input action can consume an added structure.
         # Generated-candidate dependants must not silently ignore a new seed.
@@ -364,6 +367,13 @@ class WebBindingResolver:
                 raise DecisionBoundaryError(_ERROR)
             resolved = values[0]
         if name == 'rag_search':
+            if original.metadata.get('local_search_topic_required') is True:
+                from src.agent.contracts.retrieval_scope import local_retrieval_in_scope, retrieval_operations_in_scope
+                replies = [self._input_journal.context(index).query for index in range(1, turn + 1)]
+                resolved = '\n'.join([original.query, *replies])
+                if (not replies or not local_retrieval_in_scope(resolved)
+                        or not all(retrieval_operations_in_scope(reply, topic_reply=True) for reply in replies)):
+                    raise DecisionBoundaryError('web_clarification_changes_request')
             count = original.metadata.get('rag_count', 3)
             if type(count) is not int or not 1 <= count <= 50:
                 raise DecisionBoundaryError(_ERROR)

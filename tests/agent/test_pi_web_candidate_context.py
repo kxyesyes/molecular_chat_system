@@ -43,6 +43,10 @@ def test_read_only_literature_turn_preserves_owned_prediction_context(actual_app
         'hit_count': 1, 'articles': [{'pmid': '27379394', 'pmcid': None, 'open_access': False}]})
     seen = []
     async def respond(payload):
+        raw = payload['messages'][-1]['content']
+        if raw.startswith('{') and 'fulltext' in json.loads(raw).get('catalog', {}):
+            return dict(version='1', action='tool', tool_name='read_displayed_result',
+                arguments={'source':'fulltext', 'pmid':'27379394', 'field':'passages'}, purpose='read paper')
         marker = '. Immutable result requirements (not a tool sequence): '
         prompt = next(m['content'] for m in payload['messages'] if marker in (m.get('content') or ''))
         requirements = json.loads(prompt.split(marker, 1)[1])
@@ -66,7 +70,7 @@ def test_read_only_literature_turn_preserves_owned_prediction_context(actual_app
                     assert stored['candidate_evidence'] == prior
                 else:
                     assert 'candidate_evidence' not in stored
-                assert not bundle.calls
+                assert len(bundle.calls) == 1  # Only Pi's read selection.
                 frames = await socket.turn({'message': '回到之前那个分子，hERG 和 DILI 的原预测值各是多少？'
                                             '只回答已有记录，不要重新计算。', 'enable_rag': False})
                 assert frames[-1]['status'] == 'completed'
@@ -171,6 +175,223 @@ def test_summary_of_selected_property_row_is_read_only_and_preserves_navigation(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('question,case', [
+    ('基于刚才的结果，这个分子在后续优化中应优先关注哪些性质？请说明依据和还需要哪些实验数据。', 'single'),
+    ('手头只有刚才这组数。你会先验证哪项性质，再决定这个分子怎么改？', 'single'),
+    ('基于刚才的结果，这个分子在后续优化中应优先关注哪些性质？请说明依据和还需要哪些实验数据。', 'multiple'),
+    ('手头只有刚才这组数。你会先验证哪项性质，再决定这个分子怎么改？', 'foreign'),
+    ('手头只有刚才这组数。你会先验证哪项性质，再决定这个分子怎么改？', 'unverified'),
+])
+def test_home_discusses_design_with_only_owned_calculations(actual_app, question, case):
+    from tests.agent.ordinary_chat_fixtures import intent_http_response
+    deliveries = []
+    async def respond(payload):
+        system = '\n'.join(message['content'] for message in payload['messages'] if message['role'] == 'system')
+        if 'Classify the entire unchanged current request' in system:
+            relation = 'prior_candidate_results' if 'history_relation=prior_candidate_results' in system else 'none'
+            return intent_http_response('general_knowledge', history_relation=relation)
+        marker = '. Immutable result requirements (not a tool sequence): '
+        if marker not in system:
+            return chat_decision(json.dumps({'route': 'new_work'}))
+        instruction = next(message['content'] for message in payload['messages'] if marker in message['content'])
+        requirements = json.loads(instruction.split(marker, 1)[1])
+        assert requirements['steps'] == []
+        context = requirements['request']['metadata'].get('prior_candidate_context') or {}
+        rows = context.get('candidates', [])
+        if case == 'single':
+            assert [(r['canonical_smiles'], r['properties']) for r in rows] == [
+                ('CCO', {'molecular_weight': 46.07, 'logp': -0.001})]
+            answer = 'CCO 的计算 logP 为 -0.001。若项目受溶解度限制，可以先测溶解度再决定是否改结构。'
+        elif case == 'multiple':
+            assert [r['canonical_smiles'] for r in rows] == ['CCO', 'CCN']
+            assert not context.get('selected_smiles')
+            answer = '你指的是 CCO 还是 CCN？'
+        else:
+            assert not any(r.get('properties') for r in rows)
+            if case == 'foreign':
+                assert not rows
+            answer = '需要先明确分子和已有的实测或计算依据。'
+        deliveries.append(answer)
+        return chat_decision(answer)
+
+    async def run():
+        async with actual_app(ordinary_policy=None, respond=respond) as app:
+            async with ActualSocket(app.app, await cookie_for(app.app)) as socket:
+                await socket.ready()
+                sender, = app.app.decision_runtime.sockets
+                owner = sender.scope['agent_session_id']
+                data = [{'smiles': 'CCO', 'properties': {'molecular_weight': 46.07, 'logp': -0.001}}]
+                if case == 'multiple':
+                    data.append({'smiles': 'CCN', 'properties': {'molecular_weight': 45.08, 'logp': -0.035}})
+                evidence = accepted_candidate_evidence({'trace_id': 'properties', 'tool_result_sequence': [
+                    observation('property_calculator', data, 'descriptor-calculation')]}, '计算性质',
+                    'foreign' if case == 'foreign' else owner)
+                if case == 'unverified':
+                    evidence['candidates'][0]['sources'] = []
+                sender.scientific_memory[:] = [{'candidate_evidence': deepcopy(evidence)}]
+                frames = await socket.turn({'message': question, 'enable_rag': False})
+                assert len(deliveries) == 1, (frames[-1].get('content'), app.protocol_errors)
+                assert frames[-1]['content'] == deliveries[0]
+                assert not any(f.get('tool_result_sequence') or f.get('phase') == 'running' for f in frames)
+                assert not app.protocol_errors
+                if case in ('single', 'multiple'):
+                    assert sender.scientific_memory[-1]['candidate_evidence'] == evidence
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('binding', ['card', 'row', 'twice', 'standalone', 'old-card'])
+def test_home_selected_admet_keeps_only_its_originating_batch(actual_app, binding):
+    from src.agent.contracts import AgentContext, AgentResult
+    from src.agent.contracts.resolved_molecule import ResolvedScientificMolecule
+    from src.system.scientific_contracts import ToolProvenance, ToolResult
+    from src.system.scientific_status import RunOutcome
+    from tests.agent.ordinary_chat_fixtures import intent_http_response
+
+    from tests.agent.test_candidate_evidence_followup import QUERY
+    question = {'card': QUERY, 'twice': '两次补测之后，按开始时的顺序报告覆盖情况。'}.get(
+        binding, '回头看整批，哪些候选已经有筛查摘要，哪些还有数据要补？')
+    deliveries = []
+
+    async def respond(payload):
+        prompt = '\n'.join(m['content'] for m in payload['messages'] if m['role'] == 'system')
+        if 'Classify the entire unchanged current request' in prompt:
+            assert 'originating batch (2 rows)' in prompt
+            return intent_http_response('general_knowledge', history_relation='prior_candidate_results')
+        marker = '. Immutable result requirements (not a tool sequence): '
+        if marker not in prompt:
+            return chat_decision(json.dumps({'route': 'new_work'}))
+        instruction = next(m['content'] for m in payload['messages'] if marker in m['content'])
+        requirements = json.loads(instruction.split(marker, 1)[1])
+        assert not requirements['steps']
+        record = requirements['request']['metadata']['prior_candidate_context']
+        focus, hits = ('CO', 0) if binding == 'twice' else ('CCN', 3)
+        assert [r['canonical_smiles'] for r in record['candidates']] == [focus]
+        assert record['candidates'][0]['admet_summary'] == {'total_endpoints': 49, 'risk_count': hits}
+        rows = record['batch_review']
+        assert [r['canonical_smiles'] for r in rows] == ['CO', 'CCN']
+        assert 'admet' not in record['candidates'][0]
+        assert rows[1]['admet_summary'] == {'total_endpoints': 49, 'risk_count': 3}
+        assert rows[1]['summary_source'] == 'follow_up_prediction'
+        if binding == 'twice':
+            assert rows[0]['summary_status'] == 'recorded' and rows[0]['admet_summary']['risk_count'] == 0
+            assert rows[0]['summary_source'] == 'follow_up_prediction'
+            deliveries.append('第一个 CO 有摘要，零命中；第二个 CCN 有摘要，三项命中。')
+        else:
+            assert 'admet_summary' not in rows[0] and rows[0]['summary_status'] == 'not_recorded'
+            deliveries.append('只有第二个 CCN 有预测摘要，49 个端点中有 3 项命中筛查阈值。第一个 CO 缺少预测。')
+        return chat_decision(deliveries[-1])
+
+    async def run():
+        async with actual_app(ordinary_policy=None, respond=respond) as app:
+            async with ActualSocket(app.app, await cookie_for(app.app)) as socket:
+                await socket.ready()
+                sender, = app.app.decision_runtime.sockets
+                owner = sender.scope['agent_session_id']
+                def batch(trace, names):
+                    data = [{'smiles': name, 'properties': {'molecular_weight': 40, 'logp': 1}} for name in names]
+                    return accepted_candidate_evidence({'trace_id': trace, 'tool_result_sequence': [
+                        observation('property_calculator', data, 'props-' + trace)]}, '计算性质', owner)
+                old, current = batch('old', ['CCO', 'CCN']), batch('new', ['CO', 'CCN'])
+                table = {'session_id': owner, 'trace_id': 'new', 'evidence_id': 'props-new',
+                         'rows': [{'smiles': r['canonical_smiles'], **r['properties']} for r in current['candidates']]}
+                if binding == 'row':
+                    table['rows'][1]['smiles'] = 'NCC'
+                    current['candidates'].reverse()
+                prior = [{'candidate_evidence': old}, {'candidate_evidence': current, 'batch_property_evidence': table}]
+                update = WebTurnProjection('补测 ADMET', owner, prior)
+                ctx = AgentContext(update.query, 'supplement', session_id=owner)
+                if binding in ('card', 'twice', 'old-card'):
+                    ctx.resolved_molecule = ResolvedScientificMolecule(
+                        'old' if binding == 'old-card' else 'new', 'display', '1', 'obs', 'c2', 'CCN')
+                elif binding == 'row':
+                    ctx.metadata['selected_prediction'] = {'tool': 'admet_predictor', 'rows': {'2': 'NCC'},
+                                                          'row_count': 2, 'smiles': ['NCC']}
+                receipt = ToolResult.success_result('admet_predictor', [{'smiles': 'CCN', 'admet': {
+                    'total_endpoints': 49, 'risk_count': 3}}], quality={'validated': True, 'evidence_id': 'admet'},
+                    provenance=ToolProvenance('admet_predictor', input_digest='admet'))
+                update.capture(AgentResult('supplement', True, 'done', tool_results=[receipt],
+                               final_answer='done', outcome=RunOutcome.COMPLETED,
+                               metadata={'binding_profile': 'medchat-web-v1'}), context=ctx)
+                saved = WebTurnProjection.readback_facts([update.entry], owner)
+                if binding in ('standalone', 'old-card'):
+                    assert 'batch_review' not in saved['candidate_evidence']
+                    return
+                if binding == 'twice':
+                    update = WebTurnProjection('补测另一个', owner, [saved])
+                    ctx = AgentContext(update.query, 'supplement-2', session_id=owner, resolved_molecule=
+                        ResolvedScientificMolecule('new', 'display', '1', 'obs', 'c1', 'CO'))
+                    receipt = ToolResult.success_result('admet_predictor', [{'smiles': 'CO', 'admet': {
+                        'total_endpoints': 49, 'risk_count': 0}}], quality={'validated': True, 'evidence_id': 'admet-2'},
+                        provenance=ToolProvenance('admet_predictor', input_digest='admet-2'))
+                    update.capture(AgentResult('supplement-2', True, 'done', tool_results=[receipt], final_answer='done',
+                        outcome=RunOutcome.COMPLETED, metadata={'binding_profile': 'medchat-web-v1'}), context=ctx)
+                    saved = WebTurnProjection.readback_facts([update.entry], owner)
+                sender.scientific_memory[:] = [saved]
+                frames = await socket.turn({'message': question, 'enable_rag': False})
+                assert deliveries == [frames[-1].get('content')], (frames[-1], app.protocol_errors)
+                assert app.app.agent_state_store.get_tool_executions(result_of(frames)['trace_id']) == []
+                assert sender.scientific_memory[-1]['candidate_evidence'] == saved['candidate_evidence']
+    asyncio.run(run())
+
+
+def test_reviewed_ranking_consultation_binds_exact_message_and_never_grants_tools():
+    from src.web.decision_request import DecisionAdmissionError
+    query = '这两个为什么拉开了差距？'
+    payload = {'message': query}
+    kwargs = dict(session_id='rank-owner', trace_id='rank-turn', tool_free_consultation=True)
+    prepared = prepare_web_request(payload, reviewed_consultation_query=query, **kwargs)
+    assert prepared.request_kind == 'chat' and not prepared.allowed_tools and not prepared.required_tools
+    for stale in (None, '另一条问题'):
+        with pytest.raises(DecisionAdmissionError, match='consultation_requires_clarification'):
+            prepare_web_request(payload, reviewed_consultation_query=stale, **kwargs)
+
+
+@pytest.mark.parametrize('question', [
+    '为什么候选 2 排在候选 1 之前？',
+    '这两个为什么拉开了差距？',
+    '刚才那批里候选2比候选1排名高，差在哪一项？',
+    '候选2的 ADMET 得分是 0.8，这是否说明它完全安全？',
+])
+def test_home_uses_published_ranking_for_free_form_discussion(actual_app, question):
+    from tests.agent.ordinary_chat_fixtures import intent_http_response
+    from tests.agent.test_candidate_evidence_followup import generated_ranking_record
+    deliveries = []
+
+    async def respond(payload):
+        system = '\n'.join(m['content'] for m in payload['messages'] if m['role'] == 'system')
+        if 'Classify the entire unchanged current request' in system:
+            assert '2 displayed rows' in system and 'weighted contributions' in system
+            return intent_http_response('general_knowledge', history_relation='prior_candidate_results')
+        marker = '. Immutable result requirements (not a tool sequence): '
+        if marker not in system:
+            return chat_decision(json.dumps({'route': 'new_work'}))
+        prompt = next(m['content'] for m in payload['messages'] if marker in m['content'])
+        requirements = json.loads(prompt.split(marker, 1)[1])
+        assert requirements['steps'] == []
+        rows = requirements['request']['metadata']['prior_candidate_context']['candidates']
+        assert [r['canonical_smiles'] for r in rows] == ['CCO', 'CCN']
+        assert [r['ranking']['rank'] for r in rows] == [2, 1]
+        assert [r['ranking']['components']['properties']['contribution'] for r in rows] == [.3, .4]
+        answer = '第 2 个 CCN 的性质分项贡献 0.4，第 1 个 CCO 为 0.3。ADMET 分项 0.8 不能证明安全。'
+        deliveries.append(answer)
+        return chat_decision(answer)
+
+    async def run():
+        async with actual_app(ordinary_policy=None, respond=respond) as app:
+            async with ActualSocket(app.app, await cookie_for(app.app)) as socket:
+                await socket.ready()
+                sender, = app.app.decision_runtime.sockets
+                record = generated_ranking_record(sender.scope['agent_session_id'])
+                record['candidates'].reverse()
+                sender.scientific_memory[:] = [{'candidate_evidence': deepcopy(record)}]
+                frames = await socket.turn({'message': question, 'enable_rag': False})
+                assert deliveries == [frames[-1].get('content')], (frames[-1], app.protocol_errors)
+                assert sender.scientific_memory[-1]['candidate_evidence'] == record
+                assert app.app.agent_state_store.get_tool_executions(result_of(frames)['trace_id']) == []
+                assert not app.protocol_errors
+    asyncio.run(run())
+
+
 def test_candidate_context_retains_requested_values_and_units_without_authority():
     evidence = candidate_evidence('owner')
     projection = WebTurnProjection(QUESTION, 'owner', [{'candidate_evidence': evidence}])
@@ -192,6 +413,7 @@ def test_candidate_context_preserves_calculations_and_invalid_prediction_status(
     evidence = candidate_evidence('owner')
     evidence['query'] = '比较 CCO 和 CCN 的 ADMET。'
     evidence['candidates'][0]['properties'] = {'molecular_weight': 46.069, 'logp': -.0014}
+    evidence['candidates'][0]['sources'].append({'tool_name': 'property_calculator', 'evidence_id': 'calculation'})
     evidence['candidates'][1]['admet']['endpoints'].pop('hERG')
     evidence['candidates'][1]['admet']['invalid_endpoints'] = ['hERG']
     context = WebTurnProjection(QUESTION, 'owner', [{'candidate_evidence': evidence}]).model_candidate_context()
@@ -314,14 +536,25 @@ def test_known_endpoint_label_is_presented_without_changing_evidence(actual_app,
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('precision', ['', '请保留完整精度。', '不要四舍五入。', 'Use full precision.'])
+@pytest.mark.parametrize('precision', ['', '每一位都照抄，别截短。', '不用完整精度。', 'Use full precision.'])
 @pytest.mark.parametrize('rendered', ['0.8547625064849853', '0.854763'])
 def test_prediction_prose_rounds_owned_values_only_and_honors_raw_request(actual_app, precision, rendered):
+    wants_original = precision in ('每一位都照抄，别截短。', 'Use full precision.')
     value = .8547625064849853
     prompts = []
     answer = (f'第一个分子的 DILI：{rendered}；阈值 0.5。'
               '未记录的假设值是 0.123456789 和 -0.8547625064849853。')
     async def respond(payload):
+        raw = payload['messages'][-1]['content']
+        if raw.startswith('{'):
+            data = json.loads(raw)
+            assert data['question'] == '请复述刚才第一个分子的 DILI 分数。' + precision
+            assert data['answer'] == answer
+            assert data['mentions'] == [{'mention': 1, 'literal': rendered,
+                                         'cells': [{'position': 1, 'endpoint': 'DILI'}]}]
+            choice = dict(precision='stored' if wants_original else 'default',
+                          cells=[dict(mention=1, position=1, endpoint='DILI')])
+            return chat_decision(json.dumps(choice))
         marker = '. Immutable result requirements (not a tool sequence): '
         prompt = next(m['content'] for m in payload['messages'] if marker in (m.get('content') or ''))
         requirements = json.loads(prompt.split(marker, 1)[1])
@@ -343,7 +576,7 @@ def test_prediction_prose_rounds_owned_values_only_and_honors_raw_request(actual
                 frames = await socket.turn({'message': '请复述刚才第一个分子的 DILI 分数。' + precision,
                                             'enable_rag': False})
                 assert frames[-1]['status'] == 'completed', frames[-1]
-                expected = answer if precision else answer.replace(rendered, '0.8548', 1)
+                expected = answer.replace(rendered, str(value) if wants_original else '0.8548', 1)
                 assert frames[-1]['content'] == expected
                 assert sender.memory[-1]['assistant'] == expected
                 assert sender.scientific_memory[-1]['candidate_evidence'] == evidence

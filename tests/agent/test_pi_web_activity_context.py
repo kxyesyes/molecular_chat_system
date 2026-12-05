@@ -272,6 +272,10 @@ def test_activity_report_explanations_keep_owned_records_and_never_run_tools(act
         'hit_count': 1, 'articles': [{'pmid': '27379394', 'pmcid': None, 'open_access': False}]})
     seen = []
     async def respond(payload):
+        raw = payload['messages'][-1]['content']
+        if raw.startswith('{') and 'fulltext' in json.loads(raw).get('catalog', {}):
+            return dict(version='1', action='tool', tool_name='read_displayed_result',
+                arguments={'source':'fulltext', 'pmid':'27379394', 'field':'passages'}, purpose='read paper')
         marker = '. Immutable result requirements (not a tool sequence): '
         prompt = next(m['content'] for m in payload['messages'] if marker in (m.get('content') or ''))
         requirements = json.loads(prompt.split(marker, 1)[1])

@@ -198,7 +198,7 @@ def _decode(raw, session, specs):
 
 
 def validate_continuation(loop, session, fingerprint, nonce, reply, *, requirements,
-                          adapters, required_tools, prefix, cap_deadline, check_deadline):
+                          adapters, required_tools, prefix, cap_deadline, check_deadline, pi_tool_names=None):
     """Read/authenticate/replay without live lifecycle effects; never CAS here."""
     policy = get_binding_policy(loop.binding_profile)
     if policy is None:
@@ -241,7 +241,8 @@ def validate_continuation(loop, session, fingerprint, nonce, reply, *, requireme
             or not _equal(record['metadata']['task_requirements'], saved['task_requirements'])):
         raise ValueError('invalid profile revision requirements')
     from src.agent.pi_runtime.checkpoint import validate_pi_checkpoint
-    validate_pi_checkpoint(saved, mode=loop.mode, system_message=prefix[0], allowed_tools=adapters)
+    catalog = sorted(adapters if pi_tool_names is None else pi_tool_names)
+    validate_pi_checkpoint(saved, mode=loop.mode, system_message=prefix[0], allowed_tools=catalog)
     remaining, initial, reserve = (saved[k] for k in ('remaining_seconds',
         'pre_finalization_remaining_seconds', 'finalization_reserve_seconds'))
     if (any(type(v) not in (int, float) or not math.isfinite(v) for v in (remaining, initial, reserve))
@@ -261,7 +262,7 @@ def validate_continuation(loop, session, fingerprint, nonce, reply, *, requireme
     if (current['phase'] != 'waiting_for_input'
             or any(not _equal(current[k], saved[k]) for k in _COUNTERS)
             or current['required_tools'] != sorted(required_tools)
-            or current['allowed_tools'] != sorted(adapters)
+            or current['allowed_tools'] != catalog
             or not _equal(record['metadata']['task_acceptance'], saved['task_acceptance'])):
         raise ValueError('waiting metadata does not reconcile')
     journal = BindingInputJournal.restore_trusted(saved['binding_input_journal'], original_context=context)

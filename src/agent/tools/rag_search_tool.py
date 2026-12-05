@@ -44,9 +44,9 @@ class RAGSearchTool(BaseMolecularTool):
         return {"available": ready, "message": "ready" if ready else "RAG index is not initialized"}
 
     def should_use(self, query: str) -> bool:
-        keywords = ["database", "knowledge base", "similar molecule", "search in database",
-                    "数据库", "库里", "类似分子", "检索", "查一下"]
-        return any(word in query.lower() for word in keywords)
+        """Legacy capability hint. The homepage asks Pi whether retrieval is needed."""
+        from src.agent.contracts.retrieval_scope import local_retrieval_in_scope
+        return local_retrieval_in_scope(query)
 
     @staticmethod
     def _validate_current_projection(value):

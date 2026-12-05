@@ -290,6 +290,42 @@ def positive_intent_text(query: str) -> str:
     return "".join(output)
 
 
+CONTROLLED_ACTION = re.compile(r'训练|保存|写入|删除|上传|下载|确认单|'
+                                r'\b(?:retrain|training|train|save|persist|delete|upload|download)\b', re.I)
+
+
+# An operation family for clause coverage. A match alone never selects a tool.
+SCIENTIFIC_EXECUTION_ACTION = (r'(?:计算|预测|运行|执行|生成|设计|对接|'
+                               r'(?:calculate|predict|run|execute|generate|design|dock)\b)')
+
+
+LOOKUP_ACTION = r'(?:查询|查找|检索|搜索|\b(?:find|search)\b)'
+WEB_ACTION = (r'(?:' + LOOKUP_ACTION + '|' + SCIENTIFIC_EXECUTION_ACTION + r'|评估|处理|制作|优化|筛选|排序|'
+              r'(?:assess|make|process|rank|screen)\b)')
+
+
+def web_action_clauses(positive):
+    boundary = (r'[;；。\n]|\band\s+then\b|(?:[，,]|并且|并|然后|以及|\band\b)\s*'
+                r'(?=(?:请\s*|please\s+)?' + WEB_ACTION + ')')
+    return [c.strip() for c in re.split(boundary, positive, flags=re.I) if c.strip()]
+
+
+def external_operation_requested(query):
+    """Return whether the affirmative request includes a file, send or shell operation."""
+    # A speaker's planned report wording followed by a request to check it is
+    # consultation, not a command to write a file. Remove only that write verb
+    # from this operation scan; independent actions and the original stay intact.
+    external_operations = re.sub(
+        r'((?:^|[。？！!?；;，,\n])\s*我(?:们)?(?:想|准备|计划|打算)(?:把|将)'
+        r'[^。？！!?；;，,\n]{1,120})写入报告'
+        r'(?=\s*[，,]\s*请(?:只|先)?(?:(?:依据|根据)[^。？！!?；;，,\n]{1,40})?'
+        r'(?:核对|核实|确认|判断))', r'\1报告', positive_intent_text(query))
+    return bool(re.search(
+        r'发送|邮件|写入|删除|下载|上传|导出|运行命令|执行命令|(?:记录|存)(?:到|入)|'
+        r'发给|给[^，。！？;?!\n]{1,20}发(?:送|一份)|'
+        r'\b(?:email|send|delete|download|upload|export|shell|execute\s+code)\b', external_operations, re.I))
+
+
 def wants_admet(query: str) -> bool:
     return bool(re.search(r"(?<![A-Za-z0-9_])admet?(?![A-Za-z0-9_])|吸收|分布|代谢|排泄|毒性|风险",
                           positive_intent_text(query), re.I))

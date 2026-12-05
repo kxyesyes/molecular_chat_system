@@ -58,6 +58,18 @@ def test_report_document_noun_does_not_request_scientific_execution(phrase):
     assert ScientificObligationCompiler.is_profile_candidate(query + '请报告 CCO 的分子量。')
 
 
+@pytest.mark.parametrize('query', [
+    '请给我写一句报告模板，把数据库中的原始记录与模型推断分开。',
+    'Please report how to organize the introduction and methods.',
+])
+def test_unrecognized_prose_does_not_establish_a_molecular_metric_request(query):
+    assert not ScientificObligationCompiler.is_profile_candidate(query)
+    for calculation in ['报告 CCO 的 FooMetric。', '再计算 CCO 的 LogP 和 FooMetric。']:
+        mixed = query + ' ' + calculation
+        assert ScientificObligationCompiler.is_profile_candidate(mixed)
+        assert ScientificObligationCompiler().compile(mixed).status == 'rejected'
+
+
 @pytest.mark.parametrize('predicate', ['是多少', '为多少'])
 def test_prior_prediction_value_question_does_not_request_condition_specific_prediction(predicate):
     from src.web.web_request import prepare_web_request

@@ -10,6 +10,7 @@ from typing import Any
 
 from src.agent.persistence.base import AgentStateStore
 from src.agent.contracts.generation_request import has_generation_intent, requests_structural_modification
+from src.agent.contracts.retrieval_scope import database_sources
 from src.agent.contracts.target_request import analyze_target_request, TARGET_CLARIFICATION
 from src.agent.planning.request_parsing import (
     positive_intent_text, property_calculation_forbidden, requests_generated_properties,
@@ -37,9 +38,6 @@ WORKFLOW_TOOLS = MappingProxyType(
     }
 )
 
-SMILES_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9])(?:[BCNOPSFIK]|Cl|Br)[A-Za-z0-9@+\-\[\]\(\)=#./\\]{2,}(?![A-Za-z])"
-)
 MOLECULAR_INPUT_SKILLS = frozenset(
     {
         "activity_prediction",
@@ -169,56 +167,15 @@ class HybridSkillRouter:
             has_smiles or self._contains(lower, "候选", "分子", "化合物", "smiles"))
         if modify_molecule or self._contains(lower, "优化", "降低", "提高", "改善", "hit-to-lead", "lead optimization"):
             add("hit_to_lead_optimization", 0.95, "lead optimization intent")
-        # Referring to values already in the conversation is ordinary chat.
-        # Remove only that object of “引用”, retaining independent source requests.
-        knowledge_text = lower
-        if re.search(r'刚才|上文|前面|上一轮|上述', lower):
-            knowledge_text = re.sub(
-                r'引用\s*(?:(?:这|那)?(?:两|[一二三四五六七八九十\d]+)个?组的)?'
-                r'(?:数值|数字)(?=[\s。！？?！,，；;、]|$)', '', lower)
-        knowledge_intent = self._contains(
-            knowledge_text,
-            "知识库",
-            "本地知识库",
-            "引用",
-            "来源",
-            "检索 medchat",
-            "hinge binder",
-            "常识解释",
-            "模型推断",
-            "autodock vina docking box",
-            "rag",
-            "knowledge base",
-            "citation",
-            "source",
-        )
-        knowledge_intent = knowledge_intent or bool(re.search(
-            r'(?:检索|搜索|查找|查询)[^;；。]{0,12}数据库[^;；。]{0,12}(?:分子|化合物)|'
-            r'(?:search|find|look up)[^.;]{0,20}database[^.;]{0,20}(?:molecules?|compounds?)',
-            lower, re.I))
-        tool_provenance_request = bool(re.search(
-            r'(?:真实|实际|所用|使用的)?\s*'
-            r'(?:工具|模型|模块|计算器|预测器)(?:的)?\s*'
-            r'(?:来源|出处|版本|信息|provenance)|'
-            r'(?:real|actual|used)?\s*'
-            r'(?:tool|model|module|calculator|predictor)\s*'
-            r'(?:source|provenance|version)',
-            lower, re.I))
-        generation_model_provenance = generation and tool_provenance_request
-        explicit_knowledge_lookup = bool(re.search(
-            r'(?:检索|搜索|查找|查询|文献|知识库|'
-            r'\b(?:retrieve|search|find|look\s+up|literature|knowledge\s+base)\b)',
-            lower, re.I))
-
         explicit_lead_optimization = has_smiles and (modify_molecule or self._contains(
             lower, "优化", "hit-to-lead", "lead optimization", "optimize", "optimise"))
         if has_target and generation and not explicit_lead_optimization:
             add("target_driven_design", 1.0, "target plus design workflow intent")
         if generation:
             add("molecular_design", 0.78, "molecular generation intent")
-        workflow_provenance = tool_provenance_request and not explicit_knowledge_lookup
-        if knowledge_intent and not workflow_provenance:
-            add("rag_search", 1.0, "local knowledge or sourced explanation intent")
+        sources = database_sources(lower)
+        if sources == {'local'}:
+            add("rag_search", 1.0, "local corpus or molecule database lookup")
         if self._contains(lower, "完整工作流", "完整流程", "全流程", "full workflow"):
             add("comprehensive_evaluation", 1.0, "explicit full workflow intent")
         if (target_lookup and not generation) or (
@@ -227,7 +184,9 @@ class HybridSkillRouter:
             add("target_database_search", 0.92, "target structure search intent")
         if self._contains(lower, "哪些靶点", "作用于哪些", "潜在靶点", "可能作用", "反向寻靶", "反向预测靶点", "reverse target"):
             add("reverse_target_prediction", 0.95, "reverse target intent")
-        if activity_intent_requested(lower) and not modify_molecule:
+        # A database named in a discussion cannot supply the molecular input
+        # for an inferred prediction. Explicit obligations are checked by the compiler.
+        if (has_smiles or not sources) and activity_intent_requested(lower) and not modify_molecule:
             add("activity_prediction", 0.9, "activity endpoint requested")
         bounds, unknown_bounds = requested_property_bounds(lower)
         generated_properties = generation and (bounds or unknown_bounds or

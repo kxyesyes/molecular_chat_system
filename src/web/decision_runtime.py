@@ -202,6 +202,7 @@ _INTENT_INSTRUCTION = (
     'from requested scientific execution or retrieval. Do not omit an extra clause. '
     'Use mixed or uncertain and unresolved=true when obligations are unresolved. '
     'A follow_up requires prior_ordinary_turn and actual eligible history. '
+    'This ordinary admission has no bound scientific record. Do not use prior_candidate_results. '
     'Do not answer the user, rewrite input, claim execution or propose tools. '
     'Trusted product/runtime facts (registration is not readiness): ')
 
@@ -236,6 +237,7 @@ class _Waiting:
     intent_requests: int | None = None
     decision_requests: int | None = None
     selection_model_requests: int = 0
+    publication_search_offered: bool = False
 
 
 def _subjects(context, tools):
@@ -900,15 +902,19 @@ class WebDecisionRuntime:
             from .web_request import prepare_web_request
             prepare = prepare_web_request if self.full_web else prepare_decision_request
             frozen = metadata.get('task_requirements', {}).get('request', {}).get('metadata', {})
-            consultation_options = {}
-            if self.full_web and frozen.get('tool_free_consultation') is True:
-                consultation_options = {'tool_free_consultation': True, **{key: frozen[key]
-                    for key in ('prior_candidate_context', 'prior_target_context', 'prior_activity_context') if key in frozen}}
+            restored_options = {}
+            if self.full_web:
+                for key in ('tool_free_consultation', 'review_local_retrieval', 'local_search_topic_required'):
+                    if frozen.get(key) is True:
+                        restored_options[key] = True
+                if restored_options:
+                    restored_options.update({key: frozen[key] for key in (
+                        'prior_candidate_context', 'prior_target_context', 'prior_activity_context') if key in frozen})
             prepared = prepare(payload,
                 session_id=session_id, trace_id=trace_id,
                 references=self.references,
                 config_generation=web_request.get('config_generation'),
-                **({**consultation_options, 'history': web_request.get('memory', []),
+                **({**restored_options, 'history': web_request.get('memory', []),
                     'max_output_tokens': web_request['output_limit'],
                     'input_max_chars': web_request['input_max_chars'],
                     'history_max_chars': web_request['history_max_chars'],
@@ -922,7 +928,8 @@ class WebDecisionRuntime:
                 return None
             return _Waiting(context, prepared, continuation_id,
                 self._clock() + remaining, tuple(queries),
-                selection_model_requests=selection_requests)
+                selection_model_requests=selection_requests,
+                publication_search_offered='search_literature' in metadata.get('decision_loop', {}).get('allowed_tools', ()))
         except (DecisionAdmissionError, DecisionBoundaryError, KeyError, TypeError,
                 ValueError, OverflowError):
             return None
@@ -1018,7 +1025,7 @@ class WebDecisionRuntime:
         return prepared, context
 
     async def _classify_tool_free_consultation(self, sender, turn, model, generation, input_limit,
-                                              rejection='consultation_requires_clarification', independent=False):
+                                              rejection='consultation_requires_clarification', candidate_context=None, resolve_scope=False):
         if self.max_model_requests < 2:
             raise _SemanticFailure('model_budget_exhausted')
         if not callable(getattr(model, 'propose_ordinary_intent', None)):
@@ -1033,8 +1040,16 @@ class WebDecisionRuntime:
         labels = []
         if 'prior_target_context' in records:
             labels.append('target structures')
-        if 'prior_candidate_context' in records:
-            labels.append('candidate results')
+        if candidate_context or 'prior_candidate_context' in records:
+            rows = (candidate_context or records.get('prior_candidate_context', {})).get('candidates', [])
+            label = 'candidate results'
+            if any('ranking' in row for row in rows):
+                label += f' ({len(rows)} displayed rows with published ranks, total scores and weighted contributions)'
+            elif any('baseline_rank' in row for row in rows):
+                label += f' ({len(rows)} displayed candidates with recorded original ranks)'
+            if candidate_context and candidate_context.get('batch_review'):
+                label += f" with the originating batch ({len(candidate_context['batch_review'])} rows) and selected-member ADMET coverage"
+            labels.append(label)
         if 'prior_activity_context' in records:
             selected = records['prior_activity_context'].get('selected_smiles')
             labels.append('activity predictions (selected row)' if selected else 'activity predictions')
@@ -1042,7 +1057,12 @@ class WebDecisionRuntime:
             {'role': 'system', 'content': _CONSULTATION_INTENT_INSTRUCTION +
              'Prior ordinary conversation exists: ' + str(ordinary_history).lower() +
              '. Accepted scientific records: ' + (', '.join(labels) or 'none') +
-             '. Interpretation of an available record alone is general_knowledge with history_relation=none. '
+             ('. For a read-only discussion that needs the offered candidate observations, use '
+              'general_knowledge with history_relation=prior_candidate_results. This includes design advice and interpretation of available row differences. '
+              'If another clause requests new work, classify that work as mixed or scientific_execution/retrieval '
+              'and preserve its reference to the candidates. Use none for a standalone question. '
+              if candidate_context else
+                '. Interpretation of an available record alone is general_knowledge with history_relation=none. ') +
              'Use prior_ordinary_turn only for a reference to an actual ordinary conversation.'},
             {'role': 'user', 'content': turn.payload['message']},
         ]
@@ -1061,7 +1081,10 @@ class WebDecisionRuntime:
                 raise DecisionAdmissionError('decision_input_budget_exceeded')
             raise _SemanticFailure('consultation_intent_unavailable')
         intent = response.intent
-        if independent and (intent.kind != 'general_knowledge' or intent.history_relation != 'none'):
+        if intent.history_relation == 'prior_candidate_results' and not candidate_context:
+            raise DecisionAdmissionError('scientific_reference_unavailable')
+        if resolve_scope and (intent.kind not in {'general_knowledge', 'follow_up'}
+                              or intent.history_relation == 'prior_ordinary_turn'):
             return False
         if (intent.unresolved or intent.kind not in {
                 'general_knowledge', 'conversation', 'capability', 'follow_up'}
@@ -1069,7 +1092,7 @@ class WebDecisionRuntime:
             if rejection is None:
                 return False
             raise DecisionAdmissionError(rejection)
-        return True
+        return intent
 
     def _validate_resume(self, waiting, query, generation):
         """A1 validates the whole new text; only monotonic input refinement is legal.
@@ -1485,6 +1508,51 @@ class WebDecisionRuntime:
         if not turn.allocation_timed_out:
             self._finish_compiled_turn(sender, turn, context, result)
 
+    async def _review_local_retrieval(self, handler, turn, envelope, prepared, step):
+        """Let Pi choose the local step, a clarification, or an ordinary answer."""
+        from src.agent.contracts.decision import ToolDecision
+        from src.agent.contracts.retrieval_scope import local_retrieval_in_scope
+        from src.agent.contracts.web_requirements import plain_json
+        from src.agent.pi_runtime.provider import ModelProviderAdapter
+        from src.agent.scientific_session.decision_history import history_prefix
+        from src.agent.scientific_session.decision_policy import decision_system_message
+
+        if turn.selection_model_requests >= self.max_model_requests:
+            raise DecisionAdmissionError('model_budget_exhausted')
+        permitted = (envelope.enable_rag and 'rag_search' not in prepared.requirements.forbidden_tools
+                     and local_retrieval_in_scope(envelope.query))
+        catalog = [{'name': 'rag_search', 'available': None if permitted else False,
+                    'arguments': {'step_ref': step}, 'description': 'Retrieve new records from the local index.'}]
+        prompt = decision_system_message('chat', set(), catalog, plain_json(prepared.requirements),
+                                         binding_profile=prepared.binding_profile)
+        prompt['content'] += (' Decide whether the user needs new local records, a clarification or a direct answer. '
+            'A source mentioned as a topic does not itself request retrieval. If a local lookup is requested, '
+            'select rag_search using the offered step_ref. If the user requests local records but the topic '
+            'is missing, clarify with missing_fields=["local_search_topic"]. For other ambiguities ask '
+            'for their actual missing field. The server enforces the retrieval switch. '
+            'Never claim a search has returned results before seeing its receipt.')
+        ctx = prepared.context
+        messages = history_prefix(prompt, envelope.query, ctx.memory, request_kind='chat')
+        timeout = min(60, self.timeout_seconds)
+        response = await asyncio.wait_for(ModelProviderAdapter(self.application.model, self.wire_mode).request(
+            messages, timeout, system_message=prompt,
+            temperature=ctx.temperature, max_tokens=ctx.metadata['decision_output_limit'],
+            input_budget={'max_chars': handler._input_limit(),
+                          'history_max_chars': ctx.metadata['decision_history_max_chars'], 'history': ctx.memory}),
+            timeout=timeout)
+        self._credit(turn)
+        if turn.cancel_event.is_set():
+            raise asyncio.CancelledError()
+        if not response.success:
+            from src.agent.decision_transport import model_failure_reason
+            raise DecisionAdmissionError(model_failure_reason(response.error))
+        if isinstance(response.decision, ToolDecision):
+            if response.decision.tool_name != 'rag_search' or response.decision.arguments != {'step_ref': step}:
+                raise DecisionAdmissionError('request_clarification_required')
+            if not permitted:
+                raise DecisionAdmissionError('rag_disabled' if not envelope.enable_rag else 'request_clarification_required')
+        return response
+
     async def _apply_default_selection(self, handler, sender, turn, destination, envelope, prepared, options,
                                        *, conditional, only_prediction=None):
         """Return the admitted Pi request, or deliver the explicitly selected read here."""
@@ -1710,6 +1778,11 @@ class WebDecisionRuntime:
             turn.model_generation = generation
             yield
 
+    def _check_publication_turn(self, turn):
+        self._credit(turn)
+        if turn.cancel_event.is_set():
+            raise asyncio.CancelledError()
+
     async def _literature_model_request(self, handler, turn, request, *inputs, timeout_seconds=45, max_tokens=1200):
         """Run a read-only model callback within this turn’s model lease and time budget."""
         try:
@@ -1777,7 +1850,7 @@ class WebDecisionRuntime:
         used_displayed_row = False
         quantity_prediction = None
         if self.full_web and turn.waiting is None:
-            from .web_business import WebTurnProjection
+            from .web_business import WebTurnProjection, publication_type_label
             from src.agent.scientific_session.decision_execution import settle_owned_call
             envelope = validate_request_envelope(turn.payload,
                 session_id=sender.scope['agent_session_id'], trace_id=turn.trace_id)
@@ -1950,7 +2023,7 @@ class WebDecisionRuntime:
                     targets.get('target_structure_evidence', {}).get('evidence_id') == receipt)
             competing = len(SOURCES.intersection(initial_catalog)) > 1 and not target_lookup_views
             separate_clause = bool(initial_catalog and independent_read_clause(envelope.query)[1])
-            current_receipt = bool(initial_catalog and receipt_backed(projection, initial_catalog))
+            current_receipt = bool(projection.history and initial_catalog and receipt_backed(projection, initial_catalog))
             whole_request = bool(competing or identities or current_receipt)
             qualified_table = bool(initial_catalog and (
                 previous_batch_requested(envelope.query) or table_qualifier(envelope.query)))
@@ -1976,9 +2049,6 @@ class WebDecisionRuntime:
                         activity_history=activity_history,
                         resolve_selection=resolve_selection if envelope.selection is not None else None),
                     worker_owner=turn.worker_owner)
-            if followup and followup.get('research_question') and 'papers' in initial_catalog:
-                # A new search and a read of a published article can use the same vocabulary.
-                followup = None
             read = None
             if followup is None:
                 from .result_readback import (clarify_paper_reference, propose_read, read_result,
@@ -2027,7 +2097,12 @@ class WebDecisionRuntime:
                     repaired_read = False
                     async def resolve_read(question, available, *, needs_verified):
                         nonlocal repaired_read
-                        candidate = await self._literature_model_request(handler, turn, propose_read, question,
+                        from functools import partial
+                        propose = partial(propose_read, reserve_review=lambda: self._reserve_display_review(turn))
+                        if (question == envelope.query and envelope.enable_tools and not (card or historical or next_action
+                                or needs_verified or scoped_table or has_row_reference(question) or turn.tool_free_consultation)):
+                            available = {**available, 'allow_publication_search': True}
+                        candidate = await self._literature_model_request(handler, turn, propose, question,
                             available, timeout_seconds=30, max_tokens=400)
                         if not candidate and 'activity' in available:
                             from src.agent.evidence_followup import recorded_ranking_requested
@@ -2046,13 +2121,12 @@ class WebDecisionRuntime:
                                 return await self._literature_model_request(handler, turn, review_descriptor_scope,
                                     question, candidate['subjects'], available['descriptors']['rows'],
                                     timeout_seconds=seconds, max_tokens=200) or {'source':'unresolved_read','remaining':''}
-                            candidate = await self._literature_model_request(handler, turn, propose_read, question,
+                            candidate = await self._literature_model_request(handler, turn, propose, question,
                                 {**available, 'repair_scientific_read': True}, timeout_seconds=seconds, max_tokens=400)
                         if candidate and candidate['source'] == 'unbound_descriptor_inputs':
                             return {'source': 'unresolved_read', 'remaining': ''}
                         if (candidate and candidate.get('source') == 'descriptors'
                                 and candidate.get('operation') in ('lowest', 'highest')):
-                            from functools import partial
                             from .descriptor_display_intent import extremum_basis, verify_extrema
                             basis = question.removesuffix(candidate['remaining']) if candidate['remaining'] else question
                             order = 'min' if candidate['operation'] == 'lowest' else 'max'
@@ -2068,13 +2142,21 @@ class WebDecisionRuntime:
                                 return {'source':'unresolved_read','remaining':''}
                         return candidate or ({'source':'unresolved_read','remaining':''} if needs_verified or absent else None)
                     read = await resolve_read(read_question, catalog, needs_verified=protected_read)
-                    new_work = bool(read and read['source'] == 'new_work')
+                    new_work = bool(read and read['source'] in ('new_work', 'publication_search'))
                     if new_work:
+                        if read['source'] == 'publication_search':
+                            from .web_request import prepare_web_request
+                            try:
+                                lookup = prepare_web_request(turn.payload, session_id=envelope.session_id,
+                                    trace_id=turn.trace_id, references=self.references,
+                                    config_generation=turn.model_generation, input_max_chars=handler._input_limit())
+                            except DecisionAdmissionError:
+                                lookup = None
+                            # A displayed table does not authorize a partial search. Let normal
+                            # planning handle the complete turn when other work still needs binding.
+                            if lookup is not None and lookup.request_kind == 'chat':
+                                followup = {'research_question': envelope.query, 'status': 'partial', **read['plan']}
                         read = None
-                        if not card and not turn.tool_free_consultation:
-                            from src.agent.planning.request_parsing import positive_intent_text
-                            followup = projection.literature_search_offer(envelope.enable_tools,
-                                                                        positive_intent_text(envelope.query))
                     if read and read.pop('batch', None) == 'previous':
                         read_projection = prior_projection
                         historical = True
@@ -2161,18 +2243,6 @@ class WebDecisionRuntime:
                 elif historical and available_reads(projection):
                     projection._retain_acknowledged_results()
                     followup = {'content': '没有可核对的上一批记录。', 'status': 'partial'}
-            if followup and followup.get('research_question'):
-                from src.literature.research import request_search_plan
-                await self.application._refresh_llm_config_from_env()
-                self._credit(turn)
-                plan = await self._literature_model_request(handler, turn, request_search_plan,
-                    followup['research_question'], max_tokens=600)
-                if plan and plan.get('other'):
-                    followup = None
-                elif plan:
-                    followup.update(plan)
-                else:
-                    followup = {'content': '未获得可用的文献检索式，本次未检索文献。', 'status': 'not_calculated'}
             from .activity_quantity import request_activity_intent, review_activity_request
             if (followup is None and envelope.reference is None and envelope.selection is None
                     and not turn.tool_free_consultation and not projection.mixed_execution_query
@@ -2201,86 +2271,15 @@ class WebDecisionRuntime:
                 turn.scientific_update = [projection.entry]
                 destination = allocation_sender or _TurnSender(sender, turn)
                 if followup.get('research_question'):
-                    from src.literature.europe_pmc import EuropePMCClient
-                    from src.literature.research import request_research_synthesis, select_research_sources
-                    from src.target_search.remote_clients import BoundedJsonClient, RemoteSourceError
-                    question = followup['research_question']
-                    search_query = followup.get('query')
-                    if search_query:
-                        attempts = []
-                        interpretations = []
-                        search_issue = ''
-                        type_filter = (' AND PUB_TYPE:research-article NOT PUB_TYPE:review'
-                                       if followup['primary_only'] else '')
-                        title_abstract_query = re.sub(r'(?:TITLE:)?("[^"]+")',
-                                                      r'TITLE_ABS:\1', search_query)
-                        queries = [search_query + type_filter,
-                                   title_abstract_query + type_filter + ' sort_cited:y']
-                        for candidate_query in queries:
-                            if len(candidate_query) > EuropePMCClient.MAX_QUERY_LENGTH:
-                                search_issue = (f'加入字段和筛选条件后的检索式超过 {EuropePMCClient.MAX_QUERY_LENGTH} 个字符，'
-                                                '这次检索未发送。可减少关键词后重试。')
-                                continue
-                            def retrieve_literature():
-                                with BoundedJsonClient(operation_timeout=20, timeout=(3, 7), max_attempts=2) as http:
-                                    return EuropePMCClient(http).search(candidate_query, limit=10)
-                            try:
-                                literature = await settle_owned_call(retrieve_literature, worker_owner=turn.worker_owner)
-                            except RemoteSourceError as exc:
-                                search_issue = ('检索参数无效，请精简关键词后重试。' if exc.code == 'invalid_request'
-                                                else '文献服务暂不可用，请稍后重试。')
-                                break
-                            self._credit(turn)
-                            if turn.cancel_event.is_set():
-                                raise asyncio.CancelledError()
-                            sources = select_research_sources(literature['articles'], primary_only=followup['primary_only'])
-                            source_ids = {source['pmid'] for source in sources}
-                            candidates = [{'pmid': article['pmid'], 'title': article['title'], 'year': article.get('year')}
-                                          for article in literature['articles']
-                                          if article.get('pmid') in source_ids and isinstance(article.get('title'), str)
-                                          and not contains_secret_material(article['title'])]
-                            attempts.append({'search_query': candidate_query, 'hit_count': literature['hit_count'],
-                                             'sources': deepcopy(sources), 'candidates': candidates})
-                            if sources:
-                                interpretation = await self._literature_model_request(
-                                    handler, turn, request_research_synthesis, question, sources)
-                                if interpretation and interpretation not in interpretations:
-                                    interpretations.append(interpretation)
-                        projection.entry['literature_research'] = {'session_id': envelope.session_id,
-                                                                    'attempts': attempts}
-                        heading = ''
-                        for index, attempt in enumerate(attempts):
-                            label = '检索式' if index == 0 else '题目和摘要检索并按被引排序'
-                            heading += (f"{label}：{attempt['search_query']}。Europe PMC 返回 {attempt['hit_count']} "
-                                        f"条匹配记录；本次检查其中 {len(attempt['sources'])} 篇可用摘要。")
-                        if followup['primary_only'] and attempts:
-                            heading += '依据数据库发表类型筛选；未被标记不等于不是原始研究。'
-                        heading += search_issue
-                        if interpretations:
-                            followup['content'] = heading + '\n\n' + '\n\n'.join(interpretations)
-                        else:
-                            links = '、'.join(f"[PubMed {source['pmid']}]({source['url']})"
-                                              for attempt in attempts for source in attempt['sources'])
-                            followup['content'] = (heading + (f'可供核查：{links}。' if links else '')
-                                + '尚无可核验的摘要解读，未生成机制结论。')
-                        listed = set()
-                        candidate_lines = []
-                        visible_candidates = []
-                        for attempt in attempts:
-                            for candidate in attempt['candidates']:
-                                pmid = candidate['pmid']
-                                url = f'https://pubmed.ncbi.nlm.nih.gov/{pmid}/'
-                                if pmid in listed:
-                                    continue
-                                listed.add(pmid)
-                                visible_candidates.append(deepcopy(candidate))
-                                title = html.escape(candidate['title']).replace('[', '［').replace(']', '］').replace('`', r'\`')
-                                year = candidate['year']
-                                year_text = f' ({year})' if isinstance(year, str) and re.fullmatch(r'[0-9]{4}', year) else ''
-                                candidate_lines.append(f'{len(visible_candidates)}. [{title}]({url}){year_text}；PMID {pmid}')
-                        if candidate_lines:
-                            projection.entry['literature_research']['candidates'] = visible_candidates
-                            followup['content'] += '\n\n候选论文（未逐篇核验）：\n' + '\n'.join(candidate_lines)
+                    from src.literature.research import request_research_synthesis
+                    from .publication_search import search_publications
+
+                    async def synthesize(sources):
+                        return await self._literature_model_request(handler, turn, request_research_synthesis,
+                            followup['research_question'], sources)
+
+                    followup = await search_publications(followup, projection, worker_owner=turn.worker_owner,
+                        check_turn=lambda: self._check_publication_turn(turn), synthesize=synthesize)
                 if followup.get('fulltext_pmid'):
                     from hashlib import sha256
                     from src.literature.europe_pmc import EuropePMCClient
@@ -2301,6 +2300,8 @@ class WebDecisionRuntime:
                             if article.get('open_access') is not True or not article.get('pmcid'):
                                 return {'status': 'no_open_fulltext'}
                             pmcid = article['pmcid']
+                            if followup.get('fulltext_expected_pmcid', pmcid) != pmcid:
+                                return {'status': 'identifier_mismatch'}
                             url = f'https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi/BioC_json/{pmcid}/unicode'
                             with BoundedJsonClient(operation_timeout=20, timeout=(3, 7), max_attempts=2) as http:
                                 payload = http.request_json('PMC_BioC', 'GET', url)
@@ -2329,8 +2330,8 @@ class WebDecisionRuntime:
                         followup['content'] = (f'已核对 [PMID {pmid}](https://pubmed.ncbi.nlm.nih.gov/{pmid}/) 的数据库记录；'
                             '当前 Europe PMC/PMC 来源未提供可获取的开放全文。'
                             '本次未核对正文，所问正文内容未核实。')
-                        if re.search(r'IC50|阈值|截点', question, re.I):
-                            followup['content'] += '未根据摘要推断实验阈值。'
+                    elif fulltext['status'] == 'identifier_mismatch':
+                        followup['content'] = '所给 PMID 与 PMCID 不对应，本次未核对正文。'
                     elif fulltext['status'] == 'record_not_found':
                         followup['content'] = '当前文献来源未找到该 PMID 记录，本次未核对正文，所问内容未核实。'
                     elif fulltext['status'] == 'retrieval_failed':
@@ -2345,13 +2346,12 @@ class WebDecisionRuntime:
                             'passages': fulltext['passage_metadata']}
                         followup['content'] = f'已找到 [PMC 开放全文]({url})；未找到足以分析的正文段落。'
                         if passages:
-                            method = (kinetic_method_evidence(passages) if previous_fulltext
-                                      and re.search(r'\bKi\b', question, re.I)
-                                      and re.search(r'\bKd\b', question, re.I) else None)
+                            field = followup.get('fulltext_field')
+                            method = kinetic_method_evidence(passages) if field in (
+                                'kinetic_method', 'kinetic_method_and_values') else None
                             if method:
                                 quote = html.escape(method['quote']).replace('[', '［').replace(']', '］').replace('`', r'\`')
-                                pair = (kinetic_pair_evidence(passages, source_question)
-                                        if re.search(r'数值|分别|比较|哪个突变', envelope.query) else None)
+                                pair = kinetic_pair_evidence(passages, source_question) if field == 'kinetic_method_and_values' else None
                                 method_heading = next(item['heading'] for item in passages if item['offset'] == method['offset'])
                                 comparison = ''
                                 if pair and pair['heading'] == method_heading:
@@ -2385,27 +2385,63 @@ class WebDecisionRuntime:
                     if turn.cancel_event.is_set():
                         raise asyncio.CancelledError()
                     if literature is None:
-                        followup['content'] = '文献服务暂不可用，未能核对该 PMID 的摘要。'
+                        followup['content'] = '文献服务暂不可用，未能核对该 PMID 的记录。'
                     else:
                         records = [(article, prepare_abstract(article)) for article in literature['articles']
                                    if article['pmid'] == pmid]
                         article, source = next(((article, source) for article, source in records if source), (None, None))
-                        if article is None and records and followup.get('research_metadata_requested'):
+                        paper_read = followup.get('paper_read')
+                        named_fields = followup.get('named_paper_fields')
+                        if article is None and records and (paper_read or named_fields):
                             article = records[0][0]
-                        if source is None:
-                            followup['content'] = f'未找到 PMID {pmid} 的可用摘要，无法核对研究结论。'
-                        else:
+                        if article:
                             research = projection.entry.setdefault('literature_research',
                                 {'session_id': envelope.session_id, 'attempts': []})
+                        if source and (not paper_read or 'abstract' in paper_read[1]):
                             replaced = False
                             for attempt in research['attempts']:
                                 for index, old in enumerate(attempt['sources']):
                                     if old['pmid'] == pmid:
-                                        attempt['sources'][index] = source
+                                        if not named_fields or 'abstract' in named_fields:
+                                            attempt['sources'][index] = source
                                         replaced = True
                             if not replaced:
                                 research['attempts'].append({'search_query': f'EXT_ID:{pmid} AND SRC:MED',
                                                              'sources': [source]})
+                        if article and named_fields:
+                            if source is None and 'abstract' in named_fields:
+                                for attempt in research['attempts']:
+                                    attempt['sources'] = [s for s in attempt['sources'] if s['pmid'] != pmid]
+                                for candidate in research.get('candidates', []):
+                                    if candidate.get('pmid') == pmid:
+                                        candidate.pop('excerpt', None)
+                            doi = article.get('doi')
+                            if not (isinstance(doi, str) and len(doi) <= 255
+                                    and re.fullmatch(r'10\.[0-9]{4,9}/[A-Za-z0-9._;()/:-]+', doi, re.I)):
+                                doi = None
+                            title = article.get('title')
+                            year = article.get('year')
+                            research.setdefault('pmid_metadata', {})[pmid] = {
+                                'doi': doi,
+                                'title': title if isinstance(title, str) and not contains_secret_material(title) else None,
+                                'year': year if isinstance(year, str) and re.fullmatch(r'[0-9]{4}', year) else None}
+                            followup = projection.read_named_paper(pmid, named_fields, 'existing',
+                                False, followup['source_research_question'], evidence=research)
+                        elif paper_read and article:
+                            position, fields = paper_read
+                            candidate = research['candidates'][position - 1]
+                            if 'publication_types' in fields:
+                                candidate['types'] = publication_type_label(article)
+                            if 'abstract' in fields:
+                                candidate.pop('excerpt', None)
+                                if source is None:
+                                    for attempt in research['attempts']:
+                                        attempt['sources'] = [s for s in attempt['sources'] if s['pmid'] != pmid]
+                            followup = projection.read_paper(position, fields, evidence=research)
+                        elif source is None:
+                            followup['content'] = f'未找到 PMID {pmid} 的可用记录。' if paper_read else (
+                                f'未找到 PMID {pmid} 的可用摘要，无法核对研究结论。')
+                        else:
                             followup['research_summary_source'] = source
                             followup['content'] = research_abstract_message(source, followup['source_research_question'])
                             if isinstance(article.get('title'), str) and not contains_secret_material(article['title']):
@@ -2413,16 +2449,6 @@ class WebDecisionRuntime:
                                 year = article.get('year')
                                 year_text = f'（{year}）' if isinstance(year, str) and re.fullmatch(r'[0-9]{4}', year) else ''
                                 followup['content'] = f'{title}{year_text}\n\n' + followup['content']
-                        if article is not None and followup.get('research_metadata_requested'):
-                            doi = article.get('doi')
-                            if not (isinstance(doi, str) and len(doi) <= 255
-                                    and re.fullmatch(r'10\.[0-9]{4,9}/[A-Za-z0-9._;()/:-]+', doi, re.I)):
-                                doi = None
-                            title = article.get('title')
-                            if source is None and isinstance(title, str) and not contains_secret_material(title):
-                                title = html.escape(title).replace('[', '［').replace(']', '］').replace('`', r'\`')
-                                followup['content'] = f'{title}\n\n' + followup['content']
-                            followup['content'] += f'\n\nDOI：{doi or "来源未返回可核验的 DOI"}。'
                 if followup.get('research_summary_source') and not followup.get('summary_source'):
                     from src.literature.research import request_research_synthesis
                     await self.application._refresh_llm_config_from_env()
@@ -2491,17 +2517,8 @@ class WebDecisionRuntime:
                         frames = await _prepare_result_frames(handler, result, False,
                             websocket=destination, store=self.store)
                     else:
-                        # Preserve the existing deterministic follow-up text. The
-                        # legacy general-answer sanitizer mistakes public URLs for
-                        # local paths; this public-science boundary does not.
-                        from src.system.scientific_public_data import public_scientific_data
-                        public, changed = public_scientific_data(result.to_legacy_dict())
-                        public.update(type='agent_result', trace_id=turn.trace_id, display_answer=public['final_answer'],
-                                      display_redacted_or_truncated=changed)
-                        complete = dict(type='complete', trace_id=turn.trace_id,
-                            content=public['final_answer'], status=followup['status'])
-                        frames = [json.dumps(frame, ensure_ascii=False, allow_nan=False,
-                            separators=(',', ':')) for frame in (public, complete)]
+                        from .decision_chat import public_read_frames
+                        frames = public_read_frames(result)
                     if turn.cancel_event.is_set():
                         raise asyncio.CancelledError()
                     for frame in frames:
@@ -2544,6 +2561,14 @@ class WebDecisionRuntime:
                             turn.scientific_plan = bound
                             projection.repeated_batch = prior['batch_property_evidence']
                             used_displayed_row = True
+                if (turn.scientific_plan.status == 'rejected' and not turn.scientific_plan.message
+                        and not (turn.scientific_plan.smiles or turn.scientific_plan.required_tools)
+                        and compile_query == envelope.query and not (envelope.reference or envelope.selection)):
+                    from src.agent.contracts.retrieval_scope import publication_source_named
+                    if publication_source_named(envelope.query):
+                        # A measurement mentioned in a paper may have no computational obligation.
+                        # Submit the unchanged question to normal Web admission.
+                        turn.scientific_plan = None
             execution_payload = turn.payload if turn.tool_free_consultation else {**turn.payload, 'message': (
                 projection.query if (projection.property_explanation is not None
                                      or projection.mixed_execution_query is not None)
@@ -2582,7 +2607,8 @@ class WebDecisionRuntime:
                 model = self.application.model
                 generation = turn.model_generation
                 projection = turn.scientific_projection
-                standalone_concept = False
+                scoped_consultation = False
+                consultation_candidate = None
                 if turn.tool_free_consultation:
                     await self._classify_tool_free_consultation(sender, turn, model, generation, handler._input_limit())
                 elif (self.full_web and turn.waiting is None and turn.scientific_plan is not None
@@ -2614,11 +2640,17 @@ class WebDecisionRuntime:
                             and not asks_about_given_information(envelope.query,
                                 prior_activity_context=records.get('prior_activity_context'),
                                 prior_candidate_context=records.get('prior_candidate_context'))
-                            and unbound_molecular_question(envelope.query)):
+                            and (projection.batch_review or projection.baseline_ranks or projection.generated_ranking
+                                 or unbound_molecular_question(envelope.query))):
                         turn.selection_model_requests += 1
-                        standalone_concept = await self._classify_tool_free_consultation(sender, turn, model,
-                            generation, handler._input_limit(), rejection=None, independent=True)
-                        if standalone_concept:
+                        candidate = projection.implicit_records().get('prior_candidate_context')
+                        intent = await self._classify_tool_free_consultation(sender, turn, model,
+                            generation, handler._input_limit(), rejection=None, candidate_context=candidate,
+                            resolve_scope=True)
+                        if intent:
+                            scoped_consultation = True
+                            if intent.history_relation == 'prior_candidate_results':
+                                consultation_candidate = candidate
                             turn.tool_free_consultation = True
                             turn.scientific_plan = None
                             projection._retain_acknowledged_results()
@@ -2668,6 +2700,7 @@ class WebDecisionRuntime:
                         allocation_sender or _TurnSender(sender, turn), envelope,
                         model_selected=used_displayed_row and turn.scientific_plan.required_tools == ('drug_likeness_assessment',))
                     return
+                first_web_response = None
                 if turn.waiting is None:
                     if self.semantic:
                         prepared, context = await self._prepare_semantic(
@@ -2693,15 +2726,21 @@ class WebDecisionRuntime:
                                 'history_max_chars': character_limit(handler.config, section='history')}
                                if self.full_web else {}))
                         from src.agent.scientific_session.web_requirements import UnroutedDocking, UnroutedPrediction
-                        if standalone_concept:
-                            options.update(history=[], implicit_records=None, prior_candidate_context=None,
+                        if scoped_consultation:
+                            # This exact message was classified against the offered records. Do not
+                            # require the same conclusion to be expressed in a recognized sentence.
+                            options.update(history=[], implicit_records=None, reviewed_consultation_query=envelope.query,
+                                           prior_candidate_context=consultation_candidate,
                                            prior_activity_context=None, prior_target_context=None)
                         if quantity_prediction and quantity_prediction.prediction:
                             options.update(prediction_tool='activity_predictor',
                                            prediction_smiles=quantity_prediction.prediction_smiles)
                         only_prediction = None
                         try:
-                            prepared = prepare(execution_payload, **options)
+                            review_local = (self.full_web and turn.scientific_plan is None and not turn.tool_free_consultation
+                                and not (envelope.reference or envelope.selection) and envelope.query == execution_payload['message'])
+                            prepared = prepare(execution_payload, **options,
+                                **({'review_local_retrieval': True} if review_local else {}))
                         except DecisionAdmissionError as exc:
                             # Review the unchanged inferential question, never a browser selection.
                             # The classifier cannot authorize computation or resolve a candidate.
@@ -2726,7 +2765,16 @@ class WebDecisionRuntime:
                                 prepared = prepare(execution_payload, **options)
                             else:
                                 raise
-                        if (self.full_web and (only_prediction or prepared.request_kind == 'chat' and turn.scientific_plan is None
+                        if (self.full_web and prepared is not None
+                                and (step := prepared.requirements.metadata.get('local_retrieval_step'))):
+                            from src.agent.contracts.decision import ClarifyDecision, ToolDecision
+                            response = await self._review_local_retrieval(handler, turn, envelope, prepared, step)
+                            needs_topic = (isinstance(response.decision, ClarifyDecision)
+                                           and response.decision.missing_fields == ['local_search_topic'])
+                            if needs_topic or isinstance(response.decision, ToolDecision):
+                                prepared = prepare(execution_payload, local_search_topic_required=needs_topic, **options)
+                            first_web_response = (turn.trace_id, envelope.query, response)
+                        elif (self.full_web and (only_prediction or prepared.request_kind == 'chat' and turn.scientific_plan is None
                                 or conditional_selection and prepared.required_tools <= {'property_calculator', 'drug_likeness_assessment'})
                                 and envelope.enable_tools and not turn.tool_free_consultation
                                 and ((envelope.reference is None) == (envelope.selection is None))
@@ -2738,10 +2786,9 @@ class WebDecisionRuntime:
                                 return
                         context = prepared.context
                         context.memory = history_pairs(sender.memory)
-                        if (standalone_concept or self.full_web and turn.scientific_projection is not None
+                        if (scoped_consultation or self.full_web and turn.scientific_projection is not None
                                 and turn.scientific_projection.concept_history is not None):
-                            # The model answers a standalone concept; validated
-                            # session evidence is rendered separately, never as chat history.
+                            # The classifier selected the evidence scope; ordinary chat history is separate.
                             context.memory = []
                     sender.waiting = None
                     queries = (context.query,)
@@ -2765,13 +2812,40 @@ class WebDecisionRuntime:
                 available_requests = self.max_model_requests - max(int(consultation_loop), turn.selection_model_requests)
                 if available_requests < 1:
                     raise DecisionAdmissionError('model_budget_exhausted')
+                publication_search = None
+                if self.full_web and prepared.request_kind == 'chat' and context.metadata['capabilities']['scientific_tools']:
+                    from src.agent.contracts.retrieval_scope import publication_search_in_scope
+                    if turn.waiting is not None:
+                        offer_publications = turn.waiting.publication_search_offered
+                    else:
+                        offer_publications = (not (turn.tool_free_consultation or envelope.reference or envelope.selection
+                            or turn.scientific_plan or projection.mixed_execution_query or projection.concept_history)
+                            and context.query == envelope.query and publication_search_in_scope(context.query))
+                    if offer_publications:
+                        from .publication_search import search_publications
+                        from src.literature.research import request_research_synthesis
+
+                        async def publication_search(plan, reserve_model, reserve_search):
+                            question = '\n'.join(queries)
+                            if turn.scientific_projection is None:
+                                from .web_business import WebTurnProjection
+                                turn.scientific_projection = WebTurnProjection(queries[0], context.session_id, [])
+                            async def synthesize(sources):
+                                return await request_research_synthesis(model, self.wire_mode, question, sources,
+                                    max_tokens=min(1200, handler._model_max_tokens(model)), reserve_model=reserve_model,
+                                    input_budget={'max_chars': handler._input_limit(), 'history_max_chars': 0, 'history': []})
+                            return await search_publications(plan, turn.scientific_projection, worker_owner=turn.worker_owner,
+                                check_turn=lambda: self._check_publication_turn(turn), synthesize=synthesize,
+                                reserve_search=reserve_search)
                 loop = PiAgentRuntime(model, self.registry, self.store,
                     mode=self.wire_mode, config_generation=generation,
+                    **({'first_web_response': first_web_response} if first_web_response else {}),
+                    **({'publication_search': publication_search} if publication_search else {}),
                     **({'admitted_activity_query': quantity_prediction.prediction}
                        if quantity_prediction and quantity_prediction.prediction else {}),
                     binding_profile=getattr(prepared, 'binding_profile', None),
                     **({'timeout_seconds': self.timeout_seconds, 'max_model_requests': available_requests}
-                       if self.semantic or consultation_loop or turn.selection_model_requests else {}))
+                       if self.semantic or consultation_loop or turn.selection_model_requests or publication_search else {}))
                 if self.full_web and context.resolved_molecule is not None:
                     from .reference_retry import request_identity, frozen_admission, restore_admission
                     if turn.waiting is None:
@@ -2830,7 +2904,8 @@ class WebDecisionRuntime:
                         and type(result.metadata.get('continuation_id')) is str):
                     waiting = _Waiting(frozen_context, prepared,
                         result.metadata['continuation_id'], bridge_returned_at + _WEB_WAITING_TTL_SECONDS, queries,
-                        selection_model_requests=turn.selection_model_requests)
+                        selection_model_requests=turn.selection_model_requests,
+                        publication_search_offered=publication_search is not None)
                     if self.semantic:
                         try:
                             checkpoint = turn.admission_exchange.verify(trace_id=turn.trace_id,
@@ -3003,6 +3078,16 @@ class WebDecisionRuntime:
                 series = turn.repeat_evaluation
                 if series and turn.model_generation:
                     frame.setdefault('metadata', {})['repeat_evaluation'] = series.metadata()
+                projection = turn.scientific_projection
+                if (projection and projection.history and 'model_source_evidence' in projection.history[-1]
+                        and turn.scientific_update and terminal_status in {'completed', 'partial'}
+                        and 'model_source_evidence' not in turn.scientific_update[-1]):
+                    from src.literature.model_sources import linked_herg_prediction, verified_dataset_record
+                    owner = sender.scope['agent_session_id']
+                    prediction = linked_herg_prediction(owner, turn.scientific_update)
+                    saved = verified_dataset_record(projection.history[-1], prediction, owner)
+                    if saved:
+                        turn.scientific_update[-1]['model_source_evidence'] = deepcopy(saved)
                 if (self.full_web and turn.result_format == 'summary_details_v1' and turn.scientific_update
                         and (terminal_status in {'completed', 'partial'} or retained_table)):
                     from .web_business import WebTurnProjection

@@ -74,7 +74,10 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
     routing_instruction = (
         (('For chat capability questions (what help you provide, 能做什么), finish with action "finish", '
           'response_kind "chat", evidence_ids [], using finish_task in native Pi; do not clarify or ask for a topic. '
-          'Clarify chat only when a required detail is missing. ') if policy is not None and policy.is_web else
+          'Clarify chat only when a required detail is missing. If asked to verify the training labels or dataset '
+          'of a prior prediction without a linked source record, clarify with missing_fields=["prediction_record"]. '
+          'Tell the user the requested source is unverified and ask for the prediction record. An endpoint name '
+          'or a paper found by topic cannot establish which dataset produced that prediction. ') if policy is not None and policy.is_web else
          ('For a chat request, if the user asks what help you provide, what you can do, or requests a brief '
           'capability overview (including Chinese wording such as "你能提供哪些帮助" or "能做什么"), '
           'this is a complete request. Return a finish decision with action "finish", response_kind "chat", '
@@ -110,6 +113,14 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
     web_chat = policy is not None and policy.is_web and request_kind == 'chat'
     request = requirement_payload.get('request', {})
     query = request.get('query', '').casefold()
+    if web_chat:
+        from src.agent.contracts.retrieval_scope import unresolved_database_scope
+        from src.agent.planning.request_parsing import positive_intent_text
+        if unresolved_database_scope(positive_intent_text(query)):
+            agent_role_instruction += (
+                'Distinguish supplied records from interpretation. For writing or explanation, answer directly. '
+                'If the goal needs a new database record, ask for the intended accessible source or the record itself. '
+                'Do not substitute a different database or claim to have searched it. ')
     scientific_concept_guidance = (
         'Potency depends on target and assay; in-vitro potency is not clinical efficacy. '
         'Log transformation does not guarantee normality. Intestinal absorption differs from '
@@ -275,15 +286,38 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
         'by its SMILES when needed. '
         'Keep what the observations support separate from general '
         'advice and still-needed experiments; do not infer unrecorded molecule-specific results. '
+        'For design or experiment planning, relate recommendations to the stated project goal. When '
+        'priorities depend on a missing objective or measurement, explain what would resolve the decision. '
+        'When several supplied rows fit a singular reference, the results are already available. Ask only which recorded SMILES or row the user means. '
         if policy is not None and policy.is_web and request_kind == 'chat'
         and requirement_payload.get('request', {}).get('metadata', {}).get('prior_candidate_context') is not None
         else '')
-    if (candidate_context_guidance
-            and requirement_payload['request']['metadata']['prior_candidate_context'].get('admet_reads')):
+    candidate_record = requirement_payload['request']['metadata']['prior_candidate_context'] if candidate_context_guidance else {}
+    if any('ranking' in row for row in candidate_record.get('candidates', [])):
+        candidate_context_guidance += (
+            'The candidates are in original generation order. Their 1-based positions identify the molecules; '
+            'rank is their separate published priority. Compare the recorded weighted contributions to explain '
+            'a score gap; correct a reversed ordering or misquoted score. Score alone may not explain ties or '
+            'the rank of candidates with missing evidence. Missing components are unavailable. '
+            'The ADMET ranking component summarizes a prediction screen, not clinical safety or its probability. ')
+    if candidate_record.get('batch_review'):
+        candidate_context_guidance += (
+            'The current candidates describe the displayed single prediction. batch_review is its bound original '
+            'batch, in original order, including separate measurements or predictions only for their own rows. '
+            'Use that batch for group coverage questions and the current row for single-result follow-ups. '
+            'A follow_up_prediction in a batch row is the retained outcome of a separate completed prediction '
+            'for that molecule. Report the supplied outcomes in original order without asking for them again. '
+            'For each row, summary_status is the verified answer to whether a valid summary is recorded. '
+            'A recorded summary with zero hits is valid. A not_recorded row has unknown hits. '
+            'Read the reported hit count from the matching row summary. Endpoint details can be partial or '
+            'empty even when there are hits; never count displayed endpoints to infer a hit total. An absent '
+            'summary means unknown, not zero. Screening hits are not risk probabilities. Use ordinary language '
+            'for batch, molecule, total endpoints and screening hits, without internal field names. '
+            'Prior ranks are historical. Do not report a new weighted ranking without its criteria and inputs. ')
+    if candidate_record.get('admet_reads'):
         from src.agent.admet_readback import READ_INSTRUCTION
         candidate_context_guidance += READ_INSTRUCTION + ' For a broader consultation answer the complete request. '
-    if (candidate_context_guidance
-            and requirement_payload['request']['metadata']['prior_candidate_context'].get('scope') == 'selected_descriptor'):
+    if candidate_record.get('scope') == 'selected_descriptor':
         candidate_context_guidance = (
             'Summarize the selected_smiles and its recorded properties from prior_candidate_context. '
             'molecular_weight is a calculated mass in Da; logp is a calculated dimensionless descriptor. '

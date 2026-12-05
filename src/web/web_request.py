@@ -38,10 +38,10 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
                         scientific_input_max_chars=None,
                         allow_molecular_clarification=False, prior_target_context=None,
                         prior_candidate_context=None, prior_activity_context=None, tool_free_consultation=False,
-                        implicit_records=None,
+                        implicit_records=None, review_local_retrieval=False, local_search_topic_required=False,
                         descriptor_repeat_of=None, prediction_tool=None, prediction_smiles=(), prediction_rows=None,
                         prediction_row_count=None, target_accessions=None, repeat_evaluation=None, reviewed_card=None,
-                        describe_literal_structures=False):
+                        describe_literal_structures=False, reviewed_consultation_query=None):
     envelope = validate_request_envelope(payload, session_id=session_id, trace_id=trace_id,
                                         config_generation=config_generation)
     from src.agent.contracts.activity_training_request import requests_activity_training
@@ -63,7 +63,8 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
                 unbound_molecular_question)
             from src.agent.contracts.docking_intent import explicit_docking_action
             if (tool_free_consultation is not True
-                    or not (tool_free_consultation_requested(query) or mentions_assay_concentration(query)
+                    or not (reviewed_consultation_query == query
+                            or tool_free_consultation_requested(query) or mentions_assay_concentration(query)
                             or explicit_docking_action(query) or unbound_molecular_question(query)
                             or asks_about_given_information(query, prior_activity_context=prior_activity_context,
                                                             prior_candidate_context=prior_candidate_context))
@@ -143,6 +144,13 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
             allowed &= {'rag_search'}
         if not envelope.enable_rag:
             allowed -= {'rag_search'}
+        if local_search_topic_required:
+            context.metadata['local_search_topic_required'] = True
+        if review_local_retrieval:
+            from src.agent.contracts.retrieval_scope import database_sources
+            from src.agent.planning.request_parsing import positive_intent_text
+            if database_sources(positive_intent_text(query)) == {'local'}:
+                context.metadata['review_local_retrieval'] = True
         requirements = compile_web_requirements(context, allowed_tools=allowed)
         required = required_web_tools(requirements)
         records = {key: value for key, value in (

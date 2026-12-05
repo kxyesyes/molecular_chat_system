@@ -573,7 +573,19 @@ class ScientificSession:
             system_message['content'] += (' B1: reverse observations expose record_references. '
                 'For target lookup from reverse use input_ref=evidence_id and record_ref from those descriptors. '
                 'ADMET/activity consume the whole molecular evidence batch. Never invent record handles.')
+        pending_local_topic = (binding and policy.is_web and required_tools == {'rag_search'}
+                               and context.metadata.get('local_search_topic_required') is True)
+        if pending_local_topic:
+            system_message['content'] += (' Use the supplied clarification only for the requested local retrieval. '
+                'If the topic is still missing, clarify. If the user withdraws or changes the operation, '
+                'use a chat finish with empty evidence_ids or ask for clarification. Never retrieve merely because a turn resumed.')
         model_system_message = system_message
+        publication_search = (getattr(self.runtime, 'publication_search', None)
+            if binding and policy.is_web and request_kind == 'chat' and not required_tools
+            and context.metadata.get('capabilities', {}).get('scientific_tools') is True else None)
+        pi_tool_names = sorted(adapters)
+        if publication_search is not None:
+            pi_tool_names.append('search_literature')
         if repeat_evaluation:
             # Keep adapter versions in the checkpoint catalog. Give the provider
             # complete protocol arguments even before it has seen a tool call.
@@ -603,7 +615,7 @@ class ScientificSession:
             try:
                 replay = await owned(lambda: validate_continuation(self.runtime, session, fingerprint,
                     continuation_id, clarified_query, requirements=requirements, adapters=adapters,
-                    required_tools=required_tools, prefix=prefix, cap_deadline=cap_restored_deadline,
+                    required_tools=required_tools, prefix=prefix, pi_tool_names=pi_tool_names, cap_deadline=cap_restored_deadline,
                     check_deadline=check_deadline))
                 # Recheck current closure on the original saved head immediately
                 # before the sole claim. No live lifecycle authority exists yet.
@@ -776,6 +788,8 @@ class ScientificSession:
         if not binding:
             state.task_acceptance = await acceptance()
 
+        publication_queries = 0
+
         def persist(phase, *, retry=True):
             if admission_carry is not None:
                 state.ordinary_admission = admission_metadata(admission_carry,
@@ -783,9 +797,10 @@ class ScientificSession:
             def write():
                 return self.runtime.store.update_run_metadata(context.trace_id, {
                 'decision_loop': {**state.counters(), 'phase': phase,
+                                  **({'publication_search_requests': publication_queries} if publication_queries else {}),
                                   'decision_id': state.decision_id,
                                   'required_tools': sorted(required_tools),
-                                  'allowed_tools': sorted(adapters), 'request_kind': request_kind},
+                                  'allowed_tools': pi_tool_names, 'request_kind': request_kind},
                 'task_requirements': requirement_payload, 'task_acceptance': state.task_acceptance,
                 **({'ordinary_admission': state.ordinary_admission} if admission_carry is not None else {}),
                 })
@@ -817,11 +832,34 @@ class ScientificSession:
             return {'toolCall': {'id': 'repair-' + state.decision_id,
                 'name': 'protocol_feedback', 'arguments': {'feedback': feedback}}}
 
+        if publication_search is not None and restored is not None:
+            # Replay the original Pi catalog. The verified pending field governs dispatch on this turn.
+            from src.agent.contracts.retrieval_scope import publication_search_in_scope
+            topic_requested = all(step['decision'].get('missing_fields') == ['publication_topic']
+                                  for step in restored['proposals'])
+            if not topic_requested or not all(publication_search_in_scope(reply, topic_reply=True)
+                                              for reply in session.input_queries[1:]):
+                publication_search = None
+        if publication_search is not None:
+            from src.literature.research import SEARCH_PROPOSAL_INSTRUCTIONS
+            search_tool = {'name': 'search_literature', 'available': None, 'description':
+                'Retrieve biomedical publications when the user asks for sources now. For advice on how to search, '
+                'answer normally. This searches public records, not the local knowledge base. A paper mentioned '
+                'as a topic does not itself request retrieval. Send a tool decision when searching. '
+                'If a requested search lacks a subject, clarify with missing_fields=["publication_topic"]. '
+                'For other questions use their actual missing fields. ' + SEARCH_PROPOSAL_INSTRUCTIONS}
+            model_system_message = decision_system_message(request_kind, required_tools, [*catalog, search_tool],
+                model_requirements, ordinary_capabilities=ordinary_capabilities,
+                binding_profile=self.runtime.binding_profile)
         next_system_message = model_system_message
         admitted_query = getattr(self.runtime, 'admitted_activity_query', None)
 
+        first_web_response = getattr(self.runtime, 'first_web_response', None)
+        if first_web_response is not None:
+            self.runtime.first_web_response = None
+
         async def request_model(payload):
-            nonlocal review_draft, next_system_message
+            nonlocal review_draft, next_system_message, first_web_response
             await boundary()
             if binding:
                 state.task_acceptance = await acceptance()
@@ -849,6 +887,7 @@ class ScientificSession:
             if binding:
                 await boundary()
                 remaining = state.deadline - clock()
+            response = None
             try:
                 state.messages = project_messages(payload['messages'], mode=self.runtime.mode,
                                                   system_message=system_message)
@@ -861,7 +900,15 @@ class ScientificSession:
                     AgentErrorCode.INVALID_INPUT, 'Model decision input invalid',
                     {'reason': 'invalid_decision_messages'}), None,
                     {'mode': self.runtime.mode, 'request_attempts': 0})
-            else:
+            if response is None and first_web_response is not None:
+                trace, question, response = first_web_response
+                first_web_response = None
+                if (not binding or not policy.is_web or restored is not None or state.proposals
+                        or trace != context.trace_id or question != context.query
+                        or not (requirements.metadata.get('local_retrieval_step') and request_kind == 'chat'
+                                or required_tools == {'rag_search'} and request_kind == 'scientific')):
+                    raise DecisionBoundaryError('invalid_binding_admission')
+            elif response is None:
                 if admission_carry is not None:
                     remaining = state.deadline - clock()
                     if remaining <= 0:
@@ -1026,7 +1073,7 @@ class ScientificSession:
                                and isinstance(decision, (ClarifyDecision, FinishDecision))
                                and restored['proposals'][-1]['decision'].get('missing_fields') == ['target']
                                and activity_input_target(session) is not None)
-            if (binding and policy.is_web and request_kind == 'scientific'
+            if (binding and policy.is_web and request_kind == 'scientific' and not pending_local_topic
                     and (isinstance(decision, FinishDecision)
                          or supplied_target or (repeat_evaluation and isinstance(decision, ClarifyDecision)))):
                 # A Web workflow is compiled into an exact dependency graph.
@@ -1070,7 +1117,10 @@ class ScientificSession:
                         question='请补充活性预测靶点（PDE 或 BuChE），以继续本次任务。', missing_fields=['target'])
             return await prepare_call(decision, response.tool_call_id)
 
+        publication_plan = None
+
         async def prepare_call(decision, call_id, *, server_admitted=False):
+            nonlocal publication_plan
             if self.runtime.mode == 'native':
                 if (type(call_id) is not str or re.fullmatch(r'[A-Za-z0-9_-]{1,128}', call_id) is None
                         or call_id in state.call_ids):
@@ -1096,9 +1146,21 @@ class ScientificSession:
                 # that transport precheck, without registering forbidden tools.
                 if decision.tool_name in requirements.forbidden_tools:
                     raise DecisionBoundaryError('tool_forbidden_by_task')
-                if decision.tool_name not in adapters:
+                if publication_search is not None and decision.tool_name == 'search_literature':
+                    from src.literature.research import research_plan
+                    publication_plan = research_plan('\n'.join(session.input_queries), decision.arguments)
+                    if not publication_plan or not publication_plan.get('query'):
+                        raise DecisionBoundaryError('invalid_dynamic_binding')
+                elif decision.tool_name not in adapters:
                     raise DecisionBoundaryError('tool_not_authorized')
             return decision_tool_call(decision, call_id if self.runtime.mode == 'native' else state.decision_id)
+
+        def reserve_model():
+            check_deadline()
+            if state.intent_requests + state.model_requests >= self.runtime.max_model_requests:
+                return False
+            state.model_requests += 1
+            return True
 
         async def complete(decision):
             if isinstance(decision, ClarifyDecision):
@@ -1113,13 +1175,43 @@ class ScientificSession:
                     state.answer = '请补充活性预测靶点（PDE 或 BuChE），以继续本次任务。'
                 state.outcome = RunOutcome.PARTIAL if any(map(usable, session.results if binding else active_results(session))) else RunOutcome.REJECTED
                 state.stop_reason = 'clarification_required'
+            elif (pending_local_topic and restored is not None and not session.results
+                  and decision.response_kind == 'chat' and not decision.evidence_ids):
+                state.answer = '本次未检索本地知识库。'
+                state.outcome, state.stop_reason = RunOutcome.NOT_CALCULATED, 'local_search_not_performed'
             elif binding:
                 if decision.response_kind != request_kind:
                     raise DecisionBoundaryError('finish_kind_mismatch')
                 if request_kind == 'chat':
                     if session.results or decision.evidence_ids:
                         raise DecisionBoundaryError('chat_evidence_forbidden')
-                    state.answer, state.outcome, state.stop_reason = decision.text, RunOutcome.COMPLETED, 'model_finished'
+                    from src.agent.contracts.retrieval_scope import publication_source_named
+                    if (policy.is_web and re.fullmatch(r'\s*(?:\{\s*\}|\[\s*\])\s*', decision.text)
+                            and publication_source_named(context.query)):
+                        # An empty collection in model prose is not a zero-hit search receipt.
+                        state.answer = '本次未检索文献，也未获得可核对的来源。'
+                        state.outcome, state.stop_reason = RunOutcome.NOT_CALCULATED, 'publication_search_not_performed'
+                    else:
+                        state.answer, state.outcome, state.stop_reason = decision.text, RunOutcome.COMPLETED, 'model_finished'
+                        prior = context.metadata.get('prior_candidate_context') or {}
+                        if policy.is_web and prior.get('admet_reads'):
+                            from src.agent.admet_readback import (
+                                consultation_read, format_prediction_prose, review_model_source, valid_admet_read,
+                            )
+                            budget = dict(timeout_seconds=min(30, (state.deadline - clock()) / 2),
+                                          max_tokens=context.metadata.get('decision_output_limit', 1500),
+                                          input_budget={'max_chars': context.metadata.get('decision_input_max_chars', 24000),
+                                                        'history_max_chars': 0, 'history': []}, reserve=reserve_model)
+                            read = consultation_read(decision.text)
+                            if read and valid_admet_read(read) and not read['remaining'] and 'model_source_ref' in read:
+                                checked = await review_model_source(self.runtime.model, self.runtime.mode, context.query,
+                                                                    read, **budget)
+                                await boundary()
+                                state.answer = json.dumps(checked, ensure_ascii=False, separators=(',', ':'))
+                            elif read is None and not decision.text.lstrip().startswith(('{', '[')):
+                                state.answer = await format_prediction_prose(self.runtime.model, self.runtime.mode,
+                                    context.query, decision.text, prior.get('candidates', ()), **budget)
+                                await boundary()
                 else:
                     state.task_acceptance = await acceptance(decision.evidence_ids)
                     state.answer = await owned(lambda: render_bound(resolver,
@@ -1308,6 +1400,23 @@ class ScientificSession:
             if EvidenceLedger.output_digest(call) != EvidenceLedger.output_digest(expected):
                 raise DecisionBoundaryError('invalid_decision_schema')
             await boundary()
+            if publication_search is not None and call['name'] == 'search_literature':
+                def reserve_search():
+                    nonlocal publication_queries
+                    check_deadline()
+                    if state.tool_budget_reserved >= self.runtime.max_tool_attempts:
+                        raise DecisionBoundaryError('tool_budget_exhausted')
+                    state.tool_budget_reserved += 1
+                    publication_queries += 1
+                    persist('dispatch')
+
+                view = await asyncio.wait_for(publication_search(publication_plan, reserve_model, reserve_search),
+                                              timeout=state.deadline - clock())
+                await boundary()
+                state.answer, state.outcome = view['content'], RunOutcome(view['status'])
+                state.stop_reason = 'publication_search_returned'
+                return {'content': encode_observation({'status': view['status'], 'search_requests': publication_queries}),
+                        'terminate': True}
             return (await execute(None) if isinstance(state.decision, ToolDecision)
                     else await complete(state.decision))
 
@@ -1321,7 +1430,7 @@ class ScientificSession:
                 'model': {'id': 'medchat-controlled', 'contextWindow': 128000, 'maxTokens': 1500},
                 'systemPrompt': system_message['content'],
                 'prompt': clarified_query if restored is not None else (model_query or context.query),
-                'tools': tool_definitions(sorted(adapters)),
+                'tools': tool_definitions(pi_tool_names),
                 'maxModelCalls': self.runtime.max_model_requests - state.intent_requests - state.model_requests,
                 **({'entries': restored['pi_entries']} if restored is not None else
                    {'initialMessages': prefix[1:-1]}),

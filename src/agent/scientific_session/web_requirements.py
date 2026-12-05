@@ -10,12 +10,13 @@ from src.agent.contracts.web_requirements import (
     WEB_PROFILE_REVISION, WEB_TOOLS, parse_web_requirements, plain_json, web_plan_digest,
 )
 from src.agent.contracts.concept_request import is_concept_explanation as _concept_explanation
+from src.agent.contracts.retrieval_scope import database_sources, publication_source_named, unresolved_database_scope
 from src.agent.orchestrators.base import WorkflowStep
 from src.agent.planning.compiler import PlanCompiler
 from src.agent.planning.task_planner import TaskPlanner, WorkflowPlan
 from src.agent.planning.request_parsing import (
-    _NEGATION, extract_top_n, positive_intent_text, property_calculation_forbidden,
-    target_lookup_result_annotation,
+    CONTROLLED_ACTION, LOOKUP_ACTION, WEB_ACTION, _NEGATION, external_operation_requested, extract_top_n, positive_intent_text,
+    property_calculation_forbidden, request_clauses, target_lookup_result_annotation, web_action_clauses,
 )
 from src.agent.workflows import WorkflowCatalog, WorkflowPolicy
 from src.agent.utils.validators import InputValidator
@@ -51,10 +52,6 @@ def named_analysis_tools(positive):
                               else positive, re.I))
 
 
-_CONTROLLED_ACTION = re.compile(r'训练|保存|写入|删除|上传|下载|确认单|'
-                                r'\b(?:retrain|training|train|save|persist|delete|upload|download)\b', re.I)
-
-
 def readonly_operation_text(query):
     """Keep independent affirmative work; a general prohibition stays outside read-only selection."""
     from src.agent.contracts.consultation_request import tool_free_consultation_requested
@@ -65,7 +62,7 @@ def readonly_operation_text(query):
     if not operation or tool_free_consultation_requested(query):
         return None
     positive = positive_intent_text(operation)
-    if (_CONTROLLED_ACTION.search(positive) or external_operation_requested(query)
+    if (CONTROLLED_ACTION.search(positive) or external_operation_requested(query)
             or explicit_docking_action(positive)):
         return None
     if positive != operation:
@@ -73,7 +70,7 @@ def readonly_operation_text(query):
             if positive_intent_text(clause) == clause:
                 continue
             tail = re.split(_NEGATION, clause, maxsplit=1, flags=re.I)[-1]
-            if not (named_analysis_tools(tail) or _CONTROLLED_ACTION.search(tail)
+            if not (named_analysis_tools(tail) or CONTROLLED_ACTION.search(tail)
                     or explicit_docking_action(tail) or external_operation_requested(tail)):
                 return None
     return positive.strip() or None
@@ -267,23 +264,7 @@ def _validate_prediction_controls(query, workflow):
         raise ValueError('target_clarification_required')
 
 
-def external_operation_requested(query):
-    """Return whether the affirmative request includes a file, send or shell operation."""
-    # A speaker's planned report wording followed by a request to check it is
-    # consultation, not a command to write a file. Remove only that write verb
-    # from this operation scan; independent actions and the original stay intact.
-    external_operations = re.sub(
-        r'((?:^|[。？！!?；;，,\n])\s*我(?:们)?(?:想|准备|计划|打算)(?:把|将)'
-        r'[^。？！!?；;，,\n]{1,120})写入报告'
-        r'(?=\s*[，,]\s*请(?:只|先)?(?:(?:依据|根据)[^。？！!?；;，,\n]{1,40})?'
-        r'(?:核对|核实|确认|判断))', r'\1报告', positive_intent_text(query))
-    return bool(re.search(
-        r'发送|邮件|写入|删除|下载|上传|导出|运行命令|执行命令|(?:记录|存)(?:到|入)|'
-        r'发给|给[^，。！？;?!\n]{1,20}发(?:送|一份)|'
-        r'\b(?:email|send|delete|download|upload|export|shell|execute\s+code)\b', external_operations, re.I))
-
-
-def _coverage(query, steps, workflow, *, repeated_evaluation=False):
+def _coverage(query, steps, workflow, *, repeated_evaluation=False, allow_lookup=False, publication_discovery=False):
     """Check all explicit operation families; no ignored trailing demands.
 
     This does not claim general natural-language understanding. Unknown action
@@ -313,9 +294,22 @@ def _coverage(query, steps, workflow, *, repeated_evaluation=False):
     )
     if generation_requested and 'llm_molecular_generator' not in tools:
         raise ValueError('uncovered_web_obligation')
+    if tools and 'rag_search' not in tools and not publication_discovery:
+        for part in request_clauses(positive):
+            for clause in web_action_clauses(part):
+                if publication_source_named(clause) and tools.isdisjoint(named_analysis_tools(clause)):
+                    # This separate request for publications has no step in the scientific plan.
+                    raise ValueError('uncovered_web_obligation')
+    missing_lookup = False
     unrouted_prediction = None
     for name in named_analysis_tools(re.sub(r'(?:若|如果)(?:模型或)?数据库不可用', '', positive)):
         if name in tools:
+            continue
+        if name == 'rag_search' and workflow == 'ordinary_chat' and unresolved_database_scope(positive):
+            # Pi can explain the supplied material or clarify the source; other obligations still apply.
+            continue
+        if publication_discovery and name == 'rag_search':
+            missing_lookup = True
             continue
         if name == 'candidate_ranker' and (
                 _comparison_ranking_covered(positive, tools, workflow)
@@ -330,15 +324,8 @@ def _coverage(query, steps, workflow, *, repeated_evaluation=False):
             continue
         raise ValueError('uncovered_web_obligation')
     # Detect later independent imperatives outside the bounded domain catalog.
-    action = (r'(?:计算|预测|评估|执行|运行|查询|查找|检索|搜索|处理|制作|生成|设计|优化|筛选|排序|'
-              r'calculate\b|predict\b|assess\b|execute\b|run\b|find\b|search\b|make\b|process\b|'
-              r'generate\b|design\b|rank\b|screen\b)')
-    boundary = (r'[;；。\n]|\band\s+then\b|(?:[，,]|并且|并|然后|以及|\band\b)\s*'
-                r'(?=(?:请\s*|please\s+)?' + action + ')')
-    for clause in re.split(boundary, positive, flags=re.I):
-        clause = clause.strip()
-        if not clause:
-            continue
+    clauses = web_action_clauses(positive)
+    for clause in clauses:
         if repeated_evaluation and clause == positive.strip():
             # The whole operation was already interpreted and checked against this
             # read-only workflow. Independent trailing imperatives still need coverage.
@@ -349,10 +336,23 @@ def _coverage(query, steps, workflow, *, repeated_evaluation=False):
             continue
         if tools == {'rag_search'} and _ordinary_knowledge_lookup(positive):
             continue
-        if re.match(r'(?:请)?(?:再|并|然后)?(?:计算|预测|评估|执行|运行|查询|查找|检索|搜索|处理|制作)|(?:please\s+)?(?:calculate|predict|assess|execute|run|find|search|make|process)\b', clause, re.I):
+        command = re.match(r'(?:请\s*|please\s+)?(?:再|并|然后)?(?:(?P<lookup>' + LOOKUP_ACTION + r')|'
+                           r'计算|预测|评估|执行|运行|处理|制作|(?:calculate|predict|assess|execute|run|make|process)\b)'
+                           r'\s*[:：]?\s*', clause, re.I)
+        if command:
+            if command['lookup'] and publication_discovery:
+                missing_lookup = True
+                continue
+            subject = clause[command.end():]
+            if (allow_lookup and command['lookup'] and len(clauses) == 1 and subject
+                    and not CONTROLLED_ACTION.search(subject)
+                    and not re.search(WEB_ACTION + r'|[，,；;]|然后|并且|以及|\bthen\b', subject, re.I)):
+                # No compiled steps. Pi can propose a lookup or ask which source to use.
+                continue
             raise ValueError('uncovered_web_obligation')
     if unrouted_prediction:
         raise UnroutedPrediction(unrouted_prediction)
+    return missing_lookup
 
 
 def _prediction_plan(context, tool, selected=None):
@@ -454,6 +454,7 @@ def compile_web_requirements(context, *, allowed_tools):
     )
     if policy is None and not explanation and parse_target_structure_molecule_request(context.query) is not None:
         policy = catalog.require('target_structure_molecule_analysis')
+    publication_discovery = False
     if policy is None and not explanation:
         from src.agent.router import SkillRouter
         # A confirmed server identity supplies the molecular subject for
@@ -465,8 +466,15 @@ def compile_web_requirements(context, *, allowed_tools):
         routing_query = reverse_rank_routing_query(routing_query)
         decision = SkillRouter(catalog).decide(routing_query, llm=None)
         policy = catalog.get(decision.selected_skill) if decision.selected_skill else None
+        publication_discovery = (context.resolved_molecule is None and
+            (policy is None or policy.name in {'rag_search', 'target_database_search'})
+            and publication_source_named(context.query))
+        if publication_discovery and (policy is None or policy.name == 'rag_search'):
+            # A publication mention cannot authorize the local index. The ordinary Pi decision
+            # can retrieve published sources, clarify the question or simply answer.
+            policy = None
         from src.agent.contracts.descriptor_request import descriptor_topic_without_action
-        if (not context.resolved_molecule and (policy is None or policy.name == 'admet_assessment')
+        if (not context.resolved_molecule and not publication_discovery and (policy is None or policy.name == 'admet_assessment')
                 and set(named_analysis_tools(routing_query)) <= {'property_calculator', 'drug_likeness_assessment'}
                 and not external_operation_requested(routing_query) and descriptor_topic_without_action(routing_query)):
             # A workflow suggestion inferred from a topic cannot itself authorize any tool.
@@ -506,7 +514,8 @@ def compile_web_requirements(context, *, allowed_tools):
         policy = catalog.require('molecular_design')
     if policy is None:
         if not explanation:
-            _coverage(context.query, [], 'ordinary_chat')
+            _coverage(context.query, [], 'ordinary_chat', allow_lookup=caps.get('scientific_tools', True),
+                      publication_discovery=publication_discovery)
         plan = WorkflowPlan('ordinary_chat', [], {})
         dependencies = {}
     else:
@@ -649,18 +658,42 @@ def compile_web_requirements(context, *, allowed_tools):
                 if (molecular_input.blocks_execution or (not molecular_input.valid_smiles
                         and context.metadata.get('allow_molecular_clarification') is not True)):
                     raise ValueError('molecular_input_required')
-        _coverage(context.query, plan.steps, plan.workflow_name, repeated_evaluation=repeated_evaluation)
-        planned_tools = {s.tool_name for s in plan.steps}
-        if 'rag_search' in planned_tools and not caps.get('rag', True):
-            raise ValueError('rag_disabled')
-        if not planned_tools <= allowed:
-            raise ValueError('task_requirements_not_authorized')
-        compiled = PlanCompiler().compile(plan, policy)
-        plan, dependencies = compiled.plan, compiled.dependencies
+        missing_lookup = _coverage(context.query, plan.steps, plan.workflow_name, repeated_evaluation=repeated_evaluation,
+                                   publication_discovery=publication_discovery)
+        if (context.metadata.get('review_local_retrieval') is True
+                and not context.active_skill and context.resolved_molecule is None
+                and policy.name == 'rag_search' and database_sources(positive_intent_text(context.query)) == {'local'}
+                and not missing_lookup and len(plan.steps) == 1):
+            # A submitted molecular lookup with retrieval switched off already has
+            # a definitive outcome. Keep its structure out of model requests.
+            if (not caps.get('rag', True)
+                    and re.match(r'\s*(?:请\s*|please\s+)?' + LOOKUP_ACTION, context.query, re.I)
+                    and InputValidator().analyze_molecular_input(context.query).valid_smiles):
+                raise ValueError('rag_disabled')
+            # The source binds one possible action. A model choice is still needed before
+            # the same original request is compiled with the actual retrieval obligation.
+            plan, dependencies = WorkflowPlan('ordinary_chat', [], {'local_retrieval_step': plan.steps[0].name}), {}
+        elif missing_lookup:
+            # An inferred target search did not cover the request. Keep the original question
+            # for Pi without granting a target lookup or any molecular computation.
+            plan, dependencies = WorkflowPlan('ordinary_chat', [], {}), {}
+        else:
+            planned_tools = {s.tool_name for s in plan.steps}
+            if 'rag_search' in planned_tools and not caps.get('rag', True):
+                raise ValueError('rag_disabled')
+            if not planned_tools <= allowed:
+                raise ValueError('task_requirements_not_authorized')
+            compiled = PlanCompiler().compile(plan, policy)
+            plan, dependencies = compiled.plan, compiled.dependencies
     raw = dict(version='1', profile=WEB_PROFILE_REVISION, workflow_name=plan.workflow_name,
         request=original, steps=[_step_wire(s) for s in plan.steps],
         dependencies=plain_json(dependencies), metadata=plain_json(plan.metadata),
         forbidden_tools=sorted(forbidden))
+    if original['metadata'].get('local_search_topic_required') is True:
+        from src.agent.contracts.retrieval_scope import local_retrieval_in_scope
+        if (plan.workflow_name != 'rag_search' or len(plan.steps) != 1 or original['resolved_molecule']
+                or original['active_skill'] or not local_retrieval_in_scope(original['query'])):
+            raise ValueError('task_requirements_not_authorized')
     raw['plan_sha256'] = web_plan_digest(raw)
     return parse_web_requirements(raw)
 

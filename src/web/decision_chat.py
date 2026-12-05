@@ -1187,6 +1187,16 @@ class _ProjectionSender:
         await await_with_deadline(self.websocket.send_text(text), timeout=SEND_TIMEOUT_SECONDS)
 
 
+def public_read_frames(result):
+    """Project a server-rendered read-only result with public citation URLs intact."""
+    from src.system.scientific_public_data import public_scientific_data
+    public, changed = public_scientific_data(result.to_legacy_dict())
+    public.update(type='agent_result', trace_id=result.trace_id, display_answer=public['final_answer'],
+                  display_redacted_or_truncated=changed)
+    complete = dict(type='complete', trace_id=result.trace_id, content=public['final_answer'], status=public['status'])
+    return [json.dumps(frame, ensure_ascii=False, allow_nan=False, separators=(',', ':')) for frame in (public, complete)]
+
+
 async def _prepare_result_frames(handler, result, display_changed, *, websocket, store,
                                  business_view=None):
     """Freeze presentation once and settle private snapshot I/O before sending.
@@ -1195,6 +1205,11 @@ async def _prepare_result_frames(handler, result, display_changed, *, websocket,
     sealed, and a display snapshot never acquires tool/continuation authority.
     """
     if getattr(websocket, 'result_format', None) != 'summary_details_v1':
+        if result.metadata.get('stop_reason') in {'publication_search_returned', 'publication_search_not_performed'}:
+            # Only published domain text belongs in this legacy view. The full run stays in its store.
+            view = AgentResult(result.trace_id, result.success, result.final_answer, final_answer=result.final_answer,
+                               outcome=result.outcome, partial=result.partial, metadata={'binding_profile': 'medchat-web-v1'})
+            return public_read_frames(view)
         return _result_frame(handler, result, display_changed,
             **({'business_view': business_view} if business_view is not None else {}))
     from dataclasses import replace

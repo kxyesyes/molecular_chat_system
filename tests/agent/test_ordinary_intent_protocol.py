@@ -13,7 +13,7 @@ KINDS = (
     "capability", "general_knowledge", "conversation", "follow_up",
     "scientific_execution", "retrieval", "mixed", "uncertain",
 )
-RELATIONS = ("none", "prior_ordinary_turn")
+RELATIONS = ("none", "prior_ordinary_turn", "prior_candidate_results")
 FIELDS = ("version", "kind", "history_relation", "unresolved")
 EXTRAS = (
     "authority", "tools", "tool_name", "arguments", "rationale", "confidence",

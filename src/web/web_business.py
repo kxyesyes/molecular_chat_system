@@ -17,7 +17,7 @@ from . import property_comparison
 from .decision_request import SOCIAL_TURN
 from .property_constraints import generation_constraint_report
 from .ranked_target_structures import rank_followup_kind, ranked_structure_followup
-from .result_readback import displayed_papers
+from .result_readback import clarify_paper_reference, displayed_papers
 from .scientific_obligations import OPTIMIZATION_INTERPRETATION, descriptor_rank_read
 
 
@@ -72,6 +72,13 @@ _DOCKING_PREPARATION_ADVICE = ('已提供受体 PDB 编号和配体 SMILES，但
     '还需生成并检查配体三维构象和质子化状态，并依据经核实的口袋或参考配体确定对接盒子的中心与大小（Å）。'
     '随后应检查工具可用性和参数，并考虑用已知共晶配体重对接验证流程。'
     '本次未检索或准备结构，也未执行对接；对接评分不能直接等同于实验亲和力。')
+
+
+def publication_type_label(article):
+    from src.system.scientific_public_data import public_scientific_data
+    kinds = '、'.join(html.escape(value).replace('[', '［').replace(']', '］').replace('`', r'\`')
+                     for value in article.get('publication_types', [])) or '类型未返回'
+    return '类型请查看原文' if public_scientific_data(kinds)[1] else kinds
 
 
 def research_abstract_message(source, question):
@@ -482,6 +489,27 @@ class WebTurnProjection:
                    'prior_target_context': self.model_target_context()}
         return {key: value for key, value in records.items() if value is not None}
 
+    @cached_property
+    def batch_review(self):
+        from src.agent.candidate_evidence_followup import saved_batch_review
+        record = self.history[-1].get('candidate_evidence') if self.history else None
+        return saved_batch_review(record, self.session_id)
+
+    @cached_property
+    def baseline_ranks(self):
+        from src.agent.candidate_evidence_followup import recorded_ranks
+        record = self.history[-1].get('candidate_evidence') if self.history else None
+        if (not self.session_id or not isinstance(record, dict) or record.get('session_id') != self.session_id
+                or not record.get('trace_id')):
+            return {}
+        return recorded_ranks(record.get('candidates', []))
+
+    @cached_property
+    def generated_ranking(self):
+        from src.agent.candidate_evidence_followup import generated_candidate_ranking
+        evidence = self.history[-1].get('candidate_evidence') if self.history else None
+        return generated_candidate_ranking(evidence, self.session_id)
+
     def model_candidate_context(self, *, implicit=False):
         """Project accepted calculation/prediction facts for ordinary explanations."""
         from src.agent.contracts.consultation_request import selected_row_summary
@@ -500,21 +528,37 @@ class WebTurnProjection:
         if (not isinstance(evidence, dict) or not self.session_id
                 or evidence.get('session_id') != self.session_id or not evidence.get('trace_id')):
             return None
+        from src.agent.candidate_evidence_followup import candidate_review_row
         from .decision_chat import _requested_admet_endpoints
         requested = {name.casefold() for name in _requested_admet_endpoints(evidence.get('query'))}
         rows = []
-        for candidate in evidence['candidates']:
-            row = {key: deepcopy(candidate[key]) for key in
-                   ('canonical_smiles', 'properties', 'baseline_rank') if key in candidate}
+        candidates = evidence['candidates']
+        if self.generated_ranking:
+            by_smiles = {row['canonical_smiles']: row for row in candidates}
+            candidates = [by_smiles[smiles] for smiles in self.generated_ranking]
+        ranks = {} if self.generated_ranking else self.baseline_ranks
+        for candidate in candidates:
+            row = candidate_review_row(candidate)
+            smiles = row['canonical_smiles']
+            if self.generated_ranking and self.generated_ranking[smiles] is not None:
+                row['ranking'] = self.generated_ranking[smiles]
+            if smiles in ranks:
+                row['baseline_rank'] = ranks[smiles]
             if 'admet' in candidate:
                 admet = candidate['admet']
-                row['admet'] = {
+                details = {
                     'endpoints': {name: deepcopy(value) for name, value in admet.get('endpoints', {}).items()
                                   if not requested or name.casefold() in requested},
                     'invalid_endpoints': [name for name in admet.get('invalid_endpoints', [])
                                           if not requested or name.casefold() in requested]}
+                if not self.batch_review or any(details.values()):
+                    row['admet'] = details
             rows.append(row)
         context = {'scope': 'last_candidate_observations', 'candidates': rows}
+        if self.batch_review:
+            context['batch_review'] = [
+                {**deepcopy(r), 'summary_status': 'recorded' if 'admet_summary' in r else 'not_recorded'}
+                for r in self.batch_review['rows']]
         from src.agent.admet_readback import admet_read_catalog
         catalog = admet_read_catalog(evidence, self.session_id)
         if catalog:
@@ -592,7 +636,8 @@ class WebTurnProjection:
         return self.read_admet(read['field'], read['endpoints'], read['positions'], query=query,
                                minuend=read.get('minuend'), subtrahend=read.get('subtrahend'),
                                include_explanation=read.get('include_explanation', False),
-                               model_source_ref=read.get('model_source_ref'),
+                               model_source_ref=read.get('model_source_ref'), precision=read.get('precision'),
+                               values_only=read.get('values_only', False),
                                judgment=read.get('judgment'), directions=read.get('directions'),
                                endpoint_refs=read.get('endpoint_refs'))
 
@@ -604,10 +649,9 @@ class WebTurnProjection:
 
     def read_admet(self, operation, endpoints, positions, *, minuend=None, subtrahend=None,
                    include_explanation=False, quoted_values=None, query=None, judgment=None, directions=None,
-                   endpoint_refs=None, model_source_ref=None):
+                   endpoint_refs=None, model_source_ref=None, precision=None, values_only=False):
         from src.agent.admet_readback import (
             ENDPOINT_ALIASES, PAIR_DIFFERENCES, admet_read_catalog, bind_admet_endpoints, default_pair_order, read_admet_evidence,
-            requests_model_source,
         )
         from src.agent.candidate_evidence_followup import _canonical
         from src.agent.contracts.displayed_row import descriptor_positions, separate_row_subtraction
@@ -688,15 +732,11 @@ class WebTurnProjection:
                 judgment = query.rstrip('？?。') if len(query) <= 180 else '所问的实际效果'
         if not positions and operation != 'compare':
             positions = focus.get('positions', [])
-        full_precision = re.search(r'完整(?:精度|原值|数值)|(?:不要|无需|不)(?:四舍五入|舍入)|'
-                                   r'\b(?:full|original)\s+precision\b|\bunrounded\b', query, re.I)
-        values_only = re.search(r'(?:只|仅)(?:列出?|显示|给出?|要)\s*(?:[\w-]+\s*)?(?:数值|原值|数表)|'
-                                r'(?:不要|无需|不用)比较|\bvalues only\b', query, re.I)
         answer = read_admet_evidence(evidence, self.session_id, operation=operation,
                                      endpoints=endpoints, positions=positions, minuend=minuend, subtrahend=subtrahend,
                                      quoted_values=quoted_values, include_explanation=include_explanation,
-                                     full_precision=bool(full_precision), values_only=bool(values_only),
-                                     include_model_source=requests_model_source(model_source_ref, positive),
+                                     precision=precision, values_only=values_only,
+                                     include_model_source=bool(model_source_ref and model_source_ref in positive),
                                      judgment=judgment, directions=directions)
         if answer['status'] == 'needs_clarification':
             return self._clarify_admet_read(answer['content'])
@@ -716,17 +756,6 @@ class WebTurnProjection:
     def followup(self, *, enable_tools, enable_rag=False, resolve_selection=None, activity_history=None):
         if self.mixed_activity_discussion:
             return None
-        from src.literature.model_sources import model_source_followup
-        source_followup = model_source_followup(self.query, self.session_id, self.history,
-                                                enable_tools=enable_tools)
-        if source_followup is not None:
-            prior = source_followup.pop('reused_evidence', None)
-            if prior is not None:
-                self.entry['candidate_evidence'] = deepcopy(prior)
-            source_record = source_followup.pop('source_record', None)
-            if source_record is not None:
-                self.entry['model_source_evidence'] = {'session_id': self.session_id, **source_record}
-            return source_followup
         from .assay_comparison import compare_supplied_ic50
         assay_comparison = compare_supplied_ic50(self.query)
         if assay_comparison is not None:
@@ -964,154 +993,15 @@ class WebTurnProjection:
         positive = positive_intent_text(self.query)
         if _bioavailability_comparison(positive):
             return {'content': _BIOAVAILABILITY_UNAVAILABLE, 'status': 'not_calculated'}
-        literature_keywords = re.fullmatch(
-            r'\s*(?:请)?(?:检索|搜索|查询)文献\s*[:：]\s*([A-Za-z0-9][A-Za-z0-9 ._+()"-]*)\s*',
-            self.query, re.I)
-        if literature_keywords:
-            if not enable_tools:
-                return {'content': '当前工具未启用，本次未检索文献。', 'status': 'not_calculated'}
-            from src.literature.europe_pmc import EuropePMCClient
-            from src.target_search.remote_clients import BoundedJsonClient, RemoteSourceError
-            try:
-                with BoundedJsonClient(operation_timeout=15, timeout=(3, 7), max_attempts=2) as http:
-                    result = EuropePMCClient(http).search(literature_keywords[1].strip())
-            except RemoteSourceError as exc:
-                if exc.code == 'invalid_request':
-                    return {'content': f'检索式无效，请将关键词缩短到 {EuropePMCClient.MAX_QUERY_LENGTH} 个字符以内再试。',
-                            'status': 'not_calculated'}
-                return {'content': '文献检索暂不可用，请稍后重试。', 'status': 'partial'}
-            from src.system.scientific_public_data import public_scientific_data
-            from src.literature.summary_evidence import prepare_abstract
-            lines = [f"Europe PMC 返回 {result['hit_count']} 条匹配记录，以下为已返回的 PubMed 条目："]
-            stored = []
-            for index, article in enumerate(result['articles'], 1):
-                title = article['title']
-                if public_scientific_data(title)[1]:
-                    title = f"PubMed {article['pmid']}（标题请查看原文）"
-                title = html.escape(title).replace('[', '［').replace(']', '］').replace('`', r'\`')
-                year = article['year'] or '年份未返回'
-                kinds = '、'.join(html.escape(value).replace('[', '［').replace(']', '］').replace('`', r'\`')
-                                 for value in article['publication_types']) or '类型未返回'
-                if public_scientific_data(kinds)[1]:
-                    kinds = '类型请查看原文'
-                lines.append(f"{index}. [{title}]({article['url']})（{year}；{kinds}）")
-                abstract = article.get('abstract') or ''
-                words = abstract.split()
-                excerpt = ' '.join(words[:20]) + ('…' if len(words) > 20 else '')
-                if public_scientific_data(excerpt)[1]:
-                    excerpt = ''
-                stored.append({'pmid': article['pmid'], 'title': title, 'year': year, 'types': kinds,
-                               'url': article['url'], 'excerpt': excerpt,
-                               'summary_source': prepare_abstract(article)})
-            if not result['articles']:
-                lines.append('本次未返回可核验的 PubMed 条目。')
-            self.entry['literature_evidence'] = {'session_id': self.session_id, 'articles': stored}
-            lines.append('检索匹配不代表文章支持某个具体结论；需核对研究类型、内容及实验条件。')
-            return {'content': '\n'.join(lines), 'status': 'completed'}
-        fulltext_request = re.fullmatch(
-            r'\s*(?:请)?(?:获取|查阅|检索|查找|分析|阅读|解读|总结)\s*PMID\s*[:：]?\s*'
-            r'([1-9][0-9]{0,11})\s*的(?:开放|论文)?全文(?:[，,。；;？?][\s\S]{0,600})?\s*',
-            self.query, re.I)
-        if fulltext_request:
-            if (len(re.findall(r'(?<![A-Za-z0-9_])PMID\s*[:：]?\s*[0-9]+', self.query, re.I)) != 1
-                    or re.search(r'(?:[，,。；;？?\n]|然后|并且|同时)\s*'
-                        r'(?:(?:请|再|并|然后|帮我|帮忙|给我|继续)\s*)*(?:计算|预测|运行|执行|生成|设计|对接)\s*',
-                        positive, re.I)):
-                return None
-            if not enable_tools:
-                return {'content': '当前工具未启用，无法检索开放全文。', 'status': 'partial'}
-            return {'content': '开放全文暂不可用，尚未核对正文。', 'status': 'partial',
-                    'fulltext_pmid': fulltext_request[1], 'fulltext_question': self.query}
-        previous = self.history[-1] if self.history else None
-        evidence = previous.get('literature_fulltext') if isinstance(previous, dict) else None
-        fulltext_followup = (len(self.query) <= 300
-            and (isinstance(evidence, dict) or re.search(r'论文|全文|文章|文献', self.query))
-            and not re.match(r'\s*(?:请)?(?:分析|阅读|解读|总结)\s*PMID\b', self.query, re.I)
-            and re.search(r'这(?:两|些|个|篇)|上述|前述|刚才|该论文|论文中', self.query)
-            and re.search(r'\bK[di]\b|抑制常数|结合常数|数值|实验条件|比较组', self.query, re.I))
-        if fulltext_followup:
-            if re.search(r'(?:^|[。；;，,？?])\s*(?:(?:请|再|并|然后)\s*)*'
-                         r'(?:计算|预测|运行|执行|生成|设计|对接)\s*', self.query, re.I):
-                return None
-            if (not isinstance(evidence, dict) or not self.session_id or evidence.get('session_id') != self.session_id
-                    or not isinstance(evidence.get('pmid'), str) or not re.fullmatch(r'[1-9][0-9]{0,11}', evidence['pmid'])
-                    or not isinstance(evidence.get('pmcid'), str) or not re.fullmatch(r'PMC[1-9][0-9]{0,11}', evidence['pmcid'])
-                    or not isinstance(evidence.get('passages'), list) or not evidence['passages']):
-                return {'content': '缺少本会话可核对的全文证据，请先检索论文全文。', 'status': 'partial'}
-            if not enable_tools:
-                return {'content': '当前工具未启用，无法重新核对论文正文。', 'status': 'partial'}
-            origin = evidence.get('source_question') or previous.get('user')
-            if not isinstance(origin, str) or not origin:
-                return {'content': '缺少原始全文问题，无法安全定位正文，请重新检索。', 'status': 'partial'}
-            return {'content': '全文证据暂不可用，尚未核对正文。', 'status': 'partial',
-                    'fulltext_pmid': evidence['pmid'], 'fulltext_question': origin + '\n当前追问：' + self.query,
-                    'fulltext_source_question': origin, 'fulltext_previous': deepcopy(evidence)}
-        research_pmid_followup = re.fullmatch(
-            r'\s*(?:请)?(?:概括|总结|解读|分析)\s*PMID\s*[:：]?\s*([1-9][0-9]{0,11})\s*的摘要'
-            r'(?:[，,][^。；;\n]{1,160})?[。？?]?\s*', self.query, re.I)
-        composite_pmid = re.fullmatch(
-            r'\s*(?:请)?(?:查询|检索|查找)\s*PMID\s*[:：]?\s*([1-9][0-9]{0,11})'
-            r'\s*的(?:论文)?题目[、,，]\s*DOI\s*(?:和|与|及)摘要[，,]\s*'
-            r'(?:并)?(?:概括|总结|分析)摘要[^。；;\n]{1,120}'
-            r'(?:[；;]\s*没有核验的信息请明确说明)?[。？?]?\s*', self.query, re.I)
-        if composite_pmid:
-            if re.search(r'计算|预测|运行|执行|生成|设计|对接', self.query):
-                return None
-            research_pmid_followup = composite_pmid
-        if research_pmid_followup:
-            if re.search(r'[，,；;。]\s*(?:(?:请|再|并|然后)\s*)*(?:计算|预测|运行|执行|生成|设计|对接)\s*',
-                         self.query, re.I):
-                return None
-            evidence = displayed_papers(self.history[-1], self.session_id) if self.history else None
-            from src.literature.summary_evidence import prepare_abstract
-            sources = ([source for attempt in evidence.get('attempts', []) if isinstance(attempt, dict)
-                        for source in attempt.get('sources', []) if isinstance(source, dict)
-                        and source.get('pmid') == research_pmid_followup[1] and prepare_abstract(source) == source]
-                       if isinstance(evidence, dict) and self.session_id and evidence.get('session_id') == self.session_id
-                       else [])
-            if not sources or composite_pmid:
-                if not enable_tools:
-                    return {'content': '当前工具未启用，无法检索该 PMID 的摘要。', 'status': 'partial'}
-                return {'content': '文献检索暂不可用，尚未核对摘要。', 'status': 'partial',
-                        'research_lookup_pmid': research_pmid_followup[1], 'source_research_question': self.query,
-                        'research_metadata_requested': bool(composite_pmid)}
-            source = sources[0]
-            self.entry['literature_research'] = deepcopy(evidence)
-            return {'content': research_abstract_message(source, self.query), 'status': 'partial',
-                    'research_summary_source': source, 'source_research_question': self.query}
-        research_ordinal = re.fullmatch(
-            r'\s*(?:请)?第([一二三四五六七八九十1-9]|10)篇(?:论文|文献)?的摘要'
-            r'(?:说了什么|讲了什么|是什么|研究了什么)[？?。]?\s*', self.query)
-        if research_ordinal:
-            ordinal = research_ordinal[1]
-            index = int(ordinal) if ordinal.isdigit() else '一二三四五六七八九十'.index(ordinal) + 1
-            return self.paper_abstract(index)
-        literature_followup = re.fullmatch(
-            r'\s*第([一二三四五1-5])篇(?:是什么类型的文章|是什么类型)[？?]'
-            r'\s*它的摘要研究了什么[？?。]?\s*', self.query)
-        if literature_followup:
-            evidence = self.history[-1].get('literature_evidence') if self.history else None
-            if not isinstance(evidence, dict) or not self.session_id or evidence.get('session_id') != self.session_id:
-                return {'content': '缺少本会话可核对的文献列表，请先检索文献。', 'status': 'partial'}
-            articles = evidence.get('articles')
-            digit = literature_followup[1]
-            index = int(digit) if digit.isdigit() else '一二三四五'.index(digit) + 1
-            if not isinstance(articles, list) or not 1 <= index <= len(articles):
-                return {'content': '上一轮没有对应序号的文献，请检查列表。', 'status': 'partial'}
-            article = articles[index - 1]
-            excerpt = html.escape(article['excerpt']).replace('[', '［').replace(']', '］').replace('`', r'\`')
-            detail = f'摘要摘录：{excerpt}' if excerpt else '摘要摘录不可用，请查看原文。'
-            self.entry['literature_evidence'] = deepcopy(evidence)
-            heading = f"第 {index} 篇：[{article['title']}]({article['url']})（{article['year']}；{article['types']}）。"
-            return {'content': heading + detail + ' 本次未自动总结全文；发表类型以数据库记录为准。',
-                    'status': 'partial', 'summary_source': article.get('summary_source'), 'summary_heading': heading}
-        literature_offer = self.literature_search_offer(enable_tools, positive)
-        if literature_offer:
-            return literature_offer
+        papers = displayed_papers(self.history[-1], self.session_id) if self.history else None
+        has_paper_list = bool(papers and papers.get('candidates'))
+        if not has_paper_list:
+            missing_list = clarify_paper_reference(self.query, {})
+            if missing_list:
+                return missing_list
         if self.concept_history is not None:
             return None  # The concept still needs an ordinary model response.
-        from src.agent.candidate_evidence_followup import (endpoint_explanation_followup,
-            ranking_explanation_followup, hydrophobic_comparison)
+        from src.agent.candidate_evidence_followup import endpoint_explanation_followup, hydrophobic_comparison
         solubility_followup = re.fullmatch(
             r'\s*(?:根据|基于)(?:刚才|上一轮|之前)的(?:结果|计算|性质)[，,]\s*'
             r'(?:能|可以|能否|是否能)?(?:判断|确定)(?:这两个分子中)?(?:哪个|哪一个)分子?'
@@ -1142,11 +1032,6 @@ class WebTurnProjection:
             self.entry['candidate_evidence'] = deepcopy(evidence)
             return {'content': comparison + '本次未重新计算。',
                     'status': 'partial' if '舍入精度不足' in comparison else 'completed'}
-        ranking_view = ranking_explanation_followup(self.query, self.history, self.session_id)
-        if ranking_view is not None:
-            if ranking_view.get('reused_evidence') is not None:
-                self.entry['candidate_evidence'] = deepcopy(ranking_view.pop('reused_evidence'))
-            return ranking_view
         endpoint_view = endpoint_explanation_followup(self.query, self.history, self.session_id)
         if endpoint_view is not None:
             if endpoint_view.get('reused_evidence') is not None:
@@ -1338,31 +1223,6 @@ class WebTurnProjection:
             requested = [aliases[token.casefold()] for token in
                          re.findall(r'水?溶解度|肝毒性|DILI|hERG', endpoint_question.group('names'), re.I)]
             return self.read_admet('value', requested, [])
-        optimization_followup = re.fullmatch(
-            r'(?:基于|根据)(?:刚才|上一轮)的结果[，,]\s*(?:这个|该)分子'
-            r'(?:在)?(?:后续)?优化中(?:应|应该)?优先关注哪些性质[？?]'
-            r'\s*(?:请)?说明依据和还需要哪些实验数据[。.!！?？]?', self.query.strip())
-        if optimization_followup:
-            evidence, rows = self._prior_candidate_rows()
-            if (len(rows) != 1
-                    or not isinstance(rows[0], dict)
-                    or not isinstance(rows[0].get('canonical_smiles'), str)
-                    or not isinstance(rows[0].get('properties'), dict)
-                    or any(type(rows[0]['properties'].get(key)) not in (int, float)
-                           or not math.isfinite(rows[0]['properties'][key])
-                           for key in ('molecular_weight', 'logp'))
-                    or not any(source.get('tool_name') == 'property_calculator' and source.get('evidence_id')
-                               for source in rows[0].get('sources', []))):
-                return {'content': '无法确认上一轮唯一分子的已验证性质，请重新提供结构并计算。',
-                        'status': 'not_calculated'}
-            row, props = rows[0], rows[0]['properties']
-            self.entry['candidate_evidence'] = deepcopy(evidence)
-            return {'content': (f"上一轮 `{row['canonical_smiles']}` 的计算分子量为 "
-                    f"{props['molecular_weight']:.2f} Da、logP 为 {props['logp']:.3f}。"
-                    '它们是结构描述符，不能单独决定优化优先级。'
-                    '请明确靶点、作用机制和项目目标；再结合靶点活性与选择性、溶解度、'
-                    '渗透性、代谢稳定性和安全性的实验数据，按项目需求权衡。'),
-                    'status': 'partial'}
         filter_pattern = (r'只保留满足(?:我)?(?:刚才|上一轮|之前)(?:的)?分子量(?:和|与|及)\s*log\s*p\s*'
                           r'(?:条件|要求|约束)的候选[，,]\s*(?:并)?列出筛选结果[。.!！?？]?')
         filter_request = re.fullmatch(filter_pattern, self.query.strip(), re.I)
@@ -2098,48 +1958,162 @@ class WebTurnProjection:
                 'logP 是结构估算值，不是实验测得的分配系数。本轮未重新计算。'),
                 'status': 'completed'}
 
-    def literature_search_offer(self, enable_tools, positive):
-        # This advertises an available capability. Only Pi's validated search proposal starts retrieval.
-        from src.agent.contracts.concept_request import is_concept_explanation
-        if is_concept_explanation(self.query):
-            return None
-        if not re.search(r'文献|论文|期刊|同行评审|一手证据|原始研究|'
-                         r'\b(?:literature|papers?|publications?|peer.reviewed|primary studies|PubMed|Europe PMC)\b',
-                         positive, re.I):
-            return None
-        if re.search(r'(?:^|[。；;，,]|并|再|然后)\s*(?:(?:请|再|并|然后)\s*)*'
-                     r'(?:计算|预测|运行|执行|生成|设计|对接)\s*', positive, re.I):
-            return None
-        if not enable_tools:
-            return {'content': '当前工具未启用，本次未检索文献。', 'status': 'not_calculated'}
-        return {'content': '文献证据暂不可用，本次未生成有来源的结论。', 'status': 'partial',
-                'research_question': self.query, 'primary_only': '原始' in positive}
+    def paper_list(self, result):
+        from src.system.scientific_public_data import public_scientific_data
+        from src.literature.summary_evidence import prepare_abstract
+        lines = [f"Europe PMC 返回 {result['hit_count']} 条匹配记录，以下为已返回的 PubMed 条目："]
+        stored = []
+        for index, article in enumerate(result['articles'], 1):
+            title = article['title']
+            if public_scientific_data(title)[1]:
+                title = f"PubMed {article['pmid']}（标题请查看原文）"
+            title = html.escape(title).replace('[', '［').replace(']', '］').replace('`', r'\`')
+            year = article['year'] or '年份未返回'
+            kinds = publication_type_label(article)
+            lines.append(f"{index}. [{title}]({article['url']})（{year}；{kinds}）")
+            abstract = article.get('abstract') or ''
+            words = abstract.split()
+            excerpt = ' '.join(words[:20]) + ('…' if len(words) > 20 else '')
+            if public_scientific_data(excerpt)[1]:
+                excerpt = ''
+            stored.append({'pmid': article['pmid'], 'title': title, 'year': year, 'types': kinds,
+                           'url': article['url'], 'excerpt': excerpt,
+                           'summary_source': prepare_abstract(article)})
+        if not result['articles']:
+            lines.append('本次未返回可核验的 PubMed 条目。')
+        self.entry['literature_evidence'] = {'session_id': self.session_id, 'articles': stored}
+        lines.append('检索匹配不代表文章支持某个具体结论；需核对研究类型、内容及实验条件。')
+        return {'content': '\n'.join(lines), 'status': 'completed'}
 
-    def paper_abstract(self, index, *, fetch=False, refresh=False):
-        evidence = displayed_papers(self.history[-1], self.session_id) if self.history else None
+    def read_named_paper(self, pmid, fields, scope, enable_tools, question, *, evidence=None):
+        from src.literature.summary_evidence import prepare_abstract
         if evidence is None:
+            evidence = displayed_papers(self.history[-1], self.session_id) if self.history else None
+        record = (deepcopy(evidence) if evidence and self.session_id and evidence.get('session_id') == self.session_id
+                  else {'session_id': self.session_id, 'attempts': []})
+        self.entry['literature_research'] = record
+        retrieved = record.get('pmid_metadata', {})
+        meta = dict(retrieved.get(pmid, {}))
+        for row in record.get('candidates', []):
+            if row.get('pmid') == pmid and row.get('title'):
+                meta.setdefault('title', row['title'])
+                break
+        source = next((s for attempt in record.get('attempts', []) for s in attempt.get('sources', [])
+                       if s.get('pmid') == pmid and prepare_abstract(s) == s), None)
+        record.pop('last_read', None)
+        if meta or source:
+            record['last_read'] = {'reference': 'pmid', 'pmid': pmid, 'fields': list(fields)}
+        missing = any((not source and pmid not in retrieved) if field == 'abstract' else field not in meta
+                      for field in fields)
+        if scope == 'refresh' and not enable_tools:
+            return {'content': '当前工具未启用，无法重新检索该 PMID 的记录。', 'status': 'partial'}
+        if enable_tools and (scope == 'refresh' or missing and scope == 'current'):
+            return {'content': '文献检索暂不可用，尚未核对该记录。', 'status': 'partial',
+                    'research_lookup_pmid': pmid, 'named_paper_fields': fields, 'source_research_question': question}
+        lines = []
+        if 'title' in fields or 'abstract' in fields and meta.get('title'):
+            title = meta.get('title')
+            label = (html.escape(title).replace('[', '［').replace(']', '］').replace('`', r'\`')
+                     if title else '来源未返回可核验的题名。')
+            lines.append(f"{label}（{meta['year']}）" if meta.get('year') else label)
+        if 'doi' in fields:
+            doi = meta.get('doi') or ('来源未返回可核验的 DOI' if pmid in retrieved else '本会话没有已核对的 DOI')
+            lines.append(f'DOI：{doi}。')
+        answer = {'status': 'partial'}
+        if 'abstract' in fields:
+            if source:
+                lines.append(research_abstract_message(source, question))
+                answer.update(research_summary_source=source, source_research_question=question)
+            else:
+                lines.append(f'未找到 PMID {pmid} 的可用摘要，无法核对研究结论。')
+        else:
+            lines.append(f'[PubMed {pmid}](https://pubmed.ncbi.nlm.nih.gov/{pmid}/)' if meta or source else f'PMID {pmid}')
+            if all(meta.get(field) for field in fields):
+                answer['status'] = 'completed'
+        if missing and scope == 'current' and not enable_tools:
+            lines.append('当前工具未启用，无法检索缺少的字段。')
+        answer['content'] = '\n\n'.join(lines)
+        return answer
+
+    def compare_publication_years(self, operation):
+        evidence = displayed_papers(self.history[-1], self.session_id) if self.history else None
+        if not evidence or not evidence.get('candidates'):
+            return {'status': 'partial', 'content': '缺少本会话可核对的文献列表。'}
+        retained = deepcopy(evidence)
+        retained.pop('last_read', None)
+        self.entry['literature_research'] = retained
+        dated, missing = [], []
+        for index, row in enumerate(evidence['candidates'], 1):
+            year = str(row.get('year', ''))
+            if re.fullmatch(r'[1-9][0-9]{3}', year):
+                dated.append((year, index, row.get('pmid')))
+            else:
+                missing.append(f'第 {index} 篇')
+        lines = []
+        if dated:
+            earliest = operation == 'lowest'
+            year = (min if earliest else max)(row[0] for row in dated)
+            winners = [(index, pmid) for candidate_year, index, pmid in dated if candidate_year == year]
+            matches = []
+            for index, pmid in winners:
+                reference = ''
+                if isinstance(pmid, str) and re.fullmatch(r'[1-9][0-9]{0,11}', pmid):
+                    reference = f'（PMID {pmid}）'
+                    if len(winners) == 1 and not missing:
+                        retained['last_read'] = {'pmid': pmid}
+                matches.append(f'第 {index} 篇{reference}')
+            lines.append(f"本次清单中已知的{'最早' if earliest else '最晚'}发表年份为 {year} 年，" + '、'.join(matches) + '。')
+        if missing:
+            lines.append('、'.join(missing) + '缺少发表年份，无法参与比较。')
+        return {'status': 'partial' if missing else 'completed', 'content': ' '.join(lines)}
+
+    def read_paper(self, index, fields=('abstract',), *, fetch=False, refresh=False, evidence=None):
+        if evidence is None and self.history:
+            evidence = displayed_papers(self.history[-1], self.session_id)
+        if not evidence or evidence.get('session_id') != self.session_id:
             return {'content': '缺少本会话可核对的文献列表，请先检索文献。', 'status': 'partial'}
+        self.entry['literature_research'] = deepcopy(evidence)
+        focus = {'fields': list(fields)}
+        self.entry['literature_research']['last_read'] = focus
         candidates = evidence.get('candidates', [])
         if not isinstance(candidates, list) or not 1 <= index <= len(candidates):
             return {'content': '上一轮没有对应序号的文献，请检查列表。', 'status': 'partial'}
         candidate = candidates[index - 1]
-        pmid = candidate['pmid']
-        self.entry['literature_research'] = deepcopy(evidence)
-        from src.literature.summary_evidence import prepare_abstract
-        sources = [source for attempt in evidence.get('attempts', []) for source in attempt.get('sources', [])
-                   if source.get('pmid') == pmid and prepare_abstract(source) == source]
-        if refresh or not sources:
-            if fetch and isinstance(pmid, str) and re.fullmatch(r'[1-9][0-9]{0,11}', pmid):
-                return {'content': f'正在核对第 {index} 篇的摘要。', 'status': 'partial',
-                        'research_lookup_pmid': pmid, 'source_research_question': self.query}
-            return {'content': f'第 {index} 篇的摘要不可用，尚未生成研究结论。', 'status': 'partial'}
+        pmid = candidate.get('pmid')
+        if not isinstance(pmid, str) or not re.fullmatch(r'[1-9][0-9]{0,11}', pmid):
+            return {'content': '这条文献缺少可核对的 PMID。', 'status': 'partial'}
+        focus['pmid'] = pmid
         title = html.escape(candidate['title']).replace('[', '［').replace(']', '］').replace('`', r'\`')
         heading = f'第 {index} 篇：{title}（PMID {pmid}）。'
-        excerpt = ' '.join(sources[0]['abstract'].split()[:25])[:250]
+        types_requested = 'publication_types' in fields
+        kinds = candidate.get('types') or '类型未返回'
+        if types_requested:
+            year = candidate.get('year')
+            year_text = f'{year}；' if isinstance(year, str) and re.fullmatch(r'[0-9]{4}', year) else ''
+            heading += f' [PubMed](https://pubmed.ncbi.nlm.nih.gov/{pmid}/)（{year_text}{kinds}）。'
+        complete_type = not types_requested or kinds not in ('类型未返回', '类型请查看原文')
+        from src.literature.summary_evidence import prepare_abstract
+        abstract = 'abstract' in fields
+        source = next((s for attempt in evidence.get('attempts', []) for s in attempt.get('sources', [])
+                       if s.get('pmid') == pmid and prepare_abstract(s) == s), None) if abstract else None
+        if fetch and (refresh or abstract and not source and not candidate.get('excerpt')):
+            lookup = {'content': f'正在核对第 {index} 篇的文献记录。', 'status': 'partial',
+                      'research_lookup_pmid': pmid, 'source_research_question': self.query}
+            if types_requested:
+                lookup['paper_read'] = (index, fields)
+            return lookup
+        if not abstract:
+            return {'content': heading, 'status': 'completed' if complete_type else 'partial'}
+        excerpt = ' '.join(source['abstract'].split()[:25])[:250] if source else candidate.get('excerpt')
+        if not excerpt:
+            return {'content': heading + ' 摘要不可用，尚未生成研究结论。', 'status': 'partial'}
         safe = html.escape(excerpt).replace('[', '［').replace(']', '］').replace('`', r'\`')
-        return {'content': heading + '\n\n摘要原文摘录：' + safe, 'status': 'partial',
-                'summary_source': sources[0], 'summary_heading': heading,
-                'research_summary_source': sources[0], 'source_research_question': self.query}
+        answer = {'content': heading + '\n\n摘要原文摘录：' + safe, 'status': 'partial'}
+        if source:
+            answer.update(summary_source=source, summary_heading=heading)
+            if complete_type:
+                answer.update(research_summary_source=source, source_research_question=self.query)
+        return answer
 
     def _retain_activity_selection(self):
         previous = self.history[-1]
@@ -2166,6 +2140,18 @@ class WebTurnProjection:
     def _retain_target_lookup(self):
         self.entry.update(self._target_facts(self.history[-1], self.session_id))
 
+    def fulltext_record(self):
+        previous = self.history[-1] if self.history else {}
+        record = previous.get('literature_fulltext')
+        if (isinstance(record, dict) and self.session_id and record.get('session_id') == self.session_id
+                and isinstance(record.get('pmid'), str) and re.fullmatch(r'[1-9][0-9]{0,11}', record['pmid'])
+                and isinstance(record.get('pmcid'), str) and re.fullmatch(r'PMC[1-9][0-9]{0,11}', record['pmcid'])
+                and isinstance(record.get('passages'), list) and record['passages']):
+            origin = record.get('source_question') or previous.get('user')
+            if isinstance(origin, str) and origin:
+                return {**record, 'source_question': origin}
+        return None
+
     def _retain_acknowledged_results(self):
         """Keep accepted facts from this connection; pending actions belong to their original turn."""
         self.entry.update(self.readback_facts(self.history, self.session_id))
@@ -2175,6 +2161,9 @@ class WebTurnProjection:
                 record = previous.get(key)
                 if isinstance(record, dict) and record.get('session_id') == self.session_id:
                     self.entry[key] = deepcopy(record)
+            fulltext = self.fulltext_record()
+            if fulltext:
+                self.entry['literature_fulltext'] = deepcopy(fulltext)
             cached = previous.get('ranked_structure_record')
             if (isinstance(cached, dict) and self.entry.get('reverse_target_evidence')
                     and cached.get('ranked_record', {}).get('context') == self.entry['reverse_target_evidence']):
@@ -2192,7 +2181,7 @@ class WebTurnProjection:
             facts['descriptor_carry'] = descriptors
         for key, fields in (
             ('activity_evidence', ('session_id', 'trace_id', 'query', 'smiles', 'observations')),
-            ('candidate_evidence', ('session_id', 'trace_id', 'query', 'candidates', 'generated_order', 'read_focus')),
+            ('candidate_evidence', ('session_id', 'trace_id', 'query', 'candidates', 'generated_order', 'read_focus', 'batch_review')),
         ):
             record = previous.get(key)
             if isinstance(record, dict) and record.get('session_id') == session_id:
@@ -2202,9 +2191,35 @@ class WebTurnProjection:
                 'activity_position', 'activity_display_order', 'activity_conversion', 'activity_brief') if key in previous})
         return facts
 
+    def _attach_selected_admet(self, context):
+        from src.agent.candidate_evidence_followup import _canonical, attach_batch_admet
+        previous = self.history[-1].get('candidate_evidence')
+        current = self.entry['candidate_evidence']
+        card = context.resolved_molecule
+        if card is not None:
+            attach_batch_admet(previous, current, self.session_id,
+                               batch_trace=card.trace_id, selected_smiles=card.canonical_smiles)
+            return
+        selection = context.metadata.get('selected_prediction', {})
+        slots = selection.get('rows') or {}
+        if selection.get('tool') != 'admet_predictor' or len(slots) != 1:
+            return
+        table = property_comparison.descriptor_context(self.history, self.session_id).get('batch_property_evidence')
+        if not table or selection.get('row_count') != len(table['rows']):
+            return
+        for index, row in enumerate(table['rows'], 1):
+            if slots.get(str(index)) == row['smiles'] and selection.get('smiles') == [row['smiles']]:
+                order = [_canonical(r['smiles']) for r in table['rows']]
+                attach_batch_admet(previous, current, self.session_id, batch_trace=table['trace_id'],
+                                   selected_smiles=order[index - 1], displayed_order=order)
+                return
+
     def capture(self, result, *, context, reverse_count=10, reverse_restricted=False):
         view = self._capture(result, context=context, reverse_count=reverse_count,
                              reverse_restricted=reverse_restricted)
+        if (self.history and len(result.tool_results) == 1 and result.tool_results[0].tool_name == 'admet_predictor'
+                and self.entry.get('candidate_evidence', {}).get('trace_id') == result.trace_id):
+            self._attach_selected_admet(context)
         selected_tool = getattr(context, 'metadata', {}).get('model_selected_tool')
         if (selected_tool and result.success and len(result.tool_results) == 1
                 and (not view or selected_tool == 'drug_likeness_assessment'
@@ -2422,13 +2437,9 @@ class WebTurnProjection:
                 answer = (view or {}).get('final_answer', result.final_answer)
                 displayed = answer
                 if context.metadata['prior_candidate_context'].get('admet_reads') and answer.lstrip().startswith('{'):
-                    from src.agent.contracts.decision import DecisionProtocolError, decode_protocol_json
-                    from src.agent.admet_readback import valid_admet_read
-                    try:
-                        read = decode_protocol_json(answer, max_bytes=4096, max_depth=3)
-                    except DecisionProtocolError:
-                        read = None
-                    if isinstance(read, dict) and read.get('source') == 'admet':
+                    from src.agent.admet_readback import consultation_read, valid_admet_read
+                    read = consultation_read(answer)
+                    if read is not None:
                         if valid_admet_read(read) and not read['remaining']:
                             reply = self.admet_read_result(read)
                         else:
@@ -2436,23 +2447,6 @@ class WebTurnProjection:
                         return {'final_answer': reply['content'], 'summary_answer': reply['content'],
                                 'status': reply['status'], 'partial': reply['status'] != 'completed',
                                 'success': reply['status'] == 'completed', 'suppress_raw_answer': True}
-                if not re.search(
-                        r'完整(?:精度|原值|数值)|原始(?:精度|数值)|(?:不要|不|无需)(?:四舍五入|舍入)|'
-                        r'保留(?:所有|全部)小数|(?:保留|精确到)\s*[一二三四五六七八九十\d]+位|'
-                        r'\b(?:full|original)\s+precision\b|\bunrounded\b', self.query, re.I):
-                    from .decision_chat import _display_prediction_value
-                    numbers = {rendered: _display_prediction_value(endpoint['value'])
-                        for row in context.metadata['prior_candidate_context']['candidates']
-                        for endpoint in row.get('admet', {}).get('endpoints', {}).values()
-                        for rendered in (str(endpoint['value']), *(format(endpoint['value'], f'.{digits}g')
-                            for digits in range(5, 17)))}
-                    numbers = {raw: shown for raw, shown in numbers.items() if raw != shown}
-                    if numbers:
-                        # Match accepted values and their directly rounded
-                        # representations; leave unrelated numbers untouched.
-                        displayed = re.sub(
-                            r'(?<![A-Za-z0-9_./+\-])(?:' + '|'.join(map(re.escape, numbers))
-                            + r')(?![A-Za-z0-9_]|\.\d)', lambda match: numbers[match[0]], displayed)
                 if 'solubility_aqsoldb' not in self.query.casefold():
                     displayed = re.sub(r'(?<![A-Za-z0-9_])Solubility_AqSolDB(?![A-Za-z0-9_])',
                                        '水溶解度', displayed, flags=re.I)

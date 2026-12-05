@@ -35,7 +35,8 @@ def test_production_code_does_not_import_retired_backends():
 def test_web_has_no_private_whole_agent_or_direct_model_fallback():
     import ast
     from src.web.chat_handler import ChatHandler
-    for retired in ('_process_message', '_process_message_body', '_execute_agent'):
+    for retired in ('_process_message', '_process_message_body', '_execute_agent',
+                    '_should_use_legacy_rag', '_route_clarification', '_molecular_input_clarification'):
         assert not hasattr(ChatHandler, retired), retired
     module = ast.parse((ROOT / 'src/web/chat_handler.py').read_text(encoding='utf-8-sig'))
     forbidden = {'execute', 'should_use_tools', 'generate', 'generate_async', 'generate_sync', 'stream_generate'}

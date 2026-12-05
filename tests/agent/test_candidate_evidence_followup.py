@@ -677,26 +677,21 @@ def test_previous_two_molecules_can_be_compared_by_verified_logp():
     assert 'CCO' in answer['content'] and '-0.001' in answer['content'] and '-0.035' in answer['content']
 
 
-def test_single_molecule_optimization_followup_uses_current_session_evidence():
+@pytest.mark.parametrize('question', [
+    '基于刚才的结果，这个分子在后续优化中应优先关注哪些性质？请说明依据和还需要哪些实验数据。',
+    '手头只有刚才这组数。你会先验证哪项性质，再决定这个分子怎么改？',
+])
+def test_design_discussion_is_left_to_pi(question):
     from src.web.web_business import WebTurnProjection
     result = {'trace_id': 'single-trace', 'tool_result_sequence': [
         observation('property_calculator', [{'smiles': 'CCO', 'properties': {
-            'molecular_weight': 46.07, 'logp': -0.001, 'tpsa': 20.23}}], 'property-evidence')]}
+            'molecular_weight': 46.07, 'logp': -0.001}}], 'property-evidence')]}
     evidence = accepted_candidate_evidence(result, '计算 CCO 的性质', SESSION)
-    history = [{'candidate_evidence': evidence}]
-    query = '基于刚才的结果，这个分子在后续优化中应优先关注哪些性质？请说明依据和还需要哪些实验数据。'
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
-    assert answer['status'] == 'partial'
-    assert all(text in answer['content'] for text in ('CCO', '-0.001', '46.07', '靶点', '实验'))
-    foreign = WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)
-    assert foreign['status'] != 'completed' and 'CCO' not in foreign['content']
-    assert WebTurnProjection(query + '再预测 CCN 的活性。', SESSION, history).followup(enable_tools=True) is None
-    result['tool_result_sequence'][0]['data'].append(
-        {'smiles': 'CCN', 'properties': {'molecular_weight': 45.08, 'logp': -0.035}})
-    multiple = accepted_candidate_evidence(result, '比较 CCO 和 CCN', SESSION)
-    ambiguous = WebTurnProjection(query, SESSION, [{'candidate_evidence': multiple}]).followup(enable_tools=True)
-    assert ambiguous['status'] == 'not_calculated'
-    assert 'CCO' not in ambiguous['content'] and 'CCN' not in ambiguous['content']
+    for session in (SESSION, 'foreign'):
+        view = WebTurnProjection(question, session, [{'candidate_evidence': evidence}])
+        assert view.followup(enable_tools=True) is None
+    mixed = WebTurnProjection(question + '再预测 CCN 的活性。', SESSION, [{'candidate_evidence': evidence}])
+    assert mixed.followup(enable_tools=True) is None
 
 
 def test_lipophilicity_followup_uses_prior_calculated_logp():
@@ -1464,21 +1459,55 @@ def test_candidate_followup_reuses_evidence_and_reports_missing_admet_without_re
         "tool_result_sequence": [observation("admet_predictor", [{
             "smiles": "CCN",
             "admet": {"total_endpoints": 49, "risk_count": 3},
-        }], "admet-evidence")]},
+        }], "admet-evidence")]
+    }
     first = accepted_candidate_evidence(design, "target design", SESSION)
     second = accepted_candidate_evidence(selected_admet, "selected candidate ADMET", SESSION)
+    assert first is not None and second is not None
 
-    answer = followup_answer(QUERY, [{"candidate_evidence": first}, {"candidate_evidence": second}], SESSION)
-
-    assert answer is not None
-    assert answer["status"] == "partial"
-    assert "CCO" in answer["final_answer"] and "CCN" in answer["final_answer"]
-    assert "ADMET" in answer["final_answer"] and "缺失" in answer["final_answer"]
-    assert "未重新生成" in answer["final_answer"]
-
-
-def test_ranking_explanation_uses_generation_order_and_recorded_weighted_scores():
+    from src.agent.candidate_evidence_followup import attach_batch_admet
     from src.web.web_business import WebTurnProjection
+    assert followup_answer(QUERY, [{"candidate_evidence": first}, {"candidate_evidence": second}], SESSION) is None
+    attach_batch_admet(first, second, SESSION, batch_trace='design-trace', selected_smiles='CCN')
+    turn = WebTurnProjection(QUERY, SESSION, [{'candidate_evidence': second}])
+    context = turn.implicit_records()['prior_candidate_context']
+    assert [r['canonical_smiles'] for r in context['candidates']] == ['CCN']
+    rows = context['batch_review']
+    assert [r['canonical_smiles'] for r in rows] == ['CCO', 'CCN']
+    assert 'admet_summary' not in rows[0]
+    assert rows[1]['admet_summary'] == {'total_endpoints': 49, 'risk_count': 3}
+    assert rows[0]['baseline_rank'] == 1 and rows[1]['properties']['molecular_weight'] == 45.08
+
+
+def test_batch_review_cannot_join_shared_smiles_from_another_batch_or_session():
+    from src.agent.candidate_evidence_followup import attach_batch_admet
+    from src.web.web_business import WebTurnProjection
+    def batch(trace, smiles):
+        return accepted_candidate_evidence({'trace_id': trace, 'tool_result_sequence': [
+            observation('property_calculator', [{'smiles': s, 'properties': {
+                'molecular_weight': 40, 'logp': 1}} for s in smiles], 'prop-' + trace)]}, '性质', SESSION)
+    old, new = batch('old', ['CCO', 'CCN']), batch('new', ['CO', 'CCN'])
+    update = accepted_candidate_evidence({'trace_id': 'supplement', 'tool_result_sequence': [
+        observation('admet_predictor', [{'smiles': 'CCN', 'admet': {
+            'total_endpoints': 49, 'risk_count': 0}}], 'admet')]}, '补测', SESSION)
+    for trace, owner, subject in [('old', SESSION, 'CCN'), ('new', 'other', 'CCN'), ('new', SESSION, 'CO')]:
+        attach_batch_admet(new, update, owner, batch_trace=trace, selected_smiles=subject)
+        assert 'batch_review' not in update
+    attach_batch_admet(new, update, SESSION, batch_trace='new', selected_smiles='CCN',
+                       displayed_order=['CCO', 'CCN'])
+    assert 'batch_review' not in update
+    attach_batch_admet(new, update, SESSION, batch_trace='new', selected_smiles='CCN')
+    history = [{'candidate_evidence': record} for record in (old, new, update)]
+    projection = WebTurnProjection('这批还差哪项？', SESSION, history)
+    rows = projection.implicit_records()['prior_candidate_context']['batch_review']
+    assert [r['canonical_smiles'] for r in rows] == ['CO', 'CCN']
+    assert rows[1]['admet_summary']['risk_count'] == 0
+    assert 'batch_review' not in WebTurnProjection(QUERY, SESSION, history[:2]).implicit_records()['prior_candidate_context']
+    assert not WebTurnProjection(QUERY, 'other', history).implicit_records()
+    assert 'batch_review' not in new and 'batch_review' not in old
+
+
+def generated_ranking_record(owner=SESSION):
     generated = [{'candidate_id': 'a', 'canonical_smiles': 'CCO'},
                  {'candidate_id': 'b', 'canonical_smiles': 'CCN'}]
     properties = [{'candidate_id': c['candidate_id'], 'smiles': c['canonical_smiles'],
@@ -1495,47 +1524,73 @@ def test_ranking_explanation_uses_generation_order_and_recorded_weighted_scores(
         observation('candidate_ranker', {'ranked_candidates': [
             ranking(generated[1], 1, .75, .8, .8, .6),
             ranking(generated[0], 2, .65, .6, .8, .6)]}, 'r')]}
-    evidence = accepted_candidate_evidence(result, '为 BuChE 设计两个候选', SESSION)
+    evidence = accepted_candidate_evidence(result, '为 BuChE 设计两个候选', owner)
     evidence['generation_scope_verified'] = True
-    query = '为什么候选 2 排在候选 1 之前？请分别说明性质、ADMET 和活性对排序的影响。'
-    answer = WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)
-    assert answer['status'] == 'completed'
-    assert all(part in answer['content'] for part in ('CCN', 'CCO', '0.75', '0.65', '性质', 'ADMET', '活性', '0.4', '0.3'))
-    assert WebTurnProjection(query, 'other-session', [{'candidate_evidence': evidence}]).followup(enable_tools=True)['status'] == 'not_calculated'
-    assert WebTurnProjection(query + '再预测 CCO 的活性。', SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True) is None
-    incomplete = deepcopy(evidence)
-    incomplete['candidates'][0].pop('ranking_evidence')
-    answer = WebTurnProjection(query, SESSION, [{'candidate_evidence': incomplete}]).followup(enable_tools=True)
-    assert answer['status'] == 'partial' and '缺少' in answer['content']
-    inconsistent = deepcopy(evidence)
-    inconsistent['candidates'][0]['baseline_score'] = .99
-    assert WebTurnProjection(query, SESSION, [{'candidate_evidence': inconsistent}]).followup(enable_tools=True)['status'] == 'partial'
-    reverse = query.replace('候选 2 排在候选 1', '候选 1 排在候选 2')
-    assert '并未排在前面' in WebTurnProjection(reverse, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)['content']
-    for variant in ('为什么候选2比候选1排名高？', '请解释候选2和候选1的排序依据。'):
-        turn = WebTurnProjection(variant, SESSION, [{'candidate_evidence': evidence}])
-        response = turn.followup(enable_tools=True)
-        assert response['status'] == 'completed'
-        assert all(term in response['content'] for term in ('CCN', 'CCO', '性质', 'ADMET', '活性'))
-        next_turn = WebTurnProjection(query, SESSION, [turn.entry])
-        assert next_turn.followup(enable_tools=True)['status'] == 'completed'
-    partial_turn = WebTurnProjection(query, SESSION, [{'candidate_evidence': incomplete}])
-    assert partial_turn.followup(enable_tools=True)['status'] == 'partial'
-    assert WebTurnProjection(query, SESSION, [partial_turn.entry]).followup(enable_tools=True)['status'] == 'partial'
-    assert WebTurnProjection('请解释候选2和候选1的排序依据，并重新预测活性。', SESSION,
-                             [{'candidate_evidence': evidence}]).followup(enable_tools=True) is None
-    safety_query = '候选2的 ADMET 得分是 0.8，这是否说明它完全安全？'
-    safety_turn = WebTurnProjection(safety_query, SESSION, [{'candidate_evidence': evidence}])
-    safety = safety_turn.followup(enable_tools=True)
-    assert safety['status'] == 'completed'
-    assert all(term in safety['content'] for term in ('CCN', '0.8', '不能', '安全', '预测', '实验'))
-    assert WebTurnProjection(query, SESSION, [safety_turn.entry]).followup(enable_tools=True)['status'] == 'completed'
-    mismatch = WebTurnProjection(safety_query.replace('0.8', '1'), SESSION,
-                                 [{'candidate_evidence': evidence}]).followup(enable_tools=True)
-    assert '0.8' in mismatch['content'] and ('不一致' in mismatch['content'] or '不符' in mismatch['content'])
-    assert WebTurnProjection(safety_query, 'other-session', [{'candidate_evidence': evidence}]).followup(enable_tools=True)['status'] == 'not_calculated'
-    assert WebTurnProjection(safety_query + '再预测 CCO 的活性。', SESSION,
-                             [{'candidate_evidence': evidence}]).followup(enable_tools=True) is None
+    return evidence
+
+
+def test_generated_ranking_supplies_verified_contributions_in_original_order():
+    from src.web.web_business import WebTurnProjection
+    record = generated_ranking_record()
+    record['candidates'].reverse()
+    for question in ('为什么候选 2 排在候选 1 之前？', '这两个为什么拉开了差距？',
+                     '候选2的 ADMET 得分是 0.8，这是否说明它完全安全？'):
+        projection = WebTurnProjection(question, SESSION, [{'candidate_evidence': record}])
+        assert projection.followup(enable_tools=True) is None
+        context = projection.implicit_records()['prior_candidate_context']
+        assert [row['canonical_smiles'] for row in context['candidates']] == ['CCO', 'CCN']
+        first, second = [row['ranking'] for row in context['candidates']]
+        assert (first['rank'], first['score'], second['rank'], second['score']) == (2, .65, 1, .75)
+        assert first['components']['properties'] == {'score': .6, 'weight': .5, 'contribution': .3}
+        assert second['components']['properties']['contribution'] == .4
+        assert second['components']['admet']['score'] == .8
+    foreign = WebTurnProjection('这两个为什么拉开了差距？', 'other', [{'candidate_evidence': record}])
+    assert foreign.implicit_records() == {}
+
+
+@pytest.mark.parametrize('damage', ['receipt', 'total', 'missing', 'generation'])
+def test_generated_ranking_does_not_supply_unverified_components(damage):
+    from src.web.web_business import WebTurnProjection
+    record = generated_ranking_record()
+    row = record['candidates'][0]
+    if damage == 'receipt':
+        row['sources'] = [s for s in row['sources'] if s['tool_name'] != 'candidate_ranker']
+    elif damage == 'total':
+        row['baseline_score'] = .99
+    elif damage == 'missing':
+        row['ranking_evidence'].pop('weights_used')
+    else:
+        record.pop('generation_scope_verified')
+    turn = WebTurnProjection('这两个为什么拉开了差距？', SESSION, [{'candidate_evidence': record}])
+    rows = turn.implicit_records()['prior_candidate_context']['candidates']
+    assert 'ranking' not in next(r for r in rows if r['canonical_smiles'] == row['canonical_smiles'])
+    assert any('ranking' in r for r in rows) == (damage != 'generation')
+
+
+def test_missing_activity_remains_absent_from_partial_ranker_contributions():
+    from src.agent.candidate_evidence_followup import generated_candidate_ranking
+    record = generated_ranking_record()
+    row = record['candidates'][0]
+    details = row['ranking_evidence']
+    details['activity_score'] = None
+    details['weights_used']['activity'] = None
+    details['missing_evidence'] = ['activity']
+    row['baseline_score'] = .5
+    ranking = generated_candidate_ranking(record, SESSION)[row['canonical_smiles']]
+    assert set(ranking['components']) == {'properties', 'admet'}
+    assert ranking['score'] == .5
+    details['activity_score'] = .6
+    assert generated_candidate_ranking(record, SESSION)[row['canonical_smiles']] is None
+
+
+def test_generated_ranking_does_not_compare_different_ranker_receipts():
+    from src.web.web_business import WebTurnProjection
+    record = generated_ranking_record()
+    source = next(s for s in record['candidates'][0]['sources'] if s['tool_name'] == 'candidate_ranker')
+    source['evidence_id'] = 'different-ranker-call'
+    turn = WebTurnProjection('这两个为什么拉开了差距？', SESSION, [{'candidate_evidence': record}])
+    rows = turn.implicit_records()['prior_candidate_context']['candidates']
+    assert all('ranking' not in row and 'baseline_rank' not in row for row in rows)
 
 
 def test_unavailable_admet_followup_reuses_only_matching_session_evidence():
