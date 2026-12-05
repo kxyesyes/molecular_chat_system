@@ -1362,30 +1362,57 @@ def test_invalid_batch_structure_reports_position_without_partial_calculation(we
     assert 'C1CC' not in complete['content']
 
 
-def test_correcting_invalid_second_batch_structure_resumes_original_properties(web_handler):
+@pytest.mark.parametrize('original,reply,position,replacement,order', [
+    ('请比较 CCO 和 C1CC 的分子量、logP 和 TPSA。', '第二个改成 CCN，再算一次。', 2, 'CCN', ['CCO', 'CCN']),
+    ('请比较 CCO 和 C1CC 的分子量、logP 和 TPSA。', '第二个写错了，应该是 C1CC1，请继续比较。',
+     2, 'C1CC1', ['CCO', 'C1CC1']),
+    ('请比较 CO、CCN、C1CC 的分子量、logP 和 TPSA。', '清单最后一行填 CCO；按原来的指标算吧。',
+     3, 'CCO', ['CO', 'CCN', 'CCO']),
+    ('请计算 C1CCC1、C1CC、CCO 的分子量、logP 和 TPSA，并比较结果。', '中间那行用 CCN，照原要求继续。',
+     2, 'CCN', ['C1CCC1', 'CCN', 'CCO']),
+])
+def test_correcting_invalid_batch_row(tmp_path, original, reply, position, replacement, order):
+    from src.agent.decision_transport import DecisionResponse
+    class Model(PlannedWebModel):
+        async def decide(self, messages, **kwargs):
+            if 'structure_reply' in messages[-1]['content']:
+                request = json.loads(messages[-1]['content'])
+                assert request['original_request'] == original
+                if request['structure_reply'].startswith('换一批'):
+                    return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                        text=json.dumps({'intent':'other'}), evidence_ids=[]), None, 'new-batch', {})
+                return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                    text=json.dumps(dict(intent='supply', position=position, smiles_ref=replacement)),
+                    evidence_ids=[]), None, 'repair', {})
+            return await super().decide(messages, **kwargs)
+    handler = make_web_handler([PropertyCalculator()], SQLiteAgentStateStore(tmp_path/'repair.sqlite'), Model())
     history = []
     session = 'batch-invalid-correction'
-    _, first = run_web_turn(web_handler, '请比较 CCO 和 C1CC 的分子量、logP 和 TPSA。',
-                            history=history, session=session)
-    assert result_of(first)['status'] == 'rejected'
-    _, frames = run_web_turn(web_handler, '第二个改成 CCN，再算一次。', history=history, session=session)
-    result = result_of(frames)
-    assert result['status'] == 'completed'
-    rows = result['tool_result_sequence'][0]['data']
-    assert [row['smiles'] for row in rows] == ['CCO', 'CCN']
-    complete = next(frame for frame in frames if frame['type'] == 'complete')
-    assert all(term in complete['content'] for term in ('CCO', 'CCN', 'logP', 'TPSA'))
-
-
-def test_natural_batch_correction_does_not_treat_correction_words_as_name(web_handler):
-    history = []
-    session = 'batch-correction-no-name'
-    run_web_turn(web_handler, '请比较 CCO 和 C1CC 的分子量和 LogP。', history=history, session=session)
-    _, frames = run_web_turn(web_handler, '第二个写错了，应该是 C1CC1，请继续比较。',
-                             history=history, session=session)
-    result = result_of(frames)
-    assert result['status'] == 'completed'
-    assert not any('名称与所给结构' in warning for warning in result['warnings'])
+    try:
+        _, first = run_web_turn(handler, original, history, session)
+        assert result_of(first)['status'] == 'rejected' and not result_of(first)['tool_result_sequence']
+        assert history[-1]['pending_property_repair']['position'] == position
+        if position == 3:
+            skipped, _ = run_web_turn(handler, '第一项改成 CCO。', history, session)
+            assert skipped['status'] == 'rejected' and '第 3 项' in skipped['content']
+            assert history[-1]['pending_property_repair']['position'] == 3
+        complete, frames = run_web_turn(handler, reply, history, session)
+        result = result_of(frames)
+        assert result['status'] == 'completed', complete
+        tool, = result['tool_result_sequence']
+        assert tool['tool_name'] == 'property_calculator' and [r['smiles'] for r in tool['data']] == order
+        assert all(term in complete['content'] for term in (*order, 'logP', 'TPSA'))
+        assert not any('名称与所给结构' in warning for warning in result['warnings'])
+        assert 'pending_property_repair' not in history[-1]
+        if position == 3:
+            run_web_turn(handler, original, history, session)
+            new, frames = run_web_turn(handler, '换一批，请比较 CCN 和 CO 的 logP。', history, session)
+            assert new['status'] == 'completed', new
+            tool, = result_of(frames)['tool_result_sequence']
+            assert [r['smiles'] for r in tool['data']] == ['CCN', 'CO']
+            assert 'pending_property_repair' not in history[-1]
+    finally:
+        handler.agent_system.tool_registry.close()
 
 
 @pytest.mark.parametrize('correction', ['更正为 CCO，请继续', '更正为 C1CC1，请继续原来的计算。'])
@@ -1413,27 +1440,46 @@ def test_single_structure_correction_does_not_hide_additional_requests():
 
 
 def test_batch_correction_does_not_override_valid_or_additional_requests():
-    from src.web.property_comparison import corrected_property_query
+    from unittest.mock import AsyncMock, Mock
+    from src.web.structure_clarification import pending_property_repair, resolve_structure_reply
+    from src.web.web_business import WebTurnProjection
+    original = '请比较 CCO 和 C1CC 的分子量与 logP。'
+    assert not pending_property_repair(original.replace('C1CC', 'CCC'), 'owner', 't')
+    assert not pending_property_repair(original + '然后预测活性。', 'owner', 't')
+    assert not pending_property_repair(original.replace('CCO', 'C2CC'), 'owner', 't')
+    pending = pending_property_repair(original, 'owner', 't')
+    entry = dict(user=original, agent_used=False, pending_property_repair=pending)
+    runtime = Mock()
+    runtime.application._refresh_llm_config_from_env = AsyncMock()
+    runtime._literature_model_request = AsyncMock(return_value=dict(intent='supply', position=2, smiles_ref='CCN'))
     correction = '第二个改成 CCN，再算一次。'
-    rejected = {'user': '请比较 CCO 和 C1CC 的分子量、logP 和 TPSA。', 'agent_used': False}
-    assert corrected_property_query(correction, [rejected]) == '请比较 CCO 和 CCN 的分子量、logP 和 TPSA。'
-    assert corrected_property_query(correction, [{**rejected, 'agent_used': True}]) == correction
-    assert corrected_property_query(correction, [{'user': '请比较 CCO 和 CCC 的 logP。', 'agent_used': False}]) == correction
-    assert corrected_property_query('第一个改成 CCN，再算一次。', [rejected]) == '第一个改成 CCN，再算一次。'
-    extended = correction + '再预测 CCN 的 ADMET。'
-    assert corrected_property_query(extended, [rejected]) == extended
-    assert corrected_property_query(correction, [{**rejected, 'user': rejected['user'] + '然后预测活性。'}]) == correction
+    for query, owner, history in [
+        (correction, 'other', [entry]), (correction, 'owner', [entry, {'user':'取消', 'agent_used':False}]),
+        (correction, 'owner', [dict(user=original, agent_used=False)]),
+        (correction, 'owner', [{**entry, 'agent_used': True}]),
+        (correction + '再预测 ADMET。', 'owner', [entry]), (correction + '另外算 QED。', 'owner', [entry]),
+    ]:
+        view = WebTurnProjection(query, owner, history)
+        assert asyncio.run(resolve_structure_reply(runtime, None, None, view)) is None
+        assert not view.property_bound_question
+    runtime._literature_model_request.assert_not_awaited()
+    for query in ['第一个改成 CCN，再算一次。', '第三项改成 CCN。', '第二个改成 CCNC。']:
+        view = WebTurnProjection(query, 'owner', [entry])
+        outcome = asyncio.run(resolve_structure_reply(runtime, None, None, view))
+        assert outcome['status'] == 'rejected' and view.entry['pending_property_repair'] == pending
 
 
 def test_natural_batch_correction_resumes_only_the_invalid_molecule():
-    from src.web.property_comparison import corrected_property_query
-    rejected = {'user': '请比较 CCO 和 C1CC 的分子量和 LogP。', 'agent_used': False}
-    correction = '第二个写错了，应该是 C1CC1，请继续比较。'
-    assert corrected_property_query(correction, [rejected]) == '请比较 CCO 和 C1CC1 的分子量和 LogP。'
-    assert corrected_property_query(correction, []) == correction
-    assert corrected_property_query(correction, [{**rejected, 'agent_used': True}]) == correction
-    extra = correction + '再预测活性。'
-    assert corrected_property_query(extra, [rejected]) == extra
+    from src.web.structure_clarification import bind_property_repair, pending_property_repair
+    from src.web.web_business import WebTurnProjection
+    original = '按原顺序比较 OCC、C1CC、OCC 的 logP。'
+    pending = pending_property_repair(original, 'owner', 'trace')
+    assert pending['fields'] == ['OCC', 'C1CC', 'OCC']
+    reply = WebTurnProjection('中间那个环请用 C1CC1。', 'owner', [])
+    view, plan = bind_property_repair(pending, reply, 'C1CC1', 2)
+    assert view.query == original.replace('C1CC、', 'C1CC1、') and plan.status == 'ready'
+    for row in (1, 3, True, 2.0):
+        assert bind_property_repair(pending, reply, 'C1CC1', row) is None
 
 
 def test_corrected_batch_can_calculate_and_compare_requested_results(web_handler):

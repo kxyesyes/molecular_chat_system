@@ -119,8 +119,8 @@ def _wrapped_smiles_field(prefix, tail):
     return _unquote(value.strip()), prose
 
 
-def parse_molecular_inputs(text, tool, *, prose_pattern=None):
-    """Return every full input SMILES or reject the batch; never repair/drop one.
+def molecular_input_fields(text, tool, *, prose_pattern=None):
+    """Extract ordered, unvalidated fields, including repeated and invalid rows.
 
     Labels establish authoritative fields. Otherwise conservative whole tokens
     support legacy analysis prompts and newline-joined evidence bindings.
@@ -162,6 +162,12 @@ def parse_molecular_inputs(text, tool, *, prose_pattern=None):
         raise MolecularInputMissing(_INVALID)
     if len(values) > 100:
         raise ValueError(_INVALID)
+    return values
+
+
+def parse_molecular_inputs(text, tool, *, prose_pattern=None):
+    """Validate every extracted field; never repair or omit an invalid row."""
+    values = molecular_input_fields(text, tool, prose_pattern=prose_pattern)
     # No heuristic fallback: these tools must have real structure validation.
     try:
         from rdkit import Chem, rdBase
