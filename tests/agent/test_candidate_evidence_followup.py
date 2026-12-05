@@ -923,47 +923,37 @@ def test_natural_property_followup_requires_same_session_evidence():
     assert WebTurnProjection(query + '再预测 CCO 的活性。', SESSION, []).followup(enable_tools=True) is None
 
 
-def test_oral_absorption_followup_uses_verified_single_candidate():
+@pytest.mark.parametrize('query,judgment', [
+    ('根据刚才的结果，能否断定这个分子口服吸收良好？还需要哪些实验来验证？', '口服吸收良好'),
+    ('这些数值能保证这个分子口服吸收好吗？为什么？', '口服吸收好'),
+])
+def test_oral_absorption_followup_uses_verified_single_candidate(query, judgment):
     from src.web.web_business import WebTurnProjection
     result = {'trace_id': 'property-trace', 'tool_result_sequence': [
         observation('property_calculator', [
             {'smiles': 'CCO', 'properties': {'molecular_weight': 46.07, 'logp': -0.001}},
         ], 'property-evidence')]}
     evidence = accepted_candidate_evidence(result, '计算 CCO 的性质', SESSION)
-    query = '根据刚才的结果，能否断定这个分子口服吸收良好？还需要哪些实验来验证？'
-    projection = WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}])
-    answer = projection.followup(enable_tools=True)
-    assert answer['status'] == 'completed'
-    assert 'CCO' in answer['content'] and '不能' in answer['content']
-    assert '溶解度' in answer['content'] and '渗透' in answer['content']
+    history = [{'candidate_evidence': evidence}]
+    projection = WebTurnProjection(query, SESSION, history)
+    assert projection.followup(enable_tools=True) is None
+    answer = outcome(projection, judgment, ['solubility', 'permeability'])
+    assert answer['status'] == 'partial'
+    assert all(term in answer['content'] for term in ('CCO', '-0.001', '不足以确定', '溶解度', '渗透'))
     assert projection.entry['candidate_evidence'] == evidence
+    foreign = outcome(WebTurnProjection(query, 'other', history), judgment, ['permeability'])
+    assert foreign['status'] == 'partial' and 'CCO' not in foreign['content']
+    assert WebTurnProjection(query + '再预测 CCN 的活性。', SESSION, history).followup(enable_tools=True) is None
 
 
-def test_oral_absorption_natural_followup_uses_verified_single_candidate():
-    from src.web.web_business import WebTurnProjection
-    result = {'trace_id': 'property-trace', 'tool_result_sequence': [
-        observation('property_calculator', [
-            {'smiles': 'CCO', 'properties': {'molecular_weight': 46.07, 'logp': -0.001}},
-        ], 'property-evidence')]}
-    evidence = accepted_candidate_evidence(result, '计算 CCO 的性质', SESSION)
-    query = '这些数值能保证这个分子口服吸收好吗？为什么？'
-    answer = WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)
-    assert answer['status'] == 'completed'
-    assert 'CCO' in answer['content'] and '不能' in answer['content']
-    assert '溶解度' in answer['content'] and '渗透' in answer['content']
-    assert WebTurnProjection(query + '再预测 CCN 的活性。', SESSION, []).followup(enable_tools=True) is None
-    assert WebTurnProjection(query, 'other', [{'candidate_evidence': evidence}]).followup(enable_tools=True)['status'] == 'not_calculated'
-
-
-def test_oral_absorption_followup_does_not_reuse_missing_foreign_or_multiple_candidates():
+def test_oral_absorption_followup_requires_owned_descriptor_evidence():
     from src.web.web_business import WebTurnProjection
     query = '根据刚才的结果，能否断定这个分子口服吸收良好？还需要哪些实验来验证？'
+    unverified = {'canonical_smiles': 'CCO', 'properties': {'logp': -0.001}, 'sources': []}
     for history in ([], [{'candidate_evidence': {'session_id': 'foreign', 'candidates': []}}],
-                    [{'candidate_evidence': {'session_id': SESSION, 'candidates': [{}, {}]}}]):
-        answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
-        assert answer['status'] == 'not_calculated'
-    mixed = query + '再预测 CCN 的活性。'
-    assert WebTurnProjection(mixed, SESSION, []).followup(enable_tools=True) is None
+                    [{'candidate_evidence': {'session_id': SESSION, 'trace_id': 't', 'candidates': [unverified]}}]):
+        answer = outcome(WebTurnProjection(query, SESSION, history), '口服吸收良好', ['permeability'])
+        assert answer['status'] == 'partial' and 'CCO' not in answer['content']
 
 
 def test_bioavailability_followup_distinguishes_classification_from_percentage():

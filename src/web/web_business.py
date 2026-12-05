@@ -1551,34 +1551,6 @@ class WebTurnProjection:
                             'status': 'completed'}
             return {'content': '上一轮没有可核对的 Bioavailability_Ma 分类预测记录，无法解释具体数值。',
                     'status': 'not_calculated'}
-        oral_followup = re.fullmatch(
-            r'(?:(?:根据|基于)(?:刚才|上一轮)(?:的)?结果[，,]\s*'
-            r'(?:(?:能否|可以否)断定(?:这个|该)分子口服吸收良好|'
-            r'(?:这个|该)分子(?:的)?口服生物利用度(?:一定|肯定)(?:很)?高吗)[？?]\s*'
-            r'(?:还)?需要哪些(?:实验(?:来)?验证|数据(?:才能)?判断)[？?。]?|'
-            r'这些数值能保证(?:这个|该)分子口服吸收好吗[？?]\s*为什么[？?。]?)', self.query.strip())
-        if oral_followup:
-            evidence, rows = self._prior_candidate_rows()
-            if (len(rows) != 1
-                    or not isinstance(rows[0].get('canonical_smiles'), str)
-                    or not isinstance(rows[0].get('properties'), dict)
-                    or not any(source.get('tool_name') == 'property_calculator' and source.get('evidence_id')
-                               for source in rows[0].get('sources', []))):
-                return {'content': '无法确认上一轮单个分子的性质计算记录，请提供结构并重新计算。',
-                        'status': 'not_calculated'}
-            self.entry['candidate_evidence'] = deepcopy(evidence)
-            props = rows[0]['properties']
-            reported = []
-            if type(props.get('logp')) in (int, float) and math.isfinite(props['logp']):
-                reported.append(f"logP {props['logp']:.3f}")
-            if type(props.get('tpsa')) in (int, float) and math.isfinite(props['tpsa']):
-                reported.append(f"TPSA {props['tpsa']:.2f} Å²")
-            values = '（' + '，'.join(reported) + '）' if reported else ''
-            return {'content': (f"不能仅凭上一轮 `{rows[0]['canonical_smiles']}` 的计算描述符{values}断定口服吸收良好或生物利用度高。"
-                    '可先测定相关 pH 下的溶解度和溶出，再结合 PAMPA 或 Caco-2 渗透性及必要的转运体实验；'
-                    '进一步可通过口服与静脉药代研究评估生物利用度；区分吸收与首过损失可能需要额外研究。'
-                    '具体实验应结合化合物稳定性、制剂和研究目标设计；这些实验本轮均未执行。'),
-                    'status': 'completed'}
         property_values = re.fullmatch(
             r'(?:请问)?(?:刚才|上一轮|上次)(?:的)?(?:该|这个)分子(?:的)?\s*'
             r'(?P<metrics>(?:LogP|TPSA|分子量|MW)(?:\s*(?:和|与|及|、|[,，])\s*'
