@@ -152,6 +152,21 @@ def test_candidate_numeric_receipt_survives_paraphrases_and_narrow_initial_displ
         assert row['sources'][0]['evidence_id'] == 'calc-receipt'
 
 
+@pytest.mark.parametrize('smiles, query', [(['CCO'], '计算 CCO 的分子量。'),
+                                            (['CCO', 'CCN'], '比较 CCO 和 CCN 的分子量。')])
+def test_physical_property_table_retains_other_measured_columns_without_granting_row_reuse(smiles, query):
+    from src.web.property_comparison import accepted_batch_property_evidence, accepted_property_evidence
+    rows = [{'smiles': s, 'properties': {'molecular_weight': 46.07, 'logp': 0, 'tpsa': n,
+             'qed': .4, 'rotatable_bonds': 0, 'hba': 1, 'hbd': 1}, 'raw_properties': {'tpsa': n + .001}}
+            for s, n in zip(smiles, (20.23, 26.02))]
+    result = {'trace_id': 'calc', 'tool_result_sequence': [observation('property_calculator', rows, 'p')]}
+    record = (accepted_property_evidence if len(smiles) == 1 else accepted_batch_property_evidence)(result, query, SESSION)
+    assert record is not None and 'row_sources' not in record
+    for saved, sent in zip(record.get('rows', [record]), rows):
+        assert saved['tpsa'] == sent['properties']['tpsa'] and saved['rotatable_bonds'] == 0
+        assert saved['raw_properties'] == sent['raw_properties']
+
+
 def test_descriptor_receipts_preserve_missing_cells_and_latest_precision():
     props = {'molecular_weight': 46.07, 'logp': 0.0, 'hbd': False, 'hba': 1.5,
              'rotatable_bonds': 0, 'tpsa': float('nan'), 'qed': 1.1}
@@ -185,7 +200,12 @@ def test_oral_followup_preserves_requested_hydrogen_bond_counts_only():
     narrow = original.entry['candidate_evidence']
     assert narrow['displayed_descriptor_fields'] == ['molecular_weight', 'logp']
     assert narrow['candidates'][0]['properties'] == evidence['candidates'][0]['properties']
-    projection = WebTurnProjection(question, SESSION, [{'candidate_evidence': narrow}])
+    retained = WebTurnProjection.readback_facts([{'candidate_evidence': narrow}], SESSION)
+    assert retained['candidate_evidence']['displayed_descriptor_fields'] == ['molecular_weight', 'logp']
+    projection = WebTurnProjection(question, SESSION, [retained])
+    offered = projection.model_candidate_context(implicit=True)
+    assert offered['displayed_descriptor_fields'] == ['molecular_weight', 'logp']
+    assert offered['candidates'][1]['properties']['hba'] == 2
     limited_answer = outcome(projection, '口服先导', ['activity', 'solubility'])
     assert '氢键' not in limited_answer['content']
     assert '46.07' in limited_answer['content']

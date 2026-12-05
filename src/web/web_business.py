@@ -530,6 +530,8 @@ class WebTurnProjection:
                                           if not requested or name.casefold() in requested]}
             rows.append(row)
         context = {'scope': 'last_candidate_observations', 'candidates': rows}
+        if 'displayed_descriptor_fields' in evidence:
+            context['displayed_descriptor_fields'] = list(evidence['displayed_descriptor_fields'])
         from src.agent.admet_readback import admet_read_catalog
         catalog = admet_read_catalog(evidence, self.session_id)
         if catalog:
@@ -2060,7 +2062,8 @@ class WebTurnProjection:
             facts['descriptor_carry'] = descriptors
         for key, fields in (
             ('activity_evidence', ('session_id', 'trace_id', 'query', 'smiles', 'observations')),
-            ('candidate_evidence', ('session_id', 'trace_id', 'query', 'candidates', 'generated_order', 'read_focus')),
+            ('candidate_evidence', ('session_id', 'trace_id', 'query', 'candidates', 'generated_order',
+                                    'read_focus', 'displayed_descriptor_fields')),
         ):
             record = previous.get(key)
             if isinstance(record, dict) and record.get('session_id') == session_id:
@@ -2077,13 +2080,6 @@ class WebTurnProjection:
     def capture(self, result, *, context, reverse_count=10, reverse_restricted=False):
         view = self._capture(result, context=context, reverse_count=reverse_count,
                              reverse_restricted=reverse_restricted)
-        metrics = getattr(context, 'metadata', {}).get('metrics')
-        if metrics:
-            fields = ['molecular_weight' if metric == 'mw' else metric for metric in metrics]
-            for key in ('property_evidence', 'batch_property_evidence', 'candidate_evidence'):
-                record = self.entry.get(key)
-                if record and record.get('trace_id') == result.trace_id and record.get('session_id') == self.session_id:
-                    self.entry[key] = dict(record, displayed_descriptor_fields=fields)
         selected_tool = getattr(context, 'metadata', {}).get('model_selected_tool')
         if (selected_tool and result.success and len(result.tool_results) == 1
                 and (not view or selected_tool == 'drug_likeness_assessment'
@@ -2107,6 +2103,13 @@ class WebTurnProjection:
                 if answer:
                     view = dict(final_answer=answer, summary_answer=answer,
                                 status='completed' if complete else 'partial', suppress_raw_answer=True)
+        metrics = getattr(context, 'metadata', {}).get('metrics')
+        if metrics:
+            fields = ['molecular_weight' if metric == 'mw' else metric for metric in metrics]
+            for key in ('property_evidence', 'batch_property_evidence', 'candidate_evidence'):
+                record = self.entry.get(key)
+                if record and record.get('trace_id') == result.trace_id and record.get('session_id') == self.session_id:
+                    self.entry[key] = dict(record, displayed_descriptor_fields=fields)
         if self.repeated_batch and result.outcome == RunOutcome.COMPLETED and 'property_evidence' in self.entry:
             current = self.entry['property_evidence']
             if any(row['smiles'] == current['canonical_smiles'] for row in self.repeated_batch['rows']):

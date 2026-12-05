@@ -627,6 +627,20 @@ def test_model_can_point_to_a_verbatim_separate_clause_after_an_em_dash():
     assert read and read['remaining'] == rest
 
 
+def test_descriptor_read_examples_distinguish_requested_values_identity_and_judgment():
+    import json
+    from src.web.displayed_science import read_prompt
+    prompt = read_prompt({'descriptors': {'rows': ['CCO', 'CCN'], 'fields': ['tpsa', 'hba']}})
+    start = prompt.index('[{')
+    examples, _ = json.JSONDecoder().raw_decode(prompt[start:])
+    cells = [row for row in examples if row['operation'] == 'values']
+    assert any(len(row['positions']) == 1 and row['field'] == 'tpsa' for row in cells)
+    assert all('field' not in row for row in examples if row['operation'] == 'identity')
+    judgments = [row for row in examples if row['operation'] == 'assess_outcome']
+    assert any('fields' not in row for row in judgments)
+    assert any(row.get('fields') == ['tpsa'] for row in judgments)
+
+
 def test_home_can_read_a_previously_hidden_column_without_widening_the_default_report(tmp_path):
     from src.agent.contracts import AgentContext, AgentResult
     from src.system.scientific_contracts import ToolProvenance, ToolResult

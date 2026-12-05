@@ -21,13 +21,16 @@ def read_prompt(catalog, *, repair=False):
     def shape(source, operation, positions=(), **keys):
         examples.append(dict(source=source, operation=operation, positions=list(positions), **keys, remaining=''))
     if 'descriptors' in catalog:
+        field = next(iter(catalog['descriptors']['fields']), 'molecular_weight')
+        shape('descriptors', 'values', [1], field=field)
         shape('descriptors', 'identity', [1])
         shape('descriptors', 'assess_outcome', judgment='<verbatim outcome>', checks=[])
+        shape('descriptors', 'assess_outcome', judgment='<verbatim outcome>', fields=[field], checks=[])
         if 'filter' in catalog['descriptors']:
             shape('descriptors', 'selection_basis', [2])
-        field = next(iter(catalog['descriptors']['fields']), 'molecular_weight')
-        for operation in ('lowest', 'highest', 'values', 'difference'):
-            shape('descriptors', operation, [1, 2] if operation == 'difference' else [], field=field)
+        for operation in ('lowest', 'highest'):
+            shape('descriptors', operation, field=field)
+        shape('descriptors', 'difference', [1, 2], field=field)
         shape('descriptors', 'subtract', [1, 2], field=field, minuend=2, subtrahend=1)
         if catalog['descriptors'].get('last_comparison'):
             shape('descriptors', 'comparison_scope')
@@ -46,10 +49,17 @@ def read_prompt(catalog, *, repair=False):
                'then copy any other requested operation into remaining. ' if repair else '')
             + 'Use one of these argument shapes, replacing example values with the ones requested: '
             + json.dumps(examples, ensure_ascii=False, separators=(',', ':'))
-            + (' For a question about what the recorded descriptors establish about a different outcome, '
+            + (' Row positions select subjects. Choose the operation by what the user wants returned: '
+               'a number uses values plus its field; the molecule or structure itself uses identity; '
+               'a judgment about an outcome uses assess_outcome; an extremum uses highest or lowest. '
+               'Choose the field by meaning from catalog.fields. molecular_weight is molecular mass; '
+               'tpsa is topological polar surface area; hbd counts hydrogen-bond donors, hba counts acceptors; '
+               'logp measures lipophilicity, qed is a drug-likeness descriptor, rotatable_bonds counts rotors. '
+               'For a question about what the recorded descriptors establish about a different outcome, '
                'use assess_outcome and quote that outcome from this question in judgment. Use [] for the batch. '
                'On an open-ended assessment omit fields to keep the original table columns. For an explicitly '
-               'narrower or different basis include fields in requested order. Any field in the available catalog '
+               'narrower or different basis, fields is required even for a single criterion. Supply only the '
+               'requested descriptor IDs in order. Any field in the available catalog '
                'can be read even if the earlier display omitted it. '
                'For a directly comparable descriptor use highest/lowest instead. When the requested prediction '
                'is in the ADMET table, read its recorded endpoints. Do not substitute descriptors for that evidence. '
