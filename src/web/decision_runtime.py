@@ -1710,6 +1710,11 @@ class WebDecisionRuntime:
             turn.model_generation = generation
             yield
 
+    def _check_publication_turn(self, turn):
+        self._credit(turn)
+        if turn.cancel_event.is_set():
+            raise asyncio.CancelledError()
+
     async def _literature_model_request(self, handler, turn, request, *inputs, timeout_seconds=45, max_tokens=1200):
         """Run a read-only model callback within this turn’s model lease and time budget."""
         try:
@@ -2074,7 +2079,10 @@ class WebDecisionRuntime:
                         read = None
                     elif new_work:
                         read = None
-                        if not card and not turn.tool_free_consultation:
+                        if ('papers' in catalog and envelope.enable_tools and not (card or historical or next_action
+                                or turn.tool_free_consultation) and read_question == envelope.query):
+                            followup = {'research_question': envelope.query, 'status': 'partial', 'optional_search': True}
+                        elif not card and not turn.tool_free_consultation:
                             from src.agent.planning.request_parsing import positive_intent_text
                             followup = projection.literature_search_offer(envelope.enable_tools,
                                                                         positive_intent_text(envelope.query))
@@ -2170,7 +2178,7 @@ class WebDecisionRuntime:
                 self._credit(turn)
                 plan = await self._literature_model_request(handler, turn, request_search_plan,
                     followup['research_question'], max_tokens=600)
-                if plan and plan.get('other'):
+                if plan and plan.get('other') or not plan and followup.get('optional_search'):
                     followup = None
                 elif plan:
                     followup.update(plan)
@@ -2203,106 +2211,16 @@ class WebDecisionRuntime:
             if followup is not None:
                 turn.scientific_update = [projection.entry]
                 destination = allocation_sender or _TurnSender(sender, turn)
-                if followup.get('delivery') == 'list' and followup.get('research_question'):
-                    from src.literature.europe_pmc import EuropePMCClient, fetch_publications
-                    from src.target_search.remote_clients import RemoteSourceError
-                    query = followup['query']
-                    if followup['primary_only']:
-                        query = f'({query}) AND PUB_TYPE:research-article NOT PUB_TYPE:review'
-                    try:
-                        result = await settle_owned_call(lambda: fetch_publications(query, limit=5, timeout_seconds=15),
-                                                         worker_owner=turn.worker_owner)
-                    except RemoteSourceError as exc:
-                        if exc.code == 'invalid_request':
-                            followup = {'content': f'检索式无效，请将关键词缩短到 {EuropePMCClient.MAX_QUERY_LENGTH} 个字符以内再试。',
-                                        'status': 'not_calculated'}
-                        else:
-                            followup = {'content': '文献检索暂不可用，请稍后重试。', 'status': 'partial'}
-                    else:
-                        if turn.cancel_event.is_set():
-                            raise asyncio.CancelledError()
-                        followup = projection.paper_list(result)
-                elif followup.get('research_question'):
-                    from src.literature.europe_pmc import EuropePMCClient, fetch_publications
-                    from src.literature.research import request_research_synthesis, select_research_sources
-                    from src.target_search.remote_clients import RemoteSourceError
-                    question = followup['research_question']
-                    search_query = followup.get('query')
-                    if search_query:
-                        attempts = []
-                        interpretations = []
-                        search_issue = ''
-                        type_filter = (' AND PUB_TYPE:research-article NOT PUB_TYPE:review'
-                                       if followup['primary_only'] else '')
-                        title_abstract_query = re.sub(r'(?:TITLE:)?("[^"]+")',
-                                                      r'TITLE_ABS:\1', search_query)
-                        queries = [search_query + type_filter,
-                                   title_abstract_query + type_filter + ' sort_cited:y']
-                        for candidate_query in queries:
-                            if len(candidate_query) > EuropePMCClient.MAX_QUERY_LENGTH:
-                                search_issue = (f'加入字段和筛选条件后的检索式超过 {EuropePMCClient.MAX_QUERY_LENGTH} 个字符，'
-                                                '这次检索未发送。可减少关键词后重试。')
-                                continue
-                            try:
-                                literature = await settle_owned_call(
-                                    lambda: fetch_publications(candidate_query, limit=10, timeout_seconds=20),
-                                    worker_owner=turn.worker_owner)
-                            except RemoteSourceError as exc:
-                                search_issue = ('检索参数无效，请精简关键词后重试。' if exc.code == 'invalid_request'
-                                                else '文献服务暂不可用，请稍后重试。')
-                                break
-                            self._credit(turn)
-                            if turn.cancel_event.is_set():
-                                raise asyncio.CancelledError()
-                            sources = select_research_sources(literature['articles'], primary_only=followup['primary_only'])
-                            source_ids = {source['pmid'] for source in sources}
-                            candidates = [{'pmid': article['pmid'], 'title': article['title'], 'year': article.get('year'),
-                                           'types': publication_type_label(article)}
-                                          for article in literature['articles']
-                                          if article.get('pmid') in source_ids and isinstance(article.get('title'), str)
-                                          and not contains_secret_material(article['title'])]
-                            attempts.append({'search_query': candidate_query, 'hit_count': literature['hit_count'],
-                                             'sources': deepcopy(sources), 'candidates': candidates})
-                            if sources:
-                                interpretation = await self._literature_model_request(
-                                    handler, turn, request_research_synthesis, question, sources)
-                                if interpretation and interpretation not in interpretations:
-                                    interpretations.append(interpretation)
-                        projection.entry['literature_research'] = {'session_id': envelope.session_id,
-                                                                    'attempts': attempts}
-                        heading = ''
-                        for index, attempt in enumerate(attempts):
-                            label = '检索式' if index == 0 else '题目和摘要检索并按被引排序'
-                            heading += (f"{label}：{attempt['search_query']}。Europe PMC 返回 {attempt['hit_count']} "
-                                        f"条匹配记录；本次检查其中 {len(attempt['sources'])} 篇可用摘要。")
-                        if followup['primary_only'] and attempts:
-                            heading += '依据数据库发表类型筛选；未被标记不等于不是原始研究。'
-                        heading += search_issue
-                        if interpretations:
-                            followup['content'] = heading + '\n\n' + '\n\n'.join(interpretations)
-                        else:
-                            links = '、'.join(f"[PubMed {source['pmid']}]({source['url']})"
-                                              for attempt in attempts for source in attempt['sources'])
-                            followup['content'] = (heading + (f'可供核查：{links}。' if links else '')
-                                + '尚无可核验的摘要解读，未生成机制结论。')
-                        listed = set()
-                        candidate_lines = []
-                        visible_candidates = []
-                        for attempt in attempts:
-                            for candidate in attempt['candidates']:
-                                pmid = candidate['pmid']
-                                url = f'https://pubmed.ncbi.nlm.nih.gov/{pmid}/'
-                                if pmid in listed:
-                                    continue
-                                listed.add(pmid)
-                                visible_candidates.append(deepcopy(candidate))
-                                title = html.escape(candidate['title']).replace('[', '［').replace(']', '］').replace('`', r'\`')
-                                year = candidate['year']
-                                year_text = f' ({year})' if isinstance(year, str) and re.fullmatch(r'[0-9]{4}', year) else ''
-                                candidate_lines.append(f'{len(visible_candidates)}. [{title}]({url}){year_text}；PMID {pmid}')
-                        if candidate_lines:
-                            projection.entry['literature_research']['candidates'] = visible_candidates
-                            followup['content'] += '\n\n候选论文（未逐篇核验）：\n' + '\n'.join(candidate_lines)
+                if followup.get('research_question'):
+                    from src.literature.research import request_research_synthesis
+                    from .publication_search import search_publications
+
+                    async def synthesize(sources):
+                        return await self._literature_model_request(handler, turn, request_research_synthesis,
+                            followup['research_question'], sources)
+
+                    followup = await search_publications(followup, projection, worker_owner=turn.worker_owner,
+                        check_turn=lambda: self._check_publication_turn(turn), synthesize=synthesize)
                 if followup.get('fulltext_pmid'):
                     from hashlib import sha256
                     from src.literature.europe_pmc import EuropePMCClient
@@ -2539,17 +2457,8 @@ class WebDecisionRuntime:
                         frames = await _prepare_result_frames(handler, result, False,
                             websocket=destination, store=self.store)
                     else:
-                        # Preserve the existing deterministic follow-up text. The
-                        # legacy general-answer sanitizer mistakes public URLs for
-                        # local paths; this public-science boundary does not.
-                        from src.system.scientific_public_data import public_scientific_data
-                        public, changed = public_scientific_data(result.to_legacy_dict())
-                        public.update(type='agent_result', trace_id=turn.trace_id, display_answer=public['final_answer'],
-                                      display_redacted_or_truncated=changed)
-                        complete = dict(type='complete', trace_id=turn.trace_id,
-                            content=public['final_answer'], status=followup['status'])
-                        frames = [json.dumps(frame, ensure_ascii=False, allow_nan=False,
-                            separators=(',', ':')) for frame in (public, complete)]
+                        from .decision_chat import public_read_frames
+                        frames = public_read_frames(result)
                     if turn.cancel_event.is_set():
                         raise asyncio.CancelledError()
                     for frame in frames:
@@ -2813,13 +2722,32 @@ class WebDecisionRuntime:
                 available_requests = self.max_model_requests - max(int(consultation_loop), turn.selection_model_requests)
                 if available_requests < 1:
                     raise DecisionAdmissionError('model_budget_exhausted')
+                publication_search = None
+                if (self.full_web and turn.waiting is None and prepared.request_kind == 'chat' and envelope.enable_tools
+                        and not (turn.tool_free_consultation or envelope.reference or envelope.selection
+                                 or turn.scientific_plan or projection.mixed_execution_query or projection.concept_history)
+                        and context.query == envelope.query):
+                    from .result_readback import existing_only_requested
+                    if not existing_only_requested(envelope.query):
+                        from .publication_search import search_publications
+                        from src.literature.research import request_research_synthesis
+
+                        async def publication_search(plan, reserve_model, reserve_search):
+                            async def synthesize(sources):
+                                return await request_research_synthesis(model, self.wire_mode, envelope.query, sources,
+                                    max_tokens=min(1200, handler._model_max_tokens(model)), reserve_model=reserve_model,
+                                    input_budget={'max_chars': handler._input_limit(), 'history_max_chars': 0, 'history': []})
+                            return await search_publications(plan, projection, worker_owner=turn.worker_owner,
+                                check_turn=lambda: self._check_publication_turn(turn), synthesize=synthesize,
+                                reserve_search=reserve_search)
                 loop = PiAgentRuntime(model, self.registry, self.store,
                     mode=self.wire_mode, config_generation=generation,
+                    **({'publication_search': publication_search} if publication_search else {}),
                     **({'admitted_activity_query': quantity_prediction.prediction}
                        if quantity_prediction and quantity_prediction.prediction else {}),
                     binding_profile=getattr(prepared, 'binding_profile', None),
                     **({'timeout_seconds': self.timeout_seconds, 'max_model_requests': available_requests}
-                       if self.semantic or consultation_loop or turn.selection_model_requests else {}))
+                       if self.semantic or consultation_loop or turn.selection_model_requests or publication_search else {}))
                 if self.full_web and context.resolved_molecule is not None:
                     from .reference_retry import request_identity, frozen_admission, restore_admission
                     if turn.waiting is None:

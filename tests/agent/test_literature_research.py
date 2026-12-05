@@ -365,7 +365,11 @@ def test_literature_selector_can_decline_a_conceptual_or_mixed_question():
     assert research_plan(request, {'terms': ['EGFR'], 'title_terms': [], 'primary_ref': ''}) is None
 
 
-def test_new_search_after_displayed_papers_can_change_subject(monkeypatch, tmp_path):
+@pytest.mark.parametrize('question,primary_ref', [
+    ('另起一题，KRAS 有哪些一手证据？', '一手证据'),
+    ('换个话题，KRAS 这说法是谁报道的？给我出处。', ''),
+])
+def test_new_search_after_displayed_papers_can_change_subject(monkeypatch, tmp_path, question, primary_ref):
     from src.agent.contracts.decision import FinishDecision
     from src.agent.decision_transport import DecisionResponse
     from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
@@ -374,7 +378,6 @@ def test_new_search_after_displayed_papers_can_change_subject(monkeypatch, tmp_p
 
     history = [{'literature_research': {'session_id': 's', 'candidates': [
         {'pmid': '123', 'title': 'Old EGFR result'}], 'attempts': []}}]
-    question = '另起一题，KRAS 有哪些一手证据？'
     calls = []
     requests = []
     class Model:
@@ -382,7 +385,7 @@ def test_new_search_after_displayed_papers_can_change_subject(monkeypatch, tmp_p
             prompt = messages[-1]['content']
             requests.append(prompt)
             if prompt == question:
-                value = {'terms': ['KRAS'], 'title_terms': [], 'primary_ref': '一手证据'}
+                value = {'terms': ['KRAS'], 'title_terms': [], 'primary_ref': primary_ref}
             else:
                 assert json.loads(prompt)['catalog']['papers']['pmids'] == ['123']
                 value = {'route': 'new_work'}

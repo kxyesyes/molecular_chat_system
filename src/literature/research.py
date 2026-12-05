@@ -219,7 +219,7 @@ def _abstract_sentences(abstract):
 
 
 async def request_research_synthesis(model, mode, question, sources, *, timeout_seconds=45, max_tokens=1200,
-                                     input_budget=None):
+                                     input_budget=None, reserve_model=None):
     from src.system.scientific_public_data import public_scientific_data
     if (not isinstance(question, str) or not isinstance(sources, list) or not 1 <= len(sources) <= 5
             or any(not isinstance(source, dict) or prepare_abstract(source) != source for source in sources)
@@ -245,6 +245,8 @@ async def request_research_synthesis(model, mode, question, sources, *, timeout_
     data = {'question': question, 'sources': [{'pmid': item['pmid'],
         'sentences': [{'text': sentence, 'displayable': (sentence[0].isupper() and sentence[-1] in '.!?')}
                       for sentence in _abstract_sentences(item['abstract'])]} for item in sources]}
+    if reserve_model is not None and not reserve_model():
+        return None
     response = await ModelProviderAdapter(model, mode).request(
         [{'role': 'user', 'content': json.dumps(data, ensure_ascii=False)}], timeout_seconds,
         system_message=system, temperature=0, max_tokens=max_tokens, input_budget=input_budget)
@@ -289,6 +291,8 @@ async def request_research_synthesis(model, mode, question, sources, *, timeout_
             'with response_kind chat, empty evidence_ids, and JSON text '
             '{"assessments":[{"index":0,"category":"direct|context|irrelevant"}]}; '
             'include each candidate index exactly once.')}
+        if reserve_model is not None and not reserve_model():
+            return None
         reviewed = await ModelProviderAdapter(model, mode).request(
             [{'role': 'user', 'content': json.dumps({'question': question, 'candidates': candidates,
                 'sources': [{'pmid': source['pmid'], 'abstract': source['abstract']} for source in sources

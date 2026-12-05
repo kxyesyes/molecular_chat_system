@@ -115,6 +115,10 @@ def named_paper_reference(question, evidence):
         return {'pmid': focus['pmid'], 'last_fields': focus['fields']}
 
 
+def existing_only_requested(question):
+    return bool(_EXISTING.search(question))
+
+
 def available_reads(projection, *, separate_action=False):
     from src.agent.contracts.concept_request import is_concept_explanation
     if (not projection.session_id or projection.acknowledgement
@@ -304,7 +308,7 @@ def descriptor_subject_conflict(question, rows, *, existing_only):
     requested = [value for key, value in selection_subjects(question, for_read=True).items()
                  if key.startswith('smiles:')]
     if any(not displayed_science.descriptor_matches(value, rows) for value in requested):
-        if existing_only or _EXISTING.search(question):
+        if existing_only or existing_only_requested(question):
             return {'source': 'unresolved_read', 'remaining': ''}
         return {'source': 'unbound_descriptor_inputs', 'subjects': requested, 'remaining': ''}
     return None
@@ -314,7 +318,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if contains_secret_material(question):
         return None
     catalog = dict(catalog)
-    allow_search = catalog.pop('allow_publication_search', False) and not _EXISTING.search(question)
+    allow_search = catalog.pop('allow_publication_search', False) and not existing_only_requested(question)
     repair = catalog.pop('repair_scientific_read', False)
     bound_previous = catalog.pop('bound_previous_table', False)
     focus_previous = catalog.pop('focus_previous_table', False)
@@ -402,7 +406,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if read is None:
         return None
     if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or {'papers', 'named_paper'}.intersection(catalog)):
-        if ('descriptors' in catalog or 'papers' in catalog) and _EXISTING.search(question):
+        if ('descriptors' in catalog or 'papers' in catalog) and existing_only_requested(question):
             return {'source': 'unresolved_read', 'remaining': ''}
         if 'descriptors' in catalog and set(catalog) <= {'descriptors', 'previous_tables'}:
             conflict = descriptor_subject_conflict(question, catalog['descriptors']['rows'],
@@ -539,7 +543,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         return None
     if positions and set(positions) != {read['position']}:
         return None
-    if _EXISTING.search(read_part):
+    if existing_only_requested(read_part):
         read['scope'] = 'existing'
     elif read['scope'] == 'refresh' and not re.search(r'重新|刷新|重查|再查|最新|refresh|again|latest', read_part, re.I):
         return None
@@ -574,7 +578,7 @@ async def review_descriptor_scope(model, mode, question, requested, published, *
               'or {"intent":"clarify"}.')
     result = await _read_decision(model, mode, prompt, {'question': question, 'requested_smiles': requested,
         'published_smiles': published}, review_tool='review_descriptor_scope', **limits)
-    if result == {'intent': 'evaluate_inputs'} and not _EXISTING.search(question):
+    if result == {'intent': 'evaluate_inputs'} and not existing_only_requested(question):
         return {'source': 'new_work', 'remaining': ''}
     if result == {'intent': 'table_only'}:
         return {'source': 'missing_descriptor_inputs', 'remaining': '',

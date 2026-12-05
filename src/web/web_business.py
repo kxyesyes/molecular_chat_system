@@ -2011,7 +2011,8 @@ class WebTurnProjection:
     def literature_search_offer(self, enable_tools, positive):
         # This advertises an available capability. Only Pi's validated search proposal starts retrieval.
         from src.agent.contracts.concept_request import is_concept_explanation
-        if is_concept_explanation(self.query):
+        from .result_readback import existing_only_requested
+        if is_concept_explanation(self.query) or existing_only_requested(self.query):
             return None
         if not re.search(r'文献|论文|期刊|同行评审|一手证据|原始研究|'
                          r'\b(?:literature|papers?|publications?|peer.reviewed|primary studies|PubMed|Europe PMC)\b',

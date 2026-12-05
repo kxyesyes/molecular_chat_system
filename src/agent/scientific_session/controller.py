@@ -574,6 +574,19 @@ class ScientificSession:
                 'For target lookup from reverse use input_ref=evidence_id and record_ref from those descriptors. '
                 'ADMET/activity consume the whole molecular evidence batch. Never invent record handles.')
         model_system_message = system_message
+        publication_search = (getattr(self.runtime, 'publication_search', None)
+            if binding and policy.is_web and request_kind == 'chat' and not required_tools and continuation_id is None
+            and context.metadata.get('capabilities', {}).get('scientific_tools') is True else None)
+        pi_tool_names = sorted(adapters)
+        if publication_search is not None:
+            from src.literature.research import SEARCH_PROPOSAL_INSTRUCTIONS
+            pi_tool_names.append('search_literature')
+            search_tool = {'name': 'search_literature', 'available': None, 'description':
+                'Retrieve biomedical publications when the user asks for sources now. For advice on how to search, '
+                'answer normally. If the subject of a claim is missing, ask for it. ' + SEARCH_PROPOSAL_INSTRUCTIONS}
+            model_system_message = decision_system_message(request_kind, required_tools, [*catalog, search_tool],
+                model_requirements, ordinary_capabilities=ordinary_capabilities,
+                binding_profile=self.runtime.binding_profile)
         if repeat_evaluation:
             # Keep adapter versions in the checkpoint catalog. Give the provider
             # complete protocol arguments even before it has seen a tool call.
@@ -776,6 +789,8 @@ class ScientificSession:
         if not binding:
             state.task_acceptance = await acceptance()
 
+        publication_queries = 0
+
         def persist(phase, *, retry=True):
             if admission_carry is not None:
                 state.ordinary_admission = admission_metadata(admission_carry,
@@ -783,9 +798,10 @@ class ScientificSession:
             def write():
                 return self.runtime.store.update_run_metadata(context.trace_id, {
                 'decision_loop': {**state.counters(), 'phase': phase,
+                                  **({'publication_search_requests': publication_queries} if publication_queries else {}),
                                   'decision_id': state.decision_id,
                                   'required_tools': sorted(required_tools),
-                                  'allowed_tools': sorted(adapters), 'request_kind': request_kind},
+                                  'allowed_tools': pi_tool_names, 'request_kind': request_kind},
                 'task_requirements': requirement_payload, 'task_acceptance': state.task_acceptance,
                 **({'ordinary_admission': state.ordinary_admission} if admission_carry is not None else {}),
                 })
@@ -1070,7 +1086,10 @@ class ScientificSession:
                         question='请补充活性预测靶点（PDE 或 BuChE），以继续本次任务。', missing_fields=['target'])
             return await prepare_call(decision, response.tool_call_id)
 
+        publication_plan = None
+
         async def prepare_call(decision, call_id, *, server_admitted=False):
+            nonlocal publication_plan
             if self.runtime.mode == 'native':
                 if (type(call_id) is not str or re.fullmatch(r'[A-Za-z0-9_-]{1,128}', call_id) is None
                         or call_id in state.call_ids):
@@ -1096,7 +1115,12 @@ class ScientificSession:
                 # that transport precheck, without registering forbidden tools.
                 if decision.tool_name in requirements.forbidden_tools:
                     raise DecisionBoundaryError('tool_forbidden_by_task')
-                if decision.tool_name not in adapters:
+                if publication_search is not None and decision.tool_name == 'search_literature':
+                    from src.literature.research import research_plan
+                    publication_plan = research_plan(context.query, decision.arguments)
+                    if not publication_plan or not publication_plan.get('query'):
+                        raise DecisionBoundaryError('invalid_dynamic_binding')
+                elif decision.tool_name not in adapters:
                     raise DecisionBoundaryError('tool_not_authorized')
             return decision_tool_call(decision, call_id if self.runtime.mode == 'native' else state.decision_id)
 
@@ -1308,6 +1332,30 @@ class ScientificSession:
             if EvidenceLedger.output_digest(call) != EvidenceLedger.output_digest(expected):
                 raise DecisionBoundaryError('invalid_decision_schema')
             await boundary()
+            if publication_search is not None and call['name'] == 'search_literature':
+                def reserve_search():
+                    nonlocal publication_queries
+                    check_deadline()
+                    if state.tool_budget_reserved >= self.runtime.max_tool_attempts:
+                        raise DecisionBoundaryError('tool_budget_exhausted')
+                    state.tool_budget_reserved += 1
+                    publication_queries += 1
+                    persist('dispatch')
+
+                def reserve_model():
+                    check_deadline()
+                    if state.intent_requests + state.model_requests >= self.runtime.max_model_requests:
+                        return False
+                    state.model_requests += 1
+                    return True
+
+                view = await asyncio.wait_for(publication_search(publication_plan, reserve_model, reserve_search),
+                                              timeout=state.deadline - clock())
+                await boundary()
+                state.answer, state.outcome = view['content'], RunOutcome(view['status'])
+                state.stop_reason = 'publication_search_returned'
+                return {'content': encode_observation({'status': view['status'], 'search_requests': publication_queries}),
+                        'terminate': True}
             return (await execute(None) if isinstance(state.decision, ToolDecision)
                     else await complete(state.decision))
 
@@ -1321,7 +1369,7 @@ class ScientificSession:
                 'model': {'id': 'medchat-controlled', 'contextWindow': 128000, 'maxTokens': 1500},
                 'systemPrompt': system_message['content'],
                 'prompt': clarified_query if restored is not None else (model_query or context.query),
-                'tools': tool_definitions(sorted(adapters)),
+                'tools': tool_definitions(pi_tool_names),
                 'maxModelCalls': self.runtime.max_model_requests - state.intent_requests - state.model_requests,
                 **({'entries': restored['pi_entries']} if restored is not None else
                    {'initialMessages': prefix[1:-1]}),

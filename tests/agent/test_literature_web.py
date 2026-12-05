@@ -1,3 +1,5 @@
+import pytest
+
 from src.web.web_business import WebTurnProjection
 
 
@@ -467,3 +469,108 @@ def test_publication_year_ties_clear_old_focus_and_unique_winner_is_available_ne
     current = available_reads(WebTurnProjection('它的摘要呢？', 's', [view.entry]))
     assert current['papers']['selected_pmid'] == '303'
     assert not available_reads(WebTurnProjection('它的摘要呢？', 'elsewhere', [view.entry]))
+
+def test_first_homepage_turn_can_find_sources_without_topic_keywords(tmp_path, monkeypatch):
+    from src.agent.contracts.decision import FinishDecision, ToolDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+
+    questions = ('PRISMA 2020 是谁报道的？给我出处。', '先说说该怎么查 PRISMA 2020，暂时别查。', '这套指南一般怎么用？')
+    class Planner:
+        def __init__(self):
+            self.calls = []
+        async def decide(self, messages, **options):
+            question = messages[-1]['content']
+            self.calls.append(question)
+            if question == questions[0]:
+                assert '"name":"search_literature"' in messages[0]['content'].replace(' ', '')
+                decision = ToolDecision(version='1', action='tool', tool_name='search_literature',
+                    arguments={'delivery': 'list', 'query_ref': 'PRISMA 2020'}, purpose='find the requested sources')
+            else:
+                decision = FinishDecision(version='1', action='finish', response_kind='chat', evidence_ids=[],
+                                          text='可以先按名称搜索，再核对发表年份和文章标题。')
+            return DecisionResponse(decision, None, 'source-first', {})
+
+    planner, requests = Planner(), []
+    def search(self, query, *, limit):
+        requests.append((query, limit))
+        return {'hit_count': 1, 'articles': [{'pmid': '123', 'title': 'Verified publication', 'year': '2021',
+                'url': 'https://pubmed.ncbi.nlm.nih.gov/123/', 'publication_types': [], 'abstract': None}]}
+    monkeypatch.setattr(EuropePMCClient, 'search', search)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'source.sqlite'), model=planner)
+    for index, question in enumerate(questions):
+        history = []
+        result, _ = run_web_turn(handler, question, history, f'session-{index}')
+        assert result['status'] == 'completed', result['content']
+        if index == 0:
+            assert 'Verified publication' in result['content'] and 'https://pubmed.ncbi.nlm.nih.gov/123/' in result['content']
+            assert history[-1]['literature_evidence']['articles'][0]['pmid'] == '123'
+        else:
+            assert '核对发表年份' in result['content'] and 'literature_evidence' not in history[-1]
+        assert requests == [('PRISMA 2020', 5)] and planner.calls == list(questions[:index+1])
+
+def test_first_turn_publication_proposal_respects_permissions_and_query_binding(tmp_path, monkeypatch):
+    from src.agent.contracts.decision import ToolDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+
+    class Planner:
+        async def decide(self, messages, **options):
+            decision = ToolDecision(version='1', action='tool', tool_name='search_literature',
+                arguments={'delivery': 'list', 'query_ref': 'PRISMA 2020'}, purpose='retrieve sources')
+            return DecisionResponse(decision, None, 'request', {})
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('A disabled or unbound publication request reached the database')
+
+    monkeypatch.setattr(EuropePMCClient, 'search', unexpected)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'denied.sqlite'), model=Planner())
+    for index, (question, enabled) in enumerate([
+            ('PRISMA 2020 是谁报道的？给我出处。', False),
+            ('先说说 PRISMA 2020 该怎么查，别联网。', True),
+            ('先说说 PRISMA 2020 的论文该怎么查，暂时别查。', True),
+            ('CONSORT 2010 是谁报道的？给我出处。', True)]):
+        history = []
+        result, _ = run_web_turn(handler, question, history, str(index), enable_tools=enabled)
+        assert result['status'] != 'completed' and 'literature_evidence' not in history[-1]
+
+def test_first_turn_evidence_uses_only_source_results_within_the_model_budget(tmp_path, monkeypatch):
+    from src.agent.contracts.decision import ToolDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+
+    class Planner:
+        calls = 0
+        async def decide(self, messages, **options):
+            self.calls += 1
+            decision = ToolDecision(version='1', action='tool', tool_name='search_literature',
+                arguments={'delivery': 'evidence', 'terms': ['caffeine'], 'title_terms': []},
+                purpose='look for supporting evidence')
+            return DecisionResponse(decision, None, 'evidence-first', {})
+
+    calls = []
+    def search(self, query, *, limit):
+        calls.append((query, limit))
+        return {'hit_count': 1, 'articles': [{'pmid': '123', 'title': 'Verified publication', 'year': '2021',
+                'url': 'https://pubmed.ncbi.nlm.nih.gov/123/', 'publication_types': ['Journal Article'],
+                'abstract': 'The researchers studied caffeine consumption in a cohort.'}]}
+    monkeypatch.setattr(EuropePMCClient, 'search', search)
+    model = Planner()
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'budget.sqlite'), model=model)
+    handler.decision_runtime.max_model_requests = 1
+    history = []
+    result, _ = run_web_turn(handler, '关于咖啡因，有谁做过实验？给我出处，顺带讲讲发现。', history, 's',
+                             result_format='summary_details_v1')
+    assert result['status'] == 'partial' and model.calls == 1
+    assert len(calls) == 2 and all(limit == 10 for _, limit in calls)
+    audit = handler.decision_runtime.store.get_run(result['trace_id'])['metadata']
+    assert audit['decision_loop']['publication_search_requests'] == 2
+    assert 'search_literature' in audit['decision_loop']['allowed_tools']
+    assert history[-1]['literature_research']['candidates'][0]['pmid'] == '123'
+    assert 'pubmed.ncbi.nlm.nih.gov/123/' in result['content'] and '尚无可核验的摘要解读' in result['content']
