@@ -43,6 +43,10 @@ def test_read_only_literature_turn_preserves_owned_prediction_context(actual_app
         'hit_count': 1, 'articles': [{'pmid': '27379394', 'pmcid': None, 'open_access': False}]})
     seen = []
     async def respond(payload):
+        raw = payload['messages'][-1]['content']
+        if raw.startswith('{') and 'fulltext' in json.loads(raw).get('catalog', {}):
+            return dict(version='1', action='tool', tool_name='read_displayed_result',
+                arguments={'source':'fulltext', 'pmid':'27379394', 'field':'passages'}, purpose='read paper')
         marker = '. Immutable result requirements (not a tool sequence): '
         prompt = next(m['content'] for m in payload['messages'] if marker in (m.get('content') or ''))
         requirements = json.loads(prompt.split(marker, 1)[1])
@@ -66,7 +70,7 @@ def test_read_only_literature_turn_preserves_owned_prediction_context(actual_app
                     assert stored['candidate_evidence'] == prior
                 else:
                     assert 'candidate_evidence' not in stored
-                assert not bundle.calls
+                assert len(bundle.calls) == 1  # Only Pi's read selection.
                 frames = await socket.turn({'message': '回到之前那个分子，hERG 和 DILI 的原预测值各是多少？'
                                             '只回答已有记录，不要重新计算。', 'enable_rag': False})
                 assert frames[-1]['status'] == 'completed'

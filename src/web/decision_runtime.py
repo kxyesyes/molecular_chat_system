@@ -2282,6 +2282,8 @@ class WebDecisionRuntime:
                             if article.get('open_access') is not True or not article.get('pmcid'):
                                 return {'status': 'no_open_fulltext'}
                             pmcid = article['pmcid']
+                            if followup.get('fulltext_expected_pmcid', pmcid) != pmcid:
+                                return {'status': 'identifier_mismatch'}
                             url = f'https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi/BioC_json/{pmcid}/unicode'
                             with BoundedJsonClient(operation_timeout=20, timeout=(3, 7), max_attempts=2) as http:
                                 payload = http.request_json('PMC_BioC', 'GET', url)
@@ -2310,8 +2312,8 @@ class WebDecisionRuntime:
                         followup['content'] = (f'已核对 [PMID {pmid}](https://pubmed.ncbi.nlm.nih.gov/{pmid}/) 的数据库记录；'
                             '当前 Europe PMC/PMC 来源未提供可获取的开放全文。'
                             '本次未核对正文，所问正文内容未核实。')
-                        if re.search(r'IC50|阈值|截点', question, re.I):
-                            followup['content'] += '未根据摘要推断实验阈值。'
+                    elif fulltext['status'] == 'identifier_mismatch':
+                        followup['content'] = '所给 PMID 与 PMCID 不对应，本次未核对正文。'
                     elif fulltext['status'] == 'record_not_found':
                         followup['content'] = '当前文献来源未找到该 PMID 记录，本次未核对正文，所问内容未核实。'
                     elif fulltext['status'] == 'retrieval_failed':

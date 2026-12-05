@@ -29,6 +29,14 @@ def test_select_passages_binds_document_and_preserves_preceding_context():
     assert 'enzyme kinetics' in result[0]['text'] and '41 nM' in result[1]['text']
 
 
+def test_pmcid_in_question_identifies_the_paper_and_preserves_its_passages():
+    question = '总结 PMID 123 的全文'
+    reference = select_passages(_payload(), 'PMC456', question)
+    assert reference
+    assert select_passages(_payload(), 'PMC456', question + ' (PMC456)') == reference
+    assert select_passages(_payload(), 'PMC456', '总结 PMID#123 (PMC456) 的全文') == reference
+
+
 def test_select_passages_rejects_document_mismatch_and_missing_identifier():
     with pytest.raises(RemoteSourceError):
         select_passages(_payload('PMC999'), 'PMC456', '分析 T790M。')
@@ -268,6 +276,8 @@ def test_web_fulltext_request_retrieves_open_article_and_uses_configured_model(m
         async def decide(self, messages, **kwargs):
             data = json.loads(messages[-1]['content'])
             assert data['question'] == query
+            if 'catalog' in data:
+                return _paper_read(data)
             value = ({'assessments': [{'index': 0, 'category': 'direct'}]} if 'claims' in data else
                      {'claims': [{'offset': offset, 'text': '论文报告了估算的抑制常数。', 'quote': quote}]})
             return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
@@ -280,6 +290,17 @@ def test_web_fulltext_request_retrieves_open_article_and_uses_configured_model(m
     assert history[-1]['literature_fulltext']['pmcid'] == 'PMC456'
 
 
+class FulltextPlanner:
+    async def decide(self, messages, **options):
+        from src.agent.contracts.decision import FinishDecision
+        from src.agent.decision_transport import DecisionResponse
+        data = json.loads(messages[-1]['content'])
+        if 'catalog' in data:
+            return _paper_read(data)
+        return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+            text='{"claims":[]}', evidence_ids=[]), None, 'fulltext', {})
+
+
 def test_web_fulltext_respects_tool_permission_and_unavailable_open_access(monkeypatch, tmp_path):
     from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
     from src.literature.europe_pmc import EuropePMCClient
@@ -289,7 +310,7 @@ def test_web_fulltext_respects_tool_permission_and_unavailable_open_access(monke
         calls.append(query)
         return {'hit_count': 1, 'articles': [{'pmid': '123', 'pmcid': None, 'open_access': False}]}
     monkeypatch.setattr(EuropePMCClient, 'search', search)
-    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'not-open.sqlite'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'not-open.sqlite'), model=FulltextPlanner())
     query = '请分析 PMID 123 的全文，说明 T790M 的实验结果。'
     disabled, _ = run_web_turn(handler, query, enable_tools=False)
     assert '未启用' in disabled['content'] and not calls
@@ -305,10 +326,14 @@ def test_web_fulltext_respects_tool_permission_and_unavailable_open_access(monke
 ])
 def test_natural_fulltext_request_is_not_activity_prediction(question):
     from src.web.web_business import WebTurnProjection
-    answer = WebTurnProjection(question, 'owner', []).followup(enable_tools=True)
+    from src.web.result_readback import available_reads, read_result
+    view = WebTurnProjection(question, 'owner', [])
+    assert available_reads(view)['fulltext']['pmid'] == '27379394'
+    read = {'source': 'fulltext', 'pmid': '27379394', 'field': 'passages'}
+    answer = read_result(view, read, enable_tools=True)
     assert answer['fulltext_pmid'] == '27379394'
     assert answer['fulltext_question'] == question
-    disabled = WebTurnProjection(question, 'owner', []).followup(enable_tools=False)
+    disabled = read_result(view, read, enable_tools=False)
     assert '未启用' in disabled['content'] and 'fulltext_pmid' not in disabled
 
 
@@ -317,7 +342,10 @@ def test_natural_fulltext_request_is_not_activity_prediction(question):
 def test_fulltext_request_does_not_swallow_new_scientific_operation(extra):
     from src.web.web_business import WebTurnProjection
     question = '请获取 PMID 27379394 的开放全文，核对其中 hERG 的 IC50 标准。' + extra
-    assert WebTurnProjection(question, 'owner', []).followup(enable_tools=True) is None
+    from src.web.result_readback import read_result
+    view = WebTurnProjection(question, 'owner', [])
+    result = read_result(view, {'source': 'fulltext', 'pmid':'27379394', 'field':'passages'}, enable_tools=True)
+    assert 'fulltext_pmid' not in result
 
 
 @pytest.mark.parametrize('failure', [False, True])
@@ -333,7 +361,7 @@ def test_fulltext_lookup_distinguishes_missing_access_and_service_failure(monkey
             raise RemoteSourceError('EuropePMC', 'timeout', retryable=True)
         return {'hit_count': 1, 'articles': [{'pmid': '27379394', 'pmcid': None, 'open_access': False}]}
     monkeypatch.setattr(EuropePMCClient, 'search', search)
-    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'fulltext-status.sqlite'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'fulltext-status.sqlite'), model=FulltextPlanner())
     history = []
     result, _ = run_web_turn(handler,
         '请获取 PMID 27379394 的开放全文，核对其中 hERG 阳性样本的 IC50 标准。'
@@ -356,7 +384,7 @@ def test_web_fulltext_rejects_mismatched_bioc_document(monkeypatch, tmp_path):
     monkeypatch.setattr(EuropePMCClient, 'search', lambda self, query, **kwargs: {'hit_count': 1, 'articles': [
         {'pmid': '123', 'pmcid': 'PMC456', 'open_access': True}]})
     monkeypatch.setattr(BoundedJsonClient, 'request_json', lambda self, *args, **kwargs: _payload('PMC999'))
-    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'wrong-document.sqlite'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'wrong-document.sqlite'), model=FulltextPlanner())
     result, _ = run_web_turn(handler, '请分析 PMID 123 的全文，说明 T790M 的实验结果。')
     assert result['status'] == 'partial' and '未核对正文' in result['content']
     assert '41 nM' not in result['content'] and 'PMC999' not in result['content']
@@ -476,7 +504,7 @@ def test_fulltext_followup_reports_source_backed_ki_method(monkeypatch, tmp_path
             self.calls += 1
             data = json.loads(messages[-1]['content'])
             if 'catalog' in data:
-                return _paper_read(data, field)
+                return _paper_read(data, field if 'pmcid' in data['catalog']['fulltext'] else 'passages')
             value = ({'assessments': [{'index': 0, 'category': 'direct'}]} if 'claims' in data else
                      {'claims': [{'offset': 200, 'text': '估算抑制常数为41 nM。',
                                   'quote': 'L858R- and L858R/T790M-mutated TKDs gave KI values of 4.7 ± 2.3 and 41 ± 14 nM respectively'}]})
@@ -528,6 +556,10 @@ def test_mounted_homepage_binds_fulltext_reads(actual_app, monkeypatch, wire, qu
             data = json.loads(raw)
             if 'catalog' in data:
                 source = data['catalog']['fulltext']
+                if 'pmcid' not in source:
+                    assert source['pmid'] == '123' and data['question'] != question
+                    return dict(version='1', action='tool', tool_name='read_displayed_result',
+                        arguments={'source':'fulltext', 'pmid':'123', 'field':'passages'}, purpose='read paper')
                 decisions.append((data['question'], source['pmid'], source['pmcid']))
                 if field:
                     args = {'source': 'fulltext', 'pmid': source['pmid'], 'field': field}
@@ -601,3 +633,90 @@ def test_clarifying_a_paper_reference_keeps_the_original_fulltext_and_subject():
     assert available_reads(next_view)['fulltext']['pmid'] == '123'
     result = read_result(next_view, {'source': 'fulltext', 'pmid': '123', 'field': 'passages'}, enable_tools=True)
     assert result['fulltext_source_question'] == origin
+
+
+@pytest.mark.parametrize('question,choose_paper,expected', [
+    ('阅读 PMID 123 的全文，这句按钮文案能短一点吗？', False, 0),
+    ('PMID 123，我想核对原文里作者怎样选样本。', True, 1),
+    ('只用已有记录，谈谈 PMID 123 的样本。', True, 0),
+    ('PMID 123 的入组标准是什么？然后导出结果。', True, 0),
+])
+def test_first_named_paper_fulltext_is_chosen_by_pi(actual_app, monkeypatch, question, choose_paper, expected):
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.test_web_decision_runtime import ActualSocket, cookie_for, result_of
+    calls, catalogs = [], []
+    def search(self, query, *, limit):
+        calls.append((query, limit))
+        return {'hit_count': 1, 'articles': [{'pmid': '123', 'pmcid': None, 'open_access': False}]}
+    monkeypatch.setattr(EuropePMCClient, 'search', search)
+    async def decide(payload):
+        raw = payload['messages'][-1]['content']
+        if raw == question:
+            reply = '可以写“读原文”。'
+        else:
+            data = json.loads(raw)
+            catalog = data['catalog']
+            catalogs.append(catalog)
+            if choose_paper:
+                return dict(version='1', action='tool', tool_name='read_displayed_result',
+                    arguments={'source':'fulltext', 'pmid':'123', 'field':'passages'}, purpose='read primary paper')
+            reply = '{"route":"new_work"}'
+        return dict(version='1', action='finish', response_kind='chat', text=reply, evidence_ids=[])
+
+    async def run():
+        async with actual_app(ordinary_policy=None, respond=decide) as app:
+            async with ActualSocket(app.app, await cookie_for(app.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message': question}))
+                assert len(catalogs) == 1 and catalogs[0]['fulltext']['pmid'] == '123', catalogs
+                assert calls == [('EXT_ID:123 AND SRC:MED', 2)] * expected
+                if expected:
+                    assert result['status'] == 'partial' and '未提供' in result['final_answer']
+                if not choose_paper:
+                    assert '读原文' in result['final_answer']
+    asyncio.run(run())
+
+
+def test_fresh_named_paper_uses_new_subject_without_carrying_old_claims():
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    origin = '请核对 PMID 123 关于 T790M 的结果。'
+    history = [{'user': origin, 'literature_fulltext': {'session_id': 's', 'pmid': '123', 'pmcid': 'PMC456',
+        'source_question': origin, 'passages': [{'offset': 10, 'sha256': 'a' * 64, 'heading': '', 'section': 'METHODS'}]}}]
+    read = {'source': 'fulltext', 'pmid': '123', 'field': 'passages', 'scope': 'refresh'}
+    question = 'PMID 123，这次另查 gefitinib 的部分。'
+    fresh = read_result(WebTurnProjection(question, 's', history), read, enable_tools=True)
+    assert fresh['fulltext_question'] == question and 'fulltext_previous' not in fresh
+    follow = read_result(WebTurnProjection('请重新核对刚才引用的部分。', 's', history),
+                         read, enable_tools=True)
+    assert follow['fulltext_previous'] == history[0]['literature_fulltext']
+    assert follow['fulltext_source_question'] == origin
+
+
+@pytest.mark.parametrize('pmcid,expected_documents', [('PMC456', 1), ('PMC999', 0)])
+def test_first_named_paper_checks_pmcid_before_reading_the_document(monkeypatch, tmp_path, pmcid, expected_documents):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.literature.europe_pmc import EuropePMCClient
+    from src.target_search.remote_clients import BoundedJsonClient
+    from pi_web_support import make_web_handler, run_web_turn
+    records, docs = [], []
+    def search(self, query, *, limit):
+        records.append((query, limit))
+        return {'hit_count': 1, 'articles': [{'pmid': '123', 'pmcid': 'PMC456', 'open_access': True}]}
+    def fetch(self, source, method, url, **opts):
+        docs.append(url)
+        return _payload()
+    monkeypatch.setattr(EuropePMCClient, 'search', search)
+    monkeypatch.setattr(BoundedJsonClient, 'request_json', fetch)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'paper.sqlite'), model=FulltextPlanner())
+    history = []
+    result, _ = run_web_turn(handler, f'PMID 123，对应 {pmcid}。我想看看原文的纳入标准。', history=history, session='s')
+    assert records == [('EXT_ID:123 AND SRC:MED', 2)]
+    assert len(docs) == expected_documents and all('PMC456' in url for url in docs)
+    if expected_documents:
+        saved = history[-1]['literature_fulltext']
+        assert (saved['session_id'], saved['pmid'], saved['pmcid']) == ('s', '123', 'PMC456')
+        assert saved['passages']
+    else:
+        assert '不对应' in result['content']
+        assert 'literature_fulltext' not in history[-1]

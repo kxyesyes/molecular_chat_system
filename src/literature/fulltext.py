@@ -27,10 +27,11 @@ def select_passages(payload, pmcid, question):
     if (not isinstance(documents, list) or len(documents) != 1 or not isinstance(documents[0], dict)
             or documents[0].get('id') != pmcid or not isinstance(documents[0].get('passages'), list)):
         raise RemoteSourceError('PMC_BioC', 'invalid_response', retryable=False)
-    identifiers = re.findall(r'(?<![A-Za-z0-9])[A-Za-z]{1,4}[0-9]{1,5}[A-Za-z]{1,3}(?![A-Za-z0-9])', question)
+    # Bibliographic identifiers select the document, never its scientific topic.
+    topic = re.sub(r'(?<![A-Za-z0-9])(?:PMID\s*[:：#]?\s*|PMC)[0-9]+(?![A-Za-z0-9])', '', question, flags=re.I)
+    identifiers = re.findall(r'(?<![A-Za-z0-9])[A-Za-z]{1,4}[0-9]{1,5}[A-Za-z]{1,3}(?![A-Za-z0-9])', topic)
     if not identifiers:
-        identifiers = [item for item in re.findall(r'(?<![A-Za-z0-9])[A-Z]{2,8}(?![A-Za-z0-9])', question)
-                       if item != 'PMID']
+        identifiers = re.findall(r'(?<![A-Za-z0-9])[A-Z]{2,8}(?![A-Za-z0-9])', topic)
     passages, headings = [], {}
     for passage in documents[0]['passages']:
         if not isinstance(passage, dict) or not isinstance(passage.get('infons'), dict):
@@ -45,8 +46,6 @@ def select_passages(payload, pmcid, question):
               and not contains_secret_material(text)):
             passages.append({'offset': offset, 'section': section, 'heading': headings.get(section, ''), 'text': text})
     if not identifiers:
-        # The article identifier identifies the document, never a scientific topic.
-        topic = re.sub(r'PMID\s*[:：]?\s*\d+', '', question, flags=re.I)
         names = set(re.findall(r'[a-z][a-z0-9]*(?:-[a-z0-9]+)*', topic.lower())) - _REQUEST_WORDS
         sections = (('METHODS', 'RESULTS', 'DISCUSS') if re.search(r'方法|\bmethods?\b', topic, re.I)
                     else ('RESULTS', 'DISCUSS', 'METHODS'))

@@ -105,6 +105,15 @@ def named_paper_reference(question, evidence):
 _FULLTEXT_FIELDS = ('passages', 'kinetic_method', 'kinetic_method_and_values')
 
 
+def _fulltext_source(projection):
+    record = projection.fulltext_record()
+    if _PMID.search(projection.query):
+        named = named_paper_reference(projection.query, None)
+        if not named or not record or named['pmid'] != record['pmid']:
+            return named
+    return record
+
+
 def available_reads(projection, *, separate_action=False):
     from src.agent.contracts.concept_request import is_concept_explanation
     if (not projection.session_id or projection.acknowledgement
@@ -117,6 +126,10 @@ def available_reads(projection, *, separate_action=False):
     reference = named_paper_reference(question, papers)
     named = {'named_paper': {**reference, 'field': 'abstract', 'fields': _PMID_FIELDS,
                              'positions': 1}} if reference else {}
+    fulltext = _fulltext_source(projection)
+    if fulltext:
+        named['fulltext'] = {key: fulltext[key] for key in ('pmid', 'pmcid') if key in fulltext}
+        named['fulltext']['fields'] = _FULLTEXT_FIELDS
     if not projection.history and not named:
         return {}
     from src.agent.utils.validators import InputValidator
@@ -172,9 +185,6 @@ def available_reads(projection, *, separate_action=False):
             table['last_read'] = {'fields': focus['fields']}
             if focus.get('pmid') in table['pmids']:
                 table['last_read']['pmid'] = focus['pmid']
-    fulltext = projection.fulltext_record()
-    if fulltext:
-        catalog['fulltext'] = {'pmid': fulltext['pmid'], 'pmcid': fulltext['pmcid'], 'fields': _FULLTEXT_FIELDS}
     rank = previous.get('reverse_target_evidence')
     if (isinstance(rank, dict) and rank.get('session_id') == projection.session_id and projection.reverse_boundary
             and not _fresh_molecule_reverse_request(question)):
@@ -318,14 +328,15 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         prompt += (' A list_ source has original displayed row identities in its named table. '
                    'Select field identity and the requested original number from its ordinals.')
     if 'fulltext' in catalog:
-        prompt += (' fulltext identifies the open article previously read in this session. To verify findings, '
-                   'methods or study details in that article, use a read_displayed_result tool decision with '
+        prompt += (' fulltext identifies the PMID supplied in this question or a paper previously read in this session. To verify findings, '
+                   'methods, samples or other details requiring its body, use a read_displayed_result tool decision with '
                    'arguments {source:"fulltext", pmid:<catalog PMID>, field:<offered field>}. Choose passages '
                    'for general questions, kinetic_method for how an inhibition constant was determined, and '
                    'kinetic_method_and_values when measurements by group are also requested. This read makes '
-                   'a fresh source request with scope current. Use scope existing when the user wants only '
-                   'previously obtained information. For an ambiguous reference use {"route":"clarify"}. '
-                   'For editing, a new subject or a general explanation use '
+                   'a fresh source request. Use current for a first read or to check the original passages. '
+                   'Use refresh when a user names the same article to examine a different subject. Use existing for '
+                   'previously obtained information only. For an ambiguous reference use {"route":"clarify"}. '
+                   'For editing, unrelated work or a general explanation use '
                    '{"route":"new_work"}. Never fetch just because a paper or scientific term is mentioned.')
     if 'named_paper' in catalog:
         prompt += (' named_paper is the explicitly supplied PMID, or the last selected record when last_fields is present. For an abstract summary '
@@ -628,21 +639,29 @@ def clarify_paper_reference(question, catalog):
 def read_result(projection, read, *, enable_tools, resolve_selection=None):
     source = read['source']
     if source == 'fulltext':
-        record = projection.fulltext_record()
         question = projection.query
+        record = _fulltext_source(projection)
+        pmcids = set(re.findall(r'\bPMC[0-9][A-Z0-9_]*', question.upper(), re.ASCII))
         if (not record or record['pmid'] != read.get('pmid') or read.get('field') not in _FULLTEXT_FIELDS
-                or set(_PMID.findall(question)) - {record['pmid']}
-                or set(re.findall(r'\bPMC[0-9][A-Z0-9_]*', question.upper(), re.ASCII)) - {record['pmcid']}):
-            return {'content': '缺少本会话可核对的全文证据，请先检索论文全文。', 'status': 'partial'}
+                or len(pmcids) > 1 or 'pmcid' in record and pmcids - {record['pmcid']}):
+            return {'content': '无法核对所指的全文记录，请确认论文编号。', 'status': 'partial'}
         if (not enable_tools or read.get('scope') == 'existing' or existing_only_requested(question)
                 or read.get('remaining') or not publication_search_in_scope(question)):
-            projection.entry['literature_fulltext'] = record
-            content = '本次未重新检索全文。' if enable_tools else '当前工具未启用，无法重新核对论文正文。'
+            if 'passages' in record:
+                projection.entry['literature_fulltext'] = record
+            content = '本次未重新检索全文。' if enable_tools else '当前工具未启用，无法核对论文正文。'
             return {'content': content, 'status': 'partial'}
-        origin = record['source_question']
-        return {'content': '全文证据暂不可用，尚未核对正文。', 'status': 'partial',
-                'fulltext_pmid': record['pmid'], 'fulltext_question': origin + '\n当前追问：' + question,
-                'fulltext_source_question': origin, 'fulltext_previous': record, 'fulltext_field': read['field']}
+        lookup = {'content': '开放全文暂不可用，尚未核对正文。', 'status': 'partial',
+                  'fulltext_pmid': record['pmid'], 'fulltext_question': question, 'fulltext_field': read['field']}
+        expected_pmcid = next(iter(pmcids), record.get('pmcid'))
+        if expected_pmcid:
+            lookup['fulltext_expected_pmcid'] = expected_pmcid
+        new_subject = read.get('scope') == 'refresh' and named_paper_reference(question, None)
+        if 'passages' in record and not new_subject:
+            origin = record['source_question']
+            lookup.update(fulltext_previous=record, fulltext_source_question=origin,
+                          fulltext_question=origin + '\n当前追问：' + question)
+        return lookup
     if source == 'missing_descriptor_inputs':
         projection._retain_acknowledged_results()
         return {'status':'partial', 'content': '当前性质表中没有这些结构：' + '、'.join(read['subjects']) + '。'}

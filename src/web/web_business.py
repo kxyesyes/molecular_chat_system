@@ -13,7 +13,6 @@ import re
 
 from src.agent import evidence_followup
 from src.agent.contracts import RunOutcome
-from src.agent.contracts.retrieval_scope import publication_search_in_scope
 from . import property_comparison
 from .decision_request import SOCIAL_TURN
 from .property_constraints import generation_constraint_report
@@ -972,18 +971,6 @@ class WebTurnProjection:
         positive = positive_intent_text(self.query)
         if _bioavailability_comparison(positive):
             return {'content': _BIOAVAILABILITY_UNAVAILABLE, 'status': 'not_calculated'}
-        fulltext_request = re.fullmatch(
-            r'\s*(?:请)?(?:获取|查阅|检索|查找|分析|阅读|解读|总结)\s*PMID\s*[:：]?\s*'
-            r'([1-9][0-9]{0,11})\s*的(?:开放|论文)?全文(?:[，,。；;？?][\s\S]{0,600})?\s*',
-            self.query, re.I)
-        if fulltext_request:
-            if (len(re.findall(r'(?<![A-Za-z0-9_])PMID\s*[:：]?\s*[0-9]+', self.query, re.I)) != 1
-                    or not publication_search_in_scope(self.query)):
-                return None
-            if not enable_tools:
-                return {'content': '当前工具未启用，无法检索开放全文。', 'status': 'partial'}
-            return {'content': '开放全文暂不可用，尚未核对正文。', 'status': 'partial',
-                    'fulltext_pmid': fulltext_request[1], 'fulltext_question': self.query}
         papers = displayed_papers(self.history[-1], self.session_id) if self.history else None
         has_paper_list = bool(papers and papers.get('candidates'))
         if not has_paper_list:
