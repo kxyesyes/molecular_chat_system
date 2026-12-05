@@ -1123,28 +1123,37 @@ def test_oral_interpretation_does_not_guess_ambiguous_evidence(web_handler, monk
 
 
 def test_property_recall_uses_unshown_tpsa_only_when_the_original_receipt_contains_it(web_handler):
+    from copy import deepcopy
+    from src.agent.persistence.result_details import read_result_details
     history = []
     session = 'descriptor-recall'
-    first, frames = run_web_turn(web_handler, '计算 CCO 的 LogP。', history=history, session=session)
-    receipt, = result_of(frames)['tool_result_sequence']
+    store = web_handler.agent_system.state_store
+    def home_turn(question, memory):
+        return run_web_turn(web_handler, question, history=memory, session=session, result_format='summary_details_v1')
+
+    first, frames = home_turn('计算 CCO 的 LogP。', history)
+    published = result_of(frames)
+    ref = published['details']
+    details = read_result_details(store, published['trace_id'], session_id=session,
+                                  view_id=ref['view_id'], revision=ref['revision'])
+    receipt, = details['payload']['tool_result_sequence']
     assert receipt['tool_name'] == 'property_calculator'
-    assert 'TPSA' not in first['content']
+    assert 'logP' in first['content'] and 'TPSA' not in first['content']
     measured = receipt['data'][0]['properties']
+    old = deepcopy(history[-1]['candidate_evidence'])
     question = '刚才该分子的 LogP 和 TPSA 分别是多少？请引用实际计算值。'
-    answer, frames = run_web_turn(web_handler, question, history=history, session=session)
+    answer, frames = home_turn(question, history)
     assert answer['status'] == 'completed'
     assert f"logP {measured['logp']:.3f}" in answer['content']
     assert f"TPSA {measured['tpsa']:.2f} Å²" in answer['content']
-    assert not result_of(frames)['tool_result_sequence']
+    assert not store.get_tool_executions(result_of(frames)['trace_id'])
 
-    from copy import deepcopy
-    old = deepcopy(history[-1]['candidate_evidence'])
     row, = old['candidates']
     del row['properties']['tpsa']
     row.get('raw_properties', {}).pop('tpsa', None)
-    answer, frames = run_web_turn(web_handler, question, history=[{'candidate_evidence': old}], session=session)
+    answer, frames = home_turn(question, [{'candidate_evidence': old}])
     assert '无法确认' in answer['content'] and f"{measured['tpsa']:.2f}" not in answer['content']
-    assert not result_of(frames)['tool_result_sequence']
+    assert not store.get_tool_executions(result_of(frames)['trace_id'])
 
 
 @pytest.mark.parametrize(('query', 'expected', 'excluded'), [
