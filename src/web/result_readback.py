@@ -96,21 +96,48 @@ def _valid_fields(fields, allowed):
             and all(field in allowed for field in fields) and len(set(fields)) == len(fields))
 
 
+_PMID_FIELDS = ['title', 'doi', 'abstract']
+_PMID = re.compile(r'\bPMID\s*[:：#]?\s*([0-9][A-Za-z0-9_]*)', re.I | re.ASCII)
+
+
+def named_paper_reference(question, evidence):
+    ids = set(_PMID.findall(question))
+    if ids:
+        if len(ids) == 1:
+            pmid = ids.pop()
+            if re.fullmatch(r'[1-9][0-9]{0,11}', pmid):
+                return {'pmid': pmid}
+        return None
+    focus = evidence.get('last_read', {}) if evidence else {}
+    if (isinstance(focus, dict) and focus.get('reference') == 'pmid'
+            and _valid_fields(focus.get('fields'), _PMID_FIELDS)
+            and isinstance(focus.get('pmid'), str) and re.fullmatch(r'[1-9][0-9]{0,11}', focus['pmid'])):
+        return {'pmid': focus['pmid'], 'last_fields': focus['fields']}
+
+
 def available_reads(projection, *, separate_action=False):
     from src.agent.contracts.concept_request import is_concept_explanation
-    if (not projection.session_id or not projection.history or projection.acknowledgement
+    if (not projection.session_id or projection.acknowledgement
             or SOCIAL_TURN.fullmatch(projection.query) or projection.mixed_execution_query
             or is_concept_explanation(projection.query)):
         return {}
-    previous = projection.history[-1]
     question = projection.query
+    previous = projection.history[-1] if projection.history else {}
+    papers = displayed_papers(previous, projection.session_id)
+    reference = named_paper_reference(question, papers)
+    named = {'named_paper': {**reference, 'field': 'abstract', 'fields': _PMID_FIELDS,
+                             'positions': 1}} if reference else {}
+    if not projection.history and not named:
+        return {}
     from src.agent.utils.validators import InputValidator
     if any(item.validation != 'valid'
            for item in InputValidator().analyze_molecular_input(question).labeled_candidates):
         # A malformed supplied structure belongs to ordinary input admission.
         # Reading an old row would retain the wrong molecule for the next turn.
         return {}
-    catalog = displayed_science.catalog(projection)
+    if not projection.history:
+        return named
+    catalog = {**displayed_science.catalog(projection), **named}
     from src.agent.admet_readback import READ_FIELDS, admet_read_catalog
     candidate = previous.get('candidate_evidence')
     admet = admet_read_catalog(candidate, projection.session_id)
@@ -143,7 +170,6 @@ def available_reads(projection, *, separate_action=False):
     if descriptor and re.search(r'测|来源|出处|实验|怎么算|怎么得|origin|measur|experiment|derived', question, re.I):
         catalog['properties'] = {'field': 'origin', 'positions': 1,
                                  'smiles': descriptor.get('canonical_smiles')}
-    papers = displayed_papers(previous, projection.session_id)
     if papers and isinstance(papers.get('candidates'), list) and papers['candidates']:
         catalog['papers'] = {'field': 'abstract', 'fields': ['abstract', 'publication_types'],
                              'positions': len(papers['candidates']),
@@ -293,6 +319,13 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if any(key.startswith('list_') for key in catalog):
         prompt += (' A list_ source has original displayed row identities in its named table. '
                    'Select field identity and the requested original number from its ordinals.')
+    if 'named_paper' in catalog:
+        prompt += (' named_paper is the explicitly supplied PMID, or the last selected record when last_fields is present. For an abstract summary '
+                   'or citation metadata use action tool, tool_name read_displayed_result, source named_paper, '
+                   'pmid copied from the catalog, fields listing only title, doi or abstract as requested, scope and remaining. '
+                   'Use existing for a cache-only read, current to retrieve missing fields, refresh for an explicit '
+                   'fresh lookup. For a displayed row number use papers. A mere mention of a paper, a full-text '
+                   'request, or a new search is not a request for these fields.')
     if 'papers' in catalog:
         prompt += (' For a listed paper propose the requested fields with action "tool", tool_name "read_displayed_result", '
                    'and arguments source, fields, position, scope and remaining. fields is a list: abstract for '
@@ -332,7 +365,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
     read = await _read_decision(model, mode, prompt, payload,
         timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget,
-        local_sources=(displayed_science.SOURCES | {'papers'}).intersection(catalog))
+        local_sources=(displayed_science.SOURCES | {'papers', 'named_paper'}).intersection(catalog))
     if set(catalog) == {'admet'}:
         from src.agent.admet_readback import whole_table_sort
         sort = whole_table_sort(question, catalog['admet'])
@@ -349,7 +382,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                             scope='existing', remaining='')
     if read is None:
         return None
-    if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or 'papers' in catalog):
+    if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or {'papers', 'named_paper'}.intersection(catalog)):
         if 'descriptors' in catalog and _EXISTING.search(question):
             return {'source': 'unresolved_read', 'remaining': ''}
         if 'descriptors' in catalog and set(catalog) <= {'descriptors', 'previous_tables'}:
@@ -358,7 +391,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
             if conflict:
                 return conflict
         return {'source': 'new_work', 'remaining': ''}
-    if read == {'route': 'clarify'} and science:
+    if read == {'route': 'clarify'} and (science or 'named_paper' in catalog):
         return {'source': 'unresolved_read', 'remaining': ''}
     previous = read.pop('batch', None) if isinstance(read, dict) else None
     if qualifier and not (previous or bound_previous or focus_previous) and read.get('source') in displayed_science.SOURCES:
@@ -401,6 +434,10 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
             read['unit'] = 'μM'
         if not read['remaining'] and re.search(r'\S\s*—{1,2}\s*\S', question):
             return None
+    if source and read['source'] == 'named_paper' and 'pmid' in read:
+        if read.pop('pmid') != source['pmid']:
+            return None
+        read.setdefault('position', 1)
     if source and read['source'] == 'admet':
         # This projection has no capability to fetch or execute. An absent
         # scope denotes the displayed table; explicit refresh still fails below.
@@ -422,13 +459,13 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                 or read['scope'] != 'existing'):
             return None
     else:
-        field_key = 'fields' if read['source'] == 'papers' and 'fields' in read else 'field'
+        field_key = 'fields' if read['source'] in ('papers', 'named_paper') and 'fields' in read else 'field'
         if (set(read) != {'source', field_key, 'position', 'scope', 'remaining'}
                 or type(read['position']) is not int or read['position'] < 1
                 or read['scope'] not in ('current', 'existing', 'refresh')):
             return None
         fields = read['fields'] if field_key == 'fields' else [read['field']]
-        allowed = source.get('fields', [source['field']]) if read['source'] == 'papers' else [source['field']]
+        allowed = source.get('fields', [source['field']]) if read['source'] in ('papers', 'named_paper') else [source['field']]
         if not _valid_fields(fields, allowed):
             return None
     remaining = read['remaining']
@@ -482,6 +519,12 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         read['scope'] = 'existing'
     elif read['scope'] == 'refresh' and not re.search(r'重新|刷新|重查|再查|最新|refresh|again|latest', read_part, re.I):
         return None
+    if read['source'] == 'named_paper':
+        ids = set(_PMID.findall(read_part))
+        if (read['position'] != 1 or positions or ids and ids != {source['pmid']}
+                or not ids and 'last_fields' not in source):
+            return None
+        read['pmid'] = source['pmid']
     if read['source'] == 'papers':
         ids = re.findall(r'\bPMID\s*[:：#]?\s*(\d+)', read_part, re.I | re.ASCII)
         pmids = source.get('pmids', [])
@@ -544,7 +587,7 @@ def clarify_paper_reference(question, catalog):
     if any(not 1 <= position <= count for position in _explicit_positions(question, count)):
         return {'content': f'这份列表有 {count} 篇，没有对应序号的文献，请检查列表。', 'status': 'partial'}
     rows = '、'.join(f'{index}. PMID {pmid}' for index, pmid in enumerate(papers['pmids'], 1))
-    return {'content': f"这份列表有 {count} 篇：{rows}。请回复“总结 PMID 编号的摘要”。",
+    return {'content': f"这份列表有 {count} 篇：{rows}。请指定想读的 PMID。",
             'status': 'partial'}
 
 
@@ -573,6 +616,9 @@ def read_result(projection, read, *, enable_tools, resolve_selection=None):
             query = query[:-len(read['remaining'])]
         return projection.admet_read_result(read, query=query)
     position = read['position']
+    if source == 'named_paper':
+        return projection.read_named_paper(read['pmid'], read.get('fields') or [read['field']], read['scope'],
+                                          enable_tools, projection.query.removesuffix(read['remaining']))
     if source == 'papers':
         return projection.read_paper(position, read.get('fields') or [read.get('field')],
                                      fetch=enable_tools and read['scope'] != 'existing',

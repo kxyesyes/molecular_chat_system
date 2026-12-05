@@ -1,11 +1,17 @@
 from src.web.web_business import WebTurnProjection
 
 
-def _review_response(messages):
+def _review_response(messages, pmid_fields=('abstract',)):
     import json
     from src.agent.contracts.decision import FinishDecision
     from src.agent.decision_transport import DecisionResponse
     data = json.loads(messages[-1]['content'])
+    if 'named_paper' in data.get('catalog', {}):
+        from src.agent.contracts.decision import ToolDecision
+        decision = ToolDecision(version='1', action='tool', tool_name='read_displayed_result',
+            arguments={'source': 'named_paper', 'pmid': data['catalog']['named_paper']['pmid'], 'fields': list(pmid_fields),
+                       'scope': 'current', 'remaining': ''}, purpose='read the requested paper')
+        return DecisionResponse(decision, None, 'paper-read', {})
     if 'candidates' not in data:
         return None
     value = {'assessments': [{'index': item['index'], 'category': 'direct'} for item in data['candidates']]}
@@ -96,15 +102,16 @@ def test_research_pmid_followup_is_bound_to_the_owned_selected_abstract():
         'attempts': [{'sources': [source]}]}}]
     query = '请概括 PMID 456 的摘要，说明是否测量 T790M 直接结合亲和力。'
     projection = WebTurnProjection(query, 'session-a', history)
-    result = projection.followup(enable_tools=True)
+    result = projection.read_named_paper('456', ['abstract'], 'current', True, query)
     assert result['research_summary_source'] == source
     assert '摘要中未出现 T790M' in result['content']
     assert '不能据此判断全文' in result['content']
     assert result['source_research_question'] == query
-    assert projection.entry['literature_research'] == history[0]['literature_research']
-    foreign = WebTurnProjection(query, 'session-b', history).followup(enable_tools=True)
+    assert projection.entry['literature_research'] == {
+        **history[0]['literature_research'], 'last_read': {'reference': 'pmid', 'pmid': '456', 'fields': ['abstract']}}
+    foreign = WebTurnProjection(query, 'session-b', history).read_named_paper('456', ['abstract'], 'existing', False, query)
     assert foreign['status'] == 'partial' and not foreign.get('research_summary_source')
-    missing = WebTurnProjection(query.replace('456', '789'), 'session-a', history).followup(enable_tools=True)
+    missing = WebTurnProjection(query, 'session-a', history).read_named_paper('789', ['abstract'], 'existing', False, query)
     assert missing['status'] == 'partial' and not missing.get('research_summary_source')
     assert WebTurnProjection(query + '请执行对接。', 'session-a', history).followup(enable_tools=True) is None
     mixed = '请概括 PMID 456 的摘要，并计算 CCO 的 LogP。'
@@ -214,7 +221,7 @@ def test_composite_pmid_question_keeps_metadata_and_summary_obligations(monkeypa
             'publication_types': ['Journal Article'], 'url': 'https://pubmed.ncbi.nlm.nih.gov/456/'}]}
     class Model:
         async def decide(self, messages, **kwargs):
-            review = _review_response(messages)
+            review = _review_response(messages, ('title', 'doi', 'abstract'))
             if review:
                 return review
             data = json.loads(messages[-1]['content'])
@@ -240,7 +247,9 @@ def test_composite_pmid_reports_missing_abstract_and_doi_without_losing_title(mo
     monkeypatch.setattr(EuropePMCClient, 'search', lambda self, *args, **kwargs: {
         'hit_count': 1, 'articles': [{'pmid': '456', 'title': 'A study', 'year': '2022',
             'doi': None, 'abstract': None, 'publication_types': [], 'url': 'https://pubmed.ncbi.nlm.nih.gov/456/'}]})
-    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'composite-missing.sqlite'))
+    from tests.agent.test_result_readback import ReadModel
+    request = dict(source='named_paper', fields=['title', 'doi', 'abstract'], position=1, scope='current', remaining='')
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'composite-missing.sqlite'), model=ReadModel(request, request))
     query = '请查询 PMID 456 的论文题目、DOI 和摘要，并概括摘要对 EGFR 的主要发现。'
     complete, _ = run_web_turn(handler, query)
     assert complete['status'] == 'partial'
@@ -258,7 +267,9 @@ def test_direct_pmid_search_respects_tool_permission_and_rejects_other_pmid(monk
             'abstract': 'This is an unrelated scientific abstract.', 'publication_types': ['Journal Article'],
             'url': 'https://pubmed.ncbi.nlm.nih.gov/789/'}]}
     monkeypatch.setattr(EuropePMCClient, 'search', search)
-    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'direct-pmid-mismatch.sqlite'))
+    from tests.agent.test_result_readback import ReadModel
+    request = dict(source='named_paper', fields=['abstract'], position=1, scope='current', remaining='')
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'direct-pmid-mismatch.sqlite'), model=ReadModel(request, request))
     query = '请概括 PMID 456 的摘要。'
     disabled, _ = run_web_turn(handler, query, enable_tools=False)
     assert not searches and '未启用' in disabled['content']
@@ -275,7 +286,9 @@ def test_direct_pmid_search_reports_remote_failure(monkeypatch, tmp_path):
     def fail(self, query, **kwargs):
         raise RemoteSourceError('EuropePMC', 'timeout', retryable=True)
     monkeypatch.setattr(EuropePMCClient, 'search', fail)
-    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'direct-pmid-failure.sqlite'))
+    from tests.agent.test_result_readback import ReadModel
+    request = dict(source='named_paper', fields=['abstract'], position=1, scope='current', remaining='')
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'direct-pmid-failure.sqlite'), model=ReadModel(request, request))
     result, _ = run_web_turn(handler, '请概括 PMID 456 的摘要。')
     assert result['status'] == 'partial' and '暂不可用' in result['content']
     assert 'pubmed.ncbi.nlm.nih.gov/456/' not in result['content']

@@ -17,7 +17,7 @@ from . import property_comparison
 from .decision_request import SOCIAL_TURN
 from .property_constraints import generation_constraint_report
 from .ranked_target_structures import rank_followup_kind, ranked_structure_followup
-from .result_readback import clarify_paper_reference, displayed_papers
+from .result_readback import clarify_paper_reference, displayed_papers, named_paper_reference
 from .scientific_obligations import OPTIMIZATION_INTERPRETATION, descriptor_rank_read
 
 
@@ -1050,39 +1050,6 @@ class WebTurnProjection:
             return {'content': '全文证据暂不可用，尚未核对正文。', 'status': 'partial',
                     'fulltext_pmid': evidence['pmid'], 'fulltext_question': origin + '\n当前追问：' + self.query,
                     'fulltext_source_question': origin, 'fulltext_previous': deepcopy(evidence)}
-        research_pmid_followup = re.fullmatch(
-            r'\s*(?:请)?(?:概括|总结|解读|分析)\s*PMID\s*[:：]?\s*([1-9][0-9]{0,11})\s*的摘要'
-            r'(?:[，,][^。；;\n]{1,160})?[。？?]?\s*', self.query, re.I)
-        composite_pmid = re.fullmatch(
-            r'\s*(?:请)?(?:查询|检索|查找)\s*PMID\s*[:：]?\s*([1-9][0-9]{0,11})'
-            r'\s*的(?:论文)?题目[、,，]\s*DOI\s*(?:和|与|及)摘要[，,]\s*'
-            r'(?:并)?(?:概括|总结|分析)摘要[^。；;\n]{1,120}'
-            r'(?:[；;]\s*没有核验的信息请明确说明)?[。？?]?\s*', self.query, re.I)
-        if composite_pmid:
-            if re.search(r'计算|预测|运行|执行|生成|设计|对接', self.query):
-                return None
-            research_pmid_followup = composite_pmid
-        if research_pmid_followup:
-            if re.search(r'[，,；;。]\s*(?:(?:请|再|并|然后)\s*)*(?:计算|预测|运行|执行|生成|设计|对接)\s*',
-                         self.query, re.I):
-                return None
-            evidence = displayed_papers(self.history[-1], self.session_id) if self.history else None
-            from src.literature.summary_evidence import prepare_abstract
-            sources = ([source for attempt in evidence.get('attempts', []) if isinstance(attempt, dict)
-                        for source in attempt.get('sources', []) if isinstance(source, dict)
-                        and source.get('pmid') == research_pmid_followup[1] and prepare_abstract(source) == source]
-                       if isinstance(evidence, dict) and self.session_id and evidence.get('session_id') == self.session_id
-                       else [])
-            if not sources or composite_pmid:
-                if not enable_tools:
-                    return {'content': '当前工具未启用，无法检索该 PMID 的摘要。', 'status': 'partial'}
-                return {'content': '文献检索暂不可用，尚未核对摘要。', 'status': 'partial',
-                        'research_lookup_pmid': research_pmid_followup[1], 'source_research_question': self.query,
-                        'research_metadata_requested': bool(composite_pmid)}
-            source = sources[0]
-            self.entry['literature_research'] = deepcopy(evidence)
-            return {'content': research_abstract_message(source, self.query), 'status': 'partial',
-                    'research_summary_source': source, 'source_research_question': self.query}
         papers = displayed_papers(self.history[-1], self.session_id) if self.history else None
         has_paper_list = bool(papers and papers.get('candidates'))
         if not has_paper_list:
@@ -1092,7 +1059,7 @@ class WebTurnProjection:
         # With external tools disabled, an owned abstract is still available to Pi.
         if enable_tools or not has_paper_list:
             literature_offer = self.literature_search_offer(enable_tools, positive)
-            if literature_offer:
+            if literature_offer and not named_paper_reference(self.query, papers):
                 return literature_offer
         if self.concept_history is not None:
             return None  # The concept still needs an ordinary model response.
@@ -2100,6 +2067,56 @@ class WebTurnProjection:
             return {'content': '当前工具未启用，本次未检索文献。', 'status': 'not_calculated'}
         return {'content': '文献证据暂不可用，本次未生成有来源的结论。', 'status': 'partial',
                 'research_question': self.query, 'primary_only': '原始' in positive}
+
+    def read_named_paper(self, pmid, fields, scope, enable_tools, question, *, evidence=None):
+        from src.literature.summary_evidence import prepare_abstract
+        if evidence is None:
+            evidence = displayed_papers(self.history[-1], self.session_id) if self.history else None
+        record = (deepcopy(evidence) if evidence and self.session_id and evidence.get('session_id') == self.session_id
+                  else {'session_id': self.session_id, 'attempts': []})
+        self.entry['literature_research'] = record
+        retrieved = record.get('pmid_metadata', {})
+        meta = dict(retrieved.get(pmid, {}))
+        for row in record.get('candidates', []):
+            if row.get('pmid') == pmid and row.get('title'):
+                meta.setdefault('title', row['title'])
+                break
+        source = next((s for attempt in record.get('attempts', []) for s in attempt.get('sources', [])
+                       if s.get('pmid') == pmid and prepare_abstract(s) == s), None)
+        record.pop('last_read', None)
+        if meta or source:
+            record['last_read'] = {'reference': 'pmid', 'pmid': pmid, 'fields': list(fields)}
+        missing = any((not source and pmid not in retrieved) if field == 'abstract' else field not in meta
+                      for field in fields)
+        if scope == 'refresh' and not enable_tools:
+            return {'content': '当前工具未启用，无法重新检索该 PMID 的记录。', 'status': 'partial'}
+        if enable_tools and (scope == 'refresh' or missing and scope == 'current'):
+            return {'content': '文献检索暂不可用，尚未核对该记录。', 'status': 'partial',
+                    'research_lookup_pmid': pmid, 'named_paper_fields': fields, 'source_research_question': question}
+        lines = []
+        if 'title' in fields or 'abstract' in fields and meta.get('title'):
+            title = meta.get('title')
+            label = (html.escape(title).replace('[', '［').replace(']', '］').replace('`', r'\`')
+                     if title else '来源未返回可核验的题名。')
+            lines.append(f"{label}（{meta['year']}）" if meta.get('year') else label)
+        if 'doi' in fields:
+            doi = meta.get('doi') or ('来源未返回可核验的 DOI' if pmid in retrieved else '本会话没有已核对的 DOI')
+            lines.append(f'DOI：{doi}。')
+        answer = {'status': 'partial'}
+        if 'abstract' in fields:
+            if source:
+                lines.append(research_abstract_message(source, question))
+                answer.update(research_summary_source=source, source_research_question=question)
+            else:
+                lines.append(f'未找到 PMID {pmid} 的可用摘要，无法核对研究结论。')
+        else:
+            lines.append(f'[PubMed {pmid}](https://pubmed.ncbi.nlm.nih.gov/{pmid}/)' if meta or source else f'PMID {pmid}')
+            if all(meta.get(field) for field in fields):
+                answer['status'] = 'completed'
+        if missing and scope == 'current' and not enable_tools:
+            lines.append('当前工具未启用，无法检索缺少的字段。')
+        answer['content'] = '\n\n'.join(lines)
+        return answer
 
     def read_paper(self, index, fields=('abstract',), *, fetch=False, refresh=False, evidence=None):
         if evidence is None and self.history:

@@ -1950,7 +1950,7 @@ class WebDecisionRuntime:
                     targets.get('target_structure_evidence', {}).get('evidence_id') == receipt)
             competing = len(SOURCES.intersection(initial_catalog)) > 1 and not target_lookup_views
             separate_clause = bool(initial_catalog and independent_read_clause(envelope.query)[1])
-            current_receipt = bool(initial_catalog and receipt_backed(projection, initial_catalog))
+            current_receipt = bool(projection.history and initial_catalog and receipt_backed(projection, initial_catalog))
             whole_request = bool(competing or identities or current_receipt)
             qualified_table = bool(initial_catalog and (
                 previous_batch_requested(envelope.query) or table_qualifier(envelope.query)))
@@ -2392,9 +2392,10 @@ class WebDecisionRuntime:
                                    if article['pmid'] == pmid]
                         article, source = next(((article, source) for article, source in records if source), (None, None))
                         paper_read = followup.get('paper_read')
-                        if article is None and records and (paper_read or followup.get('research_metadata_requested')):
+                        named_fields = followup.get('named_paper_fields')
+                        if article is None and records and (paper_read or named_fields):
                             article = records[0][0]
-                        if source or paper_read and article:
+                        if article:
                             research = projection.entry.setdefault('literature_research',
                                 {'session_id': envelope.session_id, 'attempts': []})
                         if source and (not paper_read or 'abstract' in paper_read[1]):
@@ -2402,12 +2403,32 @@ class WebDecisionRuntime:
                             for attempt in research['attempts']:
                                 for index, old in enumerate(attempt['sources']):
                                     if old['pmid'] == pmid:
-                                        attempt['sources'][index] = source
+                                        if not named_fields or 'abstract' in named_fields:
+                                            attempt['sources'][index] = source
                                         replaced = True
                             if not replaced:
                                 research['attempts'].append({'search_query': f'EXT_ID:{pmid} AND SRC:MED',
                                                              'sources': [source]})
-                        if paper_read and article:
+                        if article and named_fields:
+                            if source is None and 'abstract' in named_fields:
+                                for attempt in research['attempts']:
+                                    attempt['sources'] = [s for s in attempt['sources'] if s['pmid'] != pmid]
+                                for candidate in research.get('candidates', []):
+                                    if candidate.get('pmid') == pmid:
+                                        candidate.pop('excerpt', None)
+                            doi = article.get('doi')
+                            if not (isinstance(doi, str) and len(doi) <= 255
+                                    and re.fullmatch(r'10\.[0-9]{4,9}/[A-Za-z0-9._;()/:-]+', doi, re.I)):
+                                doi = None
+                            title = article.get('title')
+                            year = article.get('year')
+                            research.setdefault('pmid_metadata', {})[pmid] = {
+                                'doi': doi,
+                                'title': title if isinstance(title, str) and not contains_secret_material(title) else None,
+                                'year': year if isinstance(year, str) and re.fullmatch(r'[0-9]{4}', year) else None}
+                            followup = projection.read_named_paper(pmid, named_fields, 'existing',
+                                False, followup['source_research_question'], evidence=research)
+                        elif paper_read and article:
                             position, fields = paper_read
                             candidate = research['candidates'][position - 1]
                             if 'publication_types' in fields:
@@ -2429,16 +2450,6 @@ class WebDecisionRuntime:
                                 year = article.get('year')
                                 year_text = f'（{year}）' if isinstance(year, str) and re.fullmatch(r'[0-9]{4}', year) else ''
                                 followup['content'] = f'{title}{year_text}\n\n' + followup['content']
-                        if article is not None and followup.get('research_metadata_requested'):
-                            doi = article.get('doi')
-                            if not (isinstance(doi, str) and len(doi) <= 255
-                                    and re.fullmatch(r'10\.[0-9]{4,9}/[A-Za-z0-9._;()/:-]+', doi, re.I)):
-                                doi = None
-                            title = article.get('title')
-                            if source is None and isinstance(title, str) and not contains_secret_material(title):
-                                title = html.escape(title).replace('[', '［').replace(']', '］').replace('`', r'\`')
-                                followup['content'] = f'{title}\n\n' + followup['content']
-                            followup['content'] += f'\n\nDOI：{doi or "来源未返回可核验的 DOI"}。'
                 if followup.get('research_summary_source') and not followup.get('summary_source'):
                     from src.literature.research import request_research_synthesis
                     await self.application._refresh_llm_config_from_env()

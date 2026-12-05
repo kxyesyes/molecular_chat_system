@@ -165,6 +165,56 @@ def test_out_of_range_paper_type_read_keeps_list_for_correction(tmp_path):
     assert 'last_read' not in available_reads(WebTurnProjection(question, 'owner', [*history, fresh]))['papers']
 
 
+def test_named_pmid_reads_reuse_record_and_refresh_only_when_requested(tmp_path, monkeypatch):
+    from src.literature.europe_pmc import EuropePMCClient
+    requests = []
+    def lookup(self, query, **kwargs):
+        requests.append(query)
+        return {'articles': [{'pmid': '456', 'title': 'Test paper', 'year': '2024',
+            'url': 'https://pubmed.ncbi.nlm.nih.gov/456/', 'doi': f'10.1000/v{len(requests)}',
+            'abstract': 'The authors compared two estimates.', 'publication_types': ['Journal Article']}]}
+    monkeypatch.setattr(EuropePMCClient, 'search', lookup)
+    def decision(fields, scope):
+        return dict(source='named_paper', fields=fields, position=1, scope=scope, remaining='')
+    model = ReadModel(decision(['title', 'doi'], 'current'), decision(['doi'], 'current'),
+                      decision(['abstract'], 'existing'), {}, decision(['doi'], 'refresh'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'named.sqlite'), model)
+    history = []
+    first, _ = run_web_turn(handler, '替我对一下 PMID 456 这条的题名和 DOI。', history, 'owner')
+    assert 'Test paper' in first['content'] and '10.1000/v1' in first['content']
+    again, _ = run_web_turn(handler, '那 DOI 单独给我就好。', history, 'owner')
+    assert '10.1000/v1' in again['content'] and 'Test paper' not in again['content']
+    summary, _ = run_web_turn(handler, '请概括 PMID 456 的摘要。', history, 'owner', enable_tools=False)
+    assert 'The authors compared' in summary['content'] and len(requests) == 1
+    updated, _ = run_web_turn(handler, '重新查一遍 PMID 456 的 DOI。', history, 'owner')
+    assert '10.1000/v2' in updated['content'] and requests == ['EXT_ID:456 AND SRC:MED'] * 2
+
+
+def test_named_pmid_cache_and_implicit_reference_are_owned_and_batch_scoped(tmp_path, monkeypatch):
+    from src.literature.europe_pmc import EuropePMCClient
+    from src.web.result_readback import available_reads
+    from src.web.web_business import WebTurnProjection
+    monkeypatch.setattr(EuropePMCClient, 'search', lambda *a, **kw: pytest.fail('lookup during cache-only read'))
+    owned = {'literature_research': {'session_id': 'owner', 'attempts': [],
+        'pmid_metadata': {'456': {'doi': '10.1000/owned'}},
+        'last_read': {'reference': 'pmid', 'pmid': '456', 'fields': ['doi']}}}
+    def catalog(query, owner, entry):
+        return available_reads(WebTurnProjection(query, owner, [entry]))
+    assert catalog('那 DOI 呢？', 'owner', owned)['named_paper']['pmid'] == '456'
+    assert 'named_paper' not in catalog('那 DOI 呢？', 'other', owned)
+    foreign = WebTurnProjection('PMID 456 的 DOI 呢？', 'other', []).read_named_paper(
+        '456', ['doi'], 'existing', False, 'PMID 456 的 DOI 呢？', evidence=owned['literature_research'])
+    assert '10.1000/owned' not in foreign['content'] and 'pubmed.ncbi.nlm.nih.gov' not in foreign['content']
+    assert 'named_paper' not in catalog('那 DOI 呢？', 'owner', {'literature_research': {
+        'session_id': 'owner', 'candidates': [{'pmid': '789', 'title': 'New'}]}})
+    for query in ('PMID 0456。', 'PMID 456abc。', 'PMID 456 和 PMID 789 的 DOI 呢？'):
+        assert 'named_paper' not in catalog(query, 'owner', owned)
+    proposal = dict(source='named_paper', fields=['doi'], position=1, scope='current', remaining='')
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'foreign_pmid.sqlite'), ReadModel(proposal))
+    result, _ = run_web_turn(handler, '只用缓存，PMID 456 的 DOI 呢？', [owned], 'other')
+    assert result['status'] == 'partial' and '10.1000/owned' not in result['content']
+
+
 def test_keyword_paper_search_uses_same_order_and_full_abstract_for_ordinal_reads(monkeypatch, tmp_path):
     from src.literature.europe_pmc import EuropePMCClient
     from src.web.result_readback import available_reads
@@ -195,7 +245,7 @@ def test_keyword_paper_search_uses_same_order_and_full_abstract_for_ordinal_read
     paraphrase, _ = run_web_turn(handler, '把列表里排第二的论文摘要给我讲讲。', history, 'owner')
     assert 'Second result' in paraphrase['content'] and '101' in paraphrase['content']
 
-    unresolved = ReadModel({}, {})
+    unresolved = ReadModel({}, read('papers', 'abstract', 2), {})
     other_handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'unresolved.sqlite'), unresolved)
     saved = [first.entry]
     clarified, _ = run_web_turn(other_handler, '把列表里排第二的论文摘要给我讲讲。', saved, 'owner')
