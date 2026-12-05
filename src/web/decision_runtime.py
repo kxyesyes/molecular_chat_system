@@ -1137,7 +1137,7 @@ class WebDecisionRuntime:
             from .structure_clarification import pending_prediction
             pending = pending_prediction(turn.payload['message'], sender.scope['agent_session_id'], turn.trace_id)
             if pending:
-                message = '请在下一条消息提供分子的结构，可以直接粘贴，也可以写成“SMILES: 分子结构”。'
+                message = '请在下一条消息提供该分子的有效 SMILES，可以直接粘贴，也可以写成“SMILES: 分子结构”。'
         if reason in {'request_clarification_required', 'unsupported_scientific_request'}:
             from src.agent.contracts.docking_intent import explicit_docking_action
             if explicit_docking_action(turn.payload.get('message')):
