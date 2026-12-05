@@ -10,12 +10,13 @@ from src.agent.contracts.web_requirements import (
     WEB_PROFILE_REVISION, WEB_TOOLS, parse_web_requirements, plain_json, web_plan_digest,
 )
 from src.agent.contracts.concept_request import is_concept_explanation as _concept_explanation
+from src.agent.contracts.retrieval_scope import publication_source_named, unresolved_database_scope
 from src.agent.orchestrators.base import WorkflowStep
 from src.agent.planning.compiler import PlanCompiler
 from src.agent.planning.task_planner import TaskPlanner, WorkflowPlan
 from src.agent.planning.request_parsing import (
     CONTROLLED_ACTION, LOOKUP_ACTION, WEB_ACTION, _NEGATION, external_operation_requested, extract_top_n, positive_intent_text,
-    property_calculation_forbidden, target_lookup_result_annotation, web_action_clauses,
+    property_calculation_forbidden, request_clauses, target_lookup_result_annotation, web_action_clauses,
 )
 from src.agent.workflows import WorkflowCatalog, WorkflowPolicy
 from src.agent.utils.validators import InputValidator
@@ -293,10 +294,19 @@ def _coverage(query, steps, workflow, *, repeated_evaluation=False, allow_lookup
     )
     if generation_requested and 'llm_molecular_generator' not in tools:
         raise ValueError('uncovered_web_obligation')
+    if tools and 'rag_search' not in tools and not publication_discovery:
+        for part in request_clauses(positive):
+            for clause in web_action_clauses(part):
+                if publication_source_named(clause) and tools.isdisjoint(named_analysis_tools(clause)):
+                    # This separate request for publications has no step in the scientific plan.
+                    raise ValueError('uncovered_web_obligation')
     missing_lookup = False
     unrouted_prediction = None
     for name in named_analysis_tools(re.sub(r'(?:若|如果)(?:模型或)?数据库不可用', '', positive)):
         if name in tools:
+            continue
+        if name == 'rag_search' and workflow == 'ordinary_chat' and unresolved_database_scope(positive):
+            # Pi can explain the supplied material or clarify the source; other obligations still apply.
             continue
         if publication_discovery and name == 'rag_search':
             missing_lookup = True
@@ -456,7 +466,6 @@ def compile_web_requirements(context, *, allowed_tools):
         routing_query = reverse_rank_routing_query(routing_query)
         decision = SkillRouter(catalog).decide(routing_query, llm=None)
         policy = catalog.get(decision.selected_skill) if decision.selected_skill else None
-        from src.agent.contracts.retrieval_scope import publication_source_named
         publication_discovery = (context.resolved_molecule is None and
             (policy is None or policy.name in {'rag_search', 'target_database_search'})
             and publication_source_named(context.query))

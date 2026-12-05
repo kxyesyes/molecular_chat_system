@@ -10,7 +10,7 @@ from typing import Any
 
 from src.agent.persistence.base import AgentStateStore
 from src.agent.contracts.generation_request import has_generation_intent, requests_structural_modification
-from src.agent.contracts.retrieval_scope import names_local_corpus
+from src.agent.contracts.retrieval_scope import database_sources
 from src.agent.contracts.target_request import analyze_target_request, TARGET_CLARIFICATION
 from src.agent.planning.request_parsing import (
     positive_intent_text, property_calculation_forbidden, requests_generated_properties,
@@ -176,16 +176,8 @@ class HybridSkillRouter:
             add("target_driven_design", 1.0, "target plus design workflow intent")
         if generation:
             add("molecular_design", 0.78, "molecular generation intent")
-        molecule_database_lookup = bool(re.search(
-            r'(?:检索|搜索|查找|查询)[^;；。]{0,12}数据库[^;；。]{0,12}(?:分子|化合物)|'
-            r'(?:search|find|look up)[^.;]{0,20}database[^.;]{0,20}(?:molecules?|compounds?)',
-            lower, re.I))
-        # The existing mixed-evidence workflow retrieves database evidence to
-        # distinguish it from model inference. Neither term alone selects RAG.
-        database_evidence_requested = (
-            "数据库" in lower and self._contains(lower, "常识解释", "模型推断")
-        )
-        if names_local_corpus(lower) or molecule_database_lookup or database_evidence_requested:
+        sources = database_sources(lower)
+        if sources == {'local'}:
             add("rag_search", 1.0, "local corpus or molecule database lookup")
         if self._contains(lower, "完整工作流", "完整流程", "全流程", "full workflow"):
             add("comprehensive_evaluation", 1.0, "explicit full workflow intent")
@@ -195,7 +187,9 @@ class HybridSkillRouter:
             add("target_database_search", 0.92, "target structure search intent")
         if self._contains(lower, "哪些靶点", "作用于哪些", "潜在靶点", "可能作用", "反向寻靶", "反向预测靶点", "reverse target"):
             add("reverse_target_prediction", 0.95, "reverse target intent")
-        if activity_intent_requested(lower) and not modify_molecule:
+        # A database named in a discussion cannot supply the molecular input
+        # for an inferred prediction. Explicit obligations are checked by the compiler.
+        if (has_smiles or not sources) and activity_intent_requested(lower) and not modify_molecule:
             add("activity_prediction", 0.9, "activity endpoint requested")
         bounds, unknown_bounds = requested_property_bounds(lower)
         generated_properties = generation and (bounds or unknown_bounds or

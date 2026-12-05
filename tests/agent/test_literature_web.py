@@ -386,7 +386,12 @@ def test_web_runtime_uses_configured_model_for_selected_abstract(monkeypatch, tm
     assert '研究考察了激酶相互作用' in complete['content'] and 'pubmed.ncbi.nlm.nih.gov/456/' in complete['content']
     assert '核对' in complete['content']
 
-def test_published_list_selector_can_search_new_subject_or_compare_recorded_years(tmp_path, monkeypatch):
+@pytest.mark.parametrize('initial_question,tools_enabled', [
+    ('只用刚才列出的那些，哪篇最早？', False),
+    ('只用已有数据库记录，别做模型推断，哪篇发表最早？', True),
+])
+def test_published_list_selector_can_search_new_subject_or_compare_recorded_years(
+        tmp_path, monkeypatch, initial_question, tools_enabled):
     from src.agent.contracts.decision import ToolDecision
     from src.agent.decision_transport import DecisionResponse
     from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
@@ -421,7 +426,7 @@ def test_published_list_selector_can_search_new_subject_or_compare_recorded_year
     planner = Planner()
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'discover.sqlite'), model=planner)
     planner.arguments = {'source':'papers', 'field':'year', 'operation':'lowest', 'scope':'existing', 'remaining':''}
-    result, _ = run_web_turn(handler, '只用刚才列出的那些，哪篇最早？', history, 'owner', enable_tools=False)
+    result, _ = run_web_turn(handler, initial_question, history, 'owner', enable_tools=tools_enabled)
     assert '2009' in result['content'] and all(pmid in result['content'] for pmid in ('202','303'))
     assert '第 4 篇' in result['content'] and result['status'] == 'partial'
     assert len(planner.calls) == 1 and not requests
@@ -462,6 +467,20 @@ def test_table_cannot_authorize_partial_publication_search(tmp_path, monkeypatch
                                PublicationModel({'delivery': 'list', 'terms': ['EGFR', 'CCO'], 'title_terms': []}))
     result, _ = run_web_turn(handler, '给我 EGFR 的论文来源，还要 CCO 的分子量。', history, 'owner')
     assert result['status'] != 'completed'
+
+
+def test_first_turn_does_not_run_half_of_a_publication_and_property_request(tmp_path, monkeypatch):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.agent.tools.property_calculator import PropertyCalculator
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+
+    tool = PropertyCalculator()
+    monkeypatch.setattr(tool, 'execute', lambda *a, **kw: pytest.fail('partial property calculation'))
+    monkeypatch.setattr(EuropePMCClient, 'search', lambda *a, **kw: pytest.fail('partial publication search'))
+    handler = make_web_handler([tool], SQLiteAgentStateStore(tmp_path / 'joint-request.sqlite'))
+    result, frames = run_web_turn(handler, '给我 EGFR 的论文来源，还要 CCO 的分子量。', session='owner')
+    assert result['status'] != 'completed' and not any(f.get('tool_result_sequence') for f in frames)
 
 
 def test_new_source_question_after_molecular_table_uses_one_pi_decision(tmp_path, monkeypatch):
@@ -518,6 +537,7 @@ def test_publication_year_ties_clear_old_focus_and_unique_winner_is_available_ne
     ('find PRISMA 2020', 'PRISMA 2020'),
     ('给我可以核对 PRISMA 2020 的来源。', 'PRISMA 2020'),
     ('Could you give me a source for PRISMA 2020?', 'PRISMA 2020'),
+    ('请在PubMed数据库查 PRISMA 2020。', 'PRISMA 2020'),
     ('查找：PRISMA 2020 explanation and elaboration', 'PRISMA 2020 explanation and elaboration'),
 ])
 def test_first_homepage_turn_can_find_sources_without_topic_keywords(tmp_path, monkeypatch, first_question, title):
@@ -624,6 +644,11 @@ def test_explicit_local_corpus_owns_paper_search(tmp_path, monkeypatch, rag_enab
 
 @pytest.mark.parametrize('question,allowed', [
     ('只在 PubMed 查 PRISMA 2020 的论文，不要查本地知识库。', True),
+    ('在 PubMed 数据库查 PRISMA 2020。', True),
+    ('Search the Europe PMC database for PRISMA 2020.', True),
+    ('只在内部数据库查 PRISMA 2020 的论文。', False),
+    ('Search our database for papers about PRISMA 2020.', False),
+    ('在内部数据库查 PRISMA 2020。PubMed 只是对照。', False),
     ('只在 PubMed 查 PRISMA 2020 的论文，不要查本地知识库，也别联网。', False),
     ('只查本地知识库里的 PRISMA 2020 论文，不要再查 PubMed。', False),
     ('PRISMA 2020 的论文只看已有记录。', False),
@@ -683,6 +708,9 @@ def test_switching_between_public_and_local_sources_uses_the_same_subject(tmp_pa
     '“引用”和“转述”有什么区别？', '怎么给这一段加上来源栏？',
     'What is the difference between source and citation?',
     'What does resource mean?', '怎么向读者区分常识解释和模型推断？',
+    '请给我写一句报告模板，把数据库中的原始记录与模型推断分开。',
+    '教我如何把数据库记录和模型推断分开写。', 'How should I label a database record versus a hypothesis?',
+    '请解释 EGFR 抑制剂设计中常见的 hinge binder 是什么，并区分数据库检索结果、常识解释和模型推断。',
 ])
 def test_editorial_question_can_finish_in_one_ordinary_decision(tmp_path, monkeypatch, question):
     from src.agent.contracts.decision import FinishDecision
@@ -710,6 +738,44 @@ def test_editorial_question_can_finish_in_one_ordinary_decision(tmp_path, monkey
     assert local.calls == []
 
 
+@pytest.mark.parametrize('question', [
+    '检索内部数据库中的类似分子。', 'Search our database for similar molecules.',
+    '检索数据库 ChEMBL 中的类似分子。', 'Search the database ChEMBL for similar molecules.',
+    '检索数据库中类似分子，并查询内部数据库里的相似分子。',
+    '请查询本地知识库和内部数据库中的分子记录。',
+])
+def test_unknown_molecular_database_can_clarify_without_querying_another_source(tmp_path, monkeypatch, question):
+    from src.agent.contracts.decision import ClarifyDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.agent.tools.rag_search_tool import RAGSearchTool
+    from src.literature.europe_pmc import EuropePMCClient
+    from src.web.web_request import prepare_web_request
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_rag_tool_contract import InjectedService, record
+
+    prepared = prepare_web_request({'message': question, 'enable_tools': True, 'enable_rag': True},
+                                   session_id='owner', trace_id='check-source')
+    assert prepared.request_kind == 'chat' and not prepared.allowed_tools
+
+    clarification = '你指的是哪一个数据库？可以提供库名或已有记录。'
+    class Model:
+        calls = 0
+        async def decide(self, messages, **kwargs):
+            self.calls += 1
+            assert messages[-1]['content'] == question
+            assert 'search_literature' not in messages[0]['content']
+            decision = ClarifyDecision(version='1', action='clarify', question=clarification, missing_fields=['source'])
+            return DecisionResponse(decision, None, 'choose-source', {})
+
+    monkeypatch.setattr(EuropePMCClient, 'search', lambda *a, **kw: pytest.fail('unexpected public search'))
+    service, model = InjectedService([record()]), Model()
+    handler = make_web_handler([RAGSearchTool(service)], SQLiteAgentStateStore(tmp_path / 'clarify.sqlite'), model)
+    result, frames = run_web_turn(handler, question, session='owner', enable_rag=True)
+    assert clarification in result['content'] and model.calls == 1
+    assert not service.calls and not any(f.get('tool_result_sequence') for f in frames)
+
+
 def test_first_turn_publication_proposal_respects_permissions_and_query_binding(tmp_path, monkeypatch):
     from src.agent.contracts.decision import ToolDecision
     from src.agent.decision_transport import DecisionResponse
@@ -735,6 +801,7 @@ def test_first_turn_publication_proposal_respects_permissions_and_query_binding(
             ('检索文献：PRISMA 2020，然后导出结果。', True),
             ('find PRISMA 2020 and calculate the logP of CCO', True),
             ('查找：PRISMA 2020', False),
+            ('只在内部数据库查 PRISMA 2020 的论文。', True),
             ('CONSORT 2010 是谁报道的？给我出处。', True)]):
         history = []
         result, _ = run_web_turn(handler, question, history, str(index), enable_tools=enabled)

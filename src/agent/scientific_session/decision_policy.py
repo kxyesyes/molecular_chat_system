@@ -110,6 +110,14 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
     web_chat = policy is not None and policy.is_web and request_kind == 'chat'
     request = requirement_payload.get('request', {})
     query = request.get('query', '').casefold()
+    if web_chat:
+        from src.agent.contracts.retrieval_scope import unresolved_database_scope
+        from src.agent.planning.request_parsing import positive_intent_text
+        if unresolved_database_scope(positive_intent_text(query)):
+            agent_role_instruction += (
+                'Distinguish supplied records from interpretation. For writing or explanation, answer directly. '
+                'If the goal needs a new database record, ask for the intended accessible source or the record itself. '
+                'Do not substitute a different database or claim to have searched it. ')
     scientific_concept_guidance = (
         'Potency depends on target and assay; in-vitro potency is not clinical efficacy. '
         'Log transformation does not guarantee normality. Intestinal absorption differs from '

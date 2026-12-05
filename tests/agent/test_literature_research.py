@@ -309,6 +309,7 @@ def test_publication_questions_reach_pi_with_the_whole_question(query):
 
 @pytest.mark.parametrize('query', [
     '给我 EGFR 的论文来源，还要 CCO 的分子量。',
+    '先算 CCO 的分子量；另外给我 PRISMA 2020 的论文来源。',
     '查找 EGFR 论文并筛选 CCO 和 CCN。',
 ])
 def test_publication_discovery_cannot_discharge_separate_scientific_work(query):
@@ -316,6 +317,13 @@ def test_publication_discovery_cannot_discharge_separate_scientific_work(query):
     from src.web.web_request import prepare_web_request
     with pytest.raises(DecisionAdmissionError, match='request_clarification_required'):
         prepare_web_request({'message': query, 'enable_tools': True}, session_id='s', trace_id='mixed')
+
+
+def test_publication_as_context_for_a_single_property_does_not_require_a_search():
+    from src.web.web_request import prepare_web_request
+    request = prepare_web_request({'message': '请计算 CCO 的分子量（论文示例）。', 'enable_tools': True},
+                                  session_id='owner', trace_id='one-operation')
+    assert request.required_tools == {'property_calculator'}
 
 
 def test_literature_summary_does_not_swallow_inline_calculation():

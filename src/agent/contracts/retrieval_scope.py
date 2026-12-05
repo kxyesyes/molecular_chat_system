@@ -20,12 +20,33 @@ _EXISTING = re.compile(r'(?:只|仅)(?:根据|用|使用|看|读|基于|依据)?
 
 _LOCAL_CORPUS = re.compile(r'(?:本地)?知识库|(?<![a-z0-9_])(?:(?:the\s+)?local\s+)?'
                            r'(?:RAG|knowledge\s+base)(?![a-z0-9_])', re.I)
+_PUBLIC_PROVIDER = r'(?<![A-Za-z0-9_])(?:PubMed|Europe\s+PMC)(?![A-Za-z0-9_])'
 _PUBLICATION_SOURCE = re.compile(r'文献|论文|期刊|同行评审|一手证据|原始研究|'
-                                 r'\b(?:literature|papers?|publications?|peer[ -]reviewed|primary studies|PubMed|Europe PMC)\b', re.I)
+                                 r'\b(?:literature|papers?|publications?|peer[ -]reviewed|primary studies)\b|' + _PUBLIC_PROVIDER, re.I)
 
 
-def names_local_corpus(positive):
-    return bool(_LOCAL_CORPUS.search(positive))
+# The generic molecule-index lookup is a supported local alias. A qualifier
+# naming another database cannot bind that alias, even when a second clause names it.
+_LOCAL_MOLECULAR_INDEX = (
+    r'(?:检索|搜索|查找|查询)\s*(?:本地\s*)?数据库'
+    r'(?=\s*(?:中|里|内|的|类似|相似|分子|化合物))(?=[^;；。]{0,16}(?:分子|化合物))|'
+    r'\b(?:search|find|look up)\s+(?:in\s+)?(?:the\s+)?(?:local\s+)?database\b'
+    r'(?=\s+(?:for\s+[^.;]{0,24}|(?:similar\s+)?)(?:molecules?|compounds?)\b)'
+)
+_DATABASE_REFERENCE = re.compile(
+    rf'(?P<local>{_LOCAL_CORPUS.pattern}|{_LOCAL_MOLECULAR_INDEX})|'
+    rf'(?P<public>{_PUBLIC_PROVIDER}(?:\s*(?:数据库|databases?\b))?)|'
+    r'(?P<unbound>数据库|\bdatabases?\b)', re.I)
+
+
+def database_sources(positive):
+    """Bind named sources, keeping every unrecognized database distinct from an available connector."""
+    return {mention.lastgroup for mention in _DATABASE_REFERENCE.finditer(positive)}
+
+
+def unresolved_database_scope(positive):
+    sources = database_sources(positive)
+    return 'unbound' in sources or len(sources) > 1
 
 
 def publication_source_named(query):
@@ -46,7 +67,8 @@ def independent_read_clause(question):
 
 def publication_search_in_scope(question):
     positive = positive_intent_text(question)
-    if names_local_corpus(positive) or external_operation_requested(question) or independent_read_clause(question)[1]:
+    if (database_sources(positive) - {'public'}
+            or external_operation_requested(question) or independent_read_clause(question)[1]):
         return False
     if sum(bool(re.search(LOOKUP_ACTION, clause, re.I)) for clause in web_action_clauses(positive)) > 1:
         return False
