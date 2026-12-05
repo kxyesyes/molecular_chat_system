@@ -130,6 +130,10 @@ def available_reads(projection, *, separate_action=False):
     if fulltext:
         named['fulltext'] = {key: fulltext[key] for key in ('pmid', 'pmcid') if key in fulltext}
         named['fulltext']['fields'] = _FULLTEXT_FIELDS
+    from src.literature.model_sources import linked_herg_prediction
+    linked = linked_herg_prediction(projection.session_id, projection.history)
+    if linked:
+        named['model_dataset'] = {'endpoint': 'hERG', 'field': 'label_reference'}
     if not projection.history and not named:
         return {}
     from src.agent.utils.validators import InputValidator
@@ -154,9 +158,9 @@ def available_reads(projection, *, separate_action=False):
             multiple_rows = len(descriptor_positions(question, len(admet['rows']))) > 1
         except ValueError:
             multiple_rows = False
-        # When descriptors also have numbered rows, offer both tables in the same read decision.
-        needs_table = ('descriptors' in catalog or separate_action or previous_batch_requested(question)
-                       or multiple_rows or bool(admet['focus']))
+        # Offer values and provenance together so Pi resolves the question in one decision.
+        needs_table = ('descriptors' in catalog or linked is not None or separate_action
+                       or previous_batch_requested(question) or multiple_rows or bool(admet['focus']))
         previous_context = projection.readback_contexts.get('prior_candidate_context')
         if previous_context and not needs_table:
             # A named row from this endpoint table uses the same cancellable
@@ -258,7 +262,7 @@ async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_t
         read = decode_protocol_json(content, max_bytes=4096, max_depth=3)
     except DecisionProtocolError:
         return None
-    if not isinstance(read, dict) or (read.get('source') == 'fulltext' and not isinstance(decision, ToolDecision)):
+    if not isinstance(read, dict) or (read.get('source') in ('fulltext', 'model_dataset') and not isinstance(decision, ToolDecision)):
         return None
     return read
 
@@ -322,11 +326,20 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     bound_previous = catalog.pop('bound_previous_table', False)
     focus_previous = catalog.pop('focus_previous_table', False)
     science = displayed_science.SOURCES.intersection(catalog)
+    local_sources = science | {'papers', 'named_paper', 'fulltext', 'model_dataset'}.intersection(catalog)
     only_science = science and catalog.keys() <= displayed_science.SOURCES | {'previous_tables'}
     prompt = displayed_science.read_prompt(catalog, repair=repair) if only_science else _PROMPT
     if any(key.startswith('list_') for key in catalog):
         prompt += (' A list_ source has original displayed row identities in its named table. '
                    'Select field identity and the requested original number from its ordinals.')
+    if 'model_dataset' in catalog:
+        prompt += (' model_dataset identifies the supported endpoint from the linked prediction in this session. '
+                   'When asked to check its training label definition or dataset reference, use read_displayed_result '
+                   'with source model_dataset, endpoint and field copied from the catalog. '
+                   'Reading predicted values, giving general advice, or '
+                   'editing a label is a different task. For unrelated work choose {"route":"new_work"}. '
+                   'Use scope existing if the user permits only previously obtained information, refresh if they ask to '
+                   'check again, or current to reuse the verified report or obtain it when missing.')
     if 'fulltext' in catalog:
         prompt += (' fulltext identifies the PMID supplied in this question or a paper previously read in this session. To verify findings, '
                    'methods, samples or other details requiring its body, use a read_displayed_result tool decision with '
@@ -392,7 +405,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
     read = await _read_decision(model, mode, prompt, payload,
         timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget,
-        local_sources=(displayed_science.SOURCES | {'papers', 'named_paper', 'fulltext'}).intersection(catalog), allow_search=allow_search)
+        local_sources=local_sources, allow_search=allow_search)
     if isinstance(read, ToolDecision):
         from src.literature.research import research_plan
         plan = research_plan(question, read.arguments) if allow_search else None
@@ -415,6 +428,13 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                             scope='existing', remaining='')
     if read is None:
         return None
+    if read.get('source') == 'model_dataset':
+        offered = catalog.get('model_dataset')
+        if (offered and read.keys() <= {'source', 'endpoint', 'field', 'scope', 'remaining'}
+                and read.get('endpoint') == offered['endpoint'] and read.get('field') == offered['field']
+                and read.get('scope', 'current') in ('current', 'existing', 'refresh') and read.get('remaining', '') == ''):
+            return {**read, 'remaining': ''}
+        return {'source': 'unresolved_read', 'remaining': ''}
     if read.get('source') == 'fulltext':
         record = catalog.get('fulltext')
         if (record and read.keys() <= {'source', 'pmid', 'field', 'scope', 'remaining'}
@@ -422,7 +442,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                 and read.get('scope', 'current') in ('current', 'existing', 'refresh') and read.get('remaining', '') == ''):
             return {**read, 'remaining': ''}
         return {'source': 'unresolved_read', 'remaining': ''}
-    if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or {'papers', 'named_paper', 'fulltext'}.intersection(catalog)):
+    if read == {'route': 'new_work'} and local_sources:
         if ('descriptors' in catalog or 'papers' in catalog) and existing_only_requested(question):
             return {'source': 'unresolved_read', 'remaining': ''}
         if 'descriptors' in catalog and set(catalog) <= {'descriptors', 'previous_tables'}:
@@ -431,7 +451,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
             if conflict:
                 return conflict
         return {'source': 'new_work', 'remaining': ''}
-    if read == {'route': 'clarify'} and (science or 'named_paper' in catalog or 'fulltext' in catalog):
+    if read == {'route': 'clarify'} and (science or 'named_paper' in catalog or 'fulltext' in catalog or 'model_dataset' in catalog):
         return {'source': 'unresolved_read', 'remaining': ''}
     previous = read.pop('batch', None) if isinstance(read, dict) else None
     if qualifier and not (previous or bound_previous or focus_previous) and read.get('source') in displayed_science.SOURCES:
@@ -638,6 +658,25 @@ def clarify_paper_reference(question, catalog):
 
 def read_result(projection, read, *, enable_tools, resolve_selection=None):
     source = read['source']
+    if source == 'model_dataset':
+        from copy import deepcopy
+        from src.literature.model_sources import linked_herg_prediction, verified_dataset_record, verify_herg_sources
+        prior = linked_herg_prediction(projection.session_id, projection.history)
+        if not prior or read.get('endpoint') != 'hERG' or read.get('field') != 'label_reference':
+            return {'content': '当前会话缺少可追溯到该模型的数据集来源记录，训练标签和原始文献未核实。', 'status': 'partial'}
+        projection.entry['candidate_evidence'] = deepcopy(prior)
+        saved = verified_dataset_record(projection.history[-1], prior, projection.session_id)
+        if saved and read.get('scope') != 'refresh' and not read.get('remaining'):
+            projection.entry['model_source_evidence'] = deepcopy(saved)
+            return {'content': saved['content'], 'status': 'partial'}
+        if (not enable_tools or read.get('scope') == 'existing' or existing_only_requested(projection.query)
+                or read.get('remaining') or not publication_search_in_scope(projection.query)):
+            return {'content': '本次未检索来源，训练标签和原始文献未核实。', 'status': 'partial'}
+        reply = verify_herg_sources()
+        projection.entry['model_source_evidence'] = {
+            **reply['source_record'], 'session_id': projection.session_id,
+            'prediction_trace_id': prior['trace_id'], 'content': reply['content']}
+        return {'content': reply['content'], 'status': reply['status']}
     if source == 'fulltext':
         question = projection.query
         record = _fulltext_source(projection)

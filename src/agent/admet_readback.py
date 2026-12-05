@@ -129,6 +129,17 @@ def _prediction(row):
     return {}
 
 
+def prediction_has_dataset(evidence, session_id, *, endpoint, version, url):
+    rows = _rows(evidence, session_id)
+    for row in rows:
+        prediction = _prediction(row)
+        detail = (prediction.get('endpoints') or {}).get(endpoint)
+        if (prediction.get('model_version') != version or not isinstance(detail, dict)
+                or detail.get('dataset_url') != url):
+            return False
+    return bool(rows)
+
+
 def admet_read_catalog(evidence, session_id):
     rows = _rows(evidence, session_id)
     endpoints = set()

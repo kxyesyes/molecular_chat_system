@@ -3051,6 +3051,16 @@ class WebDecisionRuntime:
                 series = turn.repeat_evaluation
                 if series and turn.model_generation:
                     frame.setdefault('metadata', {})['repeat_evaluation'] = series.metadata()
+                projection = turn.scientific_projection
+                if (projection and projection.history and 'model_source_evidence' in projection.history[-1]
+                        and turn.scientific_update and terminal_status in {'completed', 'partial'}
+                        and 'model_source_evidence' not in turn.scientific_update[-1]):
+                    from src.literature.model_sources import linked_herg_prediction, verified_dataset_record
+                    owner = sender.scope['agent_session_id']
+                    prediction = linked_herg_prediction(owner, turn.scientific_update)
+                    saved = verified_dataset_record(projection.history[-1], prediction, owner)
+                    if saved:
+                        turn.scientific_update[-1]['model_source_evidence'] = deepcopy(saved)
                 if (self.full_web and turn.result_format == 'summary_details_v1' and turn.scientific_update
                         and (terminal_status in {'completed', 'partial'} or retained_table)):
                     from .web_business import WebTurnProjection

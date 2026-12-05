@@ -723,17 +723,6 @@ class WebTurnProjection:
     def followup(self, *, enable_tools, enable_rag=False, resolve_selection=None, activity_history=None):
         if self.mixed_activity_discussion:
             return None
-        from src.literature.model_sources import model_source_followup
-        source_followup = model_source_followup(self.query, self.session_id, self.history,
-                                                enable_tools=enable_tools)
-        if source_followup is not None:
-            prior = source_followup.pop('reused_evidence', None)
-            if prior is not None:
-                self.entry['candidate_evidence'] = deepcopy(prior)
-            source_record = source_followup.pop('source_record', None)
-            if source_record is not None:
-                self.entry['model_source_evidence'] = {'session_id': self.session_id, **source_record}
-            return source_followup
         from .assay_comparison import compare_supplied_ic50
         assay_comparison = compare_supplied_ic50(self.query)
         if assay_comparison is not None:

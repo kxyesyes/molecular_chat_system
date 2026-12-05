@@ -74,7 +74,10 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
     routing_instruction = (
         (('For chat capability questions (what help you provide, 能做什么), finish with action "finish", '
           'response_kind "chat", evidence_ids [], using finish_task in native Pi; do not clarify or ask for a topic. '
-          'Clarify chat only when a required detail is missing. ') if policy is not None and policy.is_web else
+          'Clarify chat only when a required detail is missing. If asked to verify the training labels or dataset '
+          'of a prior prediction without a linked source record, clarify with missing_fields=["prediction_record"]. '
+          'Tell the user the requested source is unverified and ask for the prediction record. An endpoint name '
+          'or a paper found by topic cannot establish which dataset produced that prediction. ') if policy is not None and policy.is_web else
          ('For a chat request, if the user asks what help you provide, what you can do, or requests a brief '
           'capability overview (including Chinese wording such as "你能提供哪些帮助" or "能做什么"), '
           'this is a complete request. Return a finish decision with action "finish", response_kind "chat", '
