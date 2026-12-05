@@ -143,14 +143,6 @@ def _bioavailability_comparison(query):
         query, re.I) is not None
 
 
-def named_admet_request(query):
-    return re.fullmatch(
-        r'\s*(?:请\s*)?预测\s*(?P<name>[\u4e00-\u9fffA-Za-z0-9_-]{2,32})的\s*ADMET'
-        r'(?:[，,]\s*重点(?:关注|查看|给出)\s*(?:hERG(?:\s*风险)?|肝毒性|水?溶解度)'
-        r'(?:\s*(?:和|与|及|、|[,，])\s*(?:hERG(?:\s*风险)?|肝毒性|水?溶解度))*)?'
-        r'\s*[。.!！?？]?\s*', query, re.I)
-
-
 def activity_explanation_text(answer, query):
     """Use the same public labels for standalone and mixed activity discussion."""
     if ('classification_regression_consistent' not in query.casefold()
@@ -373,27 +365,7 @@ class WebTurnProjection:
         self.contextual_property = False
         self.resumed_named_admet = None
         self.solubility_requested_smiles = None
-        self.invalid_named_admet_request = None
-        supplied = re.fullmatch(r'\s*SMILES\s*[:：]\s*(?P<smiles>[^\s，,；;]+)\s*', query, re.I)
-        if supplied and self.history and self.history[-1].get('agent_used') is False:
-            previous = self.history[-1].get('pending_named_admet') or self.history[-1].get('user', '')
-            subject = named_admet_request(previous)
-            if subject:
-                from src.agent.tools.base_tool import BaseMolecularTool
-                from src.agent.tools.molecular_input import parse_molecular_smiles
-                from src.system.molecular_input_parser import MolecularInputInvalid
-                try:
-                    structures = parse_molecular_smiles('SMILES: ' + supplied['smiles'],
-                                                       BaseMolecularTool('named-admet-resume', ''))
-                except MolecularInputInvalid:
-                    self.invalid_named_admet_request = previous
-                    structures = []
-                except ValueError:
-                    structures = []
-                if structures == [supplied['smiles']]:
-                    start, end = subject.span('name')
-                    self.resumed_named_admet = (previous[:start] + previous[start:end]
-                                                + '（SMILES: ' + supplied['smiles'] + '）' + previous[end:])
+        self.supplied_named_structure = False
         self.entry = {'user': query, 'agent_used': False}
 
     def execution_query(self):
@@ -838,10 +810,6 @@ class WebTurnProjection:
             if pdb_origin.get('evidence') is not None:
                 self.entry['pdb_origin_evidence'] = deepcopy(pdb_origin.pop('evidence'))
             return pdb_origin
-        if self.invalid_named_admet_request is not None:
-            self.entry['pending_named_admet'] = self.invalid_named_admet_request
-            return {'content': '提供的 SMILES 无效，请检查并在下一条消息重新提供，'
-                    '格式为“SMILES: 分子结构”；本次未进行预测。', 'status': 'rejected'}
         from src.agent.contracts.concept_request import _MEASURED_KD_CLARIFICATION
         kd = _MEASURED_KD_CLARIFICATION.fullmatch(self.query)
         if kd:
@@ -2388,9 +2356,9 @@ class WebTurnProjection:
                 and result.outcome in {RunOutcome.COMPLETED, RunOutcome.PARTIAL}
                 and any(item.tool_name in {'property_calculator', 'admet_predictor'} and item.success
                         and item.quality.get('validated') is True for item in result.tool_results)
-                and _has_unverified_molecule_name(
+                and (self.supplied_named_structure or _has_unverified_molecule_name(
                     self.resumed_named_admet or (context.query if self.contextual_property else self.query),
-                    result.tool_results)):
+                    result.tool_results))):
             view = view or {'status': result.outcome.value, 'warnings': []}
             if UNVERIFIED_NAME_WARNING not in view.get('warnings', []):
                 view.setdefault('warnings', []).append(UNVERIFIED_NAME_WARNING)

@@ -235,8 +235,24 @@ def test_herg_score_mismatch_is_explained_in_page_summary(admet_web_handler):
     assert all(term in complete['content'] for term in ('0.01059', '分类', '不能', '概率'))
 
 
-@pytest.mark.parametrize('invalid_first', [False, True])
-def test_named_admet_request_continues_after_user_supplies_smiles(tmp_path, invalid_first):
+@pytest.mark.parametrize('original,reply,invalid_first', [
+    ('请预测阿司匹林的 ADMET，重点查看 hERG 和肝毒性。', 'SMILES: CC(=O)Oc1ccccc1C(=O)O', True),
+    ('请预测乙醇的 ADMET，重点查看 hERG 和肝毒性。', '就是乙醇，结构是 CCO。', False),
+    ('乙醇的 ADMET 请预测一下，重点查看 hERG 和肝毒性。', '我指的结构是 CCO。', True),
+])
+def test_named_admet_request_continues_after_user_supplies_smiles(tmp_path, original, reply, invalid_first):
+    from src.agent.decision_transport import DecisionResponse
+    smiles = 'CCO' if '乙醇' in original else 'CC(=O)Oc1ccccc1C(=O)O'
+    class Model(PlannedWebModel):
+        async def decide(self, messages, **kwargs):
+            payload = json.loads(messages[-1]['content']) if 'structure_reply' in messages[-1]['content'] else {}
+            if 'structure_reply' in payload:
+                assert payload['original_request'] == original
+                decision = FinishDecision(version='1', action='finish', response_kind='chat',
+                    text=json.dumps(dict(intent='supply', smiles_ref=smiles)), evidence_ids=[])
+                return DecisionResponse(decision, None, 'structure-reply', {})
+            return await super().decide(messages, **kwargs)
+
     class EndpointBackend(FakeBackend):
         def predict_batch(self, smiles, molecule_ids):
             rows = super().predict_batch(smiles, molecule_ids)
@@ -248,45 +264,70 @@ def test_named_admet_request_continues_after_user_supplies_smiles(tmp_path, inva
                         'task_type': 'classification', 'source': 'admet_ai_model', 'category': 'Toxicity'}
                     row['admet']['units'][endpoint] = '-'
             return rows
-    handler = make_web_handler([ADMETPredictor(backend=EndpointBackend())],
-        SQLiteAgentStateStore(tmp_path / 'named-resume.sqlite'), model=PlannedWebModel())
+    backend = EndpointBackend()
+    handler = make_web_handler([ADMETPredictor(backend=backend)],
+        SQLiteAgentStateStore(tmp_path / 'named-resume.sqlite'), model=Model())
     try:
         history = []
         session = 'named-admet-resume'
-        first, _ = run_web_turn(handler, '请预测阿司匹林的 ADMET，重点查看 hERG 和肝毒性。',
+        first, _ = run_web_turn(handler, original,
                                 history=history, session=session, result_format='summary_details_v1')
         assert first['status'] == 'rejected' and 'SMILES:' in first['content']
         assert '下一条' in first['content']
+        pending = history[-1]['pending_named_admet']
+        assert pending == dict(request=original, session_id=session, trace_id=first['trace_id'])
         if invalid_first:
             invalid, _ = run_web_turn(handler, 'SMILES: C1CC', history=history, session=session,
                                       result_format='summary_details_v1')
             assert invalid['status'] == 'rejected' and 'SMILES' in invalid['content']
-        complete, _ = run_web_turn(handler, 'SMILES: CC(=O)Oc1ccccc1C(=O)O',
+            assert history[-1]['pending_named_admet'] == pending
+        assert not backend.calls
+        complete, _ = run_web_turn(handler, reply,
                                    history=history, session=session, result_format='summary_details_v1')
         assert complete['status'] in ('completed', 'partial')
         assert all(term in complete['content'] for term in ('hERG', 'DILI', '0.12', '0.34', '未核验'))
+        assert [inputs for inputs, _ in backend.calls] == [[smiles]]
+        assert 'pending_named_admet' not in history[-1]
     finally:
         handler.agent_system.tool_registry.close()
 
 
 def test_named_admet_resume_rejects_ambiguous_or_extended_inputs():
+    from unittest.mock import AsyncMock, Mock
+    from src.web.structure_clarification import pending_prediction, resolve_structure_reply
     from src.web.web_business import WebTurnProjection
     previous = '请预测阿司匹林的 ADMET，重点查看 hERG 和肝毒性。'
-    for supplied, history in [
-        ('SMILES: C1CC', [{'user': previous, 'agent_used': False}]),
-        ('SMILES: CCO，再预测活性', [{'user': previous, 'agent_used': False}]),
-        ('SMILES: CCO', [{'user': previous + '再查询靶点。', 'agent_used': False}]),
-        ('SMILES: CCO', [{'user': previous, 'agent_used': True}]),
-        ('SMILES: CCO', [{'user': previous, 'agent_used': False}, {'user': '你好', 'agent_used': False}]),
+    session = 'named-boundary'
+    record = pending_prediction(previous, session, 'missing-input')
+    entry = dict(user=previous, agent_used=False, pending_named_admet=record)
+    assert not pending_prediction(previous + '再查询靶点。', session, 'unrelated')
+    proposal = dict(intent='supply', smiles_ref='CCO')
+    runtime = Mock()
+    runtime.application._refresh_llm_config_from_env = AsyncMock()
+    runtime._literature_model_request = AsyncMock(return_value=proposal)
+    for query, history, owner in [
+        ('SMILES: CCO，再预测活性', [entry], session),
+        ('结构是 CCO，先不要预测', [entry], session),
+        ('取消上一个请求', [entry], session),
+        ('SMILES: CCO', [entry], 'another-session'),
+        ('SMILES: CCO', [dict(user=previous, agent_used=False)], session),
+        ('SMILES: CCO', [entry, dict(user='你好', agent_used=False)], session),
     ]:
-        projection = WebTurnProjection(supplied, 'named-boundary', history)
-        assert projection.resumed_named_admet is None
-
-    pending = [{'user': 'SMILES: C1CC', 'agent_used': False, 'pending_named_admet': previous}]
-    unrelated = WebTurnProjection('你好', 'named-boundary', pending)
-    assert 'pending_named_admet' not in unrelated.entry
-    later = WebTurnProjection('SMILES: CCO', 'named-boundary', [unrelated.entry])
-    assert later.resumed_named_admet is None
+        projection = WebTurnProjection(query, owner, history)
+        assert asyncio.run(resolve_structure_reply(runtime, None, None, projection)) is None
+        assert projection.resumed_named_admet is None and 'pending_named_admet' not in projection.entry
+    runtime._literature_model_request.assert_not_awaited()
+    for query in ('SMILES: C1CC', 'SMILES: CCO contains text', '是 CCO 或 CCN', '结构其实是 CCOP'):
+        projection = WebTurnProjection(query, session, [entry])
+        result = asyncio.run(resolve_structure_reply(runtime, None, None, projection))
+        assert result['status'] == 'rejected' and projection.resumed_named_admet is None
+        assert projection.entry['pending_named_admet'] == record
+    # Only the last reply supplied one complete valid molecule. The proposed prefix failed to bind.
+    runtime._literature_model_request.assert_awaited_once()
+    runtime._literature_model_request.return_value = {'intent': 'other'}
+    projection = WebTurnProjection('CCO 只是一个例子', session, [entry])
+    assert asyncio.run(resolve_structure_reply(runtime, None, None, projection)) is None
+    assert 'pending_named_admet' not in projection.entry and projection.resumed_named_admet is None
 
 
 def test_mixed_correction_does_not_rewrite_valid_or_extended_request():

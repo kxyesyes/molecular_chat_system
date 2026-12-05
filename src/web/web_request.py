@@ -195,7 +195,9 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
     except DecisionAdmissionError:
         raise
     except (ValueError, TypeError) as exc:
-        from src.agent.scientific_session.web_requirements import UnroutedDocking, UnroutedPrediction
+        from src.agent.scientific_session.web_requirements import MissingAdmetStructure, UnroutedDocking, UnroutedPrediction
+        if isinstance(exc, MissingAdmetStructure):
+            raise DecisionAdmissionError('molecular_input_required') from exc
         if isinstance(exc, (UnroutedPrediction, UnroutedDocking)):
             # The compiler reason lets the runtime review intent without granting a tool.
             raise DecisionAdmissionError('request_clarification_required') from exc

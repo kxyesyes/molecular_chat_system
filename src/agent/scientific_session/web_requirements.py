@@ -222,6 +222,10 @@ class UnroutedDocking(ValueError):
     """Only the docking controller can prepare a task. Ordinary chat may still explain it."""
 
 
+class MissingAdmetStructure(ValueError):
+    """The sole admitted prediction needs a structure from the user."""
+
+
 class UnroutedPrediction(ValueError):
     """One recognized prediction obligation, with no compiled step to execute it."""
     def __init__(self, tool_name):
@@ -648,6 +652,9 @@ def compile_web_requirements(context, *, allowed_tools):
                 molecular_input = InputValidator().analyze_molecular_input(step.input_data)
                 if (molecular_input.blocks_execution or (not molecular_input.valid_smiles
                         and context.metadata.get('allow_molecular_clarification') is not True)):
+                    if (not molecular_input.candidates and plan.workflow_name == 'admet_assessment'
+                            and len(plan.steps) == 1 and step.tool_name == 'admet_predictor'):
+                        raise MissingAdmetStructure('molecular_input_required')
                     raise ValueError('molecular_input_required')
         _coverage(context.query, plan.steps, plan.workflow_name, repeated_evaluation=repeated_evaluation)
         planned_tools = {s.tool_name for s in plan.steps}
