@@ -1045,6 +1045,8 @@ class WebDecisionRuntime:
             label = 'candidate results'
             if any('ranking' in row for row in rows):
                 label += f' ({len(rows)} displayed rows with published ranks, total scores and weighted contributions)'
+            elif any('baseline_rank' in row for row in rows):
+                label += f' ({len(rows)} displayed candidates with recorded original ranks)'
             if candidate_context and candidate_context.get('batch_review'):
                 label += f" with the originating batch ({len(candidate_context['batch_review'])} rows) and selected-member ADMET coverage"
             labels.append(label)
@@ -2638,7 +2640,8 @@ class WebDecisionRuntime:
                             and not asks_about_given_information(envelope.query,
                                 prior_activity_context=records.get('prior_activity_context'),
                                 prior_candidate_context=records.get('prior_candidate_context'))
-                            and (projection.batch_review or projection.generated_ranking or unbound_molecular_question(envelope.query))):
+                            and (projection.batch_review or projection.baseline_ranks or projection.generated_ranking
+                                 or unbound_molecular_question(envelope.query))):
                         turn.selection_model_requests += 1
                         candidate = projection.implicit_records().get('prior_candidate_context')
                         intent = await self._classify_tool_free_consultation(sender, turn, model,

@@ -496,6 +496,15 @@ class WebTurnProjection:
         return saved_batch_review(record, self.session_id)
 
     @cached_property
+    def baseline_ranks(self):
+        from src.agent.candidate_evidence_followup import recorded_ranks
+        record = self.history[-1].get('candidate_evidence') if self.history else None
+        if (not self.session_id or not isinstance(record, dict) or record.get('session_id') != self.session_id
+                or not record.get('trace_id')):
+            return {}
+        return recorded_ranks(record.get('candidates', []))
+
+    @cached_property
     def generated_ranking(self):
         from src.agent.candidate_evidence_followup import generated_candidate_ranking
         evidence = self.history[-1].get('candidate_evidence') if self.history else None
@@ -519,6 +528,7 @@ class WebTurnProjection:
         if (not isinstance(evidence, dict) or not self.session_id
                 or evidence.get('session_id') != self.session_id or not evidence.get('trace_id')):
             return None
+        from src.agent.candidate_evidence_followup import candidate_review_row
         from .decision_chat import _requested_admet_endpoints
         requested = {name.casefold() for name in _requested_admet_endpoints(evidence.get('query'))}
         rows = []
@@ -526,33 +536,29 @@ class WebTurnProjection:
         if self.generated_ranking:
             by_smiles = {row['canonical_smiles']: row for row in candidates}
             candidates = [by_smiles[smiles] for smiles in self.generated_ranking]
+        ranks = {} if self.generated_ranking else self.baseline_ranks
         for candidate in candidates:
-            row = {'canonical_smiles': candidate['canonical_smiles']}
-            if self.generated_ranking:
-                ranking = self.generated_ranking[row['canonical_smiles']]
-                if ranking is not None:
-                    row['ranking'] = ranking
-            elif 'baseline_rank' in candidate and any(
-                    source.get('tool_name') == 'candidate_ranker' and source.get('evidence_id')
-                    for source in candidate.get('sources', []) if isinstance(source, dict)):
-                row['baseline_rank'] = candidate['baseline_rank']
-            properties = candidate.get('properties')
-            if isinstance(properties, dict) and any(
-                    isinstance(source, dict) and source.get('tool_name') == 'property_calculator'
-                    and source.get('evidence_id') for source in candidate.get('sources', [])):
-                row['properties'] = {key: value for key, value in properties.items()
-                                     if type(value) in (int, float) and math.isfinite(value)}
+            row = candidate_review_row(candidate)
+            smiles = row['canonical_smiles']
+            if self.generated_ranking and self.generated_ranking[smiles] is not None:
+                row['ranking'] = self.generated_ranking[smiles]
+            if smiles in ranks:
+                row['baseline_rank'] = ranks[smiles]
             if 'admet' in candidate:
                 admet = candidate['admet']
-                row['admet'] = {
+                details = {
                     'endpoints': {name: deepcopy(value) for name, value in admet.get('endpoints', {}).items()
                                   if not requested or name.casefold() in requested},
                     'invalid_endpoints': [name for name in admet.get('invalid_endpoints', [])
                                           if not requested or name.casefold() in requested]}
+                if not self.batch_review or any(details.values()):
+                    row['admet'] = details
             rows.append(row)
         context = {'scope': 'last_candidate_observations', 'candidates': rows}
         if self.batch_review:
-            context['batch_review'] = deepcopy(self.batch_review['rows'])
+            context['batch_review'] = [
+                {**deepcopy(r), 'summary_status': 'recorded' if 'admet_summary' in r else 'not_recorded'}
+                for r in self.batch_review['rows']]
         from src.agent.admet_readback import admet_read_catalog
         catalog = admet_read_catalog(evidence, self.session_id)
         if catalog:
@@ -2186,7 +2192,7 @@ class WebTurnProjection:
         return facts
 
     def _attach_selected_admet(self, context):
-        from src.agent.candidate_evidence_followup import attach_batch_admet
+        from src.agent.candidate_evidence_followup import _canonical, attach_batch_admet
         previous = self.history[-1].get('candidate_evidence')
         current = self.entry['candidate_evidence']
         card = context.resolved_molecule
@@ -2203,8 +2209,9 @@ class WebTurnProjection:
             return
         for index, row in enumerate(table['rows'], 1):
             if slots.get(str(index)) == row['smiles'] and selection.get('smiles') == [row['smiles']]:
-                attach_batch_admet(previous, current, self.session_id,
-                                   batch_trace=table['trace_id'], selected_smiles=row['smiles'])
+                order = [_canonical(r['smiles']) for r in table['rows']]
+                attach_batch_admet(previous, current, self.session_id, batch_trace=table['trace_id'],
+                                   selected_smiles=order[index - 1], displayed_order=order)
                 return
 
     def capture(self, result, *, context, reverse_count=10, reverse_restricted=False):

@@ -361,16 +361,37 @@ def admet_summary(row):
     return {'total_endpoints': int(total), 'risk_count': int(risk)}
 
 
+def candidate_review_row(candidate):
+    row = {'canonical_smiles': candidate['canonical_smiles']}
+    properties = candidate.get('properties')
+    if isinstance(properties, dict) and _has_source(candidate, 'property_calculator'):
+        row['properties'] = {k: v for k, v in properties.items() if _safe_number(v) is not None}
+    summary = admet_summary(candidate)
+    if summary is not None:
+        row['admet_summary'] = summary
+    return row
+
+
+def recorded_ranks(candidates):
+    receipts = {s['evidence_id'] for row in candidates for s in row.get('sources', [])
+                if isinstance(s, dict) and s.get('tool_name') == 'candidate_ranker' and s.get('evidence_id')}
+    if len(receipts) != 1:
+        return {}
+    return {row['canonical_smiles']: row['baseline_rank'] for row in candidates
+            if _has_source(row, 'candidate_ranker') and type(row.get('baseline_rank')) is int
+            and row['baseline_rank'] > 0}
+
+
 def saved_batch_review(record, session_id):
     review = record.get('batch_review') if isinstance(record, dict) else None
     if (session_id and isinstance(review, dict) and record.get('session_id') == review.get('session_id') == session_id
-            and review.get('trace_id') and record.get('trace_id') == review.get('prediction_trace_id')
+            and review.get('trace_id') and record.get('trace_id') and record['trace_id'] == review.get('prediction_trace_id')
             and isinstance(review.get('rows'), list) and 2 <= len(review['rows']) <= _MAX_CANDIDATES):
         return review
     return None
 
 
-def attach_batch_admet(previous, current, session_id, *, batch_trace, selected_smiles):
+def attach_batch_admet(previous, current, session_id, *, batch_trace, selected_smiles, displayed_order=None):
     """Carry the selected batch independently of the newly displayed single prediction."""
     if (not session_id or not batch_trace or not isinstance(previous, dict) or not isinstance(current, dict)
             or previous.get('session_id') != session_id or current.get('session_id') != session_id
@@ -385,34 +406,31 @@ def attach_batch_admet(previous, current, session_id, *, batch_trace, selected_s
     saved = saved_batch_review(previous, session_id)
     if saved and saved['trace_id'] == batch_trace:
         rows = deepcopy(saved['rows'])
+        if displayed_order is not None and [r['canonical_smiles'] for r in rows] != displayed_order:
+            return
     elif previous.get('trace_id') == batch_trace:
         candidates = previous.get('candidates', [])
         if not 2 <= len(candidates) <= _MAX_CANDIDATES:
             return
         by_smiles = {c['canonical_smiles']: c for c in candidates}
-        order = previous.get('generated_order') if previous.get('generation_scope_verified') else None
+        order = displayed_order
+        if order is None and previous.get('generation_scope_verified'):
+            order = previous.get('generated_order')
         if order is None:
             order = list(by_smiles)
         if len(order) != len(candidates) or set(order) != by_smiles.keys() or len(by_smiles) != len(candidates):
             return
-        rows = []
-        for smiles in order:
-            candidate = by_smiles[smiles]
-            row = {'canonical_smiles': smiles}
-            if _has_source(candidate, 'property_calculator'):
-                row['properties'] = {k: v for k, v in candidate.get('properties', {}).items()
-                                     if _safe_number(v) is not None}
-            if _has_source(candidate, 'candidate_ranker') and type(candidate.get('baseline_rank')) is int:
-                row['baseline_rank'] = candidate['baseline_rank']
-            prior_summary = admet_summary(candidate)
-            if prior_summary is not None:
-                row['admet_summary'] = prior_summary
-            rows.append(row)
+        ranks = recorded_ranks(candidates)
+        rows = [candidate_review_row(by_smiles[smiles]) for smiles in order]
+        for row in rows:
+            if row['canonical_smiles'] in ranks:
+                row['baseline_rank'] = ranks[row['canonical_smiles']]
     else:
         return
     for row in rows:
         if row['canonical_smiles'] == selected_smiles:
             row['admet_summary'] = summary
+            row['summary_source'] = 'follow_up_prediction'
             current['batch_review'] = {'session_id': session_id, 'trace_id': batch_trace,
                                        'prediction_trace_id': current['trace_id'], 'rows': rows}
             return

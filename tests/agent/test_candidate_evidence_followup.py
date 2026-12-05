@@ -1491,6 +1491,9 @@ def test_batch_review_cannot_join_shared_smiles_from_another_batch_or_session():
     for trace, owner, subject in [('old', SESSION, 'CCN'), ('new', 'other', 'CCN'), ('new', SESSION, 'CO')]:
         attach_batch_admet(new, update, owner, batch_trace=trace, selected_smiles=subject)
         assert 'batch_review' not in update
+    attach_batch_admet(new, update, SESSION, batch_trace='new', selected_smiles='CCN',
+                       displayed_order=['CCO', 'CCN'])
+    assert 'batch_review' not in update
     attach_batch_admet(new, update, SESSION, batch_trace='new', selected_smiles='CCN')
     history = [{'candidate_evidence': record} for record in (old, new, update)]
     projection = WebTurnProjection('这批还差哪项？', SESSION, history)

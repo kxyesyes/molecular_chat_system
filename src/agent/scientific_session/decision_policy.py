@@ -305,7 +305,14 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
             'The current candidates describe the displayed single prediction. batch_review is its bound original '
             'batch, in original order, including separate measurements or predictions only for their own rows. '
             'Use that batch for group coverage questions and the current row for single-result follow-ups. '
-            'An absent ADMET summary is missing evidence; risk_count counts screening hits, not risk probability. '
+            'A follow_up_prediction in a batch row is the retained outcome of a separate completed prediction '
+            'for that molecule. Report the supplied outcomes in original order without asking for them again. '
+            'For each row, summary_status is the verified answer to whether a valid summary is recorded. '
+            'A recorded summary with zero hits is valid. A not_recorded row has unknown hits. '
+            'Read the reported hit count from the matching row summary. Endpoint details can be partial or '
+            'empty even when there are hits; never count displayed endpoints to infer a hit total. An absent '
+            'summary means unknown, not zero. Screening hits are not risk probabilities. Use ordinary language '
+            'for batch, molecule, total endpoints and screening hits, without internal field names. '
             'Prior ranks are historical. Do not report a new weighted ranking without its criteria and inputs. ')
     if candidate_record.get('admet_reads'):
         from src.agent.admet_readback import READ_INSTRUCTION

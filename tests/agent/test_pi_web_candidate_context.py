@@ -239,7 +239,7 @@ def test_home_discusses_design_with_only_owned_calculations(actual_app, question
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('binding', ['card', 'row', 'standalone', 'old-card'])
+@pytest.mark.parametrize('binding', ['card', 'row', 'twice', 'standalone', 'old-card'])
 def test_home_selected_admet_keeps_only_its_originating_batch(actual_app, binding):
     from src.agent.contracts import AgentContext, AgentResult
     from src.agent.contracts.resolved_molecule import ResolvedScientificMolecule
@@ -247,7 +247,9 @@ def test_home_selected_admet_keeps_only_its_originating_batch(actual_app, bindin
     from src.system.scientific_status import RunOutcome
     from tests.agent.ordinary_chat_fixtures import intent_http_response
 
-    question = '回头看整批，哪些候选已经有筛查摘要，哪些还有数据要补？'
+    from tests.agent.test_candidate_evidence_followup import QUERY
+    question = {'card': QUERY, 'twice': '两次补测之后，按开始时的顺序报告覆盖情况。'}.get(
+        binding, '回头看整批，哪些候选已经有筛查摘要，哪些还有数据要补？')
     deliveries = []
 
     async def respond(payload):
@@ -262,12 +264,21 @@ def test_home_selected_admet_keeps_only_its_originating_batch(actual_app, bindin
         requirements = json.loads(instruction.split(marker, 1)[1])
         assert not requirements['steps']
         record = requirements['request']['metadata']['prior_candidate_context']
-        assert [r['canonical_smiles'] for r in record['candidates']] == ['CCN']
+        focus, hits = ('CO', 0) if binding == 'twice' else ('CCN', 3)
+        assert [r['canonical_smiles'] for r in record['candidates']] == [focus]
+        assert record['candidates'][0]['admet_summary'] == {'total_endpoints': 49, 'risk_count': hits}
         rows = record['batch_review']
         assert [r['canonical_smiles'] for r in rows] == ['CO', 'CCN']
+        assert 'admet' not in record['candidates'][0]
         assert rows[1]['admet_summary'] == {'total_endpoints': 49, 'risk_count': 3}
-        assert 'admet_summary' not in rows[0]
-        deliveries.append('只有第二个 CCN 有预测摘要，49 个端点中有 3 项命中筛查阈值。第一个 CO 缺少预测。')
+        assert rows[1]['summary_source'] == 'follow_up_prediction'
+        if binding == 'twice':
+            assert rows[0]['summary_status'] == 'recorded' and rows[0]['admet_summary']['risk_count'] == 0
+            assert rows[0]['summary_source'] == 'follow_up_prediction'
+            deliveries.append('第一个 CO 有摘要，零命中；第二个 CCN 有摘要，三项命中。')
+        else:
+            assert 'admet_summary' not in rows[0] and rows[0]['summary_status'] == 'not_recorded'
+            deliveries.append('只有第二个 CCN 有预测摘要，49 个端点中有 3 项命中筛查阈值。第一个 CO 缺少预测。')
         return chat_decision(deliveries[-1])
 
     async def run():
@@ -283,15 +294,18 @@ def test_home_selected_admet_keeps_only_its_originating_batch(actual_app, bindin
                 old, current = batch('old', ['CCO', 'CCN']), batch('new', ['CO', 'CCN'])
                 table = {'session_id': owner, 'trace_id': 'new', 'evidence_id': 'props-new',
                          'rows': [{'smiles': r['canonical_smiles'], **r['properties']} for r in current['candidates']]}
+                if binding == 'row':
+                    table['rows'][1]['smiles'] = 'NCC'
+                    current['candidates'].reverse()
                 prior = [{'candidate_evidence': old}, {'candidate_evidence': current, 'batch_property_evidence': table}]
                 update = WebTurnProjection('补测 ADMET', owner, prior)
                 ctx = AgentContext(update.query, 'supplement', session_id=owner)
-                if binding in ('card', 'old-card'):
+                if binding in ('card', 'twice', 'old-card'):
                     ctx.resolved_molecule = ResolvedScientificMolecule(
-                        'new' if binding == 'card' else 'old', 'display', '1', 'obs', 'c2', 'CCN')
+                        'old' if binding == 'old-card' else 'new', 'display', '1', 'obs', 'c2', 'CCN')
                 elif binding == 'row':
-                    ctx.metadata['selected_prediction'] = {'tool': 'admet_predictor', 'rows': {'2': 'CCN'},
-                                                          'row_count': 2, 'smiles': ['CCN']}
+                    ctx.metadata['selected_prediction'] = {'tool': 'admet_predictor', 'rows': {'2': 'NCC'},
+                                                          'row_count': 2, 'smiles': ['NCC']}
                 receipt = ToolResult.success_result('admet_predictor', [{'smiles': 'CCN', 'admet': {
                     'total_endpoints': 49, 'risk_count': 3}}], quality={'validated': True, 'evidence_id': 'admet'},
                     provenance=ToolProvenance('admet_predictor', input_digest='admet'))
@@ -302,6 +316,16 @@ def test_home_selected_admet_keeps_only_its_originating_batch(actual_app, bindin
                 if binding in ('standalone', 'old-card'):
                     assert 'batch_review' not in saved['candidate_evidence']
                     return
+                if binding == 'twice':
+                    update = WebTurnProjection('补测另一个', owner, [saved])
+                    ctx = AgentContext(update.query, 'supplement-2', session_id=owner, resolved_molecule=
+                        ResolvedScientificMolecule('new', 'display', '1', 'obs', 'c1', 'CO'))
+                    receipt = ToolResult.success_result('admet_predictor', [{'smiles': 'CO', 'admet': {
+                        'total_endpoints': 49, 'risk_count': 0}}], quality={'validated': True, 'evidence_id': 'admet-2'},
+                        provenance=ToolProvenance('admet_predictor', input_digest='admet-2'))
+                    update.capture(AgentResult('supplement-2', True, 'done', tool_results=[receipt], final_answer='done',
+                        outcome=RunOutcome.COMPLETED, metadata={'binding_profile': 'medchat-web-v1'}), context=ctx)
+                    saved = WebTurnProjection.readback_facts([update.entry], owner)
                 sender.scientific_memory[:] = [saved]
                 frames = await socket.turn({'message': question, 'enable_rag': False})
                 assert deliveries == [frames[-1].get('content')], (frames[-1], app.protocol_errors)
