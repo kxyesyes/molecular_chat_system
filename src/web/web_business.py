@@ -511,8 +511,13 @@ class WebTurnProjection:
         requested = {name.casefold() for name in _requested_admet_endpoints(evidence.get('query'))}
         rows = []
         for candidate in evidence['candidates']:
-            row = {key: deepcopy(candidate[key]) for key in
-                   ('canonical_smiles', 'properties', 'baseline_rank') if key in candidate}
+            row = {key: deepcopy(candidate[key]) for key in ('canonical_smiles', 'baseline_rank') if key in candidate}
+            properties = candidate.get('properties')
+            if isinstance(properties, dict) and any(
+                    isinstance(source, dict) and source.get('tool_name') == 'property_calculator'
+                    and source.get('evidence_id') for source in candidate.get('sources', [])):
+                row['properties'] = {key: value for key, value in properties.items()
+                                     if type(value) in (int, float) and math.isfinite(value)}
             if 'admet' in candidate:
                 admet = candidate['admet']
                 row['admet'] = {
@@ -1192,31 +1197,6 @@ class WebTurnProjection:
             requested = [aliases[token.casefold()] for token in
                          re.findall(r'水?溶解度|肝毒性|DILI|hERG', endpoint_question.group('names'), re.I)]
             return self.read_admet('value', requested, [])
-        optimization_followup = re.fullmatch(
-            r'(?:基于|根据)(?:刚才|上一轮)的结果[，,]\s*(?:这个|该)分子'
-            r'(?:在)?(?:后续)?优化中(?:应|应该)?优先关注哪些性质[？?]'
-            r'\s*(?:请)?说明依据和还需要哪些实验数据[。.!！?？]?', self.query.strip())
-        if optimization_followup:
-            evidence, rows = self._prior_candidate_rows()
-            if (len(rows) != 1
-                    or not isinstance(rows[0], dict)
-                    or not isinstance(rows[0].get('canonical_smiles'), str)
-                    or not isinstance(rows[0].get('properties'), dict)
-                    or any(type(rows[0]['properties'].get(key)) not in (int, float)
-                           or not math.isfinite(rows[0]['properties'][key])
-                           for key in ('molecular_weight', 'logp'))
-                    or not any(source.get('tool_name') == 'property_calculator' and source.get('evidence_id')
-                               for source in rows[0].get('sources', []))):
-                return {'content': '无法确认上一轮唯一分子的已验证性质，请重新提供结构并计算。',
-                        'status': 'not_calculated'}
-            row, props = rows[0], rows[0]['properties']
-            self.entry['candidate_evidence'] = deepcopy(evidence)
-            return {'content': (f"上一轮 `{row['canonical_smiles']}` 的计算分子量为 "
-                    f"{props['molecular_weight']:.2f} Da、logP 为 {props['logp']:.3f}。"
-                    '它们是结构描述符，不能单独决定优化优先级。'
-                    '请明确靶点、作用机制和项目目标；再结合靶点活性与选择性、溶解度、'
-                    '渗透性、代谢稳定性和安全性的实验数据，按项目需求权衡。'),
-                    'status': 'partial'}
         filter_pattern = (r'只保留满足(?:我)?(?:刚才|上一轮|之前)(?:的)?分子量(?:和|与|及)\s*log\s*p\s*'
                           r'(?:条件|要求|约束)的候选[，,]\s*(?:并)?列出筛选结果[。.!！?？]?')
         filter_request = re.fullmatch(filter_pattern, self.query.strip(), re.I)

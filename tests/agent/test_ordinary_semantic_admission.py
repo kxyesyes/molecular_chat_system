@@ -228,6 +228,11 @@ def test_model_science_proposal_reenters_original_science_and_cannot_fall_back(k
     assert calls and all(query == request.query for query in calls)
 
 
+def test_ordinary_admission_cannot_supply_a_scientific_record():
+    with pytest.raises(api().DecisionAdmissionError, match='request_clarification_required'):
+        admit(envelope(CAPABILITY_CASES[0][1]), intent('general_knowledge', history_relation='prior_candidate_results'))
+
+
 @pytest.mark.parametrize('kind,unresolved', [('mixed', False), ('uncertain', False), ('capability', True)])
 def test_ambiguous_proposals_clarify(kind, unresolved):
     with pytest.raises(api().DecisionAdmissionError, match='request_clarification_required'):

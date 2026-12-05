@@ -286,6 +286,9 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
         'by its SMILES when needed. '
         'Keep what the observations support separate from general '
         'advice and still-needed experiments; do not infer unrecorded molecule-specific results. '
+        'For design or experiment planning, relate recommendations to the stated project goal. When '
+        'priorities depend on a missing objective or measurement, explain what would resolve the decision. '
+        'If advice concerns one unspecified member of an unselected batch, ask which one. '
         if policy is not None and policy.is_web and request_kind == 'chat'
         and requirement_payload.get('request', {}).get('metadata', {}).get('prior_candidate_context') is not None
         else '')

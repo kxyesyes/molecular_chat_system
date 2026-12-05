@@ -13,7 +13,7 @@ KINDS = (
     "capability", "general_knowledge", "conversation", "follow_up",
     "scientific_execution", "retrieval", "mixed", "uncertain",
 )
-RELATIONS = ("none", "prior_ordinary_turn")
+RELATIONS = ("none", "prior_ordinary_turn", "prior_candidate_results")
 FIELDS = ("version", "kind", "history_relation", "unresolved")
 EXTRAS = (
     "authority", "tools", "tool_name", "arguments", "rationale", "confidence",
@@ -64,7 +64,8 @@ def assert_safe_rejection(parse, raw, code):
 def test_all_kinds_relations_and_boolean_values(kind, relation, unresolved):
     module = contract()
     data = proposal(kind=kind, history_relation=relation, unresolved=unresolved)
-    if kind == "follow_up" and relation == "none":
+    if ((kind == "follow_up" and relation != "prior_ordinary_turn")
+            or (relation == "prior_candidate_results" and kind != "general_knowledge")):
         assert_safe_rejection(module.parse_ordinary_intent_json,
                               document(**data), "invalid_ordinary_intent")
         with pytest.raises(ValidationError):

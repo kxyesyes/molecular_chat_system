@@ -186,13 +186,15 @@ def test_home_discusses_design_with_only_owned_calculations(actual_app, question
     from tests.agent.ordinary_chat_fixtures import intent_http_response
     deliveries = []
     async def respond(payload):
-        system = payload['messages'][0]['content']
+        system = '\n'.join(message['content'] for message in payload['messages'] if message['role'] == 'system')
         if 'Classify the entire unchanged current request' in system:
-            return intent_http_response('general_knowledge')
+            relation = 'prior_candidate_results' if 'history_relation=prior_candidate_results' in system else 'none'
+            return intent_http_response('general_knowledge', history_relation=relation)
         marker = '. Immutable result requirements (not a tool sequence): '
         if marker not in system:
             return chat_decision(json.dumps({'route': 'new_work'}))
-        requirements = json.loads(system.split(marker, 1)[1])
+        instruction = next(message['content'] for message in payload['messages'] if marker in message['content'])
+        requirements = json.loads(instruction.split(marker, 1)[1])
         assert requirements['steps'] == []
         context = requirements['request']['metadata'].get('prior_candidate_context') or {}
         rows = context.get('candidates', [])
@@ -228,7 +230,7 @@ def test_home_discusses_design_with_only_owned_calculations(actual_app, question
                     evidence['candidates'][0]['sources'] = []
                 sender.scientific_memory[:] = [{'candidate_evidence': deepcopy(evidence)}]
                 frames = await socket.turn({'message': question, 'enable_rag': False})
-                assert len(deliveries) == 1, frames[-1]['content']
+                assert len(deliveries) == 1, (frames[-1].get('content'), app.protocol_errors)
                 assert frames[-1]['content'] == deliveries[0]
                 assert not any(f.get('tool_result_sequence') or f.get('phase') == 'running' for f in frames)
                 assert not app.protocol_errors
@@ -258,6 +260,7 @@ def test_candidate_context_preserves_calculations_and_invalid_prediction_status(
     evidence = candidate_evidence('owner')
     evidence['query'] = '比较 CCO 和 CCN 的 ADMET。'
     evidence['candidates'][0]['properties'] = {'molecular_weight': 46.069, 'logp': -.0014}
+    evidence['candidates'][0]['sources'].append({'tool_name': 'property_calculator', 'evidence_id': 'calculation'})
     evidence['candidates'][1]['admet']['endpoints'].pop('hERG')
     evidence['candidates'][1]['admet']['invalid_endpoints'] = ['hERG']
     context = WebTurnProjection(QUESTION, 'owner', [{'candidate_evidence': evidence}]).model_candidate_context()
