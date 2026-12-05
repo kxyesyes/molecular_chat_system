@@ -239,6 +239,18 @@ def test_home_discusses_design_with_only_owned_calculations(actual_app, question
     asyncio.run(run())
 
 
+def test_reviewed_ranking_consultation_binds_exact_message_and_never_grants_tools():
+    from src.web.decision_request import DecisionAdmissionError
+    query = '这两个为什么拉开了差距？'
+    payload = {'message': query}
+    kwargs = dict(session_id='rank-owner', trace_id='rank-turn', tool_free_consultation=True)
+    prepared = prepare_web_request(payload, reviewed_consultation_query=query, **kwargs)
+    assert prepared.request_kind == 'chat' and not prepared.allowed_tools and not prepared.required_tools
+    for stale in (None, '另一条问题'):
+        with pytest.raises(DecisionAdmissionError, match='consultation_requires_clarification'):
+            prepare_web_request(payload, reviewed_consultation_query=stale, **kwargs)
+
+
 @pytest.mark.parametrize('question', [
     '为什么候选 2 排在候选 1 之前？',
     '这两个为什么拉开了差距？',
@@ -253,6 +265,7 @@ def test_home_uses_published_ranking_for_free_form_discussion(actual_app, questi
     async def respond(payload):
         system = '\n'.join(m['content'] for m in payload['messages'] if m['role'] == 'system')
         if 'Classify the entire unchanged current request' in system:
+            assert '2 displayed rows' in system and 'weighted contributions' in system
             return intent_http_response('general_knowledge', history_relation='prior_candidate_results')
         marker = '. Immutable result requirements (not a tool sequence): '
         if marker not in system:

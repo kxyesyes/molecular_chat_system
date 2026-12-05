@@ -1041,7 +1041,11 @@ class WebDecisionRuntime:
         if 'prior_target_context' in records:
             labels.append('target structures')
         if candidate_context or 'prior_candidate_context' in records:
-            labels.append('candidate results')
+            rows = (candidate_context or records.get('prior_candidate_context', {})).get('candidates', [])
+            label = 'candidate results'
+            if any('ranking' in row for row in rows):
+                label += f' ({len(rows)} displayed rows with published ranks, total scores and weighted contributions)'
+            labels.append(label)
         if 'prior_activity_context' in records:
             selected = records['prior_activity_context'].get('selected_smiles')
             labels.append('activity predictions (selected row)' if selected else 'activity predictions')
@@ -1050,7 +1054,7 @@ class WebDecisionRuntime:
              'Prior ordinary conversation exists: ' + str(ordinary_history).lower() +
              '. Accepted scientific records: ' + (', '.join(labels) or 'none') +
              ('. For a read-only discussion that needs the offered candidate observations, use '
-              'general_knowledge with history_relation=prior_candidate_results. This includes design advice. '
+              'general_knowledge with history_relation=prior_candidate_results. This includes design advice and interpretation of available row differences. '
               'If another clause requests new work, classify that work as mixed or scientific_execution/retrieval '
               'and preserve its reference to the candidates. Use none for a standalone question. '
               if candidate_context else
@@ -2718,7 +2722,10 @@ class WebDecisionRuntime:
                                if self.full_web else {}))
                         from src.agent.scientific_session.web_requirements import UnroutedDocking, UnroutedPrediction
                         if scoped_consultation:
-                            options.update(history=[], implicit_records=None, prior_candidate_context=consultation_candidate,
+                            # This exact message was classified against the offered records. Do not
+                            # require the same conclusion to be expressed in a recognized sentence.
+                            options.update(history=[], implicit_records=None, reviewed_consultation_query=envelope.query,
+                                           prior_candidate_context=consultation_candidate,
                                            prior_activity_context=None, prior_target_context=None)
                         if quantity_prediction and quantity_prediction.prediction:
                             options.update(prediction_tool='activity_predictor',

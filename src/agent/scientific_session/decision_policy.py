@@ -292,19 +292,18 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
         if policy is not None and policy.is_web and request_kind == 'chat'
         and requirement_payload.get('request', {}).get('metadata', {}).get('prior_candidate_context') is not None
         else '')
-    candidate_record = requirement_payload.get('request', {}).get('metadata', {}).get('prior_candidate_context')
-    if candidate_context_guidance and any('ranking' in row for row in candidate_record.get('candidates', [])):
+    candidate_record = requirement_payload['request']['metadata']['prior_candidate_context'] if candidate_context_guidance else {}
+    if any('ranking' in row for row in candidate_record.get('candidates', [])):
         candidate_context_guidance += (
             'The candidates are in original generation order. Their 1-based positions identify the molecules; '
             'rank is their separate published priority. Compare the recorded weighted contributions to explain '
-            'a score gap; correct a reversed ordering or misquoted score. Rank is the reported order: score alone may not explain ties or missing evidence. Missing components are unavailable. '
+            'a score gap; correct a reversed ordering or misquoted score. Score alone may not explain ties or '
+            'the rank of candidates with missing evidence. Missing components are unavailable. '
             'The ADMET ranking component summarizes a prediction screen, not clinical safety or its probability. ')
-    if (candidate_context_guidance
-            and requirement_payload['request']['metadata']['prior_candidate_context'].get('admet_reads')):
+    if candidate_record.get('admet_reads'):
         from src.agent.admet_readback import READ_INSTRUCTION
         candidate_context_guidance += READ_INSTRUCTION + ' For a broader consultation answer the complete request. '
-    if (candidate_context_guidance
-            and requirement_payload['request']['metadata']['prior_candidate_context'].get('scope') == 'selected_descriptor'):
+    if candidate_record.get('scope') == 'selected_descriptor':
         candidate_context_guidance = (
             'Summarize the selected_smiles and its recorded properties from prior_candidate_context. '
             'molecular_weight is a calculated mass in Da; logp is a calculated dimensionless descriptor. '

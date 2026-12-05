@@ -1532,6 +1532,32 @@ def test_generated_ranking_does_not_supply_unverified_components(damage):
     assert any('ranking' in r for r in rows) == (damage != 'generation')
 
 
+def test_missing_activity_remains_absent_from_partial_ranker_contributions():
+    from src.agent.candidate_evidence_followup import generated_candidate_ranking
+    record = generated_ranking_record()
+    row = record['candidates'][0]
+    details = row['ranking_evidence']
+    details['activity_score'] = None
+    details['weights_used']['activity'] = None
+    details['missing_evidence'] = ['activity']
+    row['baseline_score'] = .5
+    ranking = generated_candidate_ranking(record, SESSION)[row['canonical_smiles']]
+    assert set(ranking['components']) == {'properties', 'admet'}
+    assert ranking['score'] == .5
+    details['activity_score'] = .6
+    assert generated_candidate_ranking(record, SESSION)[row['canonical_smiles']] is None
+
+
+def test_generated_ranking_does_not_compare_different_ranker_receipts():
+    from src.web.web_business import WebTurnProjection
+    record = generated_ranking_record()
+    source = next(s for s in record['candidates'][0]['sources'] if s['tool_name'] == 'candidate_ranker')
+    source['evidence_id'] = 'different-ranker-call'
+    turn = WebTurnProjection('这两个为什么拉开了差距？', SESSION, [{'candidate_evidence': record}])
+    rows = turn.implicit_records()['prior_candidate_context']['candidates']
+    assert all('ranking' not in row and 'baseline_rank' not in row for row in rows)
+
+
 def test_unavailable_admet_followup_reuses_only_matching_session_evidence():
     from src.web.web_business import WebTurnProjection
     def row(smiles, invalid):

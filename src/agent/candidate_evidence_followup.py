@@ -314,15 +314,18 @@ def generated_candidate_ranking(evidence, session_id):
     if not all(isinstance(smiles, str) for smiles in order) or len(rows) != len(order) or set(order) != rows.keys():
         return {}
 
-    ranking = {}
-    has_receipt = False
-    for smiles in order:
-        row = rows[smiles]
-        ranking[smiles] = None
-        if not any(source.get('tool_name') == 'candidate_ranker' and source.get('evidence_id')
-                   for source in row.get('sources', []) if isinstance(source, dict)):
+    ranking = dict.fromkeys(order)
+    ranker_receipts = set()
+    for smiles, row in rows.items():
+        receipts = {source['evidence_id'] for source in row.get('sources', []) if isinstance(source, dict)
+                    and source.get('tool_name') == 'candidate_ranker' and isinstance(source.get('evidence_id'), str)
+                    and source['evidence_id']}
+        if not receipts:
             continue
-        has_receipt = True
+        ranker_receipts.update(receipts)
+        if len(ranker_receipts) > 1:
+            # Detached rows cannot establish a common order across different executions.
+            return dict.fromkeys(order)
         details = row.get('ranking_evidence')
         weights = details.get('weights_used') if isinstance(details, dict) else None
         rank, total = row.get('baseline_rank'), _safe_number(row.get('baseline_score'))
@@ -344,7 +347,7 @@ def generated_candidate_ranking(evidence, session_id):
         else:
             if 'properties' in components and abs(sum(v['contribution'] for v in components.values()) - total) <= 0.000002:
                 ranking[smiles] = {'rank': rank, 'score': total, 'components': components}
-    return ranking if has_receipt else {}
+    return ranking if ranker_receipts else {}
 
 
 def ranking_followup_requested(query):
