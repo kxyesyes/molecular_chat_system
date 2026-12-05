@@ -331,6 +331,7 @@ def test_unspecified_pair_in_a_larger_batch_still_needs_row_numbers():
 @pytest.mark.parametrize('read', [
     saved('descriptors', 'values', [1], field='logp', batch='current', batch_ref='只读已有表格'),
     saved('descriptors', 'identity', [1]),
+    None,
 ])
 def test_descriptor_read_matches_equivalent_smiles_in_the_owned_table(tmp_path, read):
     model = ReadModel(read)
@@ -595,7 +596,7 @@ def test_past_calculation_mention_allows_reading_the_current_value(tmp_path):
     ('你提过可以重新计算', 'read_existing', 'unresolved_read'),
     ('完全不在本轮的要求', 'new_work', 'unresolved_read'),
     ('核对第二项', 'new_work', 'unresolved_read'),
-    ('请独立跑一遍复核', 'new_work', 'new_work'),
+    ('请独立跑一遍复核', 'new_work', 'current_descriptor_work'),
 ])
 def test_fresh_proposal_requires_current_evidence_of_intent(ref, intent, expected):
     import asyncio

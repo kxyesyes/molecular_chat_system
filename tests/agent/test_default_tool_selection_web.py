@@ -92,8 +92,10 @@ def test_homepage_separates_reading_a_previous_value_from_an_independent_run(act
     async def run():
         inspect = '你提过可以重新计算。我这次只想看现有表里第二项的 logP。'
         repeat = '请用同一个结构和参数独立跑一遍以复核第二项的 logP。'
+        offers = []
         async def respond(payload):
             request = json.loads(payload['messages'][-1]['content'])
+            offers.append((sorted(request), sorted(request.get('catalog', {})), request.get('subjects')))
             if 'catalog' in request and 'question' in request:
                 if request['question'] == repeat:
                     name, args = 'request_new_work', {'request_ref': repeat}
@@ -116,8 +118,9 @@ def test_homepage_separates_reading_a_previous_value_from_an_independent_run(act
                 shown = result_of(await socket.turn({'message': inspect}))
                 assert shown['status'] == 'completed' and 'CCN' in shown['final_answer'], shown['final_answer']
                 assert not bundle.app.agent_state_store.get_tool_executions(shown['trace_id'])
+                offers.clear()
                 fresh = result_of(await socket.turn({'message': repeat}))
-                assert fresh['status'] == 'completed', fresh['final_answer']
+                assert fresh['status'] == 'completed', (fresh['final_answer'], offers)
                 receipt, = fresh['tool_result_sequence']
                 assert receipt['tool_name'] == 'property_calculator'
                 assert [row['smiles'] for row in receipt['data']] == ['CCN']

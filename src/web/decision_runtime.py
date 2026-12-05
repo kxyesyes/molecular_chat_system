@@ -1486,7 +1486,7 @@ class WebDecisionRuntime:
             self._finish_compiled_turn(sender, turn, context, result)
 
     async def _apply_default_selection(self, handler, sender, turn, destination, envelope, prepared, options,
-                                       *, conditional, only_prediction=None):
+                                       *, conditional, only_prediction=None, fresh_row=False):
         """Return the admitted Pi request, or deliver the explicitly selected read here."""
         from src.agent.contracts.decision import ToolDecision, ClarifyDecision
         from .default_tool_selection import chat_tool_catalog, eligible_default_question, propose_default_tool, selection_subjects
@@ -1542,10 +1542,16 @@ class WebDecisionRuntime:
             positions = []
         row = rows[positions[0] - 1] if len(positions) == 1 else None
         row_smiles = {str(i): rows[i - 1]['smiles'] for i in positions}
-        subjects = selection_subjects(bind_descriptor_ordinals(query, row_smiles, row_count)) if positions else explicit
+        if fresh_row:
+            if (not row or not (batch.get('tool_version') or batch.get('row_sources'))
+                    or explicit and list(explicit.values()) != [row['smiles']]):
+                raise DecisionAdmissionError('request_clarification_required')
+            subjects = {'smiles:1': row['smiles']}
+        else:
+            subjects = selection_subjects(bind_descriptor_ordinals(query, row_smiles, row_count)) if positions else explicit
         table = None
         row_by_smiles = {r['smiles']: i for i, r in enumerate(rows, 1)}
-        if not only_prediction and batch and (not explicit or positions and set(explicit.values()) <= row_by_smiles.keys()):
+        if not (fresh_row or only_prediction) and batch and (not explicit or positions and set(explicit.values()) <= row_by_smiles.keys()):
             table = {'rows': [{k: r[k] for k in ('smiles', 'molecular_weight', 'logp')} for r in batch['rows']],
                      'selected_smiles': row['smiles'] if row else prior.get('property_evidence', {}).get('canonical_smiles')}
         previous_batch = False
@@ -1579,7 +1585,7 @@ class WebDecisionRuntime:
             raise DecisionAdmissionError('request_clarification_required',
                 question=checked_clarification_question(proposal.question))
         if not isinstance(proposal, ToolDecision):
-            if only_prediction or conditional:
+            if only_prediction or conditional or fresh_row:
                 raise DecisionAdmissionError('request_clarification_required')
             if (stated_smiles and not (envelope.reference or envelope.selection)
                     and prepared is not None and prepared.request_kind == 'chat'):
@@ -1775,6 +1781,7 @@ class WebDecisionRuntime:
             raise DecisionAdmissionError('consultation_requires_clarification')
         conditional_selection = False
         used_displayed_row = False
+        fresh_descriptor_row = False
         quantity_prediction = None
         if self.full_web and turn.waiting is None:
             from .web_business import WebTurnProjection
@@ -2069,7 +2076,10 @@ class WebDecisionRuntime:
                                 return {'source':'unresolved_read','remaining':''}
                         return candidate or ({'source':'unresolved_read','remaining':''} if needs_verified or absent else None)
                     read = await resolve_read(read_question, catalog, needs_verified=protected_read)
-                    new_work = bool(read and read['source'] == 'new_work')
+                    fresh_descriptor_row = bool(read and read['source'] == 'current_descriptor_work'
+                                                and not (card or historical or next_action or turn.tool_free_consultation)
+                                                and envelope.enable_tools)
+                    new_work = bool(read and read['source'] in ('new_work', 'current_descriptor_work'))
                     if new_work:
                         read = None
                         if not card and not turn.tool_free_consultation:
@@ -2513,7 +2523,7 @@ class WebDecisionRuntime:
                             safely_displayed=True)
                     return
             compile_query = envelope.query if turn.tool_free_consultation else projection.execution_query()
-            if not quantity_prediction and not turn.tool_free_consultation and (_should_compile_scientific_plan(envelope)
+            if not quantity_prediction and not fresh_descriptor_row and not turn.tool_free_consultation and (_should_compile_scientific_plan(envelope)
                     or ((projection.contextual_property or projection.property_bound_question or projection.concept_calculation is not None or projection.property_explanation is not None
                          or projection.property_comparison_requested or projection.mixed_execution_query is not None)
                         and envelope.enable_tools
@@ -2545,7 +2555,7 @@ class WebDecisionRuntime:
                             turn.scientific_plan = bound
                             projection.repeated_batch = prior['batch_property_evidence']
                             used_displayed_row = True
-            execution_payload = turn.payload if turn.tool_free_consultation else {**turn.payload, 'message': (
+            execution_payload = turn.payload if turn.tool_free_consultation or fresh_descriptor_row else {**turn.payload, 'message': (
                 projection.query if (projection.property_explanation is not None
                                      or projection.mixed_execution_query is not None)
                 and not projection.mixed_activity_discussion
@@ -2713,6 +2723,8 @@ class WebDecisionRuntime:
                             if envelope.enable_tools and isinstance(exc.__cause__, UnroutedPrediction):
                                 only_prediction = exc.__cause__.tool_name
                                 prepared = None
+                            elif fresh_descriptor_row and exc.code == 'molecular_input_required':
+                                prepared = None
                             elif (isinstance(exc.__cause__, UnroutedDocking)
                                   and callable(getattr(model, 'propose_ordinary_intent', None))
                                   or exc.code == 'activity_target_conflict_or_unknown' and mentions_assay_concentration(envelope.query)
@@ -2727,14 +2739,15 @@ class WebDecisionRuntime:
                                 prepared = prepare(execution_payload, **options)
                             else:
                                 raise
-                        if (self.full_web and (only_prediction or prepared.request_kind == 'chat' and turn.scientific_plan is None
+                        if (self.full_web and (only_prediction or fresh_descriptor_row and prepared is None
+                                or prepared.request_kind == 'chat' and turn.scientific_plan is None
                                 or conditional_selection and prepared.required_tools <= {'property_calculator', 'drug_likeness_assessment'})
                                 and envelope.enable_tools and not turn.tool_free_consultation
                                 and ((envelope.reference is None) == (envelope.selection is None))
                                 and envelope.query == execution_payload['message']):
                             prepared = await self._apply_default_selection(handler, sender, turn,
                                 allocation_sender or _TurnSender(sender, turn), envelope, prepared, options,
-                                conditional=conditional_selection, only_prediction=only_prediction)
+                                conditional=conditional_selection, only_prediction=only_prediction, fresh_row=fresh_descriptor_row)
                             if prepared is None:
                                 return
                         context = prepared.context

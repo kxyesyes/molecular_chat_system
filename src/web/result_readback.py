@@ -277,7 +277,7 @@ async def review_display_intent(model, mode, question, read, **limits):
               'Consider the complete request, including quoted, historical and hypothetical actions. '
               'Use read_existing to inspect the stored result, new_work to request a fresh computation, '
               'or clarify if both are requested or the intent is unclear. Call review_display_intent '
-              'with exactly {"intent":"read_existing"|"new_work"|"clarify"}.')
+              'with a single intent field. Example: {"intent":"new_work"}.')
     reply = await _read_decision(model, mode, prompt, {'question': question, 'proposed_view': read},
                                  review_tool='review_display_intent', **limits)
     if reply == {'intent': 'read_existing'}:
@@ -378,6 +378,15 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         sort = whole_table_sort(question, catalog['admet'])
         if sort:
             return sort
+    if ((not read or 'route' not in read) and set(catalog) == {'descriptors'} and not (focus_previous or bound_previous)
+            and qualifier and re.fullmatch(r'(?:只|仅)?(?:读|看|查看|使用)?(?:已有|现有|当前|本批)(?:的)?表格?', qualifier)):
+        from .property_comparison import DescriptorQuestion
+        cell = DescriptorQuestion.parse(question[len(qualifier):].lstrip(' ，,；;'))
+        if cell and cell.subject and cell.metric in catalog['descriptors']['fields']:
+            positions = catalog['descriptors'].get('matched_positions', {}).get(cell.subject, [])
+            if len(positions) == 1:
+                return dict(source='descriptors', operation='values', field=cell.metric, positions=positions,
+                            scope='existing', remaining='')
     if read is None:
         return None
     if read.get('route') == 'new_work' and (science or 'papers' in catalog):
@@ -403,18 +412,13 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                                                   existing_only=bound_previous or qualifier)
             if conflict:
                 return conflict
+        if ('request_ref' in read and 'descriptors' in catalog
+                and set(catalog) <= {'descriptors', 'properties', 'list_properties', 'previous_tables'}
+                and len(descriptor_positions(question, len(catalog['descriptors']['rows']))) == 1):
+            return {'source': 'current_descriptor_work', 'remaining': ''}
         return {'source': 'new_work', 'remaining': ''}
     if read == {'route': 'clarify'} and science:
         return {'source': 'unresolved_read', 'remaining': ''}
-    if (set(catalog) == {'descriptors'} and not (focus_previous or bound_previous)
-            and qualifier and re.fullmatch(r'(?:只|仅)?(?:读|看|查看|使用)?(?:已有|现有|当前|本批)(?:的)?表格?', qualifier)):
-        from .property_comparison import DescriptorQuestion
-        cell = DescriptorQuestion.parse(question[len(qualifier):].lstrip(' ，,；;'))
-        if cell and cell.subject and cell.metric in catalog['descriptors']['fields']:
-            positions = catalog['descriptors'].get('matched_positions', {}).get(cell.subject, [])
-            if len(positions) == 1:
-                return dict(source='descriptors', operation='values', field=cell.metric, positions=positions,
-                            scope='existing', remaining='')
     previous = read.pop('batch', None) if isinstance(read, dict) else None
     if qualifier and not (previous or bound_previous or focus_previous) and read.get('source') in displayed_science.SOURCES:
         return None
