@@ -271,17 +271,6 @@ def descriptor_subject_conflict(question, rows, *, existing_only):
     return None
 
 
-def needs_read_recovery(question, catalog):
-    """A missing proposal does not resolve whether a table row is input or output."""
-    from src.agent.planning.request_parsing import positive_intent_text
-    from .molecular_row_readback import has_row_reference
-    from .property_comparison import DescriptorQuestion
-
-    if 'descriptors' in catalog and has_row_reference(question) and not DescriptorQuestion.parse(question):
-        return True
-    return bool(displayed_science.FRESH.search(positive_intent_text(question)))
-
-
 async def review_display_intent(model, mode, question, catalog, **limits):
     """Classify the requested action independently of the first model proposal."""
     prompt = ('Classify only the current user intent: read an existing result, or produce a new one. '

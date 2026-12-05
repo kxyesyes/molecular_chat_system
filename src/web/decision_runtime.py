@@ -1924,7 +1924,7 @@ class WebDecisionRuntime:
                                 and choice['scope'] == 'current'):
                             followup = await settle_owned_call(lambda: read_table(choice['source']), worker_owner=turn.worker_owner)
             from .result_readback import (available_reads, independent_read_clause, previous_batch_requested,
-                                          needs_read_recovery, prior_catalog_projection, table_qualifier)
+                                          prior_catalog_projection, table_qualifier)
             initial_catalog = available_reads(projection) if followup is None and not (
                 envelope.selection or envelope.reference or table_question) else {}
             if set(initial_catalog) == {'descriptors'}:
@@ -2044,11 +2044,17 @@ class WebDecisionRuntime:
                                 # The original explicit, whole-batch ranking command has a single owned source.
                                 candidate = {'source':'activity', 'operation':'rank_consistent', 'scope':'existing',
                                              'positions':[], 'remaining':''}
+                        recover_row = False
                         if not candidate and not needs_verified and model_first:
-                            needs_verified = needs_read_recovery(question, available)
+                            from src.agent.planning.request_parsing import positive_intent_text
+                            from .displayed_science import FRESH
+                            needs_verified = bool(FRESH.search(positive_intent_text(question)))
+                            # A row can be an input to another tool. An unsuccessful read proposal
+                            # alone cannot supersede the ordinary tool selector or the typed reader.
+                            recover_row = 'descriptors' in available and has_row_reference(question)
                         absent = candidate and candidate['source'] == 'unbound_descriptor_inputs'
                         seconds = read_deadline - time.monotonic()
-                        if ((absent or not candidate and needs_verified) and not repaired_read and seconds > 0
+                        if ((absent or recover_row or not candidate and needs_verified) and not repaired_read and seconds > 0
                                 and turn.selection_model_requests + 1 < self.max_model_requests):
                             repaired_read = True
                             turn.selection_model_requests += 1
