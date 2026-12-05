@@ -1501,7 +1501,7 @@ class WebDecisionRuntime:
         if projection.acknowledgement or SOCIAL_TURN.fullmatch(query) or not eligible_default_question(query):
             if prediction_operation_text(query) is None:
                 raise DecisionAdmissionError('prediction_row_clarification_required')
-            if only_prediction:
+            if only_prediction or fresh_row:
                 raise DecisionAdmissionError('request_clarification_required')
             return prepared
         prior = descriptor_context(projection.history, envelope.session_id)
@@ -1570,7 +1570,7 @@ class WebDecisionRuntime:
         if only_prediction:
             catalog = {name: entry for name, entry in catalog.items() if name == only_prediction}
         if not catalog and not table:
-            if conditional or only_prediction:
+            if conditional or only_prediction or fresh_row:
                 raise DecisionAdmissionError('request_clarification_required')
             return prepared
         turn.selection_model_requests += 1

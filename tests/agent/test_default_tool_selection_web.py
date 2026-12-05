@@ -92,20 +92,25 @@ def test_homepage_separates_reading_a_previous_value_from_an_independent_run(act
     async def run():
         inspect = '你提过可以重新计算。我这次只想看现有表里第二项的 logP。'
         repeat = '请用同一个结构和参数独立跑一遍以复核第二项的 logP。'
+        out_of_range = repeat.replace('第二项', '第九项')
         offers = []
         async def respond(payload):
             request = json.loads(payload['messages'][-1]['content'])
             offers.append((sorted(request), sorted(request.get('catalog', {})), request.get('subjects')))
             if 'catalog' in request and 'question' in request:
-                if request['question'] == repeat:
-                    name, args = 'request_new_work', {'request_ref': repeat}
+                if request['question'] in (repeat, out_of_range):
+                    name, args = 'request_new_work', {'request_ref': request['question']}
                 else:
                     name, args = 'read_displayed_result', dict(source='descriptors', operation='values',
                                                                positions=[2], field='logp', remaining='')
                 return dict(version='1', action='tool', tool_name=name, arguments=args, purpose='解析本轮请求')
-            if 'proposed_view' in request:
-                intent = 'new_work' if request['question'] == repeat else 'read_existing'
-                return chat_decision(json.dumps({'intent': intent}))
+            if 'available_tables' in request:
+                assert request['descriptor_row_count'] == 2
+                intent = 'new_work' if request['question'] in (repeat, out_of_range) else 'read_existing'
+                review = {'intent': intent}
+                if intent == 'new_work' and 'previous_descriptor_row_count' in request:
+                    review['batch'] = 'current'
+                return chat_decision(json.dumps(review))
             return dict(version='1', action='tool', tool_name='property_calculator', purpose='计算指定分子的性质',
                         arguments={'subject_ids': list(request['subjects'])})
         async with actual_app(ordinary_policy=None, respond=respond) as bundle:
@@ -121,10 +126,14 @@ def test_homepage_separates_reading_a_previous_value_from_an_independent_run(act
                 offers.clear()
                 fresh = result_of(await socket.turn({'message': repeat}))
                 assert fresh['status'] == 'completed', (fresh['final_answer'], offers)
+                assert [subjects for _, _, subjects in offers if subjects] == [{'smiles:1': 'CCN'}]
                 receipt, = fresh['tool_result_sequence']
                 assert receipt['tool_name'] == 'property_calculator'
                 assert [row['smiles'] for row in receipt['data']] == ['CCN']
                 assert len(bundle.app.agent_state_store.get_tool_executions(fresh['trace_id'])) == 1
+                unavailable = result_of(await socket.turn({'message': out_of_range}))
+                assert unavailable['status'] in ('partial', 'rejected'), unavailable['final_answer']
+                assert not bundle.app.agent_state_store.get_tool_executions(unavailable['trace_id'])
     asyncio.run(run())
 
 

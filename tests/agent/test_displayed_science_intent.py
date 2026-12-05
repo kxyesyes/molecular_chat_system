@@ -625,6 +625,24 @@ def test_fresh_proposal_requires_current_evidence_of_intent(ref, intent, expecte
     assert len(model.calls) == (1 if ref in ('完全不在本轮的要求', '核对第二项') else 2)
 
 
+@pytest.mark.parametrize('batch,expected', [('current', 'current_descriptor_work'), ('previous', 'unresolved_read'),
+                                            ('unclear', 'unresolved_read'), (None, 'unresolved_read')])
+def test_reviewed_execution_binds_the_table_before_reusing_an_ordinal(batch, expected):
+    import asyncio
+    from src.web.result_readback import propose_read
+    table = '眼前这张表' if batch == 'current' else '被替换的那张表'
+    query = f'请按原设置独立复核{table}的第二项。'
+    review = {'intent': 'new_work'}
+    if batch:
+        review['batch'] = batch
+    model = ReadModel({'route': 'new_work', 'request_ref': query}, review)
+    catalog = {'descriptors': {'rows': ['CCO', 'CCN'], 'fields': ['logp']},
+               'previous_tables': {'descriptors': {'rows': ['CO', 'CCC'], 'fields': ['logp']}}}
+    result = asyncio.run(propose_read(model, 'native', query, catalog, timeout_seconds=3, max_tokens=400,
+        input_budget={'max_chars': 8000, 'history_max_chars': 0, 'history': []}, reserve_review=lambda: True))
+    assert result['source'] == expected
+
+
 def test_versioned_read_cannot_take_over_a_new_calculation(tmp_path):
     from src.web.result_readback import propose_read
     import asyncio

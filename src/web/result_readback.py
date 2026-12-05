@@ -271,18 +271,30 @@ def descriptor_subject_conflict(question, rows, *, existing_only):
     return None
 
 
-async def review_display_intent(model, mode, question, read, **limits):
-    """Resolve a disagreement about using an existing result. This review cannot dispatch a tool."""
-    prompt = ('Does the current request call for a result already recorded or newly produced work? '
-              'Consider the complete request, including quoted, historical and hypothetical actions. '
-              'Use read_existing to inspect the stored result, new_work to request a fresh computation, '
-              'or clarify if both are requested or the intent is unclear. Call review_display_intent '
-              'with a single intent field. Example: {"intent":"new_work"}.')
-    reply = await _read_decision(model, mode, prompt, {'question': question, 'proposed_view': read},
-                                 review_tool='review_display_intent', **limits)
+async def review_display_intent(model, mode, question, catalog, **limits):
+    """Classify the requested action independently of the first model proposal."""
+    prompt = ('Classify only the current user intent: read an existing result, or produce a new one. '
+              'The server resolves table rows and validates structures, parameters and permissions later. '
+              'Missing execution inputs do not make a clearly requested action ambiguous. '
+              'Use read_existing for inspection of prior evidence and new_work for an independent run. '
+              'Distinguish the current instruction from past or hypothetical actions. Choose clarify '
+              'only when the requested action itself is unclear or both are requested. '
+              'Call review_display_intent with exactly one intent field, e.g. {"intent":"new_work"}.')
+    payload = {'question': question, 'available_tables': sorted(displayed_science.SOURCES.intersection(catalog))}
+    if 'descriptors' in catalog:
+        payload['descriptor_row_count'] = len(catalog['descriptors']['rows'])
+    previous = catalog.get('previous_tables', {}).get('descriptors')
+    needs_batch = bool(previous and 'descriptors' in catalog
+                       and descriptor_positions(question, payload['descriptor_row_count']))
+    if needs_batch:
+        payload['previous_descriptor_row_count'] = len(previous['rows'])
+        prompt += (' Two distinct tables have reusable row numbers. For new_work also return batch as current, '
+                   'previous or unclear according to which table supplies the input in the complete question.')
+    reply = await _read_decision(model, mode, prompt, payload, review_tool='review_display_intent', **limits)
     if reply == {'intent': 'read_existing'}:
         return 'read_existing'
-    if reply == {'intent': 'new_work'}:
+    expected = {'intent': 'new_work', 'batch': 'current'} if needs_batch else {'intent': 'new_work'}
+    if reply == expected:
         return 'new_work'
     return None
 
@@ -361,10 +373,13 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                    'If that previous table does not exist, still select previous; never substitute the current table.')
     if 'previous_tables' in catalog:
         prompt += (' previous_tables contains the earlier, distinct table of each listed source. '
-                   'Only for an explicit reference to a replaced or earlier table, add batch:"previous" '
+                   'Decide the action before the table. For a fresh calculation using a row from the older table, '
+                   'choose request_new_work and include the table reference in request_ref. Only when READING '
+                   'a recorded result from an explicitly referenced earlier table, add batch:"previous" '
                    'and batch_ref containing the exact reference words from the question. Otherwise omit both.')
     if bound_previous:
-        prompt += ' The catalog already contains only the historical batch explicitly requested by the user.'
+        prompt += (' This catalog contains only the requested historical batch. Reading its rows and rerunning a '
+                   'calculation using them are different operations; choose request_new_work for the latter.')
     elif focus_previous:
         prompt += (' The preceding clause selected the historical table. An implicit continuation stays there; '
                    'when the user switches back to the latest table use batch:"current".')
@@ -401,7 +416,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
             current = re.split(r'[。！？!?\n]|\.(?=\s|$)', before)[-1] + ref + after
             if _EXISTING.search(current):
                 return {'source': 'unresolved_read', 'remaining': ''}
-            intent = await review_display_intent(model, mode, question, read,
+            intent = await review_display_intent(model, mode, question, catalog,
                 timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
             if intent != 'new_work':
                 return {'source': 'unresolved_read', 'remaining': ''}
@@ -530,7 +545,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                 return None
             if remaining or not reserve_review():
                 return {'source': 'unresolved_read', 'remaining': ''}
-            intent = await review_display_intent(model, mode, read_part, read,
+            intent = await review_display_intent(model, mode, read_part, catalog,
                 timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
             if intent == 'new_work' and not (previous or bound_previous or focus_previous or _EXISTING.search(read_part)):
                 return {'source': 'new_work', 'remaining': ''}
