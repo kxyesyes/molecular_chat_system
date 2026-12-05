@@ -540,7 +540,15 @@ def test_numeric_difference_without_winner_still_answers_the_requested_operation
     from src.web.web_business import WebTurnProjection
     turn = WebTurnProjection('只给数值：第2个减第1个 DILI 是多少，不用比较谁高。',
                              'owner', [{'candidate_evidence': evidence}])
-    result = turn.read_admet('subtract', ['DILI'], [2, 1], minuend=2, subtrahend=1)
+    from src.web.result_readback import propose_read, read_result
+    from tests.agent.test_result_readback import ReadModel
+    model = ReadModel(dict(source='admet', field='subtract', endpoints=['DILI'], positions=[2, 1],
+                           minuend=2, subtrahend=1, values_only=True))
+    bound = asyncio.run(propose_read(model, 'native', turn.query,
+        {'admet': {'endpoints': ['DILI'], 'rows': ['CCO', 'CCN']}},
+        timeout_seconds=5, max_tokens=400, input_budget=None))
+    result = read_result(turn, bound, enable_tools=False)
+    assert len(model.calls) == 1
     assert result['status'] == 'completed'
     assert '= -0.00001。' in result['content']
     assert '最高' not in result['content'] and '最低' not in result['content']
