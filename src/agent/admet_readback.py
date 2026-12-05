@@ -31,10 +31,13 @@ READ_INSTRUCTION = (
     'compare for extrema or ordering, absolute_difference for how far apart two scores are. '
     'A question asking what decision the evidence supports is an ADMET read, even if every value is known. '
     'Use threshold for the recorded screening cutoff or whether the score crossed it. This includes the score. '
-    'If asked what a hit establishes, include_explanation must be true. '
+    'If asked what a hit establishes, include_explanation must be true. For threshold or outcome questions about a molecule '
+    'identified by a name, copy the full molecule name verbatim into subject_ref; omit it for pronouns, '
+    'structures and ordinal references. Do not silently substitute the current row for an unfamiliar name. '
     'Do not select a cutoff, precompute the decision or infer clinical outcomes. '
     'For whether these predictions establish an actual outcome, choose assess_outcome and add judgment, '
-    'a short verbatim phrase from the question naming that outcome. For a requested candidate order '
+    'a short verbatim phrase from the question naming that outcome. If asked how to validate it or '
+    'what evidence is still needed, also set include_explanation:true. For a requested candidate order '
     'choose assess_priority. Choose assess_priority_basis only if the user just wants to know whether '
     'the predictions suffice to prioritize candidates. Use all intended endpoint IDs in priority order '
     'and add directions in the same order ("higher" or "lower" only for an expressed preference, '
@@ -120,9 +123,12 @@ def quoted_scores(query, refs):
 
 
 def valid_admet_read(read):
-    return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'model_source_ref', 'judgment', 'directions', 'endpoint_refs', 'number_refs'}
+    return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'model_source_ref', 'judgment', 'directions', 'endpoint_refs', 'number_refs', 'subject_ref'}
             == {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'}
             and read['source'] == 'admet' and read['field'] in READ_FIELDS
+            and ('subject_ref' not in read or read['field'] in ('threshold', 'assess_outcome')
+                 and isinstance(read['subject_ref'], str)
+                 and 0 < len(read['subject_ref'].strip()) <= 80)
             and ('number_refs' not in read or isinstance(read['number_refs'], list)
                  and all(_valid_number_ref(ref) for ref in read['number_refs']))
             and ('judgment' not in read or read['field'] == 'assess_outcome'
@@ -293,7 +299,9 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
             lines.append(f'预测模型：ADMET-AI {version}。' if version else '记录中缺少模型版本。')
         for key, values in scores.items():
             detail = prediction.get('endpoints', {}).get(key)
-            if (operation == 'threshold' and detail is None and key == 'DILI'
+            quote = (quoted_values or {}).get((i, key))
+            assess_score = operation == 'assess_outcome' and (include_explanation or quote is not None)
+            if ((operation == 'threshold' or assess_score) and detail is None and key == 'DILI'
                     and isinstance(prediction.get('dili_risk'), dict)):
                 # Older accepted reports kept this classification in a dedicated record.
                 detail = {**prediction['dili_risk'], 'task_type': 'classification', 'unit': '-'}
@@ -306,7 +314,6 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                 missing = True
             else:
                 kind, unit = detail['task_type'], detail['unit']
-                quote = (quoted_values or {}).get((i, key))
                 display = str(value) if full_precision or operation == 'threshold' or quote is not None else format(value, '.8g')
                 if quote is not None and quote not in (Decimal(str(value)), Decimal(format(value, '.4g')),
                                                         Decimal(format(value, '.8g'))):
@@ -319,7 +326,7 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
                     lines.append(f'{key}（{label}）为 {display}{suffix}。')
                     if quote is not None and quote != Decimal(str(value)):
                         lines.append(f'引用值 {quote} 与舍入后的显示值一致。')
-                    if operation == 'threshold':
+                    if operation == 'threshold' or (assess_score and kind == 'classification'):
                         threshold, hit = detail.get('threshold'), detail.get('hit')
                         if (kind == 'classification' and type(threshold) in (int, float)
                                 and 0 <= threshold <= 1 and type(hit) is bool and hit == (value >= threshold)):
@@ -389,8 +396,13 @@ def read_admet_evidence(evidence, session_id, *, operation, endpoints, positions
     if include_explanation and explanations and len(positions) > 1:
         lines.append('单凭这些预测值无法确定候选差异的成因或分子机制。')
     if operation == 'assess_outcome':
-        lines.append(f'不能仅凭这些 ADMET 预测判定“{judgment}”。'
-                     '当前表缺少针对所问结局的实测数据和候选间的直接比较。')
+        missing_evidence = ('当前表缺少针对所问结局的实测数据和候选间的直接比较。' if len(positions) > 1
+                            else '当前表缺少针对所问结局的实测数据。')
+        lines.append(f'不能仅凭这些 ADMET 预测判定“{judgment}”。' + missing_evidence)
+        if include_explanation and scores.get('DILI'):
+            lines.append('验证肝损伤风险需结合剂量与暴露，参考肝细胞毒性和代谢方面的实验数据。')
+        if include_explanation and scores.get('hERG'):
+            lines.append('可用 hERG 电流抑制实验核对通道作用，再结合暴露和其他心脏电生理数据评估心脏毒性。')
     elif operation in PRIORITY_READS:
         if missing:
             lines.append('当前证据不足以排定验证先后，需补齐各候选可直接比较的优先指标。')

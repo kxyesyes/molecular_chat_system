@@ -309,6 +309,66 @@ def test_home_uses_pi_for_recorded_endpoint_threshold(question, evidence, tmp_pa
     assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
 
 
+@pytest.mark.parametrize(('question', 'subject', 'literal', 'expected'), [
+    ('DILI 的 0.40008 是不是说明乙醇一定会导致肝损伤？', '乙醇', '0.40008', 'completed'),
+    ('乙醇这条肝损伤信号过线了吗，能拿来当人体发病概率吗？', '乙醇', None, 'completed'),
+    ('所以乙醇有 40% 的概率会引起人体肝损伤吗？', '乙醇', None, 'completed'),
+    ('DILI 的 0.40007 是不是说明乙醇一定会导致肝损伤？', '乙醇', '0.40007', 'partial'),
+    ('DILI 的 0.40008 是不是说明阿司匹林一定会导致肝损伤？', '阿司匹林', '0.40008', 'partial'),
+])
+def test_home_binds_named_threshold_question_to_its_record(evidence, tmp_path, question, subject, literal, expected):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    evidence['candidates'] = evidence['candidates'][:1]
+    evidence['query'] = '预测乙醇（SMILES: CCO）的 ADMET。'
+    evidence['candidates'][0]['admet']['endpoints']['DILI'].update(threshold=.5, hit=False)
+    history = [{'candidate_evidence': evidence}]
+    read = dict(source='admet', field='threshold', positions=[1], endpoints=['DILI'], subject_ref=subject,
+                include_explanation=True, scope='existing', remaining='')
+    if literal:
+        read['number_refs'] = [dict(position=1, endpoint='DILI', literal=literal)]
+    assert WebTurnProjection(question, 'owner', history).followup(enable_tools=True) is None
+    model = ReadModel(read)
+    store = SQLiteAgentStateStore(tmp_path / 'named.sqlite')
+    handler = make_web_handler([], store, model)
+    answer, _ = run_web_turn(handler, question, history, 'owner')
+    assert answer['status'] == expected, answer
+    if expected == 'completed':
+        assert all(term in answer['content'] for term in ('CCO', '0.40008', '0.5', '未命中', '不能', '校准'))
+    elif subject == '阿司匹林':
+        assert '0.40008' not in answer['content'] and 'CCO' not in answer['content']
+    else:
+        assert '不一致' in answer['content'] and '未命中' not in answer['content']
+    assert len(model.calls) == 1 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+def test_home_outcome_with_a_quoted_score_uses_the_same_named_record(evidence, tmp_path):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    evidence['candidates'] = evidence['candidates'][1:]
+    evidence['query'] = '分析乙胺（CCN）的 ADMET。'
+    evidence['candidates'][0]['admet']['endpoints']['DILI'].update(threshold=.4, hit=True)
+    claim = '一定会让肝细胞受损'
+    read = dict(source='admet', field='assess_outcome', positions=[1], endpoints=['DILI'],
+                subject_ref='乙胺', judgment=claim, scope='existing', remaining='',
+                number_refs=[dict(position=1, endpoint='DILI', literal='0.40007')])
+    model = ReadModel(read, read)
+    store = SQLiteAgentStateStore(tmp_path / 'outcome.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [{'candidate_evidence': evidence}]
+    question = f'从 DILI 的 0.40007，就能断言乙胺{claim}吗？'
+    answer, _ = run_web_turn(handler, question, history, 'owner')
+    assert answer['status'] == 'completed' and all(term in answer['content'] for term in
+        ('CCN', '0.40007', '0.4，命中', '不能', claim)), answer
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    answer, _ = run_web_turn(handler, question.replace('乙胺', '乙醇'), history, 'owner')
+    assert answer['status'] == 'partial' and 'CCN' not in answer['content'] and '0.40007' not in answer['content']
+    assert len(model.calls) == 2 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
 def test_threshold_followup_reuses_endpoint_with_each_rows_own_cutoff(evidence, tmp_path):
     from src.agent.persistence import SQLiteAgentStateStore
     from tests.agent.pi_web_support import make_web_handler, run_web_turn
@@ -797,6 +857,99 @@ def test_reads_reject_foreign_and_invalid_positions(evidence, owner, positions):
     from src.agent.admet_readback import read_admet_evidence
     result = read_admet_evidence(evidence, owner, operation='value', positions=positions, endpoints=['DILI'])
     assert result['status'] != 'completed' and '0.400' not in result['content']
+
+
+@pytest.mark.parametrize('question,judgment', [
+    ('刚才的 DILI 分数是否意味着这个分子一定会导致人体肝损伤？还需要哪些实验来验证？', '一定会导致人体肝损伤'),
+    ('从 DILI 这一列能断定它伤肝吗？怎样用实验来检验这个推断？', '伤肝'),
+])
+def test_home_dili_outcome_checks_the_original_endpoint_before_explaining_validation(evidence, tmp_path, question, judgment):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    evidence['candidates'] = evidence['candidates'][:1]
+    prediction = evidence['candidates'][0]['admet']
+    prediction['dili_risk'] = dict(value=1.37, threshold=.6, hit=True)
+    model = ReadModel(dict(source='admet', field='assess_outcome', endpoints=['DILI'], positions=[1],
+                           judgment=judgment, include_explanation=True, scope='existing', remaining=''))
+    store = SQLiteAgentStateStore(tmp_path / 'outcome.sqlite')
+    handler = make_web_handler([], store, model)
+    result, _ = run_web_turn(handler, question, [{'candidate_evidence': evidence}], 'owner')
+    assert result['status'] == 'completed', result['content']
+    assert all(term in result['content'] for term in ('0.40008', '0.5', '未命中', '不能', '实验', '暴露'))
+    assert '1.37' not in result['content'] and '0.6' not in result['content']
+    assert len(model.calls) == 1
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+@pytest.mark.parametrize('threshold,hit,status,expected', [
+    (.5, False, 'completed', '未命中阈值'), (None, False, 'partial', '没有可核对的筛查阈值'),
+    (.5, True, 'partial', '没有可核对的筛查阈值'),
+])
+def test_dili_outcome_explains_legacy_scores_only_with_their_recorded_threshold(evidence, threshold, hit, status, expected):
+    from src.agent.admet_readback import read_admet_evidence
+
+    evidence['candidates'][0]['admet'] = {'dili_risk': dict(value=.31, threshold=threshold, hit=hit)}
+    result = read_admet_evidence(evidence, 'owner', operation='assess_outcome', positions=[1], endpoints=['DILI'],
+                                 include_explanation=True, judgment='人体肝损伤')
+    assert result['status'] == status
+    assert '0.31' in result['content'] and expected in result['content']
+    assert '0.40007' not in result['content']
+
+
+
+@pytest.mark.parametrize('first_question', ['刚才 CCN 的 hERG 预测值是多少？', '读一下第二个分子的 hERG 那列。'])
+def test_home_cardiac_outcome_uses_selected_row_and_endpoint_after_a_value_read(evidence, tmp_path, first_question):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+
+    for row, score in zip(evidence['candidates'], (.73, .12)):
+        row['admet']['endpoints']['hERG'] = dict(value=score, unit='-', task_type='classification',
+                                                threshold=.5, hit=score >= .5)
+    value = dict(source='admet', field='value', positions=[2], endpoints=['hERG'], scope='existing', remaining='')
+    outcome = {**value, 'field': 'assess_outcome', 'positions': [1], 'endpoints': ['DILI'],
+               'judgment': '心脏毒性', 'include_explanation': True}
+    model = ReadModel(value)
+    store = SQLiteAgentStateStore(tmp_path / 'heart.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [{'candidate_evidence': evidence}]
+    first, _ = run_web_turn(handler, first_question, history, 'owner')
+    assert 'CCN' in first['content'] and '0.12' in first['content']
+    first_calls = len(model.calls)
+    model.proposals = iter([outcome, outcome])
+    second, _ = run_web_turn(handler, '凭这个结果就能排除心脏毒性？怎么验证？', history, 'owner')
+    assert second['status'] == 'completed', second['content']
+    assert all(s in second['content'] for s in ('CCN', 'hERG', '0.12', '0.5', '未命中', '不能', '实验'))
+    assert all(s not in second['content'] for s in ('0.73', 'DILI', '0.40008', 'CCO'))
+    third, _ = run_web_turn(handler, '换成第一项，这个指标能排除心脏毒性吗？', history, 'owner')
+    assert third['status'] == 'completed' and '0.73' in third['content']
+    assert 'CCO' in third['content'] and '0.12' not in third['content'] and 'CCN' not in third['content']
+    assert len(model.calls) - first_calls == 2
+    assert not any(store.get_tool_executions(turn.trace_id) for turn in handler.web_turns)
+
+
+def test_outcome_after_table_replacement_can_read_its_only_cell_without_the_old_focus(evidence):
+    from copy import deepcopy
+    from src.web.web_business import WebTurnProjection
+
+    old = WebTurnProjection('读第二个的 DILI', 'owner', [{'candidate_evidence': evidence}])
+    old.read_admet('value', ['DILI'], [2])
+    new = deepcopy(evidence)
+    new['candidates'] = new['candidates'][:1]
+    prediction = new['candidates'][0]['admet']
+    prediction['endpoints'] = {'DILI': prediction['endpoints']['DILI']}
+    prediction.pop('invalid_endpoints', None)
+    view = WebTurnProjection('只凭这一项可以排除风险吗？', 'owner', [old.entry, {'candidate_evidence': new}])
+    result = view.read_admet('assess_outcome', [], [])
+    assert result['status'] == 'completed' and '0.40008' in result['content']
+    assert 'CCN' not in result['content'] and '0.40007' not in result['content']
+    new['candidates'][0]['sources'].append({'tool_name': 'property_calculator', 'evidence_id': 'logp'})
+    new['candidates'][0]['properties'] = {'logp': -.001}
+    mixed = WebTurnProjection('只凭这一项可以排除风险吗？', 'owner', [old.entry, {'candidate_evidence': new}])
+    ambiguous = mixed.read_admet('assess_outcome', ['DILI'], [])
+    assert ambiguous['status'] == 'partial' and '0.40008' not in ambiguous['content']
 
 
 def test_no_implicit_singleton_in_batch(evidence):
