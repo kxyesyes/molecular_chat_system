@@ -1459,9 +1459,11 @@ def test_candidate_followup_reuses_evidence_and_reports_missing_admet_without_re
         "tool_result_sequence": [observation("admet_predictor", [{
             "smiles": "CCN",
             "admet": {"total_endpoints": 49, "risk_count": 3},
-        }], "admet-evidence")]},
+        }], "admet-evidence")]
+    }
     first = accepted_candidate_evidence(design, "target design", SESSION)
     second = accepted_candidate_evidence(selected_admet, "selected candidate ADMET", SESSION)
+    assert first is not None and second is not None
 
     from src.agent.candidate_evidence_followup import attach_batch_admet
     from src.web.web_business import WebTurnProjection
