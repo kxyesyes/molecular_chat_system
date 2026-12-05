@@ -1274,17 +1274,23 @@ def test_batch_logd_value_followup_recognizes_previous_molecules(web_handler):
     assert '请提供分子' not in complete['content']
 
 
-def test_optimization_choice_followup_reuses_calculated_descriptors(web_handler):
+def test_optimization_choice_followup_reuses_calculated_descriptors(web_handler, monkeypatch):
+    from tests.agent.test_displayed_science_intent import saved
+    from tests.agent.test_result_readback import ReadModel
     history = []
     session = 'optimization-choice'
     _, first = run_web_turn(web_handler, '请比较 CCO 和 CCN 的分子量、logP 和 TPSA。',
                             history=history, session=session)
     assert result_of(first)['status'] == 'completed'
+    assert len(result_of(first)['tool_result_sequence']) == 1
+    reader = ReadModel(saved('descriptors', 'assess_outcome', judgment='更适合继续优化', checks=['objective', 'activity']))
+    monkeypatch.setattr(web_handler.model, 'decide', reader.decide)
     _, frames = run_web_turn(web_handler, '根据刚才的性质，哪个分子更适合继续优化？还需要哪些证据？',
                              history=history, session=session)
     complete = next(frame for frame in frames if frame['type'] == 'complete')
     assert complete['status'] == 'partial'
-    assert all(value in complete['content'] for value in ('CCO', 'CCN', '20.23', '26.02', '不能', '靶点'))
+    assert all(value in complete['content'] for value in ('CCO', 'CCN', '20.23', '26.02', '不足以确定', '靶点'))
+    assert len(reader.calls) == 1 and result_of(frames)['tool_result_sequence'] == []
 
 
 def test_lipophilicity_comparison_does_not_hide_unknown_metric(web_handler):

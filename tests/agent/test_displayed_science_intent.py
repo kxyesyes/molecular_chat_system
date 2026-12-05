@@ -36,6 +36,37 @@ def test_home_assesses_a_quoted_outcome_from_the_current_descriptor_table(tmp_pa
     assert len(model.calls) == 1 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
 
 
+@pytest.mark.parametrize('question,judgment', [
+    ('根据刚才的性质，哪个分子更适合继续优化？还需要哪些证据？', '更适合继续优化'),
+    ('手头这几行能决定下一轮把精力投给谁吗？决定之前缺什么？', '下一轮把精力投给谁'),
+])
+def test_candidate_priority_can_be_refined_to_a_measured_criterion(tmp_path, question, judgment):
+    table = descriptor_table()
+    table['batch_property_evidence']['rows'].append({'smiles': 'CO', 'molecular_weight': 32.04})
+    model = ReadModel(saved('descriptors', 'assess_outcome', judgment=judgment, checks=['objective', 'activity']),
+                      saved('descriptors', 'lowest', field='molecular_weight'))
+    store = SQLiteAgentStateStore(tmp_path / 'priority.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [table]
+    answer, _ = run_web_turn(handler, question, history, 'owner')
+    assert answer['status'] == 'partial' and all(value in answer['content'] for value in (
+        '第 1 项 `CCO`', '第 2 项 `CCN`', '第 3 项 `CO`', '32.04', '优化目标', '实测活性')), answer
+    assert len(model.calls) == 1 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    answer, _ = run_web_turn(handler, '那就只比较分子量，最低的是哪一项？', history, 'owner')
+    assert answer['status'] == 'completed' and 'CO' in answer['content'] and '32.04' in answer['content'], answer
+    assert len(model.calls) == 2 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+def test_missing_preference_asks_for_a_criterion_without_prescribing_an_experiment():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    query = '如果只推进一个，你会选谁？'
+    read = saved('descriptors', 'assess_outcome', judgment='只推进一个', checks=['objective'])
+    view = read_displayed(WebTurnProjection(query, 'owner', [descriptor_table()]), read)
+    assert view['status'] == 'partial' and '优化目标' in view['content'] and '？' in view['content']
+    assert '实测' not in view['content']
+
+
 def test_outcome_read_requires_an_owned_table_and_a_quote_from_this_question():
     from src.web.displayed_science import read_displayed
     from src.web.web_business import WebTurnProjection

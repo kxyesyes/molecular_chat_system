@@ -858,6 +858,8 @@ def test_new_threshold_filter_reuses_complete_candidate_evidence():
 
 
 def test_optimization_choice_explains_limits_using_current_session_descriptors():
+    from src.web.displayed_science import read_displayed
+    from tests.agent.test_displayed_science_intent import saved
     from src.web.web_business import WebTurnProjection
     result = {'trace_id': 'choice-trace', 'tool_result_sequence': [
         observation('property_calculator', [
@@ -866,11 +868,13 @@ def test_optimization_choice_explains_limits_using_current_session_descriptors()
         ], 'property-evidence')]}
     evidence = accepted_candidate_evidence(result, '比较 CCO 和 CCN 的分子量、logP 和 TPSA。', SESSION)
     query = '根据刚才的性质，哪个分子更适合继续优化？还需要哪些证据？'
-    answer = WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]).followup(enable_tools=True)
+    read = saved('descriptors', 'assess_outcome', judgment='更适合继续优化', checks=['objective', 'activity'])
+    answer = read_displayed(WebTurnProjection(query, SESSION, [{'candidate_evidence': evidence}]), read)
     assert answer['status'] == 'partial'
     assert all(value in answer['content'] for value in ('CCO', 'CCN', '46.07', '45.08', '-0.001', '-0.035', '20.23', '26.02'))
-    assert all(value in answer['content'] for value in ('不能', '靶点', '活性', '实验'))
-    assert WebTurnProjection(query, 'other', [{'candidate_evidence': evidence}]).followup(enable_tools=True)['status'] == 'not_calculated'
+    assert all(value in answer['content'] for value in ('不足以确定', '优化目标', '靶点', '实测活性'))
+    foreign = read_displayed(WebTurnProjection(query, 'other', [{'candidate_evidence': evidence}]), read)
+    assert foreign['status'] == 'partial' and '46.07' not in foreign['content'] and 'CCN' not in foreign['content']
     assert WebTurnProjection(query + '再预测 CCO 的活性。', SESSION,
                              [{'candidate_evidence': evidence}]).followup(enable_tools=True) is None
 

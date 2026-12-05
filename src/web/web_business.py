@@ -1496,29 +1496,6 @@ class WebTurnProjection:
                         'candidates': [row['canonical_smiles'] for row in rows]}
                     return {'content': f'上一轮包含多个分子，请提供要查询 {property_question.group(1)} 的分子 SMILES。',
                             'status': 'rejected'}
-        choice = re.fullmatch(
-            r'根据(?:刚才|上一轮)的性质[，,]\s*哪(?:一)?个(?:分子|候选)更适合继续优化[？?]'
-            r'\s*还需要哪些证据[？?。]?', self.query.strip())
-        if choice:
-            evidence, rows = self._prior_candidate_rows()
-            if (len(rows) != 2
-                    or any(not isinstance(row, dict) or not isinstance(row.get('canonical_smiles'), str)
-                           or not isinstance(row.get('properties'), dict)
-                           or any(type(row['properties'].get(key)) not in (int, float)
-                                  or not math.isfinite(row['properties'][key]) for key in ('molecular_weight', 'logp'))
-                           or not any(source.get('tool_name') == 'property_calculator' and source.get('evidence_id')
-                                      for source in row.get('sources', [])) for row in rows)):
-                return {'content': '无法确认上一轮两个分子的已验证性质，请重新提供结构并计算。', 'status': 'not_calculated'}
-            lines = ['仅凭这些计算性质不能确定哪个分子更适合优化；需要先明确靶点和优化目标。']
-            for row in rows:
-                props = row['properties']
-                text = f"`{row['canonical_smiles']}`：分子量 {props['molecular_weight']:.2f} Da，logP {props['logp']:.3f}"
-                if type(props.get('tpsa')) in (int, float) and math.isfinite(props['tpsa']):
-                    text += f"，TPSA {props['tpsa']:.2f} Å²"
-                lines.append(text + '。')
-            lines.append('还需结合相同条件下的靶点活性与选择性实验、溶解度和渗透性、代谢稳定性、安全性以及合成可行性，再按项目目标权衡。')
-            self.entry['candidate_evidence'] = deepcopy(evidence)
-            return {'content': '\n\n'.join(lines), 'status': 'partial'}
         previous_rank = self.history[-1].get('reverse_target_evidence') if self.history else None
         if (previous_rank and previous_rank.get('session_id') != self.session_id
                 and _PRIOR_RESULT_REFERENCE.search(self.query)):

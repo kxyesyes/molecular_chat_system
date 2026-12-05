@@ -398,8 +398,9 @@ def read_displayed(projection, read):
                 elif named_fields or 'fields' in read:
                     values.append(f'{label} 缺少记录')
             lines.append(f"第 {i} 项 `{row['smiles']}`：" + ('；'.join(values) or '缺少可核对的描述符') + '。')
-        lines.append(f'这些计算性质不足以确定“{read["judgment"]}”，需要与该结局对应的实测证据。'
-                     + suggested_checks(read.get('checks', [])))
+        checks = read.get('checks', [])
+        limit = '。' if 'objective' in checks else '，需要与该结局对应的实测证据。'
+        lines.append(f'这些计算性质不足以确定“{read["judgment"]}”' + limit + suggested_checks(checks))
         return {'status': 'partial', 'content': '\n'.join(lines)}
     interpreting = op == 'comparison_scope'
     if interpreting:
