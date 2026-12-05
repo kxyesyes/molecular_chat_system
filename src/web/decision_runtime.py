@@ -2581,7 +2581,6 @@ class WebDecisionRuntime:
                 generation = turn.model_generation
                 projection = turn.scientific_projection
                 standalone_concept = False
-                first_web_response = None
                 if turn.tool_free_consultation:
                     await self._classify_tool_free_consultation(sender, turn, model, generation, handler._input_limit())
                 elif (self.full_web and turn.waiting is None and turn.scientific_plan is not None
@@ -2667,6 +2666,7 @@ class WebDecisionRuntime:
                         allocation_sender or _TurnSender(sender, turn), envelope,
                         model_selected=used_displayed_row and turn.scientific_plan.required_tools == ('drug_likeness_assessment',))
                     return
+                first_web_response = None
                 if turn.waiting is None:
                     if self.semantic:
                         prepared, context = await self._prepare_semantic(
