@@ -900,15 +900,19 @@ class WebDecisionRuntime:
             from .web_request import prepare_web_request
             prepare = prepare_web_request if self.full_web else prepare_decision_request
             frozen = metadata.get('task_requirements', {}).get('request', {}).get('metadata', {})
-            consultation_options = {}
-            if self.full_web and frozen.get('tool_free_consultation') is True:
-                consultation_options = {'tool_free_consultation': True, **{key: frozen[key]
-                    for key in ('prior_candidate_context', 'prior_target_context', 'prior_activity_context') if key in frozen}}
+            restored_options = {}
+            if self.full_web:
+                for key in ('tool_free_consultation', 'review_local_retrieval', 'local_search_topic_required'):
+                    if frozen.get(key) is True:
+                        restored_options[key] = True
+                if restored_options:
+                    restored_options.update({key: frozen[key] for key in (
+                        'prior_candidate_context', 'prior_target_context', 'prior_activity_context') if key in frozen})
             prepared = prepare(payload,
                 session_id=session_id, trace_id=trace_id,
                 references=self.references,
                 config_generation=web_request.get('config_generation'),
-                **({**consultation_options, 'history': web_request.get('memory', []),
+                **({**restored_options, 'history': web_request.get('memory', []),
                     'max_output_tokens': web_request['output_limit'],
                     'input_max_chars': web_request['input_max_chars'],
                     'history_max_chars': web_request['history_max_chars'],
@@ -1504,7 +1508,9 @@ class WebDecisionRuntime:
                                          binding_profile=prepared.binding_profile)
         prompt['content'] += (' Decide whether the user needs new local records, a clarification or a direct answer. '
             'A source mentioned as a topic does not itself request retrieval. If a local lookup is requested, '
-            'select rag_search using the offered step_ref. The server enforces the retrieval switch. '
+            'select rag_search using the offered step_ref. If the user requests local records but the topic '
+            'is missing, clarify with missing_fields=["local_search_topic"]. For other ambiguities ask '
+            'for their actual missing field. The server enforces the retrieval switch. '
             'Never claim a search has returned results before seeing its receipt.')
         ctx = prepared.context
         messages = history_prefix(prompt, envelope.query, ctx.memory, request_kind='chat')
@@ -2730,10 +2736,12 @@ class WebDecisionRuntime:
                                 raise
                         if (self.full_web and prepared is not None
                                 and (step := prepared.requirements.metadata.get('local_retrieval_step'))):
-                            from src.agent.contracts.decision import ToolDecision
+                            from src.agent.contracts.decision import ClarifyDecision, ToolDecision
                             response = await self._review_local_retrieval(handler, turn, envelope, prepared, step)
-                            if isinstance(response.decision, ToolDecision):
-                                prepared = prepare(execution_payload, **options)
+                            needs_topic = (isinstance(response.decision, ClarifyDecision)
+                                           and response.decision.missing_fields == ['local_search_topic'])
+                            if needs_topic or isinstance(response.decision, ToolDecision):
+                                prepared = prepare(execution_payload, local_search_topic_required=needs_topic, **options)
                             first_web_response = (turn.trace_id, envelope.query, response)
                         elif (self.full_web and (only_prediction or prepared.request_kind == 'chat' and turn.scientific_plan is None
                                 or conditional_selection and prepared.required_tools <= {'property_calculator', 'drug_likeness_assessment'})

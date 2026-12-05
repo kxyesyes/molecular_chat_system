@@ -80,18 +80,30 @@ def independent_read_clause(question):
     return question, ''
 
 
-def publication_search_in_scope(question):
+def retrieval_operations_in_scope(question, *, topic_reply=False):
+    """Check for independent operations without treating a scientific topic as an action."""
     positive = positive_intent_text(question)
-    if (database_sources(positive) - {'public'}
-            or external_operation_requested(question) or independent_read_clause(question)[1]):
+    if external_operation_requested(question) or independent_read_clause(question)[1]:
         return False
     if sum(bool(re.search(LOOKUP_ACTION, clause, re.I)) for clause in web_action_clauses(positive)) > 1:
+        return False
+    # Pi decides whether a standalone reply fills the pending topic. A title
+    # may start with a scientific verb; a later independent command still matters.
+    boundary = r'[。；;，,？?\n]|并且?|再|然后|同时|\b(?:and|then|also)\b'
+    if not topic_reply:
+        boundary = '^|' + boundary
+    return not re.search(r'(?:' + boundary + r')\s*'
+                         r'(?:(?:请|再|并|然后|帮我|帮忙|给我|继续|please\b)\s*)*'
+                         + '(?:' + SCIENTIFIC_EXECUTION_ACTION + '|' + CONTROLLED_ACTION.pattern + ')', positive, re.I)
+
+
+def publication_search_in_scope(question):
+    positive = positive_intent_text(question)
+    if database_sources(positive) - {'public'}:
         return False
     if existing_only_requested(question):
         if not _PUBLICATION_SOURCE.search(positive):
             return False
         if not _retrieval_restrictions_allow(question, _LOCAL_CORPUS):
             return False
-    return not re.search(r'(?:^|[。；;，,？?\n]|并且?|再|然后|同时|\b(?:and|then|also)\b)\s*'
-                         r'(?:(?:请|再|并|然后|帮我|帮忙|给我|继续|please\b)\s*)*'
-                         + '(?:' + SCIENTIFIC_EXECUTION_ACTION + '|' + CONTROLLED_ACTION.pattern + ')', positive, re.I)
+    return retrieval_operations_in_scope(question)

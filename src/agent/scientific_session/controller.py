@@ -573,6 +573,12 @@ class ScientificSession:
             system_message['content'] += (' B1: reverse observations expose record_references. '
                 'For target lookup from reverse use input_ref=evidence_id and record_ref from those descriptors. '
                 'ADMET/activity consume the whole molecular evidence batch. Never invent record handles.')
+        pending_local_topic = (binding and policy.is_web and required_tools == {'rag_search'}
+                               and context.metadata.get('local_search_topic_required') is True)
+        if pending_local_topic:
+            system_message['content'] += (' Use the supplied clarification only for the requested local retrieval. '
+                'If the topic is still missing, clarify. If the user withdraws or changes the operation, '
+                'use a chat finish with empty evidence_ids or ask for clarification. Never retrieve merely because a turn resumed.')
         model_system_message = system_message
         publication_search = (getattr(self.runtime, 'publication_search', None)
             if binding and policy.is_web and request_kind == 'chat' and not required_tools and continuation_id is None
@@ -1057,7 +1063,7 @@ class ScientificSession:
                                and isinstance(decision, (ClarifyDecision, FinishDecision))
                                and restored['proposals'][-1]['decision'].get('missing_fields') == ['target']
                                and activity_input_target(session) is not None)
-            if (binding and policy.is_web and request_kind == 'scientific'
+            if (binding and policy.is_web and request_kind == 'scientific' and not pending_local_topic
                     and (isinstance(decision, FinishDecision)
                          or supplied_target or (repeat_evaluation and isinstance(decision, ClarifyDecision)))):
                 # A Web workflow is compiled into an exact dependency graph.
@@ -1152,6 +1158,10 @@ class ScientificSession:
                     state.answer = '请补充活性预测靶点（PDE 或 BuChE），以继续本次任务。'
                 state.outcome = RunOutcome.PARTIAL if any(map(usable, session.results if binding else active_results(session))) else RunOutcome.REJECTED
                 state.stop_reason = 'clarification_required'
+            elif (pending_local_topic and restored is not None and not session.results
+                  and decision.response_kind == 'chat' and not decision.evidence_ids):
+                state.answer = '本次未检索本地知识库。'
+                state.outcome, state.stop_reason = RunOutcome.NOT_CALCULATED, 'local_search_not_performed'
             elif binding:
                 if decision.response_kind != request_kind:
                     raise DecisionBoundaryError('finish_kind_mismatch')

@@ -1,6 +1,7 @@
 import pytest
 
 from src.web.web_business import WebTurnProjection
+from tests.agent.test_web_decision_runtime import actual_app
 
 
 def _review_response(messages, pmid_fields=('abstract',)):
@@ -949,3 +950,99 @@ def test_first_turn_evidence_uses_only_source_results_within_the_model_budget(tm
     assert 'search_literature' in audit['decision_loop']['allowed_tools']
     assert history[-1]['literature_research']['candidates'][0]['pmid'] == '123'
     assert 'pubmed.ncbi.nlm.nih.gov/123/' in result['content'] and '尚无可核验的摘要解读' in result['content']
+
+
+@pytest.mark.parametrize('reconnect,topic,decision,should_search', [
+    (False, 'PRISMA 2020', 'tool', True),
+    (True, 'ADMET 与药代动力学综述', 'tool', True),
+    (False, '预测模型的校准', 'tool', True),
+    (False, 'PRISMA 2020，然后计算 CCO 的分子量', 'tool', False),
+    (False, '先不用查了', 'finish', False),
+    (True, '换成 PubMed 查 PRISMA 2020', 'tool', False),
+    (False, 'PRISMA 2020，并把结果导出到文件', 'tool', False),
+    (False, '只看已有记录，不要检索', 'tool', False),
+])
+def test_local_retrieval_clarification_uses_supplied_topic(actual_app, reconnect, topic, decision, should_search):
+    import asyncio
+    from src.agent.tooling.factory import build_tool_registry
+    from src.agent.tools.rag_search_tool import RAGSearchTool
+    from tests.agent.test_rag_tool_contract import InjectedService, record
+    from tests.agent.test_web_decision_runtime import ActualSocket, cookie_for, result_of
+
+    question = '请在本地知识库找一下资料，保留原始记录。'
+    requests = []
+    async def respond(payload):
+        query = payload['messages'][-1]['content']
+        requests.append(query)
+        if query == question:
+            return dict(version='1', action='clarify', question='想在本地资料里查什么主题？',
+                        missing_fields=['local_search_topic'])
+        if decision == 'finish':
+            return dict(version='1', action='finish', response_kind='chat', text='好的。', evidence_ids=[])
+        return dict(version='1', action='tool', tool_name='rag_search',
+                    arguments={'step_ref': 'rag_search'}, purpose='retrieve the clarified topic')
+
+    async def exercise():
+        service = InjectedService([record()])
+        async with actual_app(ordinary_policy=None, respond=respond) as app:
+            tool = build_tool_registry([RAGSearchTool(service)]).resolve('rag_search')
+            app.app.agent_tool_registry.register(tool)
+            cookie = await cookie_for(app.app)
+            async with ActualSocket(app.app, cookie) as socket:
+                await socket.ready()
+                pending = result_of(await socket.turn(dict(type='chat', message=question, enable_tools=False,
+                                                           enable_rag=True, rag_count=2)))
+                assert pending['metadata'].get('waiting_for_input') and not service.calls, pending
+                resume = dict(type='resume', trace_id=pending['trace_id'],
+                              continuation_id=pending['metadata']['continuation_id'], message=topic)
+                if not reconnect:
+                    result = result_of(await socket.turn(resume))
+            if reconnect:
+                async with ActualSocket(app.app, await cookie_for(app.app)) as foreign:
+                    await foreign.ready()
+                    await foreign.send(resume)
+                    assert (await foreign.receive())['code'] == 'continuation_unavailable'
+                async with ActualSocket(app.app, cookie) as socket:
+                    await socket.ready()
+                    result = result_of(await socket.turn(resume))
+                    await socket.send(resume)
+                    assert (await socket.receive())['code'] == 'continuation_unavailable'
+            assert requests == [question, topic]
+            if not should_search:
+                assert not service.calls and not result.get('tool_result_sequence')
+                if decision == 'finish':
+                    assert result['metadata']['stop_reason'] == 'local_search_not_performed'
+                return
+            assert result['status'] == 'completed', (result['status'], result['metadata'].get('stop_reason'))
+            assert [r['tool_name'] for r in result['tool_result_sequence']] == ['rag_search']
+            assert service.calls == [(question + '\n' + topic, 2)]
+    asyncio.run(exercise())
+
+
+def test_ordinary_local_corpus_clarification_stays_tool_free_after_reconnect(actual_app):
+    import asyncio
+    from tests.agent.test_web_decision_runtime import ActualSocket, cookie_for, result_of
+
+    question = '界面上的“本地知识库”如何命名更合适？'
+    requests = []
+    async def respond(payload):
+        query = payload['messages'][-1]['content']
+        requests.append(query)
+        if query == question:
+            return dict(version='1', action='clarify', question='这个名称给谁看？', missing_fields=['audience'])
+        return dict(version='1', action='finish', response_kind='chat', text='可以写作“本地资料库”。', evidence_ids=[])
+
+    async def exercise():
+        async with actual_app(ordinary_policy=None, respond=respond) as app:
+            cookie = await cookie_for(app.app)
+            async with ActualSocket(app.app, cookie) as first:
+                await first.ready()
+                pending = result_of(await first.turn(dict(type='chat', message=question, enable_rag=False)))
+                assert pending['metadata']['waiting_for_input']
+            async with ActualSocket(app.app, cookie) as second:
+                await second.ready()
+                result = result_of(await second.turn(dict(type='resume', trace_id=pending['trace_id'],
+                    continuation_id=pending['metadata']['continuation_id'], message='给本科生看。')))
+                assert result['status'] == 'completed' and '本地资料库' in result['final_answer']
+                assert not result.get('tool_result_sequence') and requests == [question, '给本科生看。']
+    asyncio.run(exercise())

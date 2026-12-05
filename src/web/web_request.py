@@ -38,7 +38,7 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
                         scientific_input_max_chars=None,
                         allow_molecular_clarification=False, prior_target_context=None,
                         prior_candidate_context=None, prior_activity_context=None, tool_free_consultation=False,
-                        implicit_records=None, review_local_retrieval=False,
+                        implicit_records=None, review_local_retrieval=False, local_search_topic_required=False,
                         descriptor_repeat_of=None, prediction_tool=None, prediction_smiles=(), prediction_rows=None,
                         prediction_row_count=None, target_accessions=None, repeat_evaluation=None, reviewed_card=None,
                         describe_literal_structures=False):
@@ -143,6 +143,8 @@ def prepare_web_request(payload, *, session_id, trace_id, references=None,
             allowed &= {'rag_search'}
         if not envelope.enable_rag:
             allowed -= {'rag_search'}
+        if local_search_topic_required:
+            context.metadata['local_search_topic_required'] = True
         if review_local_retrieval:
             from src.agent.contracts.retrieval_scope import database_sources
             from src.agent.planning.request_parsing import positive_intent_text
