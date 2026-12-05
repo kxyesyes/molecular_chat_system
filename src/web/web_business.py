@@ -17,7 +17,7 @@ from . import property_comparison
 from .decision_request import SOCIAL_TURN
 from .property_constraints import generation_constraint_report
 from .ranked_target_structures import rank_followup_kind, ranked_structure_followup
-from .result_readback import displayed_papers
+from .result_readback import clarify_paper_reference, displayed_papers
 from .scientific_obligations import OPTIMIZATION_INTERPRETATION, descriptor_rank_read
 
 
@@ -1079,13 +1079,6 @@ class WebTurnProjection:
             self.entry['literature_research'] = deepcopy(evidence)
             return {'content': research_abstract_message(source, self.query), 'status': 'partial',
                     'research_summary_source': source, 'source_research_question': self.query}
-        research_ordinal = re.fullmatch(
-            r'\s*(?:请)?第([一二三四五六七八九十1-9]|10)篇(?:论文|文献)?的摘要'
-            r'(?:说了什么|讲了什么|是什么|研究了什么)[？?。]?\s*', self.query)
-        if research_ordinal:
-            ordinal = research_ordinal[1]
-            index = int(ordinal) if ordinal.isdigit() else '一二三四五六七八九十'.index(ordinal) + 1
-            return self.paper_abstract(index)
         literature_followup = re.fullmatch(
             r'\s*第([一二三四五1-5])篇(?:是什么类型的文章|是什么类型)[？?]'
             r'\s*它的摘要研究了什么[？?。]?\s*', self.query)
@@ -1105,9 +1098,17 @@ class WebTurnProjection:
             heading = f"第 {index} 篇：[{article['title']}]({article['url']})（{article['year']}；{article['types']}）。"
             return {'content': heading + detail + ' 本次未自动总结全文；发表类型以数据库记录为准。',
                     'status': 'partial', 'summary_source': article.get('summary_source'), 'summary_heading': heading}
-        literature_offer = self.literature_search_offer(enable_tools, positive)
-        if literature_offer:
-            return literature_offer
+        papers = displayed_papers(self.history[-1], self.session_id) if self.history else None
+        has_paper_list = bool(papers and papers.get('candidates'))
+        if not has_paper_list:
+            missing_list = clarify_paper_reference(self.query, {})
+            if missing_list:
+                return missing_list
+        # With external tools disabled, an owned abstract is still available to Pi.
+        if enable_tools or not has_paper_list:
+            literature_offer = self.literature_search_offer(enable_tools, positive)
+            if literature_offer:
+                return literature_offer
         if self.concept_history is not None:
             return None  # The concept still needs an ordinary model response.
         from src.agent.candidate_evidence_followup import (endpoint_explanation_followup,

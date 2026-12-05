@@ -122,13 +122,13 @@ def test_research_ordinal_followup_uses_visible_owned_candidate_order():
                                {'pmid': '456', 'title': 'Second', 'year': '2002'}]}
     history = [{'literature_research': evidence}]
     projection = WebTurnProjection('第二篇论文的摘要说了什么？', 'session-a', history)
-    result = projection.followup(enable_tools=True)
+    result = projection.paper_abstract(2)
     assert result['research_summary_source'] == second
     assert 'Second' in result['content'] and 'PMID 456' in result['content']
     assert projection.entry['literature_research'] == evidence
-    foreign = WebTurnProjection('第二篇论文的摘要说了什么？', 'session-b', history).followup(enable_tools=True)
+    foreign = WebTurnProjection('第二篇论文的摘要说了什么？', 'session-b', history).paper_abstract(2)
     assert not foreign.get('research_summary_source') and '缺少' in foreign['content']
-    missing = WebTurnProjection('第三篇论文的摘要说了什么？', 'session-a', history).followup(enable_tools=True)
+    missing = WebTurnProjection('第三篇论文的摘要说了什么？', 'session-a', history).paper_abstract(3)
     assert not missing.get('research_summary_source') and '没有' in missing['content']
 
 

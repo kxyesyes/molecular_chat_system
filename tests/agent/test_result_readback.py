@@ -56,6 +56,54 @@ def test_paraphrased_paper_reference_uses_display_order_without_search(tmp_path)
     assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
+@pytest.mark.parametrize('question', [
+    '第二篇论文的摘要说了什么？',
+    '先别联网，列表里排第二的那篇，作者在摘要里到底考察了啥？',
+])
+@pytest.mark.parametrize('enable_tools', [True, False])
+def test_homepage_uses_native_paper_read_for_cached_abstract(tmp_path, question, enable_tools, monkeypatch):
+    from src.agent.contracts.decision import ToolDecision
+    from src.literature.europe_pmc import EuropePMCClient
+    from src.literature.summary_evidence import prepare_abstract
+
+    class Reader(ReadModel):
+        async def decide(self, messages, **kwargs):
+            if 'previously displayed result' not in messages[0]['content']:
+                return await super().decide(messages, **kwargs)
+            self.calls.append(messages)
+            decision = ToolDecision(version='1', action='tool', tool_name='read_displayed_result',
+                arguments=read('papers', 'abstract', 2), purpose='read the second displayed abstract')
+            return DecisionResponse(decision, None, 'paper-read', {})
+
+    def unexpected_search(*args, **kwargs):
+        pytest.fail('Reading a cached abstract started another search')
+
+    monkeypatch.setattr(EuropePMCClient, 'search', unexpected_search)
+    source = prepare_abstract({'pmid': '101', 'url': 'https://pubmed.ncbi.nlm.nih.gov/101/',
+        'abstract': 'The authors compared two published estimates.'})
+    papers = {'session_id': 'owner', 'attempts': [{'sources': [source]}],
+              'candidates': [{'pmid': '202', 'title': 'First listed'}, {'pmid': '101', 'title': 'Second listed'}]}
+    model = Reader({})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'paper.sqlite'), model)
+    history = [{'literature_research': papers}]
+    result, frames = run_web_turn(handler, question, history, 'owner', enable_tools=enable_tools)
+    reads = [json.loads(messages[-1]['content']) for messages in model.calls
+             if 'previously displayed result' in messages[0]['content']]
+    assert len(reads) == 1 and reads[0]['catalog']['papers']['pmids'] == ['202', '101']
+    assert 'Second listed' in result['content'] and 'PMID 101' in result['content']
+    assert 'The authors compared' in result['content'] and '202' not in result['content']
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+@pytest.mark.parametrize('history', [[], [{'literature_research': {
+    'session_id': 'someone-else', 'attempts': [], 'candidates': [{'pmid': '919', 'title': 'Other session'}]}}]])
+def test_numbered_abstract_without_owned_list_does_not_start_search(tmp_path, history):
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'paper.sqlite'), ReadModel({}))
+    result, frames = run_web_turn(handler, '第二篇论文的摘要说了什么？', history, 'owner')
+    assert '缺少本会话' in result['content'] and '919' not in result['content']
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
 def test_keyword_paper_search_uses_same_order_and_full_abstract_for_ordinal_reads(monkeypatch, tmp_path):
     from src.literature.europe_pmc import EuropePMCClient
     from src.web.result_readback import available_reads
@@ -72,13 +120,13 @@ def test_keyword_paper_search_uses_same_order_and_full_abstract_for_ordinal_read
     assert 'First result' in first.followup(enable_tools=True)['content']
     second = WebTurnProjection('第二篇论文的摘要说了什么？', 'owner', [first.entry])
     assert available_reads(second)['papers']['pmids'] == ['202', '101']
-    result = second.followup(enable_tools=True)
+    result = second.paper_abstract(2)
     assert result['summary_source']['abstract'] == 'This study examined Second result.'
     assert '101' in result['content'] and '202' not in result['content']
     assert requested == ['EGFR kinase']
     foreign = WebTurnProjection(second.query, 'other', [first.entry])
     assert 'papers' not in available_reads(foreign)
-    assert foreign.followup(enable_tools=True)['status'] == 'partial'
+    assert foreign.paper_abstract(2)['status'] == 'partial'
     history = []
     model = ReadModel(read('papers', 'abstract', 2), {})
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'keywords.sqlite'), model)
@@ -148,7 +196,7 @@ def test_numbered_paper_interpretation_is_grounded_in_selected_abstract():
     source = prepare_abstract({'pmid':'222', 'abstract':'This study measured enzyme binding in vitro.',
         'url':'https://pubmed.ncbi.nlm.nih.gov/222/'})
     prior = {'session_id':'owner', 'attempts':[{'sources':[source]}], 'candidates':[{'pmid':'222','title':'Paper'}]}
-    view = WebTurnProjection('第一篇论文的摘要说了什么？','owner',[{'literature_research':prior}]).followup(enable_tools=True)
+    view = WebTurnProjection('第一篇论文的摘要说了什么？','owner',[{'literature_research':prior}]).paper_abstract(1)
     assert view.get('summary_source') == source and 'PMID 222' in view['summary_heading']
 
 

@@ -189,7 +189,7 @@ _PROMPT = (
 
 
 async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_tokens, input_budget,
-                         local_view=False, review_tool=None):
+                         local_sources=(), review_tool=None):
     response = await ModelProviderAdapter(model, mode).request(
         [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
         timeout_seconds, system_message={'role': 'system', 'content': prompt},
@@ -199,9 +199,9 @@ async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_t
         return None
     if review_tool and isinstance(decision, ToolDecision) and decision.tool_name == review_tool:
         return decision.arguments
-    if local_view and isinstance(decision, ToolDecision) and decision.tool_name == 'read_displayed_result':
+    if local_sources and isinstance(decision, ToolDecision) and decision.tool_name == 'read_displayed_result':
         source = decision.arguments.get('source')
-        if set(decision.arguments) != {'route'} and (not isinstance(source, str) or source not in displayed_science.SOURCES):
+        if set(decision.arguments) != {'route'} and (not isinstance(source, str) or source not in local_sources):
             return None
         content = json.dumps(decision.arguments, ensure_ascii=False)
     elif isinstance(decision, FinishDecision) and decision.response_kind == 'chat' and not decision.evidence_ids:
@@ -281,7 +281,9 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         prompt += (' A list_ source has original displayed row identities in its named table. '
                    'Select field identity and the requested original number from its ordinals.')
     if 'papers' in catalog:
-        prompt += (' For an independent new search instead of a read of an article already listed, '
+        prompt += (' For a listed paper propose its abstract with action "tool", tool_name "read_displayed_result", '
+                   'and the same source, field, position, scope and remaining arguments. '
+                   'For an independent new search instead of a read of an article already listed, '
                    'return {"route":"new_work"}. Never select an earlier paper to answer a different topic.')
     if science and not only_science:
         prompt += ' ' + displayed_science.read_prompt(catalog, repair=repair)
@@ -313,7 +315,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         from src.agent.admet_readback import READ_INSTRUCTION
         prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
     read = await _read_decision(model, mode, prompt, payload,
-        timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget, local_view=bool(science))
+        timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget,
+        local_sources=(displayed_science.SOURCES | {'papers'}).intersection(catalog))
     if set(catalog) == {'admet'}:
         from src.agent.admet_readback import whole_table_sort
         sort = whole_table_sort(question, catalog['admet'])
@@ -446,13 +449,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     ordinals = source.get('ordinals')
     if ordinals is not None and read['position'] not in ordinals:
         return None
-    positions = []
-    for ordinal in re.finditer(r'(?P<back>倒数)?第\s*(?P<n>' + ORDINAL + r')', read_part):
-        position = ordinal_number(ordinal['n'])
-        if ordinal['back']:
-            position = (ordinals[-position] if ordinals is not None and 0 < position <= len(ordinals)
-                        else source['positions'] + 1 - position)
-        positions.append(position)
+    positions = _explicit_positions(read_part, source['positions'], ordinals)
     try:
         positions.extend(descriptor_positions(read_part, source['positions'], ordinals=ordinals))
     except ValueError:
@@ -496,16 +493,36 @@ async def review_descriptor_scope(model, mode, question, requested, published, *
     return {'source': 'unresolved_read', 'remaining': ''}
 
 
+def _explicit_positions(read_part, count, ordinals=None):
+    positions = []
+    for ordinal in re.finditer(r'(?P<back>倒数)?第\s*(?P<n>' + ORDINAL + r')', read_part):
+        position = ordinal_number(ordinal['n'])
+        if ordinal['back']:
+            position = (ordinals[-position] if ordinals is not None and 0 < position <= len(ordinals)
+                        else count + 1 - position)
+        positions.append(position)
+    return positions
+
+
 def clarify_paper_reference(question, catalog):
     """Keep a known displayed list available when a proposed reference cannot be bound."""
     from src.agent.scientific_session.web_requirements import external_operation_requested
     papers = catalog.get('papers')
-    if (not papers or not re.search(r'摘要|\babstract\b', question, re.I)
+    if (not re.search(r'摘要|\babstract\b', question, re.I)
             or not re.search(r'第\s*' + ORDINAL + r'|列表|\b(?:list|PMID)\b', question, re.I)
             or _CONDITION.search(question) or _NEXT_ACTION.search(question) or external_operation_requested(question)):
         return None
+    if not papers:
+        # A leading paper number identifies a missing list. A PMID or independent search
+        # can be resolved without any earlier list and still goes to the literature planner.
+        if re.match(r'\s*(?:请\s*)?(?:倒数)?第\s*' + ORDINAL + r'\s*篇', question):
+            return {'content': '缺少本会话可核对的文献列表，请先检索文献。', 'status': 'partial'}
+        return None
+    count = len(papers['pmids'])
+    if any(not 1 <= position <= count for position in _explicit_positions(question, count)):
+        return {'content': f'这份列表有 {count} 篇，没有对应序号的文献，请检查列表。', 'status': 'partial'}
     rows = '、'.join(f'{index}. PMID {pmid}' for index, pmid in enumerate(papers['pmids'], 1))
-    return {'content': f"这份列表有 {len(papers['pmids'])} 篇：{rows}。请回复“总结 PMID 编号的摘要”。",
+    return {'content': f"这份列表有 {count} 篇：{rows}。请回复“总结 PMID 编号的摘要”。",
             'status': 'partial'}
 
 
