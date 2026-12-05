@@ -481,7 +481,11 @@ def test_primary_search_filters_before_limit_and_does_not_stop_at_first_candidat
         return {'hit_count': len(articles), 'articles': articles}
     monkeypatch.setattr(EuropePMCClient, 'search', search)
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'primary-filter.sqlite'), model=Model())
-    complete, _ = run_web_turn(handler, '请检索原始研究文献，分析 EGFR T790M 对 ATP 竞争的影响。')
+    history = []
+    complete, _ = run_web_turn(handler, '请检索原始研究文献，分析 EGFR T790M 对 ATP 竞争的影响。', history, 'owner')
+    candidates = history[-1]['literature_research']['candidates']
+    assert all(row['types'] == 'research-article、Journal Article' for row in candidates)
+    assert '789' in [row['pmid'] for row in candidates]
     assert len(queries) == 2
     assert all('PUB_TYPE:research-article NOT PUB_TYPE:review' in q for q in queries)
     assert 'TITLE_ABS:"EGFR"' in queries[1] and 'TITLE_ABS:"T790M"' in queries[1]

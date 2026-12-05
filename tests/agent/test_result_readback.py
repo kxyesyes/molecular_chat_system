@@ -104,6 +104,67 @@ def test_numbered_abstract_without_owned_list_does_not_start_search(tmp_path, hi
     assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
+@pytest.mark.parametrize('query,fields', [
+    ('第二篇是什么类型的文章？它的摘要研究了什么？', ['publication_types', 'abstract']),
+    ('看清单里的第二条，只念一下数据库给它归的类。', ['publication_types']),
+    ('按第二条的分类标签和内容提要，分别给我看看。', ['publication_types', 'abstract']),
+])
+@pytest.mark.parametrize('type_record', [{'types': 'Journal Article'}, {}])
+def test_paper_fields_come_from_same_displayed_row(tmp_path, monkeypatch, query, fields, type_record):
+    from src.agent.contracts.decision import ToolDecision
+    from src.literature.europe_pmc import EuropePMCClient
+    from src.literature.summary_evidence import prepare_abstract
+
+    class Reader(ReadModel):
+        async def decide(self, messages, **kwargs):
+            if 'previously displayed result' not in messages[0]['content']:
+                return await super().decide(messages, **kwargs)
+            self.calls.append(messages)
+            proposal = {'source': 'papers', 'fields': fields, 'position': 2, 'scope': 'existing', 'remaining': ''}
+            decision = ToolDecision(version='1', action='tool', tool_name='read_displayed_result',
+                arguments=proposal, purpose='read the requested fields of the listed paper')
+            return DecisionResponse(decision, None, 'paper-fields', {})
+
+    monkeypatch.setattr(EuropePMCClient, 'search', lambda *a, **kw: pytest.fail('unexpected retrieval'))
+    source = prepare_abstract({'pmid': '101', 'url': 'https://pubmed.ncbi.nlm.nih.gov/101/',
+        'abstract': 'The authors compared two published estimates.'})
+    history = [{'literature_research': {'session_id': 'owner', 'attempts': [{'sources': [source]}],
+        'candidates': [{'pmid': '202', 'title': 'First paper', 'types': 'Review'},
+                       {'pmid': '101', 'title': 'Second paper', 'year': '2020', **type_record}]}}]
+    model = Reader({})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'paper_fields.sqlite'), model)
+    result, _ = run_web_turn(handler, query, history, 'owner', enable_tools=False)
+    message = result['content']
+    assert 'PMID 101' in message and 'Review' not in message
+    assert ('Journal Article' if type_record else '类型未返回') in message
+    assert ('The authors compared' in message) == ('abstract' in fields)
+    assert len(model.calls) == (2 if 'abstract' in fields else 1)
+
+
+def test_out_of_range_paper_type_read_keeps_list_for_correction(tmp_path):
+    papers = {'session_id': 'owner', 'attempts': [], 'candidates': [
+        {'pmid': '200', 'title': 'First', 'types': 'Review'},
+        {'pmid': '101', 'title': 'Second', 'types': 'Journal Article'}]}
+    model = ReadModel(read('papers', 'publication_types', 3), read('papers', 'publication_types', 2))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'correct_row.sqlite'), model)
+    history = [{'literature_research': papers}]
+    first, _ = run_web_turn(handler, '只读第三篇的发表类型。', history, 'owner')
+    assert '没有对应序号' in first['content'] and 'Journal Article' not in first['content']
+    second, _ = run_web_turn(handler, '我指的是第二篇。', history, 'owner')
+    assert 'PMID 101' in second['content'] and 'Journal Article' in second['content']
+    assert len(model.calls) == 2
+    catalog = json.loads(model.calls[1][-1]['content'])['catalog']['papers']
+    assert catalog['last_read'] == {'fields': ['publication_types']}
+    from src.web.result_readback import available_reads
+    from src.web.web_business import WebTurnProjection
+    question = '那它的摘要呢？'
+    current = available_reads(WebTurnProjection(question, 'owner', history))
+    assert current['papers']['last_read'] == {'pmid': '101', 'fields': ['publication_types']}
+    assert 'papers' not in available_reads(WebTurnProjection(question, 'other', history))
+    fresh = {'literature_research': {**papers, 'candidates': list(reversed(papers['candidates']))}}
+    assert 'last_read' not in available_reads(WebTurnProjection(question, 'owner', [*history, fresh]))['papers']
+
+
 def test_keyword_paper_search_uses_same_order_and_full_abstract_for_ordinal_reads(monkeypatch, tmp_path):
     from src.literature.europe_pmc import EuropePMCClient
     from src.web.result_readback import available_reads
@@ -120,13 +181,13 @@ def test_keyword_paper_search_uses_same_order_and_full_abstract_for_ordinal_read
     assert 'First result' in first.followup(enable_tools=True)['content']
     second = WebTurnProjection('第二篇论文的摘要说了什么？', 'owner', [first.entry])
     assert available_reads(second)['papers']['pmids'] == ['202', '101']
-    result = second.paper_abstract(2)
+    result = second.read_paper(2)
     assert result['summary_source']['abstract'] == 'This study examined Second result.'
     assert '101' in result['content'] and '202' not in result['content']
     assert requested == ['EGFR kinase']
     foreign = WebTurnProjection(second.query, 'other', [first.entry])
     assert 'papers' not in available_reads(foreign)
-    assert foreign.paper_abstract(2)['status'] == 'partial'
+    assert foreign.read_paper(2)['status'] == 'partial'
     history = []
     model = ReadModel(read('papers', 'abstract', 2), {})
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'keywords.sqlite'), model)
@@ -190,13 +251,47 @@ def test_paper_refresh_updates_one_row_without_replacing_list(monkeypatch, tmp_p
     assert set(s['abstract_sha256'] for s in saved) == {first['abstract_sha256'], prepare_abstract(latest)['abstract_sha256']}
 
 
+@pytest.mark.parametrize('fields,abstract', [
+    (['publication_types'], None),
+    (['publication_types', 'abstract'], None),
+    (['publication_types', 'abstract'], 'New abstract for the selected paper.'),
+])
+def test_paper_field_refresh_uses_one_pmid_and_retains_other_rows(tmp_path, monkeypatch, fields, abstract):
+    from src.literature.europe_pmc import EuropePMCClient
+    from src.literature.summary_evidence import prepare_abstract
+    old = prepare_abstract({'pmid': '456', 'url': 'https://pubmed.ncbi.nlm.nih.gov/456/',
+                            'abstract': 'Stale abstract from an earlier search.'})
+    history = [{'literature_research': {'session_id': 'owner', 'attempts': [{'sources': [old]}],
+        'candidates': [{'pmid': '123', 'title': 'First', 'types': 'Review'},
+                       {'pmid': '456', 'title': 'Second', 'types': 'Old category', 'excerpt': 'Old excerpt'}]}}]
+    requests = []
+    def search(self, query, **kwargs):
+        requests.append(query)
+        return {'articles': [{'pmid': '456', 'url': old['url'], 'title': 'Second',
+                              'publication_types': ['Clinical Trial'], 'abstract': abstract}]}
+    monkeypatch.setattr(EuropePMCClient, 'search', search)
+    proposal = dict(source='papers', fields=fields, position=2, scope='refresh', remaining='')
+    model = ReadModel(proposal, {})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'paper_refresh.sqlite'), model)
+    question = '重新查一下第二篇的发表类型' + ('和摘要。' if 'abstract' in fields else '。')
+    result, _ = run_web_turn(handler, question, history, 'owner')
+    assert requests == ['EXT_ID:456 AND SRC:MED'] and 'Clinical Trial' in result['content']
+    assert 'Old' not in result['content'] and 'Stale abstract' not in result['content']
+    assert ('尚未生成研究结论' in result['content']) == ('abstract' in fields and abstract is None)
+    assert ('New abstract' in result['content']) == bool(abstract)
+    candidates = history[-1]['literature_research']['candidates']
+    assert [c['types'] for c in candidates] == ['Review', 'Clinical Trial']
+    sources = [s for a in history[-1]['literature_research']['attempts'] for s in a['sources']]
+    assert (old in sources) == ('abstract' not in fields)
+
+
 def test_numbered_paper_interpretation_is_grounded_in_selected_abstract():
     from src.literature.summary_evidence import prepare_abstract
     from src.web.web_business import WebTurnProjection
     source = prepare_abstract({'pmid':'222', 'abstract':'This study measured enzyme binding in vitro.',
         'url':'https://pubmed.ncbi.nlm.nih.gov/222/'})
     prior = {'session_id':'owner', 'attempts':[{'sources':[source]}], 'candidates':[{'pmid':'222','title':'Paper'}]}
-    view = WebTurnProjection('第一篇论文的摘要说了什么？','owner',[{'literature_research':prior}]).paper_abstract(1)
+    view = WebTurnProjection('第一篇论文的摘要说了什么？','owner',[{'literature_research':prior}]).read_paper(1)
     assert view.get('summary_source') == source and 'PMID 222' in view['summary_heading']
 
 

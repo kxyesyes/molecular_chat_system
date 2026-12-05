@@ -1777,7 +1777,7 @@ class WebDecisionRuntime:
         used_displayed_row = False
         quantity_prediction = None
         if self.full_web and turn.waiting is None:
-            from .web_business import WebTurnProjection
+            from .web_business import WebTurnProjection, publication_type_label
             from src.agent.scientific_session.decision_execution import settle_owned_call
             envelope = validate_request_envelope(turn.payload,
                 session_id=sender.scope['agent_session_id'], trace_id=turn.trace_id)
@@ -2235,7 +2235,8 @@ class WebDecisionRuntime:
                                 raise asyncio.CancelledError()
                             sources = select_research_sources(literature['articles'], primary_only=followup['primary_only'])
                             source_ids = {source['pmid'] for source in sources}
-                            candidates = [{'pmid': article['pmid'], 'title': article['title'], 'year': article.get('year')}
+                            candidates = [{'pmid': article['pmid'], 'title': article['title'], 'year': article.get('year'),
+                                           'types': publication_type_label(article)}
                                           for article in literature['articles']
                                           if article.get('pmid') in source_ids and isinstance(article.get('title'), str)
                                           and not contains_secret_material(article['title'])]
@@ -2385,18 +2386,18 @@ class WebDecisionRuntime:
                     if turn.cancel_event.is_set():
                         raise asyncio.CancelledError()
                     if literature is None:
-                        followup['content'] = '文献服务暂不可用，未能核对该 PMID 的摘要。'
+                        followup['content'] = '文献服务暂不可用，未能核对该 PMID 的记录。'
                     else:
                         records = [(article, prepare_abstract(article)) for article in literature['articles']
                                    if article['pmid'] == pmid]
                         article, source = next(((article, source) for article, source in records if source), (None, None))
-                        if article is None and records and followup.get('research_metadata_requested'):
+                        paper_read = followup.get('paper_read')
+                        if article is None and records and (paper_read or followup.get('research_metadata_requested')):
                             article = records[0][0]
-                        if source is None:
-                            followup['content'] = f'未找到 PMID {pmid} 的可用摘要，无法核对研究结论。'
-                        else:
+                        if source or paper_read and article:
                             research = projection.entry.setdefault('literature_research',
                                 {'session_id': envelope.session_id, 'attempts': []})
+                        if source and (not paper_read or 'abstract' in paper_read[1]):
                             replaced = False
                             for attempt in research['attempts']:
                                 for index, old in enumerate(attempt['sources']):
@@ -2406,6 +2407,21 @@ class WebDecisionRuntime:
                             if not replaced:
                                 research['attempts'].append({'search_query': f'EXT_ID:{pmid} AND SRC:MED',
                                                              'sources': [source]})
+                        if paper_read and article:
+                            position, fields = paper_read
+                            candidate = research['candidates'][position - 1]
+                            if 'publication_types' in fields:
+                                candidate['types'] = publication_type_label(article)
+                            if 'abstract' in fields:
+                                candidate.pop('excerpt', None)
+                                if source is None:
+                                    for attempt in research['attempts']:
+                                        attempt['sources'] = [s for s in attempt['sources'] if s['pmid'] != pmid]
+                            followup = projection.read_paper(position, fields, evidence=research)
+                        elif source is None:
+                            followup['content'] = f'未找到 PMID {pmid} 的可用记录。' if paper_read else (
+                                f'未找到 PMID {pmid} 的可用摘要，无法核对研究结论。')
+                        else:
                             followup['research_summary_source'] = source
                             followup['content'] = research_abstract_message(source, followup['source_research_question'])
                             if isinstance(article.get('title'), str) and not contains_secret_material(article['title']):

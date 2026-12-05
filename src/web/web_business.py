@@ -74,6 +74,13 @@ _DOCKING_PREPARATION_ADVICE = ('已提供受体 PDB 编号和配体 SMILES，但
     '本次未检索或准备结构，也未执行对接；对接评分不能直接等同于实验亲和力。')
 
 
+def publication_type_label(article):
+    from src.system.scientific_public_data import public_scientific_data
+    kinds = '、'.join(html.escape(value).replace('[', '［').replace(']', '］').replace('`', r'\`')
+                     for value in article.get('publication_types', [])) or '类型未返回'
+    return '类型请查看原文' if public_scientific_data(kinds)[1] else kinds
+
+
 def research_abstract_message(source, question):
     identifiers = re.findall(r'(?<![A-Za-z0-9])[A-Za-z]{1,4}[0-9]{1,5}[A-Za-z]{1,3}(?![A-Za-z0-9])', question)
     missing = list(dict.fromkeys(identifier for identifier in identifiers
@@ -990,10 +997,7 @@ class WebTurnProjection:
                     title = f"PubMed {article['pmid']}（标题请查看原文）"
                 title = html.escape(title).replace('[', '［').replace(']', '］').replace('`', r'\`')
                 year = article['year'] or '年份未返回'
-                kinds = '、'.join(html.escape(value).replace('[', '［').replace(']', '］').replace('`', r'\`')
-                                 for value in article['publication_types']) or '类型未返回'
-                if public_scientific_data(kinds)[1]:
-                    kinds = '类型请查看原文'
+                kinds = publication_type_label(article)
                 lines.append(f"{index}. [{title}]({article['url']})（{year}；{kinds}）")
                 abstract = article.get('abstract') or ''
                 words = abstract.split()
@@ -1079,25 +1083,6 @@ class WebTurnProjection:
             self.entry['literature_research'] = deepcopy(evidence)
             return {'content': research_abstract_message(source, self.query), 'status': 'partial',
                     'research_summary_source': source, 'source_research_question': self.query}
-        literature_followup = re.fullmatch(
-            r'\s*第([一二三四五1-5])篇(?:是什么类型的文章|是什么类型)[？?]'
-            r'\s*它的摘要研究了什么[？?。]?\s*', self.query)
-        if literature_followup:
-            evidence = self.history[-1].get('literature_evidence') if self.history else None
-            if not isinstance(evidence, dict) or not self.session_id or evidence.get('session_id') != self.session_id:
-                return {'content': '缺少本会话可核对的文献列表，请先检索文献。', 'status': 'partial'}
-            articles = evidence.get('articles')
-            digit = literature_followup[1]
-            index = int(digit) if digit.isdigit() else '一二三四五'.index(digit) + 1
-            if not isinstance(articles, list) or not 1 <= index <= len(articles):
-                return {'content': '上一轮没有对应序号的文献，请检查列表。', 'status': 'partial'}
-            article = articles[index - 1]
-            excerpt = html.escape(article['excerpt']).replace('[', '［').replace(']', '］').replace('`', r'\`')
-            detail = f'摘要摘录：{excerpt}' if excerpt else '摘要摘录不可用，请查看原文。'
-            self.entry['literature_evidence'] = deepcopy(evidence)
-            heading = f"第 {index} 篇：[{article['title']}]({article['url']})（{article['year']}；{article['types']}）。"
-            return {'content': heading + detail + ' 本次未自动总结全文；发表类型以数据库记录为准。',
-                    'status': 'partial', 'summary_source': article.get('summary_source'), 'summary_heading': heading}
         papers = displayed_papers(self.history[-1], self.session_id) if self.history else None
         has_paper_list = bool(papers and papers.get('candidates'))
         if not has_paper_list:
@@ -2116,31 +2101,53 @@ class WebTurnProjection:
         return {'content': '文献证据暂不可用，本次未生成有来源的结论。', 'status': 'partial',
                 'research_question': self.query, 'primary_only': '原始' in positive}
 
-    def paper_abstract(self, index, *, fetch=False, refresh=False):
-        evidence = displayed_papers(self.history[-1], self.session_id) if self.history else None
-        if evidence is None:
+    def read_paper(self, index, fields=('abstract',), *, fetch=False, refresh=False, evidence=None):
+        if evidence is None and self.history:
+            evidence = displayed_papers(self.history[-1], self.session_id)
+        if not evidence or evidence.get('session_id') != self.session_id:
             return {'content': '缺少本会话可核对的文献列表，请先检索文献。', 'status': 'partial'}
+        self.entry['literature_research'] = deepcopy(evidence)
+        focus = {'fields': list(fields)}
+        self.entry['literature_research']['last_read'] = focus
         candidates = evidence.get('candidates', [])
         if not isinstance(candidates, list) or not 1 <= index <= len(candidates):
             return {'content': '上一轮没有对应序号的文献，请检查列表。', 'status': 'partial'}
         candidate = candidates[index - 1]
-        pmid = candidate['pmid']
-        self.entry['literature_research'] = deepcopy(evidence)
-        from src.literature.summary_evidence import prepare_abstract
-        sources = [source for attempt in evidence.get('attempts', []) for source in attempt.get('sources', [])
-                   if source.get('pmid') == pmid and prepare_abstract(source) == source]
-        if refresh or not sources:
-            if fetch and isinstance(pmid, str) and re.fullmatch(r'[1-9][0-9]{0,11}', pmid):
-                return {'content': f'正在核对第 {index} 篇的摘要。', 'status': 'partial',
-                        'research_lookup_pmid': pmid, 'source_research_question': self.query}
-            return {'content': f'第 {index} 篇的摘要不可用，尚未生成研究结论。', 'status': 'partial'}
+        pmid = candidate.get('pmid')
+        if not isinstance(pmid, str) or not re.fullmatch(r'[1-9][0-9]{0,11}', pmid):
+            return {'content': '这条文献缺少可核对的 PMID。', 'status': 'partial'}
+        focus['pmid'] = pmid
         title = html.escape(candidate['title']).replace('[', '［').replace(']', '］').replace('`', r'\`')
         heading = f'第 {index} 篇：{title}（PMID {pmid}）。'
-        excerpt = ' '.join(sources[0]['abstract'].split()[:25])[:250]
+        types_requested = 'publication_types' in fields
+        kinds = candidate.get('types') or '类型未返回'
+        if types_requested:
+            year = candidate.get('year')
+            year_text = f'{year}；' if isinstance(year, str) and re.fullmatch(r'[0-9]{4}', year) else ''
+            heading += f' [PubMed](https://pubmed.ncbi.nlm.nih.gov/{pmid}/)（{year_text}{kinds}）。'
+        complete_type = not types_requested or kinds not in ('类型未返回', '类型请查看原文')
+        from src.literature.summary_evidence import prepare_abstract
+        abstract = 'abstract' in fields
+        source = next((s for attempt in evidence.get('attempts', []) for s in attempt.get('sources', [])
+                       if s.get('pmid') == pmid and prepare_abstract(s) == s), None) if abstract else None
+        if fetch and (refresh or abstract and not source and not candidate.get('excerpt')):
+            lookup = {'content': f'正在核对第 {index} 篇的文献记录。', 'status': 'partial',
+                      'research_lookup_pmid': pmid, 'source_research_question': self.query}
+            if types_requested:
+                lookup['paper_read'] = (index, fields)
+            return lookup
+        if not abstract:
+            return {'content': heading, 'status': 'completed' if complete_type else 'partial'}
+        excerpt = ' '.join(source['abstract'].split()[:25])[:250] if source else candidate.get('excerpt')
+        if not excerpt:
+            return {'content': heading + ' 摘要不可用，尚未生成研究结论。', 'status': 'partial'}
         safe = html.escape(excerpt).replace('[', '［').replace(']', '］').replace('`', r'\`')
-        return {'content': heading + '\n\n摘要原文摘录：' + safe, 'status': 'partial',
-                'summary_source': sources[0], 'summary_heading': heading,
-                'research_summary_source': sources[0], 'source_research_question': self.query}
+        answer = {'content': heading + '\n\n摘要原文摘录：' + safe, 'status': 'partial'}
+        if source:
+            answer.update(summary_source=source, summary_heading=heading)
+            if complete_type:
+                answer.update(research_summary_source=source, source_research_question=self.query)
+        return answer
 
     def _retain_activity_selection(self):
         previous = self.history[-1]

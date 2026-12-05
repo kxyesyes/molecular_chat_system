@@ -76,14 +76,14 @@ def test_literature_ordinal_uses_only_owned_search_results(monkeypatch):
     assert '1.' in result['content'] and '2.' in result['content']
     query = '第二篇是什么类型的文章？它的摘要研究了什么？'
     history = [projection.entry]
-    answer = WebTurnProjection(query, 'session-a', history).followup(enable_tools=True)
+    answer = WebTurnProjection(query, 'session-a', history).read_paper(2, ['publication_types', 'abstract'])
     assert 'Second study' in answer['content'] and '456' in answer['content']
     assert 'Journal Article' in answer['content'] and 'This study investigates' in answer['content']
-    assert '摘要摘录' in answer['content'] and '未自动总结' in answer['content']
+    assert '摘要原文摘录' in answer['content'] and '2024' in answer['content']
     assert answer['summary_source']['pmid'] == '456'
     assert answer['summary_source']['abstract'] == 'This study investigates kinase interactions in a cellular model.'
     assert 'First study' not in answer['content']
-    foreign = WebTurnProjection(query, 'session-b', history).followup(enable_tools=True)
+    foreign = WebTurnProjection(query, 'session-b', history).read_paper(2, ['publication_types', 'abstract'])
     assert '456' not in foreign['content'] and foreign['status'] == 'partial'
     assert WebTurnProjection(query + '请执行对接。', 'session-a', history).followup(enable_tools=True) is None
 
@@ -122,13 +122,13 @@ def test_research_ordinal_followup_uses_visible_owned_candidate_order():
                                {'pmid': '456', 'title': 'Second', 'year': '2002'}]}
     history = [{'literature_research': evidence}]
     projection = WebTurnProjection('第二篇论文的摘要说了什么？', 'session-a', history)
-    result = projection.paper_abstract(2)
+    result = projection.read_paper(2)
     assert result['research_summary_source'] == second
     assert 'Second' in result['content'] and 'PMID 456' in result['content']
-    assert projection.entry['literature_research'] == evidence
-    foreign = WebTurnProjection('第二篇论文的摘要说了什么？', 'session-b', history).paper_abstract(2)
+    assert projection.entry['literature_research'] == {**evidence, 'last_read': {'fields': ['abstract'], 'pmid': '456'}}
+    foreign = WebTurnProjection('第二篇论文的摘要说了什么？', 'session-b', history).read_paper(2)
     assert not foreign.get('research_summary_source') and '缺少' in foreign['content']
-    missing = WebTurnProjection('第三篇论文的摘要说了什么？', 'session-a', history).paper_abstract(3)
+    missing = WebTurnProjection('第三篇论文的摘要说了什么？', 'session-a', history).read_paper(3)
     assert not missing.get('research_summary_source') and '没有' in missing['content']
 
 
@@ -292,6 +292,11 @@ def test_web_runtime_uses_configured_model_for_selected_abstract(monkeypatch, tm
         def __init__(self): self.calls = []
         async def decide(self, messages, **kwargs):
             self.calls.append(messages)
+            if 'previously displayed result' in messages[0]['content']:
+                return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                    text=json.dumps({'source': 'papers', 'fields': ['publication_types', 'abstract'],
+                        'position': 1, 'scope': 'existing', 'remaining': ''}), evidence_ids=[]),
+                    None, 'paper-read', {})
             text = json.dumps({'claims': [{'text': '研究考察了激酶相互作用。',
                 'quote': 'This study investigates kinase interactions'}]}, ensure_ascii=False)
             return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
@@ -306,6 +311,6 @@ def test_web_runtime_uses_configured_model_for_selected_abstract(monkeypatch, tm
     run_web_turn(handler, '检索文献：EGFR kinase', history=history, session='s')
     complete, _ = run_web_turn(handler, '第一篇是什么类型的文章？它的摘要研究了什么？',
                                history=history, session='s')
-    assert len(model.calls) == 1
+    assert len(model.calls) == 2 and 'Journal Article' in complete['content']
     assert '研究考察了激酶相互作用' in complete['content'] and 'pubmed.ncbi.nlm.nih.gov/456/' in complete['content']
     assert '核对' in complete['content']

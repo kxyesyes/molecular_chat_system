@@ -49,6 +49,14 @@ def test_existing_only_never_authorizes_fetch_for_missing_paper_or_structure(sco
     assert answer['status'] == 'partial' and not answer.get('research_lookup_pmid')
 
 
+@pytest.mark.parametrize('fields', [[], ['claims'], ['abstract', 'abstract'], 'abstract', [{}]])
+def test_paper_fields_must_be_distinct_members_of_the_published_catalog(fields):
+    question = '请读第一篇的发表类型。'
+    view = WebTurnProjection(question, 'owner', [papers('101')])
+    request = dict(source='papers', fields=fields, position=1, scope='existing', remaining='')
+    assert propose(question, request, result_readback.available_reads(view)) is None
+
+
 def test_wrong_paper_id_or_dropped_compound_operation_is_not_an_authorized_read():
     for question in ('告诉我 PMID 999 的摘要。', '第一篇论文的摘要说了什么？另外查询 P06276。',
                      'Summarise the second paper.', '比较第一篇和第二篇的摘要。'):
