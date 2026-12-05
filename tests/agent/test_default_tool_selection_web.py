@@ -88,6 +88,42 @@ def test_cached_comparison_cannot_substitute_different_rows(actual_app, followup
     asyncio.run(run())
 
 
+def test_homepage_separates_reading_a_previous_value_from_an_independent_run(actual_app):
+    async def run():
+        inspect = '你提过可以重新计算。我这次只想看现有表里第二项的 logP。'
+        repeat = '请用同一个结构和参数独立跑一遍以复核第二项的 logP。'
+        async def respond(payload):
+            request = json.loads(payload['messages'][-1]['content'])
+            if 'catalog' in request and 'question' in request:
+                if request['question'] == repeat:
+                    name, args = 'request_new_work', {'request_ref': repeat}
+                else:
+                    name, args = 'read_displayed_result', dict(source='descriptors', operation='values',
+                                                               positions=[2], field='logp', remaining='')
+                return dict(version='1', action='tool', tool_name=name, arguments=args, purpose='解析本轮请求')
+            if 'proposed_view' in request:
+                return chat_decision(json.dumps({'intent': 'read_existing'}))
+            return dict(version='1', action='tool', tool_name='property_calculator', purpose='计算指定分子的性质',
+                        arguments={'subject_ids': list(request['subjects'])})
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                initial = result_of(await socket.turn({'message': 'CCO 和 CCN，谁更重？'}))
+                assert initial['status'] == 'completed', initial['final_answer']
+                original, = initial['tool_result_sequence']
+                assert [r['smiles'] for r in original['data']] == ['CCO', 'CCN']
+                shown = result_of(await socket.turn({'message': inspect}))
+                assert shown['status'] == 'completed' and 'CCN' in shown['final_answer'], shown['final_answer']
+                assert not bundle.app.agent_state_store.get_tool_executions(shown['trace_id'])
+                fresh = result_of(await socket.turn({'message': repeat}))
+                assert fresh['status'] == 'completed', fresh['final_answer']
+                receipt, = fresh['tool_result_sequence']
+                assert receipt['tool_name'] == 'property_calculator'
+                assert [row['smiles'] for row in receipt['data']] == ['CCN']
+                assert len(bundle.app.agent_state_store.get_tool_executions(fresh['trace_id'])) == 1
+    asyncio.run(run())
+
+
 def test_ordinary_chat_ordinal_without_any_displayed_table(actual_app):
     async def run():
         async with actual_app(ordinary_policy=None) as bundle:

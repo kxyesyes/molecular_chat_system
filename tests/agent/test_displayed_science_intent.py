@@ -577,6 +577,20 @@ def test_real_receipt_always_asks_pi_before_the_old_single_table_shortcut(tmp_pa
     assert 'CCN' in complete['content'] and len(model.calls) == 1
 
 
+def test_past_calculation_mention_allows_reading_the_current_value(tmp_path):
+    query = '你提过可以重新计算。我这次只想看现有表里第二项的 logP。'
+    model = ReadModel(saved('descriptors', 'values', [2], field='logp'),
+                      {'intent': 'read_existing'})
+    store = SQLiteAgentStateStore(tmp_path / 'past-calculation.sqlite')
+    handler = make_web_handler([], store, model)
+    record = descriptor_table()
+    record['batch_property_evidence']['tool_version'] = '1'
+    result, _ = run_web_turn(handler, query, [record], 'owner')
+    assert result['status'] == 'completed' and '-0.0348' in result['content'], result
+    assert 'CCN' in result['content'] and 'CCO' not in result['content']
+    assert len(model.calls) == 2 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
 def test_versioned_read_cannot_take_over_a_new_calculation(tmp_path):
     from src.web.result_readback import propose_read
     import asyncio

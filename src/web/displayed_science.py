@@ -43,8 +43,13 @@ def read_prompt(catalog, *, repair=False):
         shape('target', 'lookup', fields=['function', 'resolution'])
     if 'target_batch' in catalog:
         shape('target_batch', 'lookup', [1], fields=['function', 'experimental'])
-    return ('Resolve a reference to a previously displayed result. Propose one local view with action "tool", '
-            'tool_name "read_displayed_result", arguments containing the chosen object below, and a short purpose. '
+    return ('Resolve a reference to a previously displayed result. First choose between reading the table and '
+            'asking the planner for new work. A row can be the INPUT '
+            'to a new computation. For a requested fresh run, including independent verification using the same '
+            'inputs, propose action "tool", tool_name "request_new_work", with arguments {"request_ref":'
+            '"<exact words requesting execution>"}. For an existing result propose action "tool", tool_name '
+            '"read_displayed_result", arguments containing the selected local view, and a short purpose. '
+            'Choose using the current request as a whole, including qualifications about earlier work. '
             'This is a read proposal only. The server computes all values. Do not invent a value or write an answer. '
             + ('The preceding proposal did not bind a view. Choose the table, the FIRST operation and its field/position, '
                'then copy any other requested operation into remaining. ' if repair else '')
@@ -92,7 +97,7 @@ def read_prompt(catalog, *, repair=False):
             'catalog has no previous table. Otherwise omit batch. Positions use original one-based numbering. '
             'For an implicit ordinal quote row_ref. Activity conversion uses unit μM or nM. '
             'rank_consistent uses the entire activity batch, ranks accepted predictions and explains excluded rows. '
-            'For a new task, changed entity, rerun, or general explanation return {"route":"new_work"}. '
+            'For other new tasks, changed entities or general explanations return {"route":"new_work"}. '
             'For an ambiguous reference return {"route":"clarify"}.')
 
 

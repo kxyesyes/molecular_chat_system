@@ -2028,7 +2028,7 @@ class WebDecisionRuntime:
                     async def resolve_read(question, available, *, needs_verified):
                         nonlocal repaired_read
                         from functools import partial
-                        propose = partial(propose_read, reserve_basis_review=lambda: self._reserve_display_review(turn))
+                        propose = partial(propose_read, reserve_review=lambda: self._reserve_display_review(turn))
                         candidate = await self._literature_model_request(handler, turn, propose, question,
                             available, timeout_seconds=30, max_tokens=400)
                         if not candidate and 'activity' in available:

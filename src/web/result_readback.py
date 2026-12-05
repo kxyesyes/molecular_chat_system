@@ -199,6 +199,13 @@ async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_t
         return None
     if review_tool and isinstance(decision, ToolDecision) and decision.tool_name == review_tool:
         return decision.arguments
+    if local_view and isinstance(decision, ToolDecision) and decision.tool_name == 'request_new_work':
+        from src.agent.planning.request_parsing import positive_intent_text
+        ref = decision.arguments.get('request_ref')
+        if (set(decision.arguments) == {'request_ref'} and isinstance(ref, str) and 0 < len(ref.strip()) <= 500
+                and ref in payload['question'] and ref in positive_intent_text(payload['question'])):
+            return {'route': 'new_work'}
+        return {'route': 'clarify'}
     if local_view and isinstance(decision, ToolDecision) and decision.tool_name == 'read_displayed_result':
         source = decision.arguments.get('source')
         if set(decision.arguments) != {'route'} and (not isinstance(source, str) or source not in displayed_science.SOURCES):
@@ -267,6 +274,22 @@ def descriptor_subject_conflict(question, rows, *, existing_only):
     return None
 
 
+async def review_display_intent(model, mode, question, read, **limits):
+    """Resolve a disagreement about using an existing result. This review cannot dispatch a tool."""
+    prompt = ('Does the current request call for a result already recorded or newly produced work? '
+              'Consider the complete request, including quoted, historical and hypothetical actions. '
+              'Use read_existing to inspect the stored result, new_work to request a fresh computation, '
+              'or clarify if both are requested or the intent is unclear. Call review_display_intent '
+              'with exactly {"intent":"read_existing"|"new_work"|"clarify"}.')
+    reply = await _read_decision(model, mode, prompt, {'question': question, 'proposed_view': read},
+                                 review_tool='review_display_intent', **limits)
+    if reply == {'intent': 'read_existing'}:
+        return read
+    if reply == {'intent': 'new_work'} and not _EXISTING.search(question):
+        return {'source': 'new_work', 'remaining': ''}
+    return {'source': 'unresolved_read', 'remaining': ''}
+
+
 async def repair_assessment_basis(model, mode, question, read, offered, **limits):
     """Rebind just the columns of a read. Rows, table, outcome and remaining work stay fixed."""
     groups = {}
@@ -306,7 +329,7 @@ async def repair_assessment_basis(model, mode, question, read, offered, **limits
     return None
 
 
-async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget, reserve_basis_review=None):
+async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget, reserve_review=None):
     if contains_secret_material(question):
         return None
     catalog = dict(catalog)
@@ -358,15 +381,6 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         sort = whole_table_sort(question, catalog['admet'])
         if sort:
             return sort
-    if (set(catalog) == {'descriptors'} and not (focus_previous or bound_previous)
-            and qualifier and re.fullmatch(r'(?:只|仅)?(?:读|看|查看|使用)?(?:已有|现有|当前|本批)(?:的)?表格?', qualifier)):
-        from .property_comparison import DescriptorQuestion
-        cell = DescriptorQuestion.parse(question[len(qualifier):].lstrip(' ，,；;'))
-        if cell and cell.subject and cell.metric in catalog['descriptors']['fields']:
-            positions = catalog['descriptors'].get('matched_positions', {}).get(cell.subject, [])
-            if len(positions) == 1:
-                return dict(source='descriptors', operation='values', field=cell.metric, positions=positions,
-                            scope='existing', remaining='')
     if read is None:
         return None
     if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or 'papers' in catalog):
@@ -380,6 +394,15 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         return {'source': 'new_work', 'remaining': ''}
     if read == {'route': 'clarify'} and science:
         return {'source': 'unresolved_read', 'remaining': ''}
+    if (set(catalog) == {'descriptors'} and not (focus_previous or bound_previous)
+            and qualifier and re.fullmatch(r'(?:只|仅)?(?:读|看|查看|使用)?(?:已有|现有|当前|本批)(?:的)?表格?', qualifier)):
+        from .property_comparison import DescriptorQuestion
+        cell = DescriptorQuestion.parse(question[len(qualifier):].lstrip(' ，,；;'))
+        if cell and cell.subject and cell.metric in catalog['descriptors']['fields']:
+            positions = catalog['descriptors'].get('matched_positions', {}).get(cell.subject, [])
+            if len(positions) == 1:
+                return dict(source='descriptors', operation='values', field=cell.metric, positions=positions,
+                            scope='existing', remaining='')
     previous = read.pop('batch', None) if isinstance(read, dict) else None
     if qualifier and not (previous or bound_previous or focus_previous) and read.get('source') in displayed_science.SOURCES:
         return None
@@ -476,8 +499,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                 return conflict
         if (read['source'] == 'descriptors' and read['operation'] == 'assess_outcome'
                 and not displayed_science.assessment_matches_question(read, read_part)):
-            if (read['judgment'] in read_part and read['basis'] and reserve_basis_review is not None
-                    and reserve_basis_review()):
+            if (read['judgment'] in read_part and read['basis'] and reserve_review is not None
+                    and reserve_review()):
                 read = await repair_assessment_basis(model, mode, read_part, read, source,
                     timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
             else:
@@ -486,7 +509,14 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                 return {'source': 'unresolved_read', 'remaining': ''}
         if previous and not bound_previous:
             read['batch'] = previous
-        return None if displayed_science.FRESH.search(positive_intent_text(read_part)) else read
+        if displayed_science.FRESH.search(positive_intent_text(read_part)):
+            if reserve_review is None:
+                return None
+            if remaining or not reserve_review():
+                return {'source': 'unresolved_read', 'remaining': ''}
+            return await review_display_intent(model, mode, read_part, read,
+                timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+        return read
     if read['source'] == 'rank_list':
         return read
     if read['source'] == 'admet':
