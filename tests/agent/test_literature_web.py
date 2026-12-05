@@ -740,7 +740,8 @@ def test_editorial_question_can_finish_in_one_ordinary_decision(tmp_path, monkey
 
 
 @pytest.mark.parametrize('rag_enabled', [True, False])
-@pytest.mark.parametrize('question', ['界面上的“本地知识库”五个字应该怎么翻译？', '只解释什么是 RAG。'])
+@pytest.mark.parametrize('question', ['界面上的“本地知识库”五个字应该怎么翻译？', '只解释什么是 RAG。',
+                                      '把在本地知识库里查 CCO 这句话译成英文。'])
 def test_local_corpus_mention_can_finish_without_retrieval(tmp_path, monkeypatch, rag_enabled, question):
     from src.agent.contracts.decision import FinishDecision
     from src.agent.decision_transport import DecisionResponse

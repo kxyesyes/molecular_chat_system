@@ -664,6 +664,12 @@ def compile_web_requirements(context, *, allowed_tools):
                 and not context.active_skill and context.resolved_molecule is None
                 and policy.name == 'rag_search' and database_sources(positive_intent_text(context.query)) == {'local'}
                 and not missing_lookup and len(plan.steps) == 1):
+            # A submitted molecular lookup with retrieval switched off already has
+            # a definitive outcome. Keep its structure out of model requests.
+            if (not caps.get('rag', True)
+                    and re.match(r'\s*(?:请\s*|please\s+)?' + LOOKUP_ACTION, context.query, re.I)
+                    and InputValidator().analyze_molecular_input(context.query).valid_smiles):
+                raise ValueError('rag_disabled')
             # The source binds one possible action. A model choice is still needed before
             # the same original request is compiled with the actual retrieval obligation.
             plan, dependencies = WorkflowPlan('ordinary_chat', [], {'local_retrieval_step': plan.steps[0].name}), {}
