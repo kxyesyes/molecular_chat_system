@@ -1964,12 +1964,8 @@ class WebDecisionRuntime:
             if initial_catalog and not (identities or separate_clause or qualified_table):
                 from src.agent.activity_evidence_inspection import inspection_request
                 from src.agent.evidence_followup import activity_conversion, named_activity_request
-                from .property_comparison import DescriptorQuestion
-                if ('activity' in initial_catalog and (inspection_request(envelope.query) is not None
-                        or activity_conversion(envelope.query) or named_activity_request(envelope.query))
-                        or set(initial_catalog) == {'descriptors'}
-                        and len(initial_catalog['descriptors']['rows']) == 1
-                        and DescriptorQuestion.parse(envelope.query)):
+                if 'activity' in initial_catalog and (inspection_request(envelope.query) is not None
+                        or activity_conversion(envelope.query) or named_activity_request(envelope.query)):
                     model_first = False
             if (followup is None and not model_first and envelope.reference is None and envelope.selection is None
                     and selected_activity_values_requested(envelope.query)):

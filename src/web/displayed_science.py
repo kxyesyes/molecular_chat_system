@@ -53,7 +53,8 @@ def read_prompt(catalog, *, repair=False):
             'uses operation identity; it needs no descriptor field. Use [] for a whole-table ranking. '
             'For activity, inspect reads the classification, regression, and their consistency for one candidate. '
             'Use rank_consistent only to rank candidates, never to answer whether one prediction is consistent. '
-            'For multiple properties of one molecule use values with fields in the requested order. When the row '
+            'For one molecule use values with fields in the requested order. Keep requested descriptor IDs even if '
+            'a column is missing from the table so its absence can be reported. When the row '
             'is unspecified leave positions empty so the server can resolve the current row or ask which one. '
             'For the same read on another row, reuse previous_fields from this table. '
             'For descriptors, difference is an absolute gap; for a signed change use subtract with '
@@ -207,8 +208,8 @@ def valid(read, offered):
         if op == 'values' and 'fields' in read:
             fields = read['fields']
             return (set(read) == keys | {'fields'} and len(positions) <= 1 and isinstance(fields, list)
-                    and 0 < len(fields) <= len(offered['fields'])
-                    and all(isinstance(k, str) and k in offered['fields'] for k in fields)
+                    and 0 < len(fields) <= len(FIELDS)
+                    and all(isinstance(k, str) and k in FIELDS for k in fields)
                     and len(set(fields)) == len(fields))
         if op == 'subtract':
             return (set(read) == keys | {'field', 'minuend', 'subtrahend'} and read['field'] in offered['fields']
@@ -269,15 +270,17 @@ def read_descriptor_cells(projection, fields, position=None):
     missing = False
     for key in fields:
         label, unit = FIELDS[key]
-        raw = raw_descriptor_values([row], key)
-        value = raw[0] if raw else row.get(key)
+        value = row.get(key)
         if finite_number(value):
+            raw = raw_descriptor_values([row], key)
+            if raw:
+                value = raw[0]
             if len(fields) == 1:
                 lines.append(f"{label}：第 {position} 项 {row['smiles']}（{value:.6g}{unit}）")
             else:
                 lines.append(f'{label} {value:.6g}{unit}')
         else:
-            lines.append(f'{label}缺少已核验数值')
+            lines.append(f'本行没有可读的{label}数值')
             missing = True
     if batch:
         metric = fields[0] if len(fields) == 1 else None
