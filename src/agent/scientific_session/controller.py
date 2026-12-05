@@ -581,20 +581,11 @@ class ScientificSession:
                 'use a chat finish with empty evidence_ids or ask for clarification. Never retrieve merely because a turn resumed.')
         model_system_message = system_message
         publication_search = (getattr(self.runtime, 'publication_search', None)
-            if binding and policy.is_web and request_kind == 'chat' and not required_tools and continuation_id is None
+            if binding and policy.is_web and request_kind == 'chat' and not required_tools
             and context.metadata.get('capabilities', {}).get('scientific_tools') is True else None)
         pi_tool_names = sorted(adapters)
         if publication_search is not None:
-            from src.literature.research import SEARCH_PROPOSAL_INSTRUCTIONS
             pi_tool_names.append('search_literature')
-            search_tool = {'name': 'search_literature', 'available': None, 'description':
-                'Retrieve biomedical publications when the user asks for sources now. For advice on how to search, '
-                'answer normally. This searches public records, not the local knowledge base. A paper mentioned '
-                'as a topic does not itself request retrieval. Send a tool decision when searching. '
-                'If the subject of a claim is missing, ask for it. ' + SEARCH_PROPOSAL_INSTRUCTIONS}
-            model_system_message = decision_system_message(request_kind, required_tools, [*catalog, search_tool],
-                model_requirements, ordinary_capabilities=ordinary_capabilities,
-                binding_profile=self.runtime.binding_profile)
         if repeat_evaluation:
             # Keep adapter versions in the checkpoint catalog. Give the provider
             # complete protocol arguments even before it has seen a tool call.
@@ -624,7 +615,7 @@ class ScientificSession:
             try:
                 replay = await owned(lambda: validate_continuation(self.runtime, session, fingerprint,
                     continuation_id, clarified_query, requirements=requirements, adapters=adapters,
-                    required_tools=required_tools, prefix=prefix, cap_deadline=cap_restored_deadline,
+                    required_tools=required_tools, prefix=prefix, pi_tool_names=pi_tool_names, cap_deadline=cap_restored_deadline,
                     check_deadline=check_deadline))
                 # Recheck current closure on the original saved head immediately
                 # before the sole claim. No live lifecycle authority exists yet.
@@ -841,6 +832,25 @@ class ScientificSession:
             return {'toolCall': {'id': 'repair-' + state.decision_id,
                 'name': 'protocol_feedback', 'arguments': {'feedback': feedback}}}
 
+        if publication_search is not None and restored is not None:
+            # Replay the original Pi catalog. The verified pending field governs dispatch on this turn.
+            from src.agent.contracts.retrieval_scope import publication_search_in_scope
+            topic_requested = all(step['decision'].get('missing_fields') == ['publication_topic']
+                                  for step in restored['proposals'])
+            if not topic_requested or not all(publication_search_in_scope(reply, topic_reply=True)
+                                              for reply in session.input_queries[1:]):
+                publication_search = None
+        if publication_search is not None:
+            from src.literature.research import SEARCH_PROPOSAL_INSTRUCTIONS
+            search_tool = {'name': 'search_literature', 'available': None, 'description':
+                'Retrieve biomedical publications when the user asks for sources now. For advice on how to search, '
+                'answer normally. This searches public records, not the local knowledge base. A paper mentioned '
+                'as a topic does not itself request retrieval. Send a tool decision when searching. '
+                'If a requested search lacks a subject, clarify with missing_fields=["publication_topic"]. '
+                'For other questions use their actual missing fields. ' + SEARCH_PROPOSAL_INSTRUCTIONS}
+            model_system_message = decision_system_message(request_kind, required_tools, [*catalog, search_tool],
+                model_requirements, ordinary_capabilities=ordinary_capabilities,
+                binding_profile=self.runtime.binding_profile)
         next_system_message = model_system_message
         admitted_query = getattr(self.runtime, 'admitted_activity_query', None)
 
@@ -1138,7 +1148,7 @@ class ScientificSession:
                     raise DecisionBoundaryError('tool_forbidden_by_task')
                 if publication_search is not None and decision.tool_name == 'search_literature':
                     from src.literature.research import research_plan
-                    publication_plan = research_plan(context.query, decision.arguments)
+                    publication_plan = research_plan('\n'.join(session.input_queries), decision.arguments)
                     if not publication_plan or not publication_plan.get('query'):
                         raise DecisionBoundaryError('invalid_dynamic_binding')
                 elif decision.tool_name not in adapters:

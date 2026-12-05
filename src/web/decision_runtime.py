@@ -236,6 +236,7 @@ class _Waiting:
     intent_requests: int | None = None
     decision_requests: int | None = None
     selection_model_requests: int = 0
+    publication_search_offered: bool = False
 
 
 def _subjects(context, tools):
@@ -926,7 +927,8 @@ class WebDecisionRuntime:
                 return None
             return _Waiting(context, prepared, continuation_id,
                 self._clock() + remaining, tuple(queries),
-                selection_model_requests=selection_requests)
+                selection_model_requests=selection_requests,
+                publication_search_offered='search_literature' in metadata.get('decision_loop', {}).get('allowed_tools', ()))
         except (DecisionAdmissionError, DecisionBoundaryError, KeyError, TypeError,
                 ValueError, OverflowError):
             return None
@@ -2783,21 +2785,28 @@ class WebDecisionRuntime:
                 if available_requests < 1:
                     raise DecisionAdmissionError('model_budget_exhausted')
                 publication_search = None
-                if (self.full_web and turn.waiting is None and prepared.request_kind == 'chat' and envelope.enable_tools
-                        and not (turn.tool_free_consultation or envelope.reference or envelope.selection
-                                 or turn.scientific_plan or projection.mixed_execution_query or projection.concept_history)
-                        and context.query == envelope.query):
-                    from .result_readback import publication_search_in_scope
-                    if publication_search_in_scope(envelope.query):
+                if self.full_web and prepared.request_kind == 'chat' and context.metadata['capabilities']['scientific_tools']:
+                    from src.agent.contracts.retrieval_scope import publication_search_in_scope
+                    if turn.waiting is not None:
+                        offer_publications = turn.waiting.publication_search_offered
+                    else:
+                        offer_publications = (not (turn.tool_free_consultation or envelope.reference or envelope.selection
+                            or turn.scientific_plan or projection.mixed_execution_query or projection.concept_history)
+                            and context.query == envelope.query and publication_search_in_scope(context.query))
+                    if offer_publications:
                         from .publication_search import search_publications
                         from src.literature.research import request_research_synthesis
 
                         async def publication_search(plan, reserve_model, reserve_search):
+                            question = '\n'.join(queries)
+                            if turn.scientific_projection is None:
+                                from .web_business import WebTurnProjection
+                                turn.scientific_projection = WebTurnProjection(queries[0], context.session_id, [])
                             async def synthesize(sources):
-                                return await request_research_synthesis(model, self.wire_mode, envelope.query, sources,
+                                return await request_research_synthesis(model, self.wire_mode, question, sources,
                                     max_tokens=min(1200, handler._model_max_tokens(model)), reserve_model=reserve_model,
                                     input_budget={'max_chars': handler._input_limit(), 'history_max_chars': 0, 'history': []})
-                            return await search_publications(plan, projection, worker_owner=turn.worker_owner,
+                            return await search_publications(plan, turn.scientific_projection, worker_owner=turn.worker_owner,
                                 check_turn=lambda: self._check_publication_turn(turn), synthesize=synthesize,
                                 reserve_search=reserve_search)
                 loop = PiAgentRuntime(model, self.registry, self.store,
@@ -2867,7 +2876,8 @@ class WebDecisionRuntime:
                         and type(result.metadata.get('continuation_id')) is str):
                     waiting = _Waiting(frozen_context, prepared,
                         result.metadata['continuation_id'], bridge_returned_at + _WEB_WAITING_TTL_SECONDS, queries,
-                        selection_model_requests=turn.selection_model_requests)
+                        selection_model_requests=turn.selection_model_requests,
+                        publication_search_offered=publication_search is not None)
                     if self.semantic:
                         try:
                             checkpoint = turn.admission_exchange.verify(trace_id=turn.trace_id,

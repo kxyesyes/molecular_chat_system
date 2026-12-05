@@ -97,7 +97,7 @@ def retrieval_operations_in_scope(question, *, topic_reply=False):
                          + '(?:' + SCIENTIFIC_EXECUTION_ACTION + '|' + CONTROLLED_ACTION.pattern + ')', positive, re.I)
 
 
-def publication_search_in_scope(question):
+def publication_search_in_scope(question, *, topic_reply=False):
     positive = positive_intent_text(question)
     if database_sources(positive) - {'public'}:
         return False
@@ -106,4 +106,4 @@ def publication_search_in_scope(question):
             return False
         if not _retrieval_restrictions_allow(question, _LOCAL_CORPUS):
             return False
-    return retrieval_operations_in_scope(question)
+    return retrieval_operations_in_scope(question, topic_reply=topic_reply)

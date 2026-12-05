@@ -1046,3 +1046,105 @@ def test_ordinary_local_corpus_clarification_stays_tool_free_after_reconnect(act
                 assert result['status'] == 'completed' and '本地资料库' in result['final_answer']
                 assert not result.get('tool_result_sequence') and requests == [question, '给本科生看。']
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('reconnect,field,topic,expected', [
+    (False, 'publication_topic', '关于咖啡因', '"caffeine"'),
+    (True, 'publication_topic', 'PRISMA 2020', 'PRISMA 2020'),
+    (False, 'audience', '关于咖啡因', None),
+    (False, 'publication_topic', '只用已有记录，不要检索', None),
+    (True, 'publication_topic', '改在本地知识库找 PRISMA 2020', None),
+])
+def test_publication_clarification_retains_only_requested_source(actual_app, monkeypatch, reconnect, field, topic, expected):
+    import asyncio
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.test_web_decision_runtime import ActualSocket, cookie_for, result_of
+
+    question = '帮我找几篇公开论文，只要原始研究。' if field == 'publication_topic' else '论文清单的界面文案怎么写更合适？'
+    queries, searches = [], []
+    async def decide(payload):
+        query = payload['messages'][-1]['content']
+        queries.append(query)
+        if query == question:
+            return dict(version='1', action='clarify', question='请说一下主题或受众。', missing_fields=[field])
+        if field == 'audience':
+            return dict(version='1', action='finish', response_kind='chat', evidence_ids=[], text='可以用“论文索引”。')
+        args = {'query_ref': 'PRISMA 2020'} if 'PRISMA' in topic else {'terms': ['caffeine'], 'title_terms': []}
+        return dict(version='1', action='tool', tool_name='search_literature',
+                    arguments={'delivery': 'list', 'primary_ref': '原始研究', **args}, purpose='list sources')
+
+    def search(self, query, *, limit):
+        searches.append((query, limit))
+        return {'hit_count': 1, 'articles': [{'pmid': '123', 'title': 'Example publication', 'year': '2020',
+            'url': 'https://pubmed.ncbi.nlm.nih.gov/123/', 'publication_types': [], 'abstract': None}]}
+    monkeypatch.setattr(EuropePMCClient, 'search', search)
+
+    async def exercise():
+        async with actual_app(ordinary_policy=None, respond=decide) as app:
+            cookie = await cookie_for(app.app)
+            async with ActualSocket(app.app, cookie) as sock:
+                await sock.ready()
+                pending = result_of(await sock.turn(dict(type='chat', message=question, enable_tools=True)))
+                assert pending['metadata'].get('waiting_for_input') and not searches, pending
+                resume = dict(type='resume', trace_id=pending['trace_id'],
+                              continuation_id=pending['metadata']['continuation_id'], message=topic)
+                if not reconnect:
+                    result = result_of(await sock.turn(resume))
+            if reconnect:
+                async with ActualSocket(app.app, await cookie_for(app.app)) as foreign:
+                    await foreign.ready()
+                    await foreign.send(resume)
+                    assert (await foreign.receive())['code'] == 'continuation_unavailable'
+                async with ActualSocket(app.app, cookie) as sock:
+                    await sock.ready()
+                    result = result_of(await sock.turn(resume))
+                    await sock.send(resume)
+                    assert (await sock.receive())['code'] == 'continuation_unavailable'
+            if expected:
+                assert result['status'] == 'completed', (result['status'], result['metadata'].get('stop_reason'))
+                assert 'Example publication' in result['final_answer']
+                assert searches == [(f'({expected}) AND PUB_TYPE:research-article NOT PUB_TYPE:review', 5)]
+            else:
+                assert not searches
+                if field == 'audience':
+                    assert result['status'] == 'completed' and '论文索引' in result['final_answer']
+            assert queries == [question, topic]
+    asyncio.run(exercise())
+
+
+def test_editorial_clarification_cannot_acquire_paper_search_by_relabeling_its_next_question(actual_app, monkeypatch):
+    import asyncio
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.test_web_decision_runtime import ActualSocket, cookie_for, result_of
+
+    question = '帮我给公开论文清单起个标题。'
+    audience = '给本科生。'
+    topic = 'PRISMA 2020'
+    requests = []
+    async def decide(payload):
+        text = payload['messages'][-1]['content']
+        requests.append(text)
+        if text != topic:
+            return dict(version='1', action='clarify', question='给谁看？' if text == question else '清单谈什么？',
+                        missing_fields=['audience' if text == question else 'publication_topic'])
+        return dict(version='1', action='tool', tool_name='search_literature',
+                    arguments={'delivery': 'list', 'query_ref': topic}, purpose='retrieve papers')
+    searches = []
+    def search(self, query, *, limit):
+        searches.append(query)
+        return {'hit_count': 0, 'articles': []}
+    monkeypatch.setattr(EuropePMCClient, 'search', search)
+
+    async def exercise():
+        async with actual_app(ordinary_policy=None, respond=decide) as app:
+            cookie = await cookie_for(app.app)
+            async with ActualSocket(app.app, cookie) as sock:
+                await sock.ready()
+                result = result_of(await sock.turn(dict(type='chat', message=question, enable_tools=True)))
+                for reply in (audience, topic):
+                    assert result['metadata'].get('waiting_for_input'), result
+                    result = result_of(await sock.turn(dict(type='resume', message=reply, trace_id=result['trace_id'],
+                        continuation_id=result['metadata']['continuation_id'])))
+                assert requests == [question, audience, topic]
+                assert not searches and result['metadata']['stop_reason'] == 'tool_not_authorized'
+    asyncio.run(exercise())
