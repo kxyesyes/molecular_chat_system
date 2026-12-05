@@ -855,11 +855,85 @@ def test_acknowledgement_carries_admet_focus_only_for_its_owner(evidence):
     assert 'candidate_evidence' not in WebTurnProjection.readback_facts([selected.entry], 'other')
 
 
+@pytest.mark.parametrize('focus', [False, True], ids=['consultation', 'table'])
+@pytest.mark.parametrize('phrasing,format_fields,expected', [
+    ('保存的每一位照抄给我，别截短。', {'precision': 'stored'}, '0.4000712345678912'),
+    ('不用完整精度，别显示那么多位。', {}, '0.40007123'),
+    ('给我小数点后四位就行。', {'precision': 4}, '0.4001'),
+], ids=['stored', 'declined', 'decimal-places'])
+def test_current_turn_selects_the_display_precision(actual_app, evidence, focus, phrasing, format_fields, expected):
+    question = '第二项 DILI，' + phrasing
+    value = 0.4000712345678912
+    read = dict(source='admet', field='value', endpoints=['DILI'], positions=[2],
+                scope='existing', remaining='', **format_fields)
+    async def respond(payload):
+        return chat_decision(json.dumps(read))
+    async def run():
+        async with actual_app(ordinary_policy=None, respond=respond) as app:
+            async with ActualSocket(app.app, await cookie_for(app.app)) as socket:
+                await socket.ready()
+                sender, = app.app.decision_runtime.sockets
+                evidence['session_id'] = sender.scope['agent_session_id']
+                evidence['candidates'][1]['admet']['endpoints']['DILI']['value'] = value
+                if focus:
+                    evidence['read_focus'] = {'positions': [2], 'endpoints': ['DILI']}
+                sender.scientific_memory[:] = [{'candidate_evidence': evidence}]
+                frames = await socket.turn({'message': question, 'enable_rag': False})
+                assert frames[-1]['status'] == 'completed', frames[-1]['content']
+                assert f'为 {expected}。' in frames[-1]['content']
+                assert 'CCN' in frames[-1]['content'] and 'CCO' not in frames[-1]['content']
+                retained = sender.scientific_memory[-1]['candidate_evidence']['candidates']
+                assert retained[1]['admet']['endpoints']['DILI']['value'] == value
+                assert len(app.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('precision', [True, -1, 17, 2.5, '4', {}, None])
+def test_read_rejects_invalid_precision(precision):
+    from src.agent.admet_readback import valid_admet_read
+    read = dict(source='admet', field='value', positions=[1], endpoints=['DILI'],
+                scope='existing', remaining='', precision=precision)
+    assert not valid_admet_read(read)
+
+
+def test_read_uses_original_cells_for_a_formatted_difference(evidence):
+    from src.web.result_readback import read_result
+    from src.web.web_business import WebTurnProjection
+    query = '第二项减去第一项，整段只给账面上的数字。'
+    read = dict(source='admet', field='subtract', positions=[2, 1], endpoints=['DILI'],
+                scope='existing', remaining='', minuend=2, subtrahend=1, precision=4, values_only=True)
+    evidence['candidates'][0]['admet']['endpoints']['DILI']['value'] = 0.400049
+    evidence['candidates'][1]['admet']['endpoints']['DILI']['value'] = 0.400051
+    view = WebTurnProjection(query, 'owner', [{'candidate_evidence': evidence}])
+    answer = read_result(view, read, enable_tools=False)
+    assert '= 0.0000。' in answer['content']
+    assert '最高' not in answer['content']
+
+
+@pytest.mark.parametrize('selection,expected', [
+    (dict(mention=2, position=2, endpoint='DILI'), '第二项为 0.400071234。'),
+    (dict(mention=2, position=3, endpoint='DILI'), '第二项为 0.400071。'),
+    (dict(mention=2, position=2, endpoint='hERG'), '第二项为 0.400071。'),
+])
+def test_matching_rounded_scores_need_a_verified_cell_and_mention(evidence, selection, expected):
+    from src.agent.admet_readback import format_prediction_prose
+    from tests.agent.test_result_readback import ReadModel
+    rows = evidence['candidates']
+    rows[0]['admet']['endpoints']['DILI']['value'] = 0.400071213
+    rows[1]['admet']['endpoints']['DILI']['value'] = 0.400071234
+    model = ReadModel(dict(precision='stored', cells=[selection]))
+    answer = '假设界限为 0.400071。第二项为 0.400071。'
+    result = asyncio.run(format_prediction_prose(model, 'native', '把第二项的每位照抄给我。', answer, rows,
+        timeout_seconds=3, max_tokens=250, input_budget=None, reserve=None))
+    assert result == '假设界限为 0.400071。' + expected
+    assert len(model.calls) == 1
+
+
 def test_explicit_ordinal_wins_over_incorrect_model_row_and_honors_full_precision(evidence):
     from src.web.web_business import WebTurnProjection
     evidence['candidates'][1]['admet']['endpoints']['DILI']['value'] = .4000712345678912
     turn = WebTurnProjection('第二个的 DILI 是多少？保留完整精度。', 'owner', [{'candidate_evidence': evidence}])
-    answer = turn.read_admet('value', ['DILI'], [1])
+    answer = turn.read_admet('value', ['DILI'], [1], precision='stored')
     assert '.4000712345678912' in answer['content'] and 'CCO' not in answer['content']
 
 
@@ -923,7 +997,7 @@ def test_explicit_values_only_format_omits_comparison(evidence):
     from src.web.web_business import WebTurnProjection
     turn = WebTurnProjection('按第二个、第一个的顺序，只列 DILI 数值，不要比较。', 'owner',
                              [{'candidate_evidence': evidence}])
-    answer = turn.read_admet('compare', ['DILI'], [2, 1])
+    answer = turn.read_admet('compare', ['DILI'], [2, 1], values_only=True)
     assert all(term in answer['content'] for term in ('0.40007', '0.40008'))
     assert not any(term in answer['content'] for term in ('最高', '最低'))
 
@@ -933,7 +1007,7 @@ def test_values_only_keeps_explicit_endpoint_sort(evidence, direction, labels):
     from src.web.web_business import WebTurnProjection
     turn = WebTurnProjection(f'所有候选按 DILI {direction}排列，只列出数值。', 'owner',
                              [{'candidate_evidence': evidence}])
-    answer = turn.read_admet('compare', ['DILI'], [1, 2], directions=['lower' if direction == '升序' else 'higher'])
+    answer = turn.read_admet('compare', ['DILI'], [1, 2], values_only=True, directions=['lower' if direction == '升序' else 'higher'])
     assert answer['status'] == 'completed'
     assert answer['content'].index(f'候选 {labels[0]}') < answer['content'].index(f'候选 {labels[1]}')
     assert direction in answer['content'] and not any(term in answer['content'] for term in ('最高', '最低'))

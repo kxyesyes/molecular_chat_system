@@ -1195,16 +1195,23 @@ class ScientificSession:
                         state.answer, state.outcome, state.stop_reason = decision.text, RunOutcome.COMPLETED, 'model_finished'
                         prior = context.metadata.get('prior_candidate_context') or {}
                         if policy.is_web and prior.get('admet_reads'):
-                            from src.agent.admet_readback import consultation_read, review_model_source, valid_admet_read
+                            from src.agent.admet_readback import (
+                                consultation_read, format_prediction_prose, review_model_source, valid_admet_read,
+                            )
+                            budget = dict(timeout_seconds=min(30, (state.deadline - clock()) / 2),
+                                          max_tokens=context.metadata.get('decision_output_limit', 1500),
+                                          input_budget={'max_chars': context.metadata.get('decision_input_max_chars', 24000),
+                                                        'history_max_chars': 0, 'history': []}, reserve=reserve_model)
                             read = consultation_read(decision.text)
                             if read and valid_admet_read(read) and not read['remaining'] and 'model_source_ref' in read:
-                                checked = await review_model_source(self.runtime.model, self.runtime.mode, context.query, read,
-                                    timeout_seconds=min(30, (state.deadline - clock()) / 2),
-                                    max_tokens=context.metadata.get('decision_output_limit', 1500),
-                                    input_budget={'max_chars': context.metadata.get('decision_input_max_chars', 24000),
-                                                  'history_max_chars': 0, 'history': []}, reserve=reserve_model)
+                                checked = await review_model_source(self.runtime.model, self.runtime.mode, context.query,
+                                                                    read, **budget)
                                 await boundary()
                                 state.answer = json.dumps(checked, ensure_ascii=False, separators=(',', ':'))
+                            elif read is None and not decision.text.lstrip().startswith(('{', '[')):
+                                state.answer = await format_prediction_prose(self.runtime.model, self.runtime.mode,
+                                    context.query, decision.text, prior.get('candidates', ()), **budget)
+                                await boundary()
                 else:
                     state.task_acceptance = await acceptance(decision.evidence_ids)
                     state.answer = await owned(lambda: render_bound(resolver,

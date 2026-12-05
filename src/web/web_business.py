@@ -599,7 +599,8 @@ class WebTurnProjection:
         return self.read_admet(read['field'], read['endpoints'], read['positions'], query=query,
                                minuend=read.get('minuend'), subtrahend=read.get('subtrahend'),
                                include_explanation=read.get('include_explanation', False),
-                               model_source_ref=read.get('model_source_ref'),
+                               model_source_ref=read.get('model_source_ref'), precision=read.get('precision'),
+                               values_only=read.get('values_only', False),
                                judgment=read.get('judgment'), directions=read.get('directions'),
                                endpoint_refs=read.get('endpoint_refs'))
 
@@ -611,7 +612,7 @@ class WebTurnProjection:
 
     def read_admet(self, operation, endpoints, positions, *, minuend=None, subtrahend=None,
                    include_explanation=False, quoted_values=None, query=None, judgment=None, directions=None,
-                   endpoint_refs=None, model_source_ref=None):
+                   endpoint_refs=None, model_source_ref=None, precision=None, values_only=False):
         from src.agent.admet_readback import (
             ENDPOINT_ALIASES, PAIR_DIFFERENCES, admet_read_catalog, bind_admet_endpoints, default_pair_order, read_admet_evidence,
         )
@@ -694,14 +695,10 @@ class WebTurnProjection:
                 judgment = query.rstrip('？?。') if len(query) <= 180 else '所问的实际效果'
         if not positions and operation != 'compare':
             positions = focus.get('positions', [])
-        full_precision = re.search(r'完整(?:精度|原值|数值)|(?:不要|无需|不)(?:四舍五入|舍入)|'
-                                   r'\b(?:full|original)\s+precision\b|\bunrounded\b', query, re.I)
-        values_only = re.search(r'(?:只|仅)(?:列出?|显示|给出?|要)\s*(?:[\w-]+\s*)?(?:数值|原值|数表)|'
-                                r'(?:不要|无需|不用)比较|\bvalues only\b', query, re.I)
         answer = read_admet_evidence(evidence, self.session_id, operation=operation,
                                      endpoints=endpoints, positions=positions, minuend=minuend, subtrahend=subtrahend,
                                      quoted_values=quoted_values, include_explanation=include_explanation,
-                                     full_precision=bool(full_precision), values_only=bool(values_only),
+                                     precision=precision, values_only=values_only,
                                      include_model_source=bool(model_source_ref and model_source_ref in positive),
                                      judgment=judgment, directions=directions)
         if answer['status'] == 'needs_clarification':
@@ -2418,23 +2415,6 @@ class WebTurnProjection:
                         return {'final_answer': reply['content'], 'summary_answer': reply['content'],
                                 'status': reply['status'], 'partial': reply['status'] != 'completed',
                                 'success': reply['status'] == 'completed', 'suppress_raw_answer': True}
-                if not re.search(
-                        r'完整(?:精度|原值|数值)|原始(?:精度|数值)|(?:不要|不|无需)(?:四舍五入|舍入)|'
-                        r'保留(?:所有|全部)小数|(?:保留|精确到)\s*[一二三四五六七八九十\d]+位|'
-                        r'\b(?:full|original)\s+precision\b|\bunrounded\b', self.query, re.I):
-                    from .decision_chat import _display_prediction_value
-                    numbers = {rendered: _display_prediction_value(endpoint['value'])
-                        for row in context.metadata['prior_candidate_context']['candidates']
-                        for endpoint in row.get('admet', {}).get('endpoints', {}).values()
-                        for rendered in (str(endpoint['value']), *(format(endpoint['value'], f'.{digits}g')
-                            for digits in range(5, 17)))}
-                    numbers = {raw: shown for raw, shown in numbers.items() if raw != shown}
-                    if numbers:
-                        # Match accepted values and their directly rounded
-                        # representations; leave unrelated numbers untouched.
-                        displayed = re.sub(
-                            r'(?<![A-Za-z0-9_./+\-])(?:' + '|'.join(map(re.escape, numbers))
-                            + r')(?![A-Za-z0-9_]|\.\d)', lambda match: numbers[match[0]], displayed)
                 if 'solubility_aqsoldb' not in self.query.casefold():
                     displayed = re.sub(r'(?<![A-Za-z0-9_])Solubility_AqSolDB(?![A-Za-z0-9_])',
                                        '水溶解度', displayed, flags=re.I)

@@ -318,14 +318,25 @@ def test_known_endpoint_label_is_presented_without_changing_evidence(actual_app,
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('precision', ['', '请保留完整精度。', '不要四舍五入。', 'Use full precision.'])
+@pytest.mark.parametrize('precision', ['', '每一位都照抄，别截短。', '不用完整精度。', 'Use full precision.'])
 @pytest.mark.parametrize('rendered', ['0.8547625064849853', '0.854763'])
 def test_prediction_prose_rounds_owned_values_only_and_honors_raw_request(actual_app, precision, rendered):
+    wants_original = precision in ('每一位都照抄，别截短。', 'Use full precision.')
     value = .8547625064849853
     prompts = []
     answer = (f'第一个分子的 DILI：{rendered}；阈值 0.5。'
               '未记录的假设值是 0.123456789 和 -0.8547625064849853。')
     async def respond(payload):
+        raw = payload['messages'][-1]['content']
+        if raw.startswith('{'):
+            data = json.loads(raw)
+            assert data['question'] == '请复述刚才第一个分子的 DILI 分数。' + precision
+            assert data['answer'] == answer
+            assert data['mentions'] == [{'mention': 1, 'literal': rendered,
+                                         'cells': [{'position': 1, 'endpoint': 'DILI'}]}]
+            choice = dict(precision='stored' if wants_original else 'default',
+                          cells=[dict(mention=1, position=1, endpoint='DILI')])
+            return chat_decision(json.dumps(choice))
         marker = '. Immutable result requirements (not a tool sequence): '
         prompt = next(m['content'] for m in payload['messages'] if marker in (m.get('content') or ''))
         requirements = json.loads(prompt.split(marker, 1)[1])
@@ -347,7 +358,7 @@ def test_prediction_prose_rounds_owned_values_only_and_honors_raw_request(actual
                 frames = await socket.turn({'message': '请复述刚才第一个分子的 DILI 分数。' + precision,
                                             'enable_rag': False})
                 assert frames[-1]['status'] == 'completed', frames[-1]
-                expected = answer if precision else answer.replace(rendered, '0.8548', 1)
+                expected = answer.replace(rendered, str(value) if wants_original else '0.8548', 1)
                 assert frames[-1]['content'] == expected
                 assert sender.memory[-1]['assistant'] == expected
                 assert sender.scientific_memory[-1]['candidate_evidence'] == evidence
