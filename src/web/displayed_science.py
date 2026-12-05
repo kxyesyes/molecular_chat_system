@@ -24,6 +24,7 @@ def read_prompt(catalog, *, repair=False):
         if 'filter' in catalog['descriptors']:
             shape('descriptors', 'selection_basis', [2])
         field = next(iter(catalog['descriptors']['fields']), 'molecular_weight')
+        shape('descriptors', 'values', fields=[field])
         for operation in ('lowest', 'highest', 'values', 'difference'):
             shape('descriptors', operation, [1, 2] if operation == 'difference' else [], field=field)
         shape('descriptors', 'subtract', [1, 2], field=field, minuend=2, subtrahend=1)
@@ -52,6 +53,10 @@ def read_prompt(catalog, *, repair=False):
             'uses operation identity; it needs no descriptor field. Use [] for a whole-table ranking. '
             'For activity, inspect reads the classification, regression, and their consistency for one candidate. '
             'Use rank_consistent only to rank candidates, never to answer whether one prediction is consistent. '
+            'For one molecule use values with fields in the requested order. Keep requested descriptor IDs even if '
+            'a column is missing from the table so its absence can be reported. When the row '
+            'is unspecified leave positions empty so the server can resolve the current row or ask which one. '
+            'For the same read on another row, reuse previous_fields from this table. '
             'For descriptors, difference is an absolute gap; for a signed change use subtract with '
             'minuend (final value) and subtrahend (initial value), independent of display order. '
             'A superlative asks for the lowest/highest value, never a difference. If an earlier/replaced table '
@@ -127,6 +132,9 @@ def catalog(projection):
             'previous_field': context.get('descriptor_metric')}
         saved = previous.get('conditional_goal', {})
         batch = context.get('batch_property_evidence')
+        choice = previous.get('descriptor_choice')
+        if choice and choice['table'] == descriptor_choice_table(projection, context, rows):
+            result['descriptors']['previous_fields'] = choice['fields']
         condition = saved.get('condition')
         from .property_rows import table_identity
         if (condition and batch and saved.get('session_id') == projection.session_id
@@ -197,6 +205,12 @@ def valid(read, offered):
             return 'filter' in offered and set(read) == keys
         if op == 'identity':
             return bool(positions) and set(read) == keys
+        if op == 'values' and 'fields' in read:
+            fields = read['fields']
+            return (set(read) == keys | {'fields'} and len(positions) <= 1 and isinstance(fields, list)
+                    and 0 < len(fields) <= len(FIELDS)
+                    and all(isinstance(k, str) and k in FIELDS for k in fields)
+                    and len(set(fields)) == len(fields))
         if op == 'subtract':
             return (set(read) == keys | {'field', 'minuend', 'subtrahend'} and read['field'] in offered['fields']
                     and len(positions) == 2 and all(type(read[k]) is int for k in ('minuend', 'subtrahend'))
@@ -212,6 +226,110 @@ def valid(read, offered):
             and set(read) == keys | {'fields'}
             and isinstance(fields, list) and 0 < len(fields) <= 2 and all(k in offered['fields'] for k in fields)
             and len(set(fields)) == len(fields))
+
+
+def descriptor_choice_table(projection, context, rows):
+    from .property_rows import table_identity
+    record = context.get('batch_property_evidence')
+    if record:
+        return (projection.session_id, record['trace_id'], table_identity(record))
+    if 'property_evidence' in context:
+        return None
+    previous = projection.history[-1]
+    record = previous.get('descriptor_candidates', previous.get('candidate_evidence'))
+    if rows and isinstance(record, dict) and record.get('session_id') == projection.session_id:
+        return (projection.session_id, record.get('trace_id'), tuple(row['smiles'] for row in rows))
+
+
+def read_descriptor_cells(projection, fields, position=None):
+    """Read one displayed molecule, or keep its requested columns until the user chooses it."""
+    from .property_rows import selected_property_evidence
+    context, rows = descriptor_rows(projection)
+    batch = context.get('batch_property_evidence')
+    table = descriptor_choice_table(projection, context, rows)
+    if table and not batch:
+        previous = projection.history[-1]
+        projection.entry['descriptor_candidates'] = previous.get('descriptor_candidates', previous.get('candidate_evidence'))
+    selected = context.get('property_evidence', {}).get('canonical_smiles')
+    if position is None:
+        matches = [i for i, row in enumerate(rows, 1) if row['smiles'] == selected]
+        if len(matches) == 1:
+            position = matches[0]
+        elif len(rows) == 1:
+            position = 1
+    if not position or not 1 <= position <= len(rows):
+        if table:
+            projection.entry.update(context, descriptor_choice={
+                'table': table, 'fields': list(fields), 'pending': True})
+        options = '；'.join(f"{i}. {row['smiles']}" for i, row in enumerate(rows, 1))
+        labels = '、'.join(FIELDS[key][0] for key in fields)
+        return {'status': 'not_calculated', 'awaiting_read_clarification': True,
+                'content': f'要查看哪个分子的{labels}？{options}。请回复原序号或 SMILES。'}
+    row = rows[position - 1]
+    lines = []
+    missing = False
+    for key in fields:
+        label, unit = FIELDS[key]
+        value = row.get(key)
+        if finite_number(value):
+            raw = raw_descriptor_values([row], key)
+            if raw:
+                value = raw[0]
+            if len(fields) == 1:
+                lines.append(f"{label}：第 {position} 项 {row['smiles']}（{value:.6g}{unit}）")
+            else:
+                lines.append(f'{label} {value:.6g}{unit}')
+        else:
+            lines.append(f'本行没有可读的{label}数值')
+            missing = True
+    if batch:
+        metric = fields[0] if len(fields) == 1 else None
+        projection.entry.update(context, property_evidence=selected_property_evidence(batch, position),
+                                descriptor_metric=metric)
+        projection.entry.pop('descriptor_carry', None)
+    if table:
+        projection.entry['descriptor_choice'] = {'table': table, 'fields': list(fields), 'pending': False}
+    prefix = '' if len(fields) == 1 and not missing else f"第 {position} 项 `{row['smiles']}`："
+    return {'status': 'partial' if missing else 'completed', 'content': prefix + '，'.join(lines) + '。'}
+
+
+async def resume_descriptor_choice(runtime, handler, turn, projection):
+    from .pending_candidate import literal_selection, propose_reply
+    selection = projection.history[-1]['descriptor_choice']
+    context, rows = descriptor_rows(projection)
+    if not rows or descriptor_choice_table(projection, context, rows) != selection['table']:
+        return None
+    order = [row['smiles'] for row in rows]
+    reply = literal_selection(projection.query, order)
+    if not selection['pending'] and (not reply or reply.action != 'select'):
+        return None
+    if reply is None:
+        token = projection.query.strip()
+        if token.isascii() and token and not any(c.isspace() for c in token):
+            matches = descriptor_matches(token, order)
+            if len(matches) == 1:
+                return read_descriptor_cells(projection, selection['fields'], matches[0])
+        from .default_tool_selection import selection_subjects
+        if any(not descriptor_matches(value, order) for value in selection_subjects(projection.query).values()):
+            return None
+        request = {'operation': 'read_displayed_values', 'fields': selection['fields']}
+        await runtime.application._refresh_llm_config_from_env()
+        for correction in (False, True):
+            if not runtime._reserve_display_review(turn):
+                break
+            reply = await runtime._literature_model_request(handler, turn, propose_reply, projection.query, order,
+                request, reply.notice if correction else None, timeout_seconds=25, max_tokens=400)
+            if not reply or reply.action != 'repair':
+                break
+    if reply and reply.action == 'cancel':
+        projection._retain_acknowledged_results()
+        return {'status': 'completed', 'content': '已取消这次性质查询。'}
+    if reply and reply.action in ('other', 'replace', 'inspect'):
+        return None
+    view = read_descriptor_cells(projection, selection['fields'], reply.position if reply else 0)
+    if reply and reply.notice and reply.action == 'clarify':
+        view['content'] = reply.notice + '\n' + view['content']
+    return view
 
 
 def read_displayed(projection, read):
@@ -343,6 +461,8 @@ def read_displayed(projection, read):
             lines.append(f"第 {i} 项 {row['smiles']} 的{label}为 {value:.12g}{unit}，{outcome}条件。")
         projection.entry.update(context, conditional_goal=saved)
         return {'status': 'completed', 'content': '\n'.join(lines)}
+    if op == 'values' and 'fields' in read:
+        return read_descriptor_cells(projection, read['fields'], next(iter(positions), None))
     if op == 'identity':
         from .scientific_obligations import DESCRIPTOR_COMPARATIVE, requested_descriptor_metrics
         metrics = ['molecular_weight' if m == 'mw' else m for m in requested_descriptor_metrics(query)]
@@ -360,11 +480,8 @@ def read_displayed(projection, read):
         if extremum_basis(query, field, 'min' if op == 'lowest' else 'max') is False:
             return {'status':'partial','content':'请确认要比较的性质，以及需要最大值还是最小值。',
                     'awaiting_read_clarification':True}
-    if not positions and op == 'values':
-        current = offered.get('selected')
-        positions = ([order.index(current) + 1] if current in order else [1] if len(order) == 1 else [])
-        if not positions:
-            return {'status': 'partial', 'content': '请指定要查看的分子序号或 SMILES。'}
+    if op == 'values' and len(positions) <= 1:
+        return read_descriptor_cells(projection, [field], next(iter(positions), None))
     row_numbers = positions or range(1, len(rows) + 1)
     selected = [rows[i - 1] for i in row_numbers]
     numeric = raw_descriptor_values(selected, field)
@@ -392,11 +509,4 @@ def read_displayed(projection, read):
         cells = list(zip(row_numbers, numeric))
         title = ''
     display = '、'.join(f"第 {i} 项 {order[i - 1]}（{value:.6g}{unit}）" for i, value in cells)
-    if op == 'values' and len(cells) == 1:
-        batch = context.get('batch_property_evidence')
-        if batch:
-            from .property_rows import selected_property_evidence
-            projection.entry.update(context, property_evidence=selected_property_evidence(batch, positions[0]),
-                                    descriptor_metric=field)
-            projection.entry.pop('descriptor_carry', None)
     return {'status': 'completed', 'content': f'{label}{title}：{display}。'}

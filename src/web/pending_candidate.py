@@ -92,6 +92,8 @@ async def propose_reply(model, mode, text, rows, pending_request, correction=Non
             'Describe the requested position without resolving it. Use inspect when the user wants '
             'to look at a row, understand it or compare it before deciding, even if they identify it exactly. '
             'Choose select only when the user commits to using one row for the pending check now. '
+            'When the pending operation is read_displayed_values, choosing a row just displays its requested '
+            'columns. Use select when the user names the row to view, and inspect for a different question. '
             'Use selector "first", "middle" or "last" for such a relative position regardless of row count. For a literal ordinal or '
             'SMILES use {"quote":"the exact identifying expression from the reply"}; never infer an ordinal to quote. '
             'Use clarify if the selection is ambiguous or unsupported, cancel for abandoning this choice, replace '

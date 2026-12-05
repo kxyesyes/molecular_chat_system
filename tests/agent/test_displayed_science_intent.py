@@ -22,6 +22,29 @@ def saved(table, operation, positions=(), **options):
             'scope': 'existing', 'remaining': '', **options}
 
 
+@pytest.mark.parametrize('has_tpsa', [True, False])
+def test_single_record_reads_only_verified_cells_without_changing_the_receipt(has_tpsa):
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    row = {'logp': -0.001, 'raw_properties': {'logp': -0.0014, 'tpsa': 20.23}}
+    if has_tpsa:
+        row['tpsa'] = 20.23
+    evidence = {'session_id': 'owner', 'trace_id': 'batch', 'evidence_id': 'p1', 'canonical_smiles': 'CCO',
+                'descriptor_row': row, 'requested_metrics': ['logp']}
+    history = [{'property_evidence': evidence}]
+    before = deepcopy(evidence)
+    query = '看看这条记录的 TPSA 和 logP。'
+    read = saved('descriptors', 'values', fields=['tpsa', 'logp'])
+    answer = read_displayed(WebTurnProjection(query, 'owner', history), read)
+    assert answer['status'] == ('completed' if has_tpsa else 'partial') and '-0.0014' in answer['content']
+    assert ('20.23' in answer['content']) == has_tpsa
+    assert answer['content'].index('TPSA') < answer['content'].index('logP')
+    for owner, request in [('other', read), ('owner', dict(read, fields=['unrecognized']))]:
+        reply = read_displayed(WebTurnProjection(query, owner, history), request)
+        assert reply['status'] == 'partial' and '-0.0014' not in reply['content']
+    assert evidence == before
+
+
 @pytest.mark.parametrize('query,operation,roles,expected', [
     ('用第二项的 logP 减去第一项的 logP。', 'difference', {}, '-0.0334'),
     ('第二项的 logP − 第一项的 logP 是多少？', 'difference', {}, '-0.0334'),

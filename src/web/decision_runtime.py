@@ -1916,6 +1916,10 @@ class WebDecisionRuntime:
                         if (choice and choice['position'] == table_question['position'] and not choice['remaining']
                                 and choice['scope'] == 'current'):
                             followup = await settle_owned_call(lambda: read_table(choice['source']), worker_owner=turn.worker_owner)
+            if (followup is None and projection.history and 'descriptor_choice' in projection.history[-1]
+                    and envelope.selection is None and envelope.reference is None):
+                from .displayed_science import resume_descriptor_choice
+                followup = await resume_descriptor_choice(self, handler, turn, projection)
             from .result_readback import (available_reads, independent_read_clause, previous_batch_requested,
                                           prior_catalog_projection, table_qualifier)
             initial_catalog = available_reads(projection) if followup is None and not (
@@ -1960,12 +1964,8 @@ class WebDecisionRuntime:
             if initial_catalog and not (identities or separate_clause or qualified_table):
                 from src.agent.activity_evidence_inspection import inspection_request
                 from src.agent.evidence_followup import activity_conversion, named_activity_request
-                from .property_comparison import DescriptorQuestion
-                if ('activity' in initial_catalog and (inspection_request(envelope.query) is not None
-                        or activity_conversion(envelope.query) or named_activity_request(envelope.query))
-                        or set(initial_catalog) == {'descriptors'}
-                        and len(initial_catalog['descriptors']['rows']) == 1
-                        and DescriptorQuestion.parse(envelope.query)):
+                if 'activity' in initial_catalog and (inspection_request(envelope.query) is not None
+                        or activity_conversion(envelope.query) or named_activity_request(envelope.query)):
                     model_first = False
             if (followup is None and not model_first and envelope.reference is None and envelope.selection is None
                     and selected_activity_values_requested(envelope.query)):
@@ -2018,12 +2018,14 @@ class WebDecisionRuntime:
                         if set(initial_catalog) in ({'activity'}, {'target_batch'}) or target_lookup_views:
                             protected_read = not simple_request
                         elif set(initial_catalog) == {'descriptors'}:
-                            from .property_comparison import descriptor_context
-                            batch = descriptor_context(projection.history, envelope.session_id).get('batch_property_evidence')
+                            from .property_comparison import DescriptorQuestion, descriptor_context
+                            context = descriptor_context(projection.history, envelope.session_id)
+                            local_read = context.get('batch_property_evidence') or (
+                                context.get('property_evidence') and DescriptorQuestion.parse(read_question))
                             from .displayed_science import descriptor_matches
                             new_subjects = any(not descriptor_matches(value, catalog['descriptors']['rows'])
                                                for value in selection_subjects(read_question).values())
-                            protected_read = not (new_subjects or batch and simple_request)
+                            protected_read = not (new_subjects or local_read and simple_request)
                     repaired_read = False
                     async def resolve_read(question, available, *, needs_verified):
                         nonlocal repaired_read
