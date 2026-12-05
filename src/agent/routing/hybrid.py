@@ -170,50 +170,23 @@ class HybridSkillRouter:
             has_smiles or self._contains(lower, "候选", "分子", "化合物", "smiles"))
         if modify_molecule or self._contains(lower, "优化", "降低", "提高", "改善", "hit-to-lead", "lead optimization"):
             add("hit_to_lead_optimization", 0.95, "lead optimization intent")
-        # Referring to values already in the conversation is ordinary chat.
-        # Remove only that object of “引用”, retaining independent source requests.
-        knowledge_text = lower
-        if re.search(r'刚才|上文|前面|上一轮|上述', lower):
-            knowledge_text = re.sub(
-                r'引用\s*(?:(?:这|那)?(?:两|[一二三四五六七八九十\d]+)个?组的)?'
-                r'(?:数值|数字)(?=[\s。！？?！,，；;、]|$)', '', lower)
-        knowledge_intent = names_local_corpus(knowledge_text) or self._contains(
-            knowledge_text,
-            "引用",
-            "来源",
-            "检索 medchat",
-            "常识解释",
-            "模型推断",
-            "citation",
-            "source",
-        )
-        knowledge_intent = knowledge_intent or bool(re.search(
-            r'(?:检索|搜索|查找|查询)[^;；。]{0,12}数据库[^;；。]{0,12}(?:分子|化合物)|'
-            r'(?:search|find|look up)[^.;]{0,20}database[^.;]{0,20}(?:molecules?|compounds?)',
-            lower, re.I))
-        tool_provenance_request = bool(re.search(
-            r'(?:真实|实际|所用|使用的)?\s*'
-            r'(?:工具|模型|模块|计算器|预测器)(?:的)?\s*'
-            r'(?:来源|出处|版本|信息|provenance)|'
-            r'(?:real|actual|used)?\s*'
-            r'(?:tool|model|module|calculator|predictor)\s*'
-            r'(?:source|provenance|version)',
-            lower, re.I))
-        generation_model_provenance = generation and tool_provenance_request
-        explicit_knowledge_lookup = bool(re.search(
-            r'(?:检索|搜索|查找|查询|文献|知识库|'
-            r'\b(?:retrieve|search|find|look\s+up|literature|knowledge\s+base)\b)',
-            lower, re.I))
-
         explicit_lead_optimization = has_smiles and (modify_molecule or self._contains(
             lower, "优化", "hit-to-lead", "lead optimization", "optimize", "optimise"))
         if has_target and generation and not explicit_lead_optimization:
             add("target_driven_design", 1.0, "target plus design workflow intent")
         if generation:
             add("molecular_design", 0.78, "molecular generation intent")
-        workflow_provenance = tool_provenance_request and not explicit_knowledge_lookup
-        if knowledge_intent and not workflow_provenance:
-            add("rag_search", 1.0, "local knowledge or sourced explanation intent")
+        molecule_database_lookup = bool(re.search(
+            r'(?:检索|搜索|查找|查询)[^;；。]{0,12}数据库[^;；。]{0,12}(?:分子|化合物)|'
+            r'(?:search|find|look up)[^.;]{0,20}database[^.;]{0,20}(?:molecules?|compounds?)',
+            lower, re.I))
+        # The existing mixed-evidence workflow retrieves database evidence to
+        # distinguish it from model inference. Neither term alone selects RAG.
+        database_evidence_requested = (
+            "数据库" in lower and self._contains(lower, "常识解释", "模型推断")
+        )
+        if names_local_corpus(lower) or molecule_database_lookup or database_evidence_requested:
+            add("rag_search", 1.0, "local corpus or molecule database lookup")
         if self._contains(lower, "完整工作流", "完整流程", "全流程", "full workflow"):
             add("comprehensive_evaluation", 1.0, "explicit full workflow intent")
         if (target_lookup and not generation) or (

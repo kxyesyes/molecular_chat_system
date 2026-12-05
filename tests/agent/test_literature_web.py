@@ -516,6 +516,8 @@ def test_publication_year_ties_clear_old_focus_and_unique_winner_is_available_ne
 @pytest.mark.parametrize('first_question, title', [
     ('PRISMA 2020 是谁报道的？给我出处。', 'PRISMA 2020'), ('查找：PRISMA 2020', 'PRISMA 2020'),
     ('find PRISMA 2020', 'PRISMA 2020'),
+    ('给我可以核对 PRISMA 2020 的来源。', 'PRISMA 2020'),
+    ('Could you give me a source for PRISMA 2020?', 'PRISMA 2020'),
     ('查找：PRISMA 2020 explanation and elaboration', 'PRISMA 2020 explanation and elaboration'),
 ])
 def test_first_homepage_turn_can_find_sources_without_topic_keywords(tmp_path, monkeypatch, first_question, title):
@@ -676,26 +678,36 @@ def test_switching_between_public_and_local_sources_uses_the_same_subject(tmp_pa
     assert local.calls == [(local_question, 5)] and public_calls == [subject]
 
 
-@pytest.mark.parametrize('question', ['PRISMA 2020 的论文提纲怎么写？', '同行评审这四个字是什么意思？'])
-def test_mentioning_papers_can_finish_in_one_ordinary_decision(tmp_path, monkeypatch, question):
+@pytest.mark.parametrize('question', [
+    'PRISMA 2020 的论文提纲怎么写？', '同行评审这四个字是什么意思？',
+    '“引用”和“转述”有什么区别？', '怎么给这一段加上来源栏？',
+    'What is the difference between source and citation?',
+    'What does resource mean?', '怎么向读者区分常识解释和模型推断？',
+])
+def test_editorial_question_can_finish_in_one_ordinary_decision(tmp_path, monkeypatch, question):
     from src.agent.contracts.decision import FinishDecision
     from src.agent.decision_transport import DecisionResponse
     from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.agent.tools.rag_search_tool import RAGSearchTool
     from src.literature.europe_pmc import EuropePMCClient
     from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_rag_tool_contract import InjectedService, record
 
     class Model:
         calls = 0
         async def decide(self, messages, **options):
             self.calls += 1
+            assert messages[-1]["content"] == question
             return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
                 text='可以从研究问题、实验方法和结果三部分起草。', evidence_ids=[]), None, 'advice', {})
 
     monkeypatch.setattr(EuropePMCClient, 'search', lambda *a, **kw: pytest.fail('unrequested search'))
     model = Model()
-    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'advice.sqlite'), model)
-    result, _ = run_web_turn(handler, question, session='owner')
+    local = InjectedService([record()])
+    handler = make_web_handler([RAGSearchTool(local)], SQLiteAgentStateStore(tmp_path / 'advice.sqlite'), model)
+    result, _ = run_web_turn(handler, question, session='owner', enable_rag=True)
     assert result['status'] == 'completed' and '实验方法' in result['content'] and model.calls == 1
+    assert local.calls == []
 
 
 def test_first_turn_publication_proposal_respects_permissions_and_query_binding(tmp_path, monkeypatch):

@@ -33,11 +33,12 @@ def descriptor_history():
         'evidence_id': 'mw-logp', 'canonical_smiles': 'CCO', 'molecular_weight': 46.069, 'logp': -0.0014}}]
 
 
-def test_paraphrased_property_origin_reads_verified_values_without_execution(tmp_path):
+@pytest.mark.parametrize('question', ['上面那个 logP 是算的还是测的？', '这两个数的来源是什么？'])
+def test_paraphrased_property_origin_reads_verified_values_without_execution(tmp_path, question):
     model = ReadModel(read('properties', 'origin'))
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'read.sqlite'), model)
     history = descriptor_history()
-    complete, frames = run_web_turn(handler, '上面那个 logP 是算的还是测的？', history, 'owner')
+    complete, frames = run_web_turn(handler, question, history, 'owner')
     assert complete['status'] == 'completed' and 'RDKit' in complete['content']
     assert len(model.calls) == 1 and history[-1].get('property_evidence', {}).get('evidence_id') == 'mw-logp'
     assert not any(frame.get('tool_result_sequence') for frame in frames)
