@@ -279,10 +279,30 @@ async def review_display_intent(model, mode, question, catalog, **limits):
               'Use read_existing for inspection of prior evidence and new_work for an independent run. '
               'Distinguish the current instruction from past or hypothetical actions. Choose clarify '
               'only when the requested action itself is unclear or both are requested. '
-              'Call review_display_intent with exactly one intent field, e.g. {"intent":"new_work"}.')
+              'Return a single tool decision with version "1", action "tool", tool_name "review_display_intent", '
+              'arguments containing intent and any applicable scope below, and a short purpose. '
+              'The read-only form is {"version":"1","action":"tool","tool_name":"review_display_intent",'
+              '"arguments":{"intent":"read_existing"},"purpose":"inspect the recorded result"}.')
     payload = {'question': question, 'available_tables': sorted(displayed_science.SOURCES.intersection(catalog))}
     if 'descriptors' in catalog:
         payload['descriptor_row_count'] = len(catalog['descriptors']['rows'])
+    descriptors = catalog.get('descriptors', {})
+    repeat_fields = descriptors.get('repeat_fields')
+    focus = descriptors.get('selected')
+    can_repeat = bool(repeat_fields and focus and descriptors['rows'].count(focus) == 1
+                      and set(catalog) <= {'descriptors', 'previous_tables'}
+                      and not descriptor_positions(question, len(descriptors['rows'])))
+    if can_repeat:
+        from .default_tool_selection import selection_subjects
+        can_repeat = not selection_subjects(question, for_read=True)
+    if can_repeat:
+        payload['focused_property_fields'] = repeat_fields
+        prompt += (' For new_work also specify reuse: "focused_properties" when the user wants another execution '
+                   'on the focused molecule with the same property fields, or "other" when requesting different '
+                   'inputs or work. A fresh independent result can reuse the same structure, fields and settings. '
+                   'An implicit repeat refers to the current computation. Decide reuse separately from intent; '
+                   'choose clarify if the reference is unclear. For example, a request to make another independent '
+                   'measurement using the same setup is {"intent":"new_work","reuse":"focused_properties"}.')
     previous = catalog.get('previous_tables', {}).get('descriptors')
     needs_batch = bool(previous and 'descriptors' in catalog
                        and descriptor_positions(question, payload['descriptor_row_count']))
@@ -290,7 +310,17 @@ async def review_display_intent(model, mode, question, catalog, **limits):
         payload['previous_descriptor_row_count'] = len(previous['rows'])
         prompt += (' Two distinct tables have reusable row numbers. For new_work also return batch as current, '
                    'previous or unclear according to which table supplies the input in the complete question.')
+    if can_repeat and previous:
+        payload['previous_descriptor_row_count'] = len(previous['rows'])
+        prompt += ' An older table also exists. For reuse focused_properties explicitly confirm batch as current.'
     reply = await _read_decision(model, mode, prompt, payload, review_tool='review_display_intent', **limits)
+    if can_repeat and isinstance(reply, dict) and reply.get('intent') == 'new_work':
+        if reply.get('reuse') == 'focused_properties':
+            expected = {'intent': 'new_work', 'reuse': 'focused_properties'}
+            if previous:
+                expected['batch'] = 'current'
+            return 'repeat_focused_properties' if reply == expected else None
+        return 'new_work' if reply == {'intent': 'new_work', 'reuse': 'other'} else None
     if reply == {'intent': 'read_existing'}:
         return 'read_existing'
     expected = {'intent': 'new_work', 'batch': 'current'} if needs_batch else {'intent': 'new_work'}
@@ -418,6 +448,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                 return {'source': 'unresolved_read', 'remaining': ''}
             intent = await review_display_intent(model, mode, question, catalog,
                 timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+            if intent == 'repeat_focused_properties':
+                return {'source': intent, 'remaining': ''}
             if intent != 'new_work':
                 return {'source': 'unresolved_read', 'remaining': ''}
         elif set(read) != {'route'} or 'descriptors' in catalog and _EXISTING.search(question):

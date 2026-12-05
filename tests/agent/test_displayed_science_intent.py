@@ -672,6 +672,24 @@ def test_reviewed_execution_binds_the_table_before_reusing_an_ordinal(batch, exp
     assert result['source'] == expected
 
 
+@pytest.mark.parametrize(('selected', 'question', 'expected'), [
+    ('CCN', '沿用刚才那个结构和项目，另跑一份数值供我交叉核对。', 'repeat_focused_properties'),
+    (None, '沿用刚才那个结构和项目，另跑一份数值供我交叉核对。', 'unresolved_read'),
+    ('CO', '沿用刚才那个结构和项目，另跑一份数值供我交叉核对。', 'unresolved_read'),
+    ('CCN', '用 CCO 另跑一份数值。', 'unresolved_read'),
+    ('CCN', '改用第一项另跑一份数值。', 'unresolved_read'),
+])
+def test_only_a_current_implicit_focus_can_repeat_the_displayed_properties(selected, question, expected):
+    import asyncio
+    from src.web.result_readback import propose_read
+    model = ReadModel({'route': 'new_work', 'request_ref': question}, {'intent': 'new_work', 'reuse': 'focused_properties'})
+    table = {'rows': ['CCO', 'CCN'], 'fields': ['logp'], 'selected': selected, 'repeat_fields': ['logp']}
+    result = asyncio.run(propose_read(model, 'native', question, {'descriptors': table}, timeout_seconds=3,
+        max_tokens=400, input_budget={'max_chars': 8000, 'history_max_chars': 0, 'history': []},
+        reserve_review=lambda: True))
+    assert result == {'source': expected, 'remaining': ''}
+
+
 def test_versioned_read_cannot_take_over_a_new_calculation(tmp_path):
     from src.web.result_readback import propose_read
     import asyncio

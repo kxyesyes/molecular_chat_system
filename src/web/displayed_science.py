@@ -5,7 +5,7 @@ from decimal import Decimal
 from src.agent.contracts.displayed_row import descriptor_positions, displayed_row_position
 from src.agent.property_constraints import finite_number
 from src.agent.contracts.outcome_evidence import CHECK_INSTRUCTION, suggested_checks, valid_checks
-from .property_comparison import descriptor_context, raw_descriptor_values, signed_descriptor_difference, subtraction_rows
+from .property_comparison import descriptor_context, focused_property_fields, raw_descriptor_values, signed_descriptor_difference, subtraction_rows
 
 FIELDS = {'molecular_weight': ('分子量', ' Da'), 'logp': ('logP', ''), 'tpsa': ('TPSA', ' Å²'),
           'hba': ('氢键受体数', ''), 'hbd': ('氢键供体数', ''), 'qed': ('QED', ''),
@@ -175,6 +175,9 @@ def catalog(projection):
             'rows': [row['smiles'] for row in rows], 'fields': [k for k in FIELDS if any(k in row for row in rows)],
             'selected': context.get('property_evidence', {}).get('canonical_smiles'),
             'previous_field': context.get('descriptor_metric')}
+        repeat_fields = focused_property_fields(context)
+        if repeat_fields:
+            result['descriptors']['repeat_fields'] = repeat_fields
         displayed = descriptor_record(projection, context).get('displayed_descriptor_fields')
         if isinstance(displayed, list):
             result['descriptors']['displayed_fields'] = [field for field in displayed if field in result['descriptors']['fields']]

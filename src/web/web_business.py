@@ -741,6 +741,30 @@ class WebTurnProjection:
             self.entry['candidate_evidence'] = record
         return answer
 
+    def prepare_property_repeat(self, *, legacy_command=False, selected_card=False):
+        explicit_metric = None
+        if legacy_command:
+            command = DESCRIPTOR_REPEAT.fullmatch(self.query)
+            if not command:
+                return False
+            explicit_metric = command['metric']
+        prior = property_comparison.descriptor_context(self.history, self.session_id)
+        evidence = prior.get('property_evidence')
+        fields = property_comparison.focused_property_fields(prior)
+        if explicit_metric:
+            fields = ['logp' if explicit_metric.lower().startswith('log') else 'molecular_weight']
+        if not evidence or not fields:
+            return False
+        self.repeated_batch = prior.get('batch_property_evidence')
+        labels = ' 和 '.join('分子量' if field == 'molecular_weight' else 'LogP' for field in fields)
+        if selected_card:
+            self.property_calculation_query = f'只计算所选分子的{labels}。'
+            self.descriptor_repeat_of = evidence['trace_id']
+        else:
+            self.contextual_property = True
+            self.property_calculation_query = f"计算 {evidence['canonical_smiles']} 的{labels}。"
+        return True
+
     def followup(self, *, enable_tools, enable_rag=False, resolve_selection=None, activity_history=None):
         if self.mixed_activity_discussion:
             return None
@@ -811,24 +835,8 @@ class WebTurnProjection:
             if descriptor is not None:
                 self.entry.update(descriptor.pop('history_update', {}))
                 return descriptor
-        repeat = DESCRIPTOR_REPEAT.fullmatch(self.query)
-        if enable_tools and repeat:
-            prior = property_comparison.descriptor_context(self.history, self.session_id)
-            evidence = prior.get('property_evidence')
-            metric = {'molecular_weight': '分子量', 'logp': 'LogP'}.get(prior.get('descriptor_metric'))
-            if repeat['metric']:
-                metric = 'LogP' if repeat['metric'].lower().startswith('log') else '分子量'
-            if evidence and (metric or evidence.get('requested_metrics')):
-                self.repeated_batch = prior.get('batch_property_evidence')
-                fields = metric or ' 和 '.join('分子量' if key == 'mw' else 'LogP'
-                                              for key in evidence['requested_metrics'])
-                if resolve_selection is None:
-                    self.contextual_property = True
-                    self.property_calculation_query = f"计算 {evidence['canonical_smiles']} 的{fields}。"
-                else:
-                    self.property_calculation_query = f'只计算所选分子的{fields}。'
-                    self.descriptor_repeat_of = evidence['trace_id']
-                return None
+        if enable_tools and self.prepare_property_repeat(legacy_command=True, selected_card=resolve_selection is not None):
+            return None
         salt_question = re.fullmatch(
             r'\s*(?:刚才|上一轮)的分子量包含氯离子吗[？?]\s*'
             r'这个\s*log\s*p\s*能否直接作为游离碱的实验分配系数[？?。]?\s*', self.query, re.I)

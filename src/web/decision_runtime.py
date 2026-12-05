@@ -1927,10 +1927,6 @@ class WebDecisionRuntime:
                                           prior_catalog_projection, table_qualifier)
             initial_catalog = available_reads(projection) if followup is None and not (
                 envelope.selection or envelope.reference or table_question) else {}
-            if set(initial_catalog) == {'descriptors'}:
-                from .web_business import DESCRIPTOR_REPEAT
-                if DESCRIPTOR_REPEAT.fullmatch(envelope.query):
-                    initial_catalog = {}
             identities = {}
             if (followup is None and not envelope.selection and not table_question and has_row_reference(envelope.query) and
                     (envelope.reference or getattr(sender, '_ligand_preflight', None))):
@@ -2044,6 +2040,10 @@ class WebDecisionRuntime:
                                 # The original explicit, whole-batch ranking command has a single owned source.
                                 candidate = {'source':'activity', 'operation':'rank_consistent', 'scope':'existing',
                                              'positions':[], 'remaining':''}
+                        if (not candidate and model_first and not (card or historical or next_action or turn.tool_free_consultation)
+                                and question == envelope.query and set(initial_catalog) == {'descriptors'}
+                                and envelope.enable_tools and projection.prepare_property_repeat(legacy_command=True)):
+                            return {'source': 'new_work', 'remaining': ''}
                         recover_row = False
                         if not candidate and not needs_verified and model_first:
                             from src.agent.planning.request_parsing import positive_intent_text
@@ -2084,6 +2084,12 @@ class WebDecisionRuntime:
                                 return {'source':'unresolved_read','remaining':''}
                         return candidate or ({'source':'unresolved_read','remaining':''} if needs_verified or absent else None)
                     read = await resolve_read(read_question, catalog, needs_verified=protected_read)
+                    if read and read['source'] == 'repeat_focused_properties':
+                        if (current_receipt and envelope.enable_tools and not (card or historical or next_action
+                                or turn.tool_free_consultation) and projection.prepare_property_repeat()):
+                            read = {'source': 'new_work', 'remaining': ''}
+                        else:
+                            read = {'source': 'unresolved_read', 'remaining': ''}
                     fresh_descriptor_row = bool(read and read['source'] == 'current_descriptor_work'
                                                 and not (card or historical or next_action or turn.tool_free_consultation)
                                                 and envelope.enable_tools)
