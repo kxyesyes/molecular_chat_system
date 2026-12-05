@@ -88,17 +88,23 @@ def test_cached_comparison_cannot_substitute_different_rows(actual_app, followup
     asyncio.run(run())
 
 
-def test_homepage_separates_reading_a_previous_value_from_an_independent_run(actual_app):
+@pytest.mark.parametrize('abstain_first', [False, True])
+def test_homepage_separates_reading_a_previous_value_from_an_independent_run(actual_app, abstain_first):
     async def run():
         inspect = '你提过可以重新计算。我这次只想看现有表里第二项的 logP。'
         repeat = '请用同一个结构和参数独立跑一遍以复核第二项的 logP。'
         out_of_range = repeat.replace('第二项', '第九项')
         offers = []
+        attempted = set()
         async def respond(payload):
             request = json.loads(payload['messages'][-1]['content'])
             offers.append((sorted(request), sorted(request.get('catalog', {})), request.get('subjects')))
             if 'catalog' in request and 'question' in request:
-                if request['question'] in (repeat, out_of_range):
+                question = request['question']
+                if abstain_first and question not in attempted:
+                    attempted.add(question)
+                    return chat_decision('{}')
+                if question in (repeat, out_of_range):
                     name, args = 'request_new_work', {'request_ref': request['question']}
                 else:
                     name, args = 'read_displayed_result', dict(source='descriptors', operation='values',

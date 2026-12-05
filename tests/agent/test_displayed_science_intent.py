@@ -578,6 +578,25 @@ def test_real_receipt_always_asks_pi_before_the_old_single_table_shortcut(tmp_pa
     assert 'CCN' in complete['content'] and len(model.calls) == 1
 
 
+@pytest.mark.parametrize('question', [
+    '你说过可以重新计算，我只想抄下第二项表里的亲脂性数值。',
+    '帮我把第二项那格反映亲脂性的数值抄到笔记里。',
+])
+def test_abstaining_reader_recovers_the_requested_cell_after_the_first_proposal(tmp_path, question):
+    cell = saved('descriptors', 'values', [2], field='logp')
+    decisions = [{}, cell, {'intent': 'read_existing'}] if '重新计算' in question else [{}, cell]
+    model = ReadModel(*decisions)
+    store = SQLiteAgentStateStore(tmp_path / 'recover-read.sqlite')
+    handler = make_web_handler([], store, model)
+    table = descriptor_table()
+    table['batch_property_evidence']['tool_version'] = '1'
+    result, _ = run_web_turn(handler, question, [table], 'owner')
+    assert result['status'] == 'completed' and '-0.0348' in result['content'], result
+    assert 'CCN' in result['content'] and 'CCO' not in result['content']
+    assert len(model.calls) == len(decisions)
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
 def test_past_calculation_mention_allows_reading_the_current_value(tmp_path):
     query = '你提过可以重新计算。我这次只想看现有表里第二项的 logP。'
     model = ReadModel(saved('descriptors', 'values', [2], field='logp'),
