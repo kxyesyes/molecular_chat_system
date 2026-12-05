@@ -175,6 +175,68 @@ def test_summary_of_selected_property_row_is_read_only_and_preserves_navigation(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('question,case', [
+    ('基于刚才的结果，这个分子在后续优化中应优先关注哪些性质？请说明依据和还需要哪些实验数据。', 'single'),
+    ('手头只有刚才这组数。你会先验证哪项性质，再决定这个分子怎么改？', 'single'),
+    ('基于刚才的结果，这个分子在后续优化中应优先关注哪些性质？请说明依据和还需要哪些实验数据。', 'multiple'),
+    ('手头只有刚才这组数。你会先验证哪项性质，再决定这个分子怎么改？', 'foreign'),
+    ('手头只有刚才这组数。你会先验证哪项性质，再决定这个分子怎么改？', 'unverified'),
+])
+def test_home_discusses_design_with_only_owned_calculations(actual_app, question, case):
+    from tests.agent.ordinary_chat_fixtures import intent_http_response
+    deliveries = []
+    async def respond(payload):
+        system = payload['messages'][0]['content']
+        if 'Classify the entire unchanged current request' in system:
+            return intent_http_response('general_knowledge')
+        marker = '. Immutable result requirements (not a tool sequence): '
+        if marker not in system:
+            return chat_decision(json.dumps({'route': 'new_work'}))
+        requirements = json.loads(system.split(marker, 1)[1])
+        assert requirements['steps'] == []
+        context = requirements['request']['metadata'].get('prior_candidate_context') or {}
+        rows = context.get('candidates', [])
+        if case == 'single':
+            assert [(r['canonical_smiles'], r['properties']) for r in rows] == [
+                ('CCO', {'molecular_weight': 46.07, 'logp': -0.001})]
+            answer = 'CCO 的计算 logP 为 -0.001。若项目受溶解度限制，可以先测溶解度再决定是否改结构。'
+        elif case == 'multiple':
+            assert [r['canonical_smiles'] for r in rows] == ['CCO', 'CCN']
+            assert not context.get('selected_smiles')
+            answer = '你指的是 CCO 还是 CCN？'
+        else:
+            assert not any(r.get('properties') for r in rows)
+            if case == 'foreign':
+                assert not rows
+            answer = '需要先明确分子和已有的实测或计算依据。'
+        deliveries.append(answer)
+        return chat_decision(answer)
+
+    async def run():
+        async with actual_app(ordinary_policy=None, respond=respond) as app:
+            async with ActualSocket(app.app, await cookie_for(app.app)) as socket:
+                await socket.ready()
+                sender, = app.app.decision_runtime.sockets
+                owner = sender.scope['agent_session_id']
+                data = [{'smiles': 'CCO', 'properties': {'molecular_weight': 46.07, 'logp': -0.001}}]
+                if case == 'multiple':
+                    data.append({'smiles': 'CCN', 'properties': {'molecular_weight': 45.08, 'logp': -0.035}})
+                evidence = accepted_candidate_evidence({'trace_id': 'properties', 'tool_result_sequence': [
+                    observation('property_calculator', data, 'descriptor-calculation')]}, '计算性质',
+                    'foreign' if case == 'foreign' else owner)
+                if case == 'unverified':
+                    evidence['candidates'][0]['sources'] = []
+                sender.scientific_memory[:] = [{'candidate_evidence': deepcopy(evidence)}]
+                frames = await socket.turn({'message': question, 'enable_rag': False})
+                assert len(deliveries) == 1, frames[-1]['content']
+                assert frames[-1]['content'] == deliveries[0]
+                assert not any(f.get('tool_result_sequence') or f.get('phase') == 'running' for f in frames)
+                assert not app.protocol_errors
+                if case in ('single', 'multiple'):
+                    assert sender.scientific_memory[-1]['candidate_evidence'] == evidence
+    asyncio.run(run())
+
+
 def test_candidate_context_retains_requested_values_and_units_without_authority():
     evidence = candidate_evidence('owner')
     projection = WebTurnProjection(QUESTION, 'owner', [{'candidate_evidence': evidence}])

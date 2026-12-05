@@ -677,26 +677,21 @@ def test_previous_two_molecules_can_be_compared_by_verified_logp():
     assert 'CCO' in answer['content'] and '-0.001' in answer['content'] and '-0.035' in answer['content']
 
 
-def test_single_molecule_optimization_followup_uses_current_session_evidence():
+@pytest.mark.parametrize('question', [
+    '基于刚才的结果，这个分子在后续优化中应优先关注哪些性质？请说明依据和还需要哪些实验数据。',
+    '手头只有刚才这组数。你会先验证哪项性质，再决定这个分子怎么改？',
+])
+def test_design_discussion_is_left_to_pi(question):
     from src.web.web_business import WebTurnProjection
     result = {'trace_id': 'single-trace', 'tool_result_sequence': [
         observation('property_calculator', [{'smiles': 'CCO', 'properties': {
-            'molecular_weight': 46.07, 'logp': -0.001, 'tpsa': 20.23}}], 'property-evidence')]}
+            'molecular_weight': 46.07, 'logp': -0.001}}], 'property-evidence')]}
     evidence = accepted_candidate_evidence(result, '计算 CCO 的性质', SESSION)
-    history = [{'candidate_evidence': evidence}]
-    query = '基于刚才的结果，这个分子在后续优化中应优先关注哪些性质？请说明依据和还需要哪些实验数据。'
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
-    assert answer['status'] == 'partial'
-    assert all(text in answer['content'] for text in ('CCO', '-0.001', '46.07', '靶点', '实验'))
-    foreign = WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)
-    assert foreign['status'] != 'completed' and 'CCO' not in foreign['content']
-    assert WebTurnProjection(query + '再预测 CCN 的活性。', SESSION, history).followup(enable_tools=True) is None
-    result['tool_result_sequence'][0]['data'].append(
-        {'smiles': 'CCN', 'properties': {'molecular_weight': 45.08, 'logp': -0.035}})
-    multiple = accepted_candidate_evidence(result, '比较 CCO 和 CCN', SESSION)
-    ambiguous = WebTurnProjection(query, SESSION, [{'candidate_evidence': multiple}]).followup(enable_tools=True)
-    assert ambiguous['status'] == 'not_calculated'
-    assert 'CCO' not in ambiguous['content'] and 'CCN' not in ambiguous['content']
+    for session in (SESSION, 'foreign'):
+        view = WebTurnProjection(question, session, [{'candidate_evidence': evidence}])
+        assert view.followup(enable_tools=True) is None
+    mixed = WebTurnProjection(question + '再预测 CCN 的活性。', SESSION, [{'candidate_evidence': evidence}])
+    assert mixed.followup(enable_tools=True) is None
 
 
 def test_lipophilicity_followup_uses_prior_calculated_logp():
