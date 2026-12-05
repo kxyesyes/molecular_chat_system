@@ -1479,6 +1479,14 @@ class WebDecisionRuntime:
     async def _serve_compiled_turn(self, handler, sender, turn, destination, envelope, *, model_selected=False):
         plan = turn.scientific_plan
         context = self._compiled_context(sender, turn, envelope, plan)
+        repair = None
+        if (self.full_web and plan.missing_capabilities == ('invalid_smiles',) and envelope.enable_tools
+                and not (envelope.reference or envelope.selection)):
+            from src.agent.scientific_session.decision_execution import settle_owned_call
+            from .structure_clarification import pending_property_repair
+            repair = await settle_owned_call(
+                lambda: pending_property_repair(envelope.query, context.session_id, turn.trace_id),
+                worker_owner=turn.worker_owner)
         if model_selected:
             context.metadata['model_selected_tool'] = plan.required_tools[0]
             context.metadata['model_selected_metrics'] = list(plan.metrics)
@@ -1487,7 +1495,7 @@ class WebDecisionRuntime:
             context=context, plan=plan, worker_owner=turn.worker_owner, cancel_event=turn.cancel_event,
             web_projection=turn.scientific_projection)
         if not turn.allocation_timed_out:
-            self._finish_compiled_turn(sender, turn, context, result)
+            self._finish_compiled_turn(sender, turn, context, result, repair=repair)
 
     async def _apply_default_selection(self, handler, sender, turn, destination, envelope, prepared, options,
                                        *, conditional, only_prediction=None):
@@ -1679,7 +1687,7 @@ class WebDecisionRuntime:
         )
         return context
 
-    def _finish_compiled_turn(self, sender, turn, context, result) -> None:
+    def _finish_compiled_turn(self, sender, turn, context, result, *, repair=None) -> None:
         """Prepare history for the shared terminal-delivery callback."""
         if self.full_web:
             turn.scientific_update = (
@@ -1689,6 +1697,8 @@ class WebDecisionRuntime:
                 and not result.metadata.get("waiting_for_input")
                 else [{"user": turn.payload.get("message", ""), "agent_used": False}]
             )
+            if repair and result.outcome == RunOutcome.REJECTED:
+                turn.scientific_update[0]['pending_property_repair'] = repair
         history_memory = sender.memory
         turn.history_update = retain_history_pair(
             history_memory,
@@ -1903,10 +1913,16 @@ class WebDecisionRuntime:
                 pending_table_catalog, read_molecular_row, row_read_requested)
             table_question = projection.history[-1].get('row_read_pending') if projection.history else None
             followup = None
+            repaired_plan = None
             if (envelope.enable_tools and not (envelope.reference or envelope.selection or turn.tool_free_consultation)
-                    and projection.history and projection.history[-1].get('pending_named_admet')):
+                    and projection.history and ('pending_named_admet' in projection.history[-1]
+                                                 or 'pending_property_repair' in projection.history[-1])):
                 from .structure_clarification import resolve_structure_reply
                 followup = await resolve_structure_reply(self, handler, turn, projection)
+                if followup and 'repaired_property' in followup:
+                    projection, repaired_plan = followup['repaired_property']
+                    turn.scientific_projection = projection
+                    followup = None
             if envelope.selection is None and followup is None:
                 def read_table(selected_table=None, selected_position=None, read_question=None):
                     return read_molecular_row(projection, getattr(sender, '_ligand_preflight', None),
@@ -2530,7 +2546,8 @@ class WebDecisionRuntime:
                 # explicit property/drug-likeness profile. Conceptual chat
                 # such as "解释 LogP 是什么" remains ordinary Pi chat.
                 compiler = ScientificObligationCompiler()
-                turn.scientific_plan = compiler.compile(compile_query)
+                turn.scientific_plan = (repaired_plan if repaired_plan and repaired_plan.original_query == compile_query
+                                        else compiler.compile(compile_query))
                 if (turn.scientific_plan.missing_capabilities == ('metric:unreviewed',)
                         and compile_query == envelope.query and not (envelope.reference or envelope.selection)):
                     from .goal_delivery import bind_candidate_workflow, execute_goal

@@ -278,31 +278,6 @@ def is_bare_structure_correction(query, smiles):
 
 def corrected_property_query(query, history):
     """Resume a narrowly specified, immediately rejected property request."""
-    batch = re.fullmatch(r'\s*第(?P<ordinal>一|二|1|2)个(?:改成|改为|更正为|写错了[，,]\s*(?:应该是|应为))\s*'
-                         r'(?P<smiles>[^\s，,。；;]+)\s*[，,]\s*(?:再算一次|(?:请)?继续比较)[。.!！]?\s*', query)
-    if batch and history and history[-1].get('agent_used') is False:
-        field = r'(?:分子量|分子式|log\s*p|tpsa|qed|hba|hbd|mw)'
-        previous = re.fullmatch(
-            r'\s*(?:请\s*)?(?:比较|对比)\s*(?P<first>[^\s，,。；;]+)\s*(?:和|与)\s*'
-            r'(?P<second>[^\s，,。；;]+)\s*的\s*' + field
-            + r'(?:\s*(?:和|与|及|、|[,，])\s*' + field + r')*\s*[。.!！]?\s*',
-            history[-1].get('user', ''), re.I)
-        if previous:
-            from src.agent.tools.base_tool import BaseMolecularTool
-            from src.agent.tools.molecular_input import parse_molecular_smiles
-            parser = BaseMolecularTool('property-correction', '')
-            selected = 0 if batch['ordinal'] in ('一', '1') else 1
-            originals = [previous['first'], previous['second']]
-            valid = []
-            for value in originals + [batch['smiles']]:
-                try:
-                    valid.append(parse_molecular_smiles('SMILES: ' + value, parser) == [value])
-                except ValueError:
-                    valid.append(False)
-            if not valid[selected] and valid[1 - selected] and valid[2]:
-                start, end = previous.span('first' if selected == 0 else 'second')
-                original_query = history[-1]['user']
-                return original_query[:start] + batch['smiles'] + original_query[end:]
     if not history or not re.match(r"\s*(?:更正为|纠正为|correct(?:ed)?\s+to\b)", query, re.I):
         return query
     current = InputValidator().analyze_molecular_input(query)
