@@ -6,7 +6,7 @@ import pytest
 from src.agent.contracts.decision import FinishDecision
 from src.agent.decision_transport import DecisionResponse
 from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
-from tests.agent.pi_web_support import make_web_handler, run_web_turn
+from tests.agent.pi_web_support import make_web_handler, publication_proposal, run_web_turn
 
 
 class ReadModel:
@@ -16,8 +16,11 @@ class ReadModel:
 
     async def decide(self, messages, **kwargs):
         self.calls.append(messages)
+        proposal = next(self.proposals)
+        if isinstance(proposal, DecisionResponse):
+            return proposal
         decision = FinishDecision(version='1', action='finish', response_kind='chat',
-            text=json.dumps(next(self.proposals), ensure_ascii=False), evidence_ids=[])
+            text=json.dumps(proposal, ensure_ascii=False), evidence_ids=[])
         return DecisionResponse(decision, None, 'read-' + str(len(self.calls)), {})
 
 
@@ -229,7 +232,8 @@ def test_keyword_paper_search_uses_same_order_and_full_abstract_for_ordinal_read
     monkeypatch.setattr(EuropePMCClient, 'search', search)
     query = '检索文献：EGFR kinase'
     history = []
-    model = ReadModel({'delivery': 'list', 'query_ref': 'EGFR kinase'}, read('papers', 'abstract', 2), {})
+    model = ReadModel(publication_proposal({'delivery': 'list', 'query_ref': 'EGFR kinase'}),
+                      read('papers', 'abstract', 2), {})
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'keywords.sqlite'), model)
     first, _ = run_web_turn(handler, query, history, 'owner')
     assert 'First result' in first['content']

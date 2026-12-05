@@ -3,8 +3,9 @@ import json
 
 import pytest
 
-from src.literature.research import build_search_query, request_search_query, validate_research_claims, request_research_synthesis, select_research_sources
+from src.literature.research import build_search_query, validate_research_claims, request_research_synthesis, select_research_sources
 from src.literature.summary_evidence import prepare_abstract
+from tests.agent.pi_web_support import PublicationModel, publication_proposal
 
 
 QUESTION = '请检索原始研究文献，分析 EGFR T790M 对厄洛替尼直接结合亲和力和 ATP 竞争的影响。'
@@ -56,22 +57,22 @@ def test_requested_citation_fields_are_not_scientific_search_anchors():
     assert build_search_query(question, {'terms': ['EGFR'], 'title_terms': []}) is None
 
 
-def test_search_query_uses_configured_model_but_rejects_tool_actions():
-    from src.agent.contracts.decision import FinishDecision, ToolDecision
+def test_publication_question_does_not_authorize_a_docking_tool(monkeypatch, tmp_path):
+    from src.agent.contracts.decision import ToolDecision
     from src.agent.decision_transport import DecisionResponse
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+
     class Model:
-        def __init__(self, tool=False): self.tool = tool
         async def decide(self, messages, **kwargs):
-            assert QUESTION in messages[-1]['content']
-            if self.tool:
-                decision = ToolDecision(version='1', action='tool', tool_name='molecular_docking',
-                                        arguments={'input_ref': 'user'}, purpose='unexpected')
-            else:
-                decision = FinishDecision(version='1', action='finish', response_kind='chat',
-                    text=json.dumps({'terms': ['EGFR', 'T790M', 'ATP'], 'title_terms': ['T790M']}), evidence_ids=[])
-            return DecisionResponse(decision, None, 'research-1', {})
-    assert 'TITLE:"T790M"' in asyncio.run(request_search_query(Model(), 'native', QUESTION))
-    assert asyncio.run(request_search_query(Model(tool=True), 'native', QUESTION)) is None
+            assert QUESTION == messages[-1]['content']
+            return DecisionResponse(ToolDecision(version='1', action='tool', tool_name='molecular_docking',
+                arguments={'input_ref': 'user'}, purpose='unexpected'), None, 'wrong-tool', {})
+    monkeypatch.setattr(EuropePMCClient, 'search', lambda *a, **kw: pytest.fail('unexpected search'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'rejected.sqlite'), Model())
+    result, frames = run_web_turn(handler, QUESTION)
+    assert result['status'] != 'completed' and not any(f.get('tool_result_sequence') for f in frames)
 
 
 def test_research_claims_bind_each_quote_and_number_to_its_source():
@@ -288,40 +289,33 @@ def test_primary_research_selection_excludes_reviews_and_unlabeled_records():
     assert [source['pmid'] for source in select_research_sources(articles, primary_only=True)] == ['789']
 
 
-def test_natural_research_request_is_read_only_and_preserves_full_question():
-    from src.web.web_business import WebTurnProjection
-    query = '请检索原始研究文献，分析 EGFR T790M 对厄洛替尼直接结合亲和力和 ATP 竞争的影响，提供可核验的论文来源。'
-    result = WebTurnProjection(query, 's', []).followup(enable_tools=True)
-    assert result['research_question'] == query and 'primary_only' not in result
-    disabled = WebTurnProjection(query, 's', []).followup(enable_tools=False)
-    assert disabled['status'] != 'completed' and not disabled.get('research_question')
-    mixed = query + '请计算 CCO 的 LogP。'
-    assert WebTurnProjection(mixed, 's', []).followup(enable_tools=True) is None
-
-
-def test_subject_first_literature_request_preserves_question_and_requires_tools():
-    from src.web.web_business import WebTurnProjection
-    query = ('请检索 EGFR 抑制剂厄洛替尼的晶体结构研究文献，列出论文题目、年份、PMID 和来源，'
-             '并概括摘要支持的主要结论；没有核验的实验数值请明确说明。')
-    result = WebTurnProjection(query, 's', []).followup(enable_tools=True)
-    assert result['research_question'] == query and 'primary_only' not in result
-    assert not WebTurnProjection(query, 's', []).followup(enable_tools=False).get('research_question')
-    assert WebTurnProjection(query + '再预测 CCO 的活性。', 's', []).followup(enable_tools=True) is None
-
-
 @pytest.mark.parametrize('query', [
+    QUESTION,
+    '请检索 EGFR 抑制剂厄洛替尼的晶体结构研究文献，列出论文题目、年份、PMID 和来源，并概括摘要支持的主要结论；没有核验的实验数值请明确说明。',
     '请检索 EGFR 抑制剂厄洛替尼的晶体结构相关文献，并总结摘要中的主要发现，附上 PMID。',
     '查找 EGFR 耐药相关论文并概括摘要中的主要结论。',
     '搜索 EGFR T790M 原始研究文献，分析摘要中的实验结果，并提供来源。',
     '查询 KRAS 相关文献，总结摘要的主要发现，列出论文题目和年份。',
 ])
-def test_natural_literature_requests_use_research_pipeline(query):
+def test_publication_questions_reach_pi_with_the_whole_question(query):
     from src.web.web_business import WebTurnProjection
-    result = WebTurnProjection(query, 's', []).followup(enable_tools=True)
-    assert result['research_question'] == query
-    assert 'primary_only' not in result
-    assert not WebTurnProjection(query, 's', []).followup(enable_tools=False).get('research_question')
-    assert WebTurnProjection(query + '再预测 CCO 的活性。', 's', []).followup(enable_tools=True) is None
+    from src.web.web_request import prepare_web_request
+    from src.agent.contracts.retrieval_scope import publication_search_in_scope
+    assert WebTurnProjection(query, 's', []).followup(enable_tools=True) is None
+    request = prepare_web_request({'message': query, 'enable_tools': True}, session_id='s', trace_id='t')
+    assert request.request_kind == 'chat' and not request.required_tools and request.context.query == query
+    assert not publication_search_in_scope(query + '再预测 CCO 的活性。')
+
+
+@pytest.mark.parametrize('query', [
+    '给我 EGFR 的论文来源，还要 CCO 的分子量。',
+    '查找 EGFR 论文并筛选 CCO 和 CCN。',
+])
+def test_publication_discovery_cannot_discharge_separate_scientific_work(query):
+    from src.web.decision_request import DecisionAdmissionError
+    from src.web.web_request import prepare_web_request
+    with pytest.raises(DecisionAdmissionError, match='request_clarification_required'):
+        prepare_web_request({'message': query, 'enable_tools': True}, session_id='s', trace_id='mixed')
 
 
 def test_literature_summary_does_not_swallow_inline_calculation():
@@ -343,8 +337,7 @@ def test_new_literature_wording_uses_pi_search_and_the_requested_publication_typ
         async def decide(self, messages, **kwargs):
             assert messages[-1]['content'] == question
             value = {'terms': ['EGFR', 'T790M'], 'title_terms': [], 'primary_ref': '一手证据'}
-            return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
-                text=json.dumps(value, ensure_ascii=False), evidence_ids=[]), None, 'research', {})
+            return publication_proposal(value)
     def search(self, query, **kwargs):
         queries.append(query)
         return {'hit_count': 0, 'articles': []}
@@ -358,7 +351,7 @@ def test_new_literature_wording_uses_pi_search_and_the_requested_publication_typ
 
 def test_literature_selector_can_decline_a_conceptual_or_mixed_question():
     from src.literature.research import research_plan
-    assert research_plan('同行评审是什么意思？', {'route': 'other'}) == {'other': True}
+    assert research_plan('同行评审是什么意思？', {'route': 'other'}) is None
     request = '纳入 EGFR T790M 的同行评审论文，也接受综述。'
     assert research_plan(request, {'terms': ['EGFR', 'T790M'], 'title_terms': [],
                                   'primary_ref': '仅原始文献'}) is None
@@ -385,10 +378,10 @@ def test_new_search_after_displayed_papers_can_change_subject(monkeypatch, tmp_p
             prompt = messages[-1]['content']
             requests.append(prompt)
             if prompt == question:
-                value = {'terms': ['KRAS'], 'title_terms': [], 'primary_ref': primary_ref}
-            else:
-                assert json.loads(prompt)['catalog']['papers']['pmids'] == ['123']
-                value = {'route': 'new_work'}
+                assert 'Tool catalog:' in messages[0]['content']
+                return publication_proposal({'terms': ['KRAS'], 'title_terms': [], 'primary_ref': primary_ref})
+            assert json.loads(prompt)['catalog']['papers']['pmids'] == ['123']
+            value = {'route': 'new_work'}
             return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
                 text=json.dumps(value, ensure_ascii=False), evidence_ids=[]), None, 'research', {})
     def search(self, query, **kwargs):
@@ -400,30 +393,6 @@ def test_new_search_after_displayed_papers_can_change_subject(monkeypatch, tmp_p
     assert len(requests) == len(calls) == 2
     assert all('KRAS' in query and 'EGFR' not in query for query in calls)
     assert 'Europe PMC' in result['content'] and '123' not in result['content']
-
-
-def test_literature_selector_abstention_runs_no_search_and_allows_the_conversation(monkeypatch, tmp_path):
-    from src.agent.contracts.decision import FinishDecision
-    from src.agent.decision_transport import DecisionResponse
-    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
-    from src.literature.europe_pmc import EuropePMCClient
-    from pi_web_support import PlannedWebModel, make_web_handler, run_web_turn
-
-    calls = []
-    questions = []
-    question = '同行评审这四个字是什么意思？'
-    class Model(PlannedWebModel):
-        async def decide(self, messages, **kwargs):
-            if 'Decide whether the complete user question' in messages[0]['content']:
-                questions.append(messages[-1]['content'])
-                return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
-                    text='{"route":"other"}', evidence_ids=[]), None, 'no-search', {})
-            return await super().decide(messages, **kwargs)
-    monkeypatch.setattr(EuropePMCClient, 'search', lambda *a, **kw: calls.append(1))
-    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'concept.sqlite'), model=Model())
-    result, _ = run_web_turn(handler, question)
-    assert questions == [question] and not calls
-    assert '文献证据暂不可用' not in result['content']
 
 
 def test_web_runtime_research_uses_configured_model_and_verified_source(monkeypatch, tmp_path):
@@ -443,6 +412,8 @@ def test_web_runtime_research_uses_configured_model_and_verified_source(monkeypa
             else:
                 value = {'claims': [{'pmid': '123', 'text': '该实验观察到 ATP 亲和力增加。',
                                      'quote': 'The mutant increases ATP affinity'}]}
+            if 'terms' in value:
+                return publication_proposal(value)
             return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
                 text=json.dumps(value, ensure_ascii=False), evidence_ids=[]), None, 'research-call', {})
     monkeypatch.setattr(EuropePMCClient, 'search', lambda self, query, **kwargs: {'hit_count': 1, 'articles': [
@@ -479,6 +450,8 @@ def test_primary_search_filters_before_limit_and_does_not_stop_at_first_candidat
                                       'quote': 'The mutant increases ATP affinity'}]}
             else:
                 result = {'terms': ['EGFR', 'T790M', 'ATP'], 'title_terms': ['T790M'], 'primary_ref': '原始研究'}
+            if 'terms' in result:
+                return publication_proposal(result)
             return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
                 text=json.dumps(result, ensure_ascii=False), evidence_ids=[]), None, 'research', {})
     def search(self, query, **kwargs):
@@ -514,21 +487,17 @@ def test_primary_search_filters_before_limit_and_does_not_stop_at_first_candidat
 def test_final_query_budget_accounts_for_filters_and_field_prefixes(monkeypatch, tmp_path, width, expected_calls):
     from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
     from src.literature.europe_pmc import EuropePMCClient
-    from src.literature import research
     from pi_web_support import make_web_handler, run_web_turn
 
     terms = ["EGFR", "ATP"] + [str(i) * width for i in range(6)]
     # The proposal has eight terms, the assembled searches include publication filters.
     proposal = {"terms": terms, "title_terms": [], "primary_ref": "原始研究"}
-    async def propose(model, mode, question, **kwargs):
-        return research.research_plan(question, proposal)
     calls = []
     def search(self, query, **kwargs):
         calls.append(query)
         return {"hit_count": 0, "articles": []}
-    monkeypatch.setattr(research, "request_search_plan", propose)
     monkeypatch.setattr(EuropePMCClient, "search", search)
-    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / "query-budget.sqlite"))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / "query-budget.sqlite"), PublicationModel(proposal))
     complete, _ = run_web_turn(handler, "请检索原始研究文献，分析 EGFR 对 ATP 竞争的影响。")
     assert len(calls) == expected_calls and all(len(query) <= 512 for query in calls)
     assert '512' in complete['content'] and '暂不可用' not in complete['content']
@@ -546,9 +515,7 @@ def test_web_runtime_research_reports_remote_failure_without_fabricated_claim(mo
         def __init__(self): self.calls = 0
         async def decide(self, messages, **kwargs):
             self.calls += 1
-            text = json.dumps({'terms': ['EGFR', 'T790M', 'ATP'], 'title_terms': ['T790M']})
-            return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
-                text=text, evidence_ids=[]), None, 'research-call', {})
+            return publication_proposal({'terms': ['EGFR', 'T790M', 'ATP'], 'title_terms': ['T790M']})
     def fail(self, query, **kwargs):
         raise RemoteSourceError('EuropePMC', 'timeout', retryable=True)
     monkeypatch.setattr(EuropePMCClient, 'search', fail)
@@ -579,6 +546,8 @@ def test_web_runtime_broadens_title_when_first_abstract_is_irrelevant(monkeypatc
             else:
                 value = {'claims': [{'pmid': '456', 'text': '该实验观察到 ATP 亲和力增加。',
                                      'quote': 'The mutant increases ATP affinity'}]}
+            if 'terms' in value:
+                return publication_proposal(value)
             return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
                 text=json.dumps(value, ensure_ascii=False), evidence_ids=[]), None, 'research-call', {})
     queries = []

@@ -67,9 +67,8 @@ def test_homepage_list_plan_preserves_query_order_and_skips_synthesis(monkeypatc
 
 def run_keyword_list(tmp_path, query, keywords, history=None, owner='s', **options):
     from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
-    from tests.agent.pi_web_support import make_web_handler, run_web_turn
-    from tests.agent.test_result_readback import ReadModel
-    model = ReadModel({'delivery': 'list', 'query_ref': keywords})
+    from tests.agent.pi_web_support import PublicationModel, make_web_handler, run_web_turn
+    model = PublicationModel({'delivery': 'list', 'query_ref': keywords})
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'list.sqlite'), model)
     result, _ = run_web_turn(handler, query, history if history is not None else [], owner, **options)
     return result
@@ -120,9 +119,10 @@ def test_literature_title_that_looks_like_path_does_not_hide_all_results(monkeyp
 
 def test_open_ended_literature_request_offers_the_original_question_to_pi():
     query = '请给我支持 EGFR T790M 结论的论文来源。'
-    answer = WebTurnProjection(query, 's', []).followup(enable_tools=True)
-    assert answer['research_question'] == query
-    assert answer['status'] != 'completed'
+    from src.web.web_request import prepare_web_request
+    assert WebTurnProjection(query, 's', []).followup(enable_tools=True) is None
+    request = prepare_web_request({'message': query, 'enable_tools': True}, session_id='s', trace_id='open')
+    assert request.request_kind == 'chat' and not request.required_tools and request.context.query == query
 
 
 def test_literature_ordinal_uses_only_owned_search_results(monkeypatch, tmp_path):
@@ -360,10 +360,9 @@ def test_web_runtime_uses_configured_model_for_selected_abstract(monkeypatch, tm
         def __init__(self): self.calls = []
         async def decide(self, messages, **kwargs):
             self.calls.append(messages)
-            if 'Decide whether the complete user question' in messages[0]['content']:
-                return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
-                    text=json.dumps({'delivery': 'list', 'query_ref': 'EGFR kinase'}), evidence_ids=[]),
-                    None, 'list', {})
+            if messages[-1]['content'] == '检索文献：EGFR kinase':
+                from tests.agent.pi_web_support import publication_proposal
+                return publication_proposal({'delivery': 'list', 'query_ref': 'EGFR kinase'})
             if 'previously displayed result' in messages[0]['content']:
                 return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
                     text=json.dumps({'source': 'papers', 'fields': ['publication_types', 'abstract'],
@@ -449,6 +448,20 @@ def test_published_list_selector_can_search_new_subject_or_compare_recorded_year
     result, _ = run_web_turn(handler, '换个话题，查查咖啡因的证据并解释。', history, 'owner')
     assert result['status'] == 'partial' and 'Europe PMC' in result['content'] and '0 条匹配记录' in result['content']
     assert requests[1:] == [('"caffeine"', 10), ('TITLE_ABS:"caffeine" sort_cited:y', 10)]
+
+
+def test_table_cannot_authorize_partial_publication_search(tmp_path, monkeypatch):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.pi_web_support import PublicationModel, make_web_handler, run_web_turn
+
+    monkeypatch.setattr(EuropePMCClient, 'search', lambda *a, **kw: pytest.fail('partial external lookup'))
+    history = [{'literature_evidence': {'session_id': 'owner', 'articles': [
+        {'pmid': '101', 'title': 'Earlier publication', 'year': '2021'}]}}]
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'mixed.sqlite'),
+                               PublicationModel({'delivery': 'list', 'terms': ['EGFR', 'CCO'], 'title_terms': []}))
+    result, _ = run_web_turn(handler, '给我 EGFR 的论文来源，还要 CCO 的分子量。', history, 'owner')
+    assert result['status'] != 'completed'
 
 
 def test_new_source_question_after_molecular_table_uses_one_pi_decision(tmp_path, monkeypatch):
@@ -545,6 +558,145 @@ def test_first_homepage_turn_can_find_sources_without_topic_keywords(tmp_path, m
         else:
             assert '核对发表年份' in result['content'] and 'literature_evidence' not in history[-1]
         assert requests == [(title, 5)] and planner.calls == list(questions[:index+1])
+
+@pytest.mark.parametrize('wire_mode', ['native', 'json'])
+def test_pi_publication_decision_uses_the_provider_wire_protocol(tmp_path, monkeypatch, wire_mode):
+    import asyncio
+    import json
+    import httpx
+    from src.agent.openai_compatible_model import OpenAICompatibleModel
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_decision_transport_boundaries import wire
+
+    question = '检索文献：PRISMA 2020'
+    requests, searches = [], []
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        return httpx.Response(200, json=wire(wire_mode, {'version': '1', 'action': 'tool', 'tool_name': 'search_literature',
+            'arguments': {'delivery': 'list', 'query_ref': 'PRISMA 2020'}, 'purpose': 'retrieve sources'}))
+
+    def search(self, query, *, limit):
+        searches.append(query)
+        return {'hit_count': 0, 'articles': []}
+    monkeypatch.setattr(EuropePMCClient, 'search', search)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    try:
+        model = OpenAICompatibleModel('test-key', 'test-model', 'https://example.invalid/v1', client=client)
+        handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'wire.sqlite'), model)
+        handler.decision_runtime.wire_mode = wire_mode
+        result, _ = run_web_turn(handler, question)
+        assert result['status'] == 'completed' and searches == ['PRISMA 2020'], (result, [list(b.keys()) for b in requests])
+        assert [body['messages'][-1]['content'] for body in requests] == [question]
+        assert ('tools' in requests[0]) == (wire_mode == 'native')
+        assert any('search_literature' in str(m['content']) for m in requests[0]['messages'] if m['role'] == 'system')
+    finally:
+        asyncio.run(client.aclose())
+
+
+@pytest.mark.parametrize('rag_enabled,tools_enabled', [(True, True), (True, False), (False, True)])
+def test_explicit_local_corpus_owns_paper_search(tmp_path, monkeypatch, rag_enabled, tools_enabled):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.agent.tools.rag_search_tool import RAGSearchTool
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_rag_tool_contract import InjectedService, record
+
+    def public_search(*args, **kwargs):
+        pytest.fail('local-only subject reached Europe PMC')
+    monkeypatch.setattr(EuropePMCClient, 'search', public_search)
+    service = InjectedService([record()])
+    handler = make_web_handler([RAGSearchTool(service)], SQLiteAgentStateStore(tmp_path / 'local.sqlite'))
+    question = '只查本地知识库里的论文，主题是 PRISMA 2020。'
+    result, frames = run_web_turn(handler, question, session='owner', enable_rag=rag_enabled, enable_tools=tools_enabled)
+    assert service.calls == ([(question, 5)] if rag_enabled else [])
+    if rag_enabled:
+        assert result['status'] == 'completed'
+        receipt = next(f for f in frames if f['type'] == 'agent_result')
+        assert [r['tool_name'] for r in receipt['tool_result_sequence']] == ['rag_search']
+    else:
+        assert result['status'] != 'completed' and 'RAG' in result['content']
+
+
+@pytest.mark.parametrize('question,allowed', [
+    ('只在 PubMed 查 PRISMA 2020 的论文，不要查本地知识库。', True),
+    ('只在 PubMed 查 PRISMA 2020 的论文，不要查本地知识库，也别联网。', False),
+    ('只查本地知识库里的 PRISMA 2020 论文，不要再查 PubMed。', False),
+    ('PRISMA 2020 的论文只看已有记录。', False),
+    ('Find papers on PRISMA 2020 and run a simulation', False),
+    ('Search for PRISMA 2020 papers; explain what the research found.', True),
+    ('查询人 EGFR 的实验结构并检索相关论文。', False),
+    ('检索 EGFR 的论文并保存模型。', False),
+    ('查找 EGFR 耐药相关论文并概括摘要中的主要结论。', True),
+])
+def test_publication_permission_covers_the_requested_source_and_whole_operation(question, allowed):
+    from src.agent.contracts.retrieval_scope import publication_search_in_scope
+    assert publication_search_in_scope(question) is allowed
+
+
+def test_switching_between_public_and_local_sources_uses_the_same_subject(tmp_path, monkeypatch):
+    from src.agent.contracts.decision import FinishDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.agent.tools.rag_search_tool import RAGSearchTool
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.pi_web_support import PlannedWebModel, make_web_handler, publication_proposal, run_web_turn
+    from tests.agent.test_rag_tool_contract import InjectedService, record
+
+    subject = 'PRISMA 2020'
+    public_question = '只在 PubMed 查 PRISMA 2020 的论文，不要查本地知识库。'
+    local_question = '只用RAG查 PRISMA 2020 的论文。'
+    class Model(PlannedWebModel):
+        async def decide(self, messages, **options):
+            if 'previously displayed result' in messages[0]['content']:
+                return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                    text='{"route":"new_work"}', evidence_ids=[]), None, 'change-source', {})
+            if messages[-1]['content'] == public_question:
+                return publication_proposal({'delivery': 'list', 'query_ref': subject})
+            return await super().decide(messages, **options)
+
+    public_calls = []
+    def search(self, query, *, limit):
+        public_calls.append(query)
+        return {'hit_count': 1, 'articles': [{'pmid': '222', 'title': 'Verified public paper', 'year': '2021',
+            'url': 'https://pubmed.ncbi.nlm.nih.gov/222/', 'publication_types': [], 'abstract': None}]}
+
+    monkeypatch.setattr(EuropePMCClient, 'search', search)
+    local = InjectedService([record()])
+    handler = make_web_handler([RAGSearchTool(local)], SQLiteAgentStateStore(tmp_path / 'sources.sqlite'), Model())
+    history = []
+    published, _ = run_web_turn(handler, public_question, history, 'owner', enable_rag=True)
+    assert 'Verified public paper' in published['content'] and public_calls == [subject] and not local.calls
+    fetched, frames = run_web_turn(handler, local_question, history, 'owner', enable_rag=True)
+    assert fetched['status'] == 'completed' and 'Verified public paper' not in fetched['content']
+    receipt = next(frame for frame in frames if frame['type'] == 'agent_result')
+    assert [row['tool_name'] for row in receipt['tool_result_sequence']] == ['rag_search']
+    assert local.calls == [(local_question, 5)] and public_calls == [subject]
+
+
+@pytest.mark.parametrize('question', ['PRISMA 2020 的论文提纲怎么写？', '同行评审这四个字是什么意思？'])
+def test_mentioning_papers_can_finish_in_one_ordinary_decision(tmp_path, monkeypatch, question):
+    from src.agent.contracts.decision import FinishDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.literature.europe_pmc import EuropePMCClient
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+
+    class Model:
+        calls = 0
+        async def decide(self, messages, **options):
+            self.calls += 1
+            return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                text='可以从研究问题、实验方法和结果三部分起草。', evidence_ids=[]), None, 'advice', {})
+
+    monkeypatch.setattr(EuropePMCClient, 'search', lambda *a, **kw: pytest.fail('unrequested search'))
+    model = Model()
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'advice.sqlite'), model)
+    result, _ = run_web_turn(handler, question, session='owner')
+    assert result['status'] == 'completed' and '实验方法' in result['content'] and model.calls == 1
+
 
 def test_first_turn_publication_proposal_respects_permissions_and_query_binding(tmp_path, monkeypatch):
     from src.agent.contracts.decision import ToolDecision

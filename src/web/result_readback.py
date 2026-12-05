@@ -3,6 +3,10 @@ import json
 import re
 
 from src.agent.contracts.decision import DecisionProtocolError, FinishDecision, ToolDecision, decode_protocol_json
+from src.agent.contracts.retrieval_scope import (
+    NEXT_READ_ACTION as _NEXT_ACTION, READ_CONDITION as _CONDITION, existing_only_requested,
+    independent_read_clause, publication_search_in_scope,
+)
 from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, ordinal_number
 from src.agent.pi_runtime.provider import ModelProviderAdapter
 from src.agent.routing.reverse_request import _fresh_molecule_reverse_request
@@ -12,15 +16,6 @@ from . import displayed_science
 from .property_comparison import descriptor_context
 from .ranked_target_structures import read_first_rank_structures
 
-_NEXT_ACTION = re.compile(r'[？?。!！；;，,]\s*(?:然后|接着|另外|同时|再|并且?|and then|then|also)\s*'
-                          r'(?P<new>(?:请)?\s*(?:计算|预测|评估|检查|查询|检索|查找|生成|保存|训练|对接|'
-                          r'提交|运行|启动|calculate|predict|evaluate|check|search|generate|run|submit).*)$',
-                          re.I | re.S)
-_CONDITION = re.compile(r'条件|如果|假设|假如|只有|若|\b(?:if|unless|assuming)\b', re.I)
-_EXISTING = re.compile(r'(?:只|仅)(?:根据|用|使用|看|读|基于|依据)?(?:已有|现有|缓存|记录|刚才|刚刚|上面|本次清单)|'
-                       r'(?:请勿|不要|别|不必|不用|无需|禁止|不得|不)(?:再|重新|额外)?(?:联网|查|刷新|搜|检索|请求)|'
-                       r'\b(?:only (?:use |using )?(?:existing|cached)|without (?:fetching|refreshing|searching)|'
-                       r"(?:do not|don't|no) (?:fetch|refresh|search|look up|retriev))", re.I)
 _PREVIOUS_BATCH = re.compile(r'上一批|上批|上一个列表|previous (?:batch|list)', re.I)
 _TABLE_QUALIFIER = re.compile(r'\s*([^，,；;。！？!?\n]{1,120}(?:表格?|清单|列表|\btable|\blist))\s*[，,；;]\s*\S', re.I)
 
@@ -67,23 +62,6 @@ def interrupted_admet_table(projection, *, require_named_subject=False):
     return {key: record[key] for key in ('session_id', 'trace_id', 'query', 'candidates') if key in record}
 
 
-def independent_read_clause(question):
-    """Separate two explicit imperatives before presenting the read subject to Pi."""
-    match = _NEXT_ACTION.search(question)
-    if match and not _CONDITION.search(question[:match.start()]):
-        return question[:match.start()], match['new']
-    return question, ''
-
-
-def publication_search_in_scope(question):
-    from src.agent.scientific_session.web_requirements import external_operation_requested
-    from src.agent.planning.request_parsing import positive_intent_text
-    if existing_only_requested(question) or external_operation_requested(question) or independent_read_clause(question)[1]:
-        return False
-    return not re.search(r'(?:^|[。；;，,？?\n]|并且?|再|然后|同时)\s*(?:(?:请|再|并|然后|帮我|帮忙|给我|继续)\s*)*'
-                         r'(?:计算|预测|运行|执行|生成|设计|对接)\s*', positive_intent_text(question), re.I)
-
-
 def displayed_papers(previous, owner):
     """Expose the articles from either published search route in displayed order."""
     if not owner:
@@ -122,10 +100,6 @@ def named_paper_reference(question, evidence):
             and _valid_fields(focus.get('fields'), _PMID_FIELDS)
             and isinstance(focus.get('pmid'), str) and re.fullmatch(r'[1-9][0-9]{0,11}', focus['pmid'])):
         return {'pmid': focus['pmid'], 'last_fields': focus['fields']}
-
-
-def existing_only_requested(question):
-    return bool(_EXISTING.search(question))
 
 
 def available_reads(projection, *, separate_action=False):

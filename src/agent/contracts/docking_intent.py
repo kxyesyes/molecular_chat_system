@@ -8,7 +8,8 @@ _CLAUSES = re.compile(r'[，,。；;!?！？\n]|然后|随后|并且|接着|(?:�
 _SUITABILITY = re.compile(
     r'(?:能否|是否(?:可以)?|可否|能不能)\s*(?:把|将)\s*'
     r'[^，,。；;!?！？\n]{1,100}?\s*用于\s*(?:小分子|分子)?对接', re.I)
-_DOCKING = re.compile(r'对接|\bdock(?:ing)?\b', re.I)
+# A docking box is a parameter. An independent docking action still matches in the same clause.
+_DOCKING = re.compile(r'对接(?!盒)|\bdock\b|\bdocking\b(?!\s+box(?:es)?\b)', re.I)
 _PURPOSE = re.compile(
     r'(?:适合|可用(?:于|来|作)|用于|suitable\s+for|for\s+use\s+in)', re.I)
 _STRUCTURE = re.compile(r'结构|靶点|蛋白|structures?|proteins?|targets?', re.I)

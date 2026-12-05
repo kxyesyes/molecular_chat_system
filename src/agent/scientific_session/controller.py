@@ -583,7 +583,9 @@ class ScientificSession:
             pi_tool_names.append('search_literature')
             search_tool = {'name': 'search_literature', 'available': None, 'description':
                 'Retrieve biomedical publications when the user asks for sources now. For advice on how to search, '
-                'answer normally. If the subject of a claim is missing, ask for it. ' + SEARCH_PROPOSAL_INSTRUCTIONS}
+                'answer normally. This searches public records, not the local knowledge base. A paper mentioned '
+                'as a topic does not itself request retrieval. Send a tool decision when searching. '
+                'If the subject of a claim is missing, ask for it. ' + SEARCH_PROPOSAL_INSTRUCTIONS}
             model_system_message = decision_system_message(request_kind, required_tools, [*catalog, search_tool],
                 model_requirements, ordinary_capabilities=ordinary_capabilities,
                 binding_profile=self.runtime.binding_profile)

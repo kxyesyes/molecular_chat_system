@@ -13,11 +13,12 @@ import re
 
 from src.agent import evidence_followup
 from src.agent.contracts import RunOutcome
+from src.agent.contracts.retrieval_scope import publication_search_in_scope
 from . import property_comparison
 from .decision_request import SOCIAL_TURN
 from .property_constraints import generation_constraint_report
 from .ranked_target_structures import rank_followup_kind, ranked_structure_followup
-from .result_readback import clarify_paper_reference, displayed_papers, named_paper_reference, publication_search_in_scope
+from .result_readback import clarify_paper_reference, displayed_papers
 from .scientific_obligations import OPTIMIZATION_INTERPRETATION, descriptor_rank_read
 
 
@@ -1012,9 +1013,6 @@ class WebTurnProjection:
             missing_list = clarify_paper_reference(self.query, {})
             if missing_list:
                 return missing_list
-            literature_offer = self.literature_search_offer(enable_tools, positive)
-            if literature_offer and not named_paper_reference(self.query, papers):
-                return literature_offer
         if self.concept_history is not None:
             return None  # The concept still needs an ordinary model response.
         from src.agent.candidate_evidence_followup import (endpoint_explanation_followup,
@@ -2004,20 +2002,6 @@ class WebTurnProjection:
                 f"logP 为 {evidence['logp']:.2f}。两者由 RDKit 根据输入结构计算；"
                 'logP 是结构估算值，不是实验测得的分配系数。本轮未重新计算。'),
                 'status': 'completed'}
-
-    def literature_search_offer(self, enable_tools, positive):
-        # This advertises an available capability. Only Pi's validated search proposal starts retrieval.
-        from src.agent.contracts.concept_request import is_concept_explanation
-        if is_concept_explanation(self.query) or not publication_search_in_scope(self.query):
-            return None
-        if not re.search(r'文献|论文|期刊|同行评审|一手证据|原始研究|'
-                         r'\b(?:literature|papers?|publications?|peer.reviewed|primary studies|PubMed|Europe PMC)\b',
-                         positive, re.I):
-            return None
-        if not enable_tools:
-            return {'content': '当前工具未启用，本次未检索文献。', 'status': 'not_calculated'}
-        return {'content': '文献证据暂不可用，本次未生成有来源的结论。', 'status': 'partial',
-                'research_question': self.query}
 
     def paper_list(self, result):
         from src.system.scientific_public_data import public_scientific_data

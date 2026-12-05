@@ -10,6 +10,7 @@ from typing import Any
 
 from src.agent.persistence.base import AgentStateStore
 from src.agent.contracts.generation_request import has_generation_intent, requests_structural_modification
+from src.agent.contracts.retrieval_scope import names_local_corpus
 from src.agent.contracts.target_request import analyze_target_request, TARGET_CLARIFICATION
 from src.agent.planning.request_parsing import (
     positive_intent_text, property_calculation_forbidden, requests_generated_properties,
@@ -176,19 +177,13 @@ class HybridSkillRouter:
             knowledge_text = re.sub(
                 r'引用\s*(?:(?:这|那)?(?:两|[一二三四五六七八九十\d]+)个?组的)?'
                 r'(?:数值|数字)(?=[\s。！？?！,，；;、]|$)', '', lower)
-        knowledge_intent = self._contains(
+        knowledge_intent = names_local_corpus(knowledge_text) or self._contains(
             knowledge_text,
-            "知识库",
-            "本地知识库",
             "引用",
             "来源",
             "检索 medchat",
-            "hinge binder",
             "常识解释",
             "模型推断",
-            "autodock vina docking box",
-            "rag",
-            "knowledge base",
             "citation",
             "source",
         )

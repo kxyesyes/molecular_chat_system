@@ -24,6 +24,20 @@ from src.web.scientific_references import ScientificReferenceService
 _HANDLERS = []
 
 
+def publication_proposal(arguments):
+    decision = ToolDecision(version='1', action='tool', tool_name='search_literature',
+                            arguments=arguments, purpose='retrieve the requested publications')
+    return DecisionResponse(decision, None, 'publication-search', {})
+
+
+class PublicationModel:
+    def __init__(self, arguments):
+        self.arguments = arguments
+
+    async def decide(self, messages, **options):
+        return publication_proposal(self.arguments)
+
+
 class PlannedWebModel:
     """Propose each immutable compiled step once; Pi still owns the loop."""
     accepts_repeat = False

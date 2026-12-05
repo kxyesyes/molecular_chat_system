@@ -1983,7 +1983,7 @@ class WebDecisionRuntime:
                     worker_owner=turn.worker_owner)
             read = None
             if followup is None:
-                from .result_readback import (clarify_paper_reference, propose_read, publication_search_in_scope, read_result,
+                from .result_readback import (clarify_paper_reference, propose_read, read_result,
                                               repair_admet_refs, unbound_admet_fields)
                 card = envelope.selection is not None or envelope.reference is not None
                 read_question, next_action = independent_read_clause(envelope.query)
@@ -2074,14 +2074,20 @@ class WebDecisionRuntime:
                         return candidate or ({'source':'unresolved_read','remaining':''} if needs_verified or absent else None)
                     read = await resolve_read(read_question, catalog, needs_verified=protected_read)
                     new_work = bool(read and read['source'] in ('new_work', 'publication_search'))
-                    if read and read['source'] == 'publication_search':
-                        followup = {'research_question': envelope.query, 'status': 'partial', **read['plan']}
+                    if new_work:
+                        if read['source'] == 'publication_search':
+                            from .web_request import prepare_web_request
+                            try:
+                                lookup = prepare_web_request(turn.payload, session_id=envelope.session_id,
+                                    trace_id=turn.trace_id, references=self.references,
+                                    config_generation=turn.model_generation, input_max_chars=handler._input_limit())
+                            except DecisionAdmissionError:
+                                lookup = None
+                            # A displayed table does not authorize a partial search. Let normal
+                            # planning handle the complete turn when other work still needs binding.
+                            if lookup is not None and lookup.request_kind == 'chat':
+                                followup = {'research_question': envelope.query, 'status': 'partial', **read['plan']}
                         read = None
-                    elif new_work:
-                        read = None
-                        if ('papers' in catalog and envelope.enable_tools and not (card or historical or next_action
-                                or turn.tool_free_consultation) and read_question == envelope.query and publication_search_in_scope(envelope.query)):
-                            followup = {'research_question': envelope.query, 'status': 'partial', 'optional_search': True}
                     if read and read.pop('batch', None) == 'previous':
                         read_projection = prior_projection
                         historical = True
@@ -2168,18 +2174,6 @@ class WebDecisionRuntime:
                 elif historical and available_reads(projection):
                     projection._retain_acknowledged_results()
                     followup = {'content': '没有可核对的上一批记录。', 'status': 'partial'}
-            if followup and followup.get('research_question') and 'query' not in followup:
-                from src.literature.research import request_search_plan
-                await self.application._refresh_llm_config_from_env()
-                self._credit(turn)
-                plan = await self._literature_model_request(handler, turn, request_search_plan,
-                    followup['research_question'], max_tokens=600)
-                if plan and plan.get('other') or not plan and followup.get('optional_search'):
-                    followup = None
-                elif plan:
-                    followup.update(plan)
-                else:
-                    followup = {'content': '未获得可用的文献检索式，本次未检索文献。', 'status': 'not_calculated'}
             from .activity_quantity import request_activity_intent, review_activity_request
             if (followup is None and envelope.reference is None and envelope.selection is None
                     and not turn.tool_free_consultation and not projection.mixed_execution_query
@@ -2497,6 +2491,14 @@ class WebDecisionRuntime:
                             turn.scientific_plan = bound
                             projection.repeated_batch = prior['batch_property_evidence']
                             used_displayed_row = True
+                if (turn.scientific_plan.status == 'rejected' and not turn.scientific_plan.message
+                        and not (turn.scientific_plan.smiles or turn.scientific_plan.required_tools)
+                        and compile_query == envelope.query and not (envelope.reference or envelope.selection)):
+                    from src.agent.contracts.retrieval_scope import publication_source_named
+                    if publication_source_named(envelope.query):
+                        # A measurement mentioned in a paper may have no computational obligation.
+                        # Submit the unchanged question to normal Web admission.
+                        turn.scientific_plan = None
             execution_payload = turn.payload if turn.tool_free_consultation else {**turn.payload, 'message': (
                 projection.query if (projection.property_explanation is not None
                                      or projection.mixed_execution_query is not None)
