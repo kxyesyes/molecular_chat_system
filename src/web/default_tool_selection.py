@@ -160,6 +160,9 @@ def literal_structure_context(query):
 
 _INSTRUCTION = """Decide what the user is requesting in their complete original message.
 The catalog lists the only available read-only tools. The server supplies verified subjects.
+Subjects identify the inputs. If the user only supplies or corrects an identity and no
+operation is specified, choose "clarify" with missing_fields ["operation"] and ask what they
+want done. A request to continue by itself does not identify an operation here.
 For a request fully answered by ONE catalog capability, choose action "tool", that tool_name,
 and arguments {"subject_ids":["<supplied ID>", ...]} in the requested order. For a lookup about several proteins,
 call target_database_search ONCE with every requested UniProt slot in order, e.g. {"subject_ids":["uniprot:1","uniprot:2"]}.

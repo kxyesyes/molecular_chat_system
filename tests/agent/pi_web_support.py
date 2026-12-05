@@ -98,6 +98,24 @@ class PlannedWebModel:
             raise
 
 
+class AskForOperation(PlannedWebModel):
+    question = '请说明想用这个结构做什么计算？'
+
+    def __init__(self):
+        super().__init__()
+        self.selections = []
+
+    async def decide(self, messages, **kwargs):
+        from src.agent.contracts.decision import ClarifyDecision
+        if 'catalog' in (messages[-1].get('content') or ''):
+            payload = json.loads(messages[-1]['content'])
+            self.selections.append(payload)
+            clarify = ClarifyDecision(version='1', action='clarify', question=self.question,
+                                      missing_fields=['operation'])
+            return DecisionResponse(clarify, None, 'clarify-operation', {})
+        return await super().decide(messages, **kwargs)
+
+
 class WebSocket:
     def __init__(self, session=None):
         self.scope = {'agent_session_id': session} if session is not None else {}

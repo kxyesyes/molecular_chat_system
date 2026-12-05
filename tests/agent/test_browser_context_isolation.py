@@ -10,7 +10,7 @@ from src.agent.persistence import SQLiteAgentStateStore
 from src.agent.routing.hybrid import HybridSkillRouter
 from src.agent.tools.drug_likeness_assessment import DrugLikenessAssessment
 from src.agent.tools.property_calculator import PropertyCalculator
-from tests.agent.pi_web_support import cleanup_web_handlers, make_web_handler, run_web_turn
+from tests.agent.pi_web_support import AskForOperation, cleanup_web_handlers, make_web_handler, run_web_turn
 from tests.agent.test_browser_evidence_followup import (
     ASPIRIN, CAFFEINE, FOLLOWUP, SyntheticActivity, prediction,
 )
@@ -31,12 +31,12 @@ class RecordingProperties(PropertyCalculator):
         return super().execute(query)
 
 
-def make_handler(tmp_path):
+def make_handler(tmp_path, model=None):
     properties = RecordingProperties()
     activity = SyntheticActivity([prediction(ASPIRIN, 4.8)])
     handler = make_web_handler(tools={properties.name: properties, activity.name: activity,
         "drug_likeness_assessment": DrugLikenessAssessment()},
-        store=SQLiteAgentStateStore(tmp_path / "agent.sqlite"))
+        store=SQLiteAgentStateStore(tmp_path / "agent.sqlite"), model=model)
     return handler, properties, activity
 
 
@@ -99,13 +99,30 @@ def test_unbound_call_cannot_read_preexisting_property_context(tmp_path, mode):
 
 @pytest.mark.parametrize("mode", ["neither", "session-only", "history-only", "empty-session"])
 def test_rejected_property_correction_cannot_resume_without_explicit_socket_context(tmp_path, mode):
-    handler, properties, _ = make_handler(tmp_path)
+    model = AskForOperation()
+    handler, properties, _ = make_handler(tmp_path, model)
     history = []
     context = context_for(mode, history)
     turn(handler, "计算 SMILES C1CC 的性质。", **context)
     answer = turn(handler, f"更正为 {ASPIRIN}，请继续。", **context)
-    assert "要执行的计算" in answer
+    assert answer == model.question
+    request, = model.selections
+    assert request['subjects'] == {'smiles:1': ASPIRIN}
     assert properties.calls == []
+
+
+def test_informal_structure_correction_waits_for_a_requested_operation(tmp_path):
+    model = AskForOperation()
+    handler, properties, activity = make_handler(tmp_path, model)
+    context = dict(conversation_history=[], session_id='new-owner')
+    answer = turn(handler, '这个才对，CCO。', **context)
+    assert answer == model.question and not properties.calls and not activity.calls
+    request, = model.selections
+    assert request['query'] == '这个才对，CCO。' and request['subjects'] == {'smiles:1': 'CCO'}
+    assert 'descriptor_table' not in request
+    answer = turn(handler, '用 CCO 再算一次分子量。', **context)
+    assert len(properties.calls) == 1 and 'CCO' in properties.calls[0]
+    assert '46.07' in answer and not activity.calls
 
 
 @pytest.mark.parametrize("mode", ["neither", "session-only", "history-only", "empty-session"])

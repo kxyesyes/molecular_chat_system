@@ -11,7 +11,7 @@ from src.agent.planning.request_parsing import wants_admet, wants_activity
 from src.agent.planning.task_planner import TaskPlanner
 from src.agent.tools.property_calculator import PropertyCalculator
 from src.agent.tools.drug_likeness_assessment import DrugLikenessAssessment
-from tests.agent.pi_web_support import cleanup_web_handlers, make_web_handler, run_web_turn
+from tests.agent.pi_web_support import AskForOperation, cleanup_web_handlers, make_web_handler, run_web_turn
 from tests.agent.pi_web_support import PlannedWebModel as NoScienceModel, WebSocket as Socket
 
 
@@ -41,13 +41,13 @@ class UnavailableAdmet:
         return {"success": False, "status": "unavailable", "message": "offline ADMET unavailable", "data": None}
 
 
-def make_handler(tmp_path):
+def make_handler(tmp_path, model=None):
     properties, admet = RecordingProperties(), UnavailableAdmet()
     handler = make_web_handler(tools={
         properties.name: properties, admet.name: admet,
         "drug_likeness_assessment": DrugLikenessAssessment(),
     },
-        store=SQLiteAgentStateStore(tmp_path / "agent.sqlite"))
+        store=SQLiteAgentStateStore(tmp_path / "agent.sqlite"), model=model)
     return handler, properties, admet
 
 
@@ -252,11 +252,12 @@ def test_review_negated_name_case_through_native_chat_turns(tmp_path):
     "Explain molecular properties of SMILES C1CC without calculating them.",
 ])
 def test_correction_does_not_recover_mixed_unsupported_or_negated_operation(prior, tmp_path):
-    handler, properties, _ = make_handler(tmp_path)
+    model = AskForOperation()
+    handler, properties, _ = make_handler(tmp_path, model)
     history = []
     turn(handler, prior, history)
     query = f"更正为 {ASPIRIN}，请继续。"
-    turn(handler, query, history)
+    assert turn(handler, query, history) == model.question
     assert properties.calls == []
 
 

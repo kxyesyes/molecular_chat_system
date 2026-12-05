@@ -121,8 +121,6 @@ def terminal_message_for_reason(reason):
         return '请提供有效 SMILES，并将完整请求和 SMILES 一起重新提交。当前未调用模型或科学工具。'
     if reason == 'target_clarification_required':
         return '请明确本次使用的单一靶点标识后重试。'
-    if reason == 'correction_operation_required':
-        return '请把更正后的 SMILES 和要执行的计算一起发来。'
     if reason == 'descriptor_row_out_of_range':
         return '所选序号超出了当前分子表的范围。请按表中的编号重新选择。'
     if reason == 'prediction_row_clarification_required':
@@ -1505,7 +1503,7 @@ class WebDecisionRuntime:
         from src.agent.scientific_session.web_requirements import PREDICTION_SKILLS
         from .goal_tools import GoalTools
         from src.agent.contracts.displayed_row import bind_descriptor_ordinals, descriptor_positions, prediction_operation_text
-        from .property_comparison import descriptor_context, descriptor_difference, is_bare_structure_correction
+        from .property_comparison import descriptor_context, descriptor_difference
         from .web_request import prepare_web_request
 
         query = envelope.query
@@ -1531,9 +1529,6 @@ class WebDecisionRuntime:
                 explicit = {'smiles:1': card.canonical_smiles}
                 prior = {}
         stated_smiles = [s for key, s in explicit.items() if key.startswith('smiles:')]
-        if len(stated_smiles) == 1 and is_bare_structure_correction(query, stated_smiles[0]):
-            # Corrections with a resumable operation were resolved before default selection.
-            raise DecisionAdmissionError('correction_operation_required')
         batch = prior.get('batch_property_evidence')
         rows = batch['rows'] if batch else []
         # A complete new list owns its own numbering. Never add a molecule from

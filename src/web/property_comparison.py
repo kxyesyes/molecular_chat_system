@@ -246,14 +246,6 @@ def recorded_descriptor(query, history, session_id, *, selected_smiles=None):
             'history_update': {**context, 'property_evidence': single, 'descriptor_metric': key}}
 
 
-def is_bare_structure_correction(query, smiles):
-    """A replacement structure, optionally followed by a request to continue."""
-    correction = (r"\s*(?:更正为|纠正为|correct(?:ed)?\s+to)\s*"
-                  + re.escape(smiles)
-                  + r"\s*(?:[,，]\s*)?(?:(?:请)?继续(?:(?:原来|之前|原先)的计算)?|(?:please\s+)?continue)?[。.]?\s*")
-    return re.fullmatch(correction, query, re.I) is not None
-
-
 def deictic_property_match(query):
     fields = (r'(?:分子量|分子式|log\s*p|tpsa|qed|hba|hbd|可旋转键数)'
               r'(?:\s*(?:和|与|及|、|[,，])\s*'
