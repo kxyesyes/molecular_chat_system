@@ -489,6 +489,12 @@ class WebTurnProjection:
                    'prior_target_context': self.model_target_context()}
         return {key: value for key, value in records.items() if value is not None}
 
+    @cached_property
+    def generated_ranking(self):
+        from src.agent.candidate_evidence_followup import generated_candidate_ranking
+        evidence = self.history[-1].get('candidate_evidence') if self.history else None
+        return generated_candidate_ranking(evidence, self.session_id)
+
     def model_candidate_context(self, *, implicit=False):
         """Project accepted calculation/prediction facts for ordinary explanations."""
         from src.agent.contracts.consultation_request import selected_row_summary
@@ -510,8 +516,18 @@ class WebTurnProjection:
         from .decision_chat import _requested_admet_endpoints
         requested = {name.casefold() for name in _requested_admet_endpoints(evidence.get('query'))}
         rows = []
-        for candidate in evidence['candidates']:
-            row = {key: deepcopy(candidate[key]) for key in ('canonical_smiles', 'baseline_rank') if key in candidate}
+        candidates = evidence['candidates']
+        if self.generated_ranking:
+            by_smiles = {row['canonical_smiles']: row for row in candidates}
+            candidates = [by_smiles[smiles] for smiles in self.generated_ranking]
+        for candidate in candidates:
+            row = {'canonical_smiles': candidate['canonical_smiles']}
+            if self.generated_ranking:
+                ranking = self.generated_ranking[row['canonical_smiles']]
+                if ranking is not None:
+                    row['ranking'] = ranking
+            elif 'baseline_rank' in candidate:
+                row['baseline_rank'] = candidate['baseline_rank']
             properties = candidate.get('properties')
             if isinstance(properties, dict) and any(
                     isinstance(source, dict) and source.get('tool_name') == 'property_calculator'
@@ -969,8 +985,7 @@ class WebTurnProjection:
                 return missing_list
         if self.concept_history is not None:
             return None  # The concept still needs an ordinary model response.
-        from src.agent.candidate_evidence_followup import (endpoint_explanation_followup,
-            ranking_explanation_followup, hydrophobic_comparison)
+        from src.agent.candidate_evidence_followup import endpoint_explanation_followup, hydrophobic_comparison
         solubility_followup = re.fullmatch(
             r'\s*(?:根据|基于)(?:刚才|上一轮|之前)的(?:结果|计算|性质)[，,]\s*'
             r'(?:能|可以|能否|是否能)?(?:判断|确定)(?:这两个分子中)?(?:哪个|哪一个)分子?'
@@ -1001,11 +1016,6 @@ class WebTurnProjection:
             self.entry['candidate_evidence'] = deepcopy(evidence)
             return {'content': comparison + '本次未重新计算。',
                     'status': 'partial' if '舍入精度不足' in comparison else 'completed'}
-        ranking_view = ranking_explanation_followup(self.query, self.history, self.session_id)
-        if ranking_view is not None:
-            if ranking_view.get('reused_evidence') is not None:
-                self.entry['candidate_evidence'] = deepcopy(ranking_view.pop('reused_evidence'))
-            return ranking_view
         endpoint_view = endpoint_explanation_followup(self.query, self.history, self.session_id)
         if endpoint_view is not None:
             if endpoint_view.get('reused_evidence') is not None:

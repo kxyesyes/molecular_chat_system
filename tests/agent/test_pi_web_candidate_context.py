@@ -239,6 +239,51 @@ def test_home_discusses_design_with_only_owned_calculations(actual_app, question
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('question', [
+    '为什么候选 2 排在候选 1 之前？',
+    '这两个为什么拉开了差距？',
+    '刚才那批里候选2比候选1排名高，差在哪一项？',
+    '候选2的 ADMET 得分是 0.8，这是否说明它完全安全？',
+])
+def test_home_uses_published_ranking_for_free_form_discussion(actual_app, question):
+    from tests.agent.ordinary_chat_fixtures import intent_http_response
+    from tests.agent.test_candidate_evidence_followup import generated_ranking_record
+    deliveries = []
+
+    async def respond(payload):
+        system = '\n'.join(m['content'] for m in payload['messages'] if m['role'] == 'system')
+        if 'Classify the entire unchanged current request' in system:
+            return intent_http_response('general_knowledge', history_relation='prior_candidate_results')
+        marker = '. Immutable result requirements (not a tool sequence): '
+        if marker not in system:
+            return chat_decision(json.dumps({'route': 'new_work'}))
+        prompt = next(m['content'] for m in payload['messages'] if marker in m['content'])
+        requirements = json.loads(prompt.split(marker, 1)[1])
+        assert requirements['steps'] == []
+        rows = requirements['request']['metadata']['prior_candidate_context']['candidates']
+        assert [r['canonical_smiles'] for r in rows] == ['CCO', 'CCN']
+        assert [r['ranking']['rank'] for r in rows] == [2, 1]
+        assert [r['ranking']['components']['properties']['contribution'] for r in rows] == [.3, .4]
+        answer = '第 2 个 CCN 的性质分项贡献 0.4，第 1 个 CCO 为 0.3。ADMET 分项 0.8 不能证明安全。'
+        deliveries.append(answer)
+        return chat_decision(answer)
+
+    async def run():
+        async with actual_app(ordinary_policy=None, respond=respond) as app:
+            async with ActualSocket(app.app, await cookie_for(app.app)) as socket:
+                await socket.ready()
+                sender, = app.app.decision_runtime.sockets
+                record = generated_ranking_record(sender.scope['agent_session_id'])
+                record['candidates'].reverse()
+                sender.scientific_memory[:] = [{'candidate_evidence': deepcopy(record)}]
+                frames = await socket.turn({'message': question, 'enable_rag': False})
+                assert deliveries == [frames[-1].get('content')], (frames[-1], app.protocol_errors)
+                assert sender.scientific_memory[-1]['candidate_evidence'] == record
+                assert app.app.agent_state_store.get_tool_executions(result_of(frames)['trace_id']) == []
+                assert not app.protocol_errors
+    asyncio.run(run())
+
+
 def test_candidate_context_retains_requested_values_and_units_without_authority():
     evidence = candidate_evidence('owner')
     projection = WebTurnProjection(QUESTION, 'owner', [{'candidate_evidence': evidence}])

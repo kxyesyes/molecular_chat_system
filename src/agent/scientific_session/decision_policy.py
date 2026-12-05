@@ -292,6 +292,13 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
         if policy is not None and policy.is_web and request_kind == 'chat'
         and requirement_payload.get('request', {}).get('metadata', {}).get('prior_candidate_context') is not None
         else '')
+    candidate_record = requirement_payload.get('request', {}).get('metadata', {}).get('prior_candidate_context')
+    if candidate_context_guidance and any('ranking' in row for row in candidate_record.get('candidates', [])):
+        candidate_context_guidance += (
+            'The candidates are in original generation order. Their 1-based positions identify the molecules; '
+            'rank is their separate published priority. Compare the recorded weighted contributions to explain '
+            'a score gap; correct a reversed ordering or misquoted score. Rank is the reported order: score alone may not explain ties or missing evidence. Missing components are unavailable. '
+            'The ADMET ranking component summarizes a prediction screen, not clinical safety or its probability. ')
     if (candidate_context_guidance
             and requirement_payload['request']['metadata']['prior_candidate_context'].get('admet_reads')):
         from src.agent.admet_readback import READ_INSTRUCTION

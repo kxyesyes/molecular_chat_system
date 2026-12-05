@@ -2632,7 +2632,7 @@ class WebDecisionRuntime:
                             and not asks_about_given_information(envelope.query,
                                 prior_activity_context=records.get('prior_activity_context'),
                                 prior_candidate_context=records.get('prior_candidate_context'))
-                            and unbound_molecular_question(envelope.query)):
+                            and (projection.generated_ranking or unbound_molecular_question(envelope.query))):
                         turn.selection_model_requests += 1
                         candidate = projection.implicit_records().get('prior_candidate_context')
                         intent = await self._classify_tool_free_consultation(sender, turn, model,

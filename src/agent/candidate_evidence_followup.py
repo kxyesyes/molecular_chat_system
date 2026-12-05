@@ -300,86 +300,51 @@ def checked_candidate_snapshot(payload):
     return payload
 
 
-def ranking_explanation_followup(query, history, session_id):
-    """Explain the recorded ranking of two displayed generated candidates."""
-    safety = re.fullmatch(
-        r'\s*候选\s*(\d+)\s*的\s*ADMET\s*得分(?:是|为)\s*(\d+(?:\.\d+)?)'
-        r'\s*[，,]\s*(?:这)?(?:是否|是不是|能否|可以)说明(?:它|该分子)?完全安全[？?。.!！]?\s*',
-        query, re.I)
-    if safety:
-        evidence = history[-1].get('candidate_evidence') if history else None
-        if (not isinstance(evidence, dict) or evidence.get('session_id') != session_id
-                or evidence.get('generation_scope_verified') is not True):
-            return {'content': '无法确认上一轮候选及其排序证据，请核对候选记录。', 'status': 'not_calculated'}
-        order = evidence.get('generated_order', [])
-        number = int(safety.group(1))
-        rows = {row['canonical_smiles']: row for row in evidence.get('candidates', [])}
-        row = rows.get(order[number - 1]) if 1 <= number <= len(order) else None
-        details = row.get('ranking_evidence') if row else None
-        score = _safe_number(details.get('admet_score')) if isinstance(details, dict) else None
-        if score is None or not 0 <= score <= 1:
-            return {'content': '该候选缺少可核对的 ADMET 排序分项，不能判断其安全性；未重新预测。',
-                    'status': 'partial', 'reused_evidence': evidence}
-        claimed = float(safety.group(2))
-        discrepancy = '问题中的分数与记录不一致。' if abs(claimed - score) > 0.000001 else ''
-        return {'content': f"候选 {number} `{row['canonical_smiles']}` 的 ADMET 排序分项为 {score:.6g}。"
-                + discrepancy + '这项分数概括预测的风险筛查阈值命中情况，不能说明分子完全安全，'
-                '也不是人体安全概率。未命中不等于没有风险；仍需结合模型适用范围、暴露条件和实验结果判断。'
-                '未重新预测。', 'status': 'completed', 'reused_evidence': evidence}
-    match = re.fullmatch(
-        r'\s*为什么\s*候选\s*(\d+)\s*排在\s*候选\s*(\d+)\s*之前[？?]'
-        r'(?:\s*请分别说明性质[、,，]\s*ADMET\s*和活性对排序的影响[。.!！]?)?\s*',
-        query, re.I)
-    if not match:
-        match = re.fullmatch(r'\s*为什么\s*候选\s*(\d+)\s*比\s*候选\s*(\d+)\s*(?:的)?(?:排名|排序)(?:更)?高[？?。.!！]?\s*', query)
-    neutral = False
-    if not match:
-        match = re.fullmatch(r'\s*(?:请)?(?:解释|说明)\s*候选\s*(\d+)\s*(?:和|与|及)\s*候选\s*(\d+)\s*的(?:排序|排名)(?:依据|原因)[？?。.!！]?\s*', query)
-        neutral = match is not None
-    if not match:
-        return None
-    evidence = history[-1].get('candidate_evidence') if history else None
-    if (not isinstance(evidence, dict) or evidence.get('session_id') != session_id
-            or evidence.get('generation_scope_verified') is not True):
-        return {'content': '无法确认上一轮候选及其排序证据，请重新运行候选设计和排序。',
-                'status': 'not_calculated'}
-    order = evidence.get('generated_order', [])
-    numbers = [int(match.group(i)) for i in (1, 2)]
-    rows = {row['canonical_smiles']: row for row in evidence.get('candidates', [])}
-    if (numbers[0] == numbers[1] or not all(1 <= n <= len(order) for n in numbers)
-            or any(order[n - 1] not in rows for n in numbers)):
-        return {'content': '无法对应所指候选，请核对上一轮展示的候选序号。', 'status': 'not_calculated',
-                'reused_evidence': evidence}
-    selected = [rows[order[n - 1]] for n in numbers]
-    lines, all_contributions = [], []
-    for number, row in zip(numbers, selected):
+def generated_candidate_ranking(evidence, session_id):
+    """Return display-ordered candidates and only the ranker contributions we can reproduce."""
+    if (not session_id or not isinstance(evidence, dict) or evidence.get('session_id') != session_id
+            or not evidence.get('trace_id') or evidence.get('generation_scope_verified') is not True):
+        return {}
+    order = evidence.get('generated_order')
+    candidates = evidence.get('candidates')
+    if not isinstance(order, list) or not isinstance(candidates, list) or not order or len(order) != len(candidates):
+        return {}
+    rows = {row['canonical_smiles']: row for row in candidates
+            if isinstance(row, dict) and isinstance(row.get('canonical_smiles'), str)}
+    if not all(isinstance(smiles, str) for smiles in order) or len(rows) != len(order) or set(order) != rows.keys():
+        return {}
+
+    ranking = {}
+    has_receipt = False
+    for smiles in order:
+        row = rows[smiles]
+        ranking[smiles] = None
+        if not any(source.get('tool_name') == 'candidate_ranker' and source.get('evidence_id')
+                   for source in row.get('sources', []) if isinstance(source, dict)):
+            continue
+        has_receipt = True
         details = row.get('ranking_evidence')
         weights = details.get('weights_used') if isinstance(details, dict) else None
-        scores = [details.get(k) for k in ('property_score', 'admet_score', 'activity_score')] if isinstance(details, dict) else []
-        used = [weights.get(k) for k in ('properties', 'admet', 'activity')] if isinstance(weights, dict) else []
-        total = _safe_number(row.get('baseline_score'))
-        rank = row.get('baseline_rank')
-        if (len(scores) != 3 or len(used) != 3 or total is None or type(rank) is not int
-                or any(_safe_number(v) is None or not 0 <= v <= 1 for v in scores + used)
-                or abs(sum(s * w for s, w in zip(scores, used)) - total) > 0.000002):
-            return {'content': '上一轮缺少可核对的完整排序分项，无法解释这两个候选的分数；未重新计算。',
-                    'status': 'partial', 'reused_evidence': evidence}
-        contributions = [s * w for s, w in zip(scores, used)]
-        all_contributions.append(contributions)
-        lines.append(f"候选 {number} `{row['canonical_smiles']}`：第 {rank} 名，总分 {total:.6g}；"
-                     + '；'.join(f'{label} {score:.6g} × {weight:.6g} = {part:.6g}'
-                                for label, score, weight, part in zip(
-                                    ('性质', 'ADMET', '活性'), scores, used, contributions)) + '。')
-    relation = '确实排在前面' if selected[0]['baseline_rank'] < selected[1]['baseline_rank'] else '并未排在前面'
-    differences = [a - b for a, b in zip(*all_contributions)]
-    comparison = '；'.join(f'{label}贡献差 {difference:+.6g}' for label, difference in
-                          zip(('性质', 'ADMET', '活性'), differences))
-    introduction = (f'以下是上一轮候选 {numbers[0]} 与候选 {numbers[1]} 的实际排序依据。' if neutral
-                    else f'按上一轮实际排序，候选 {numbers[0]} {relation}。')
-    return {'content': introduction + '\n\n' + '\n\n'.join(lines)
-            + f'\n\n候选 {numbers[0]} 相对候选 {numbers[1]}：{comparison}；正值有利于前者。'
-            + '\n\n分项是该次排序使用的归一化得分；这是固定权重的研究优先级，不代表实验验证。未重新计算。',
-            'status': 'completed', 'reused_evidence': evidence}
+        rank, total = row.get('baseline_rank'), _safe_number(row.get('baseline_score'))
+        if not isinstance(weights, dict) or type(rank) is not int or not 1 <= rank <= len(order) or total is None:
+            continue
+        components = {}
+        missing = details.get('missing_evidence', [])
+        if not isinstance(missing, list):
+            continue
+        for name, key in (('properties', 'property_score'), ('admet', 'admet_score'), ('activity', 'activity_score')):
+            score, weight = _safe_number(details.get(key)), _safe_number(weights.get(name))
+            if name in missing:
+                if details.get(key) is not None or weights.get(name) is not None:
+                    break
+                continue
+            if score is None or weight is None or not (0 <= score <= 1 and 0 <= weight <= 1):
+                break
+            components[name] = {'score': score, 'weight': weight, 'contribution': score * weight}
+        else:
+            if 'properties' in components and abs(sum(v['contribution'] for v in components.values()) - total) <= 0.000002:
+                ranking[smiles] = {'rank': rank, 'score': total, 'components': components}
+    return ranking if has_receipt else {}
 
 
 def ranking_followup_requested(query):
@@ -560,6 +525,11 @@ def followup_answer(query, history, session_id):
                      '本次未重新计算或预测。')
         return {'content': '\n'.join(lines), 'status': 'partial', 'reused_evidence': evidence}
     if not ranking_followup_requested(query):
+        return None
+    prior = history[-1].get('candidate_evidence') if history else None
+    if generated_candidate_ranking(prior, session_id):
+        # Pi can interpret this batch's actual ranker receipt, including its weights.
+        # The fallback below reconstructs a review for older, separately collected observations.
         return None
     rows = _merge(history, session_id)
     if not rows:
