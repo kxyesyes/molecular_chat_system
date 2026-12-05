@@ -344,6 +344,31 @@ def test_home_binds_named_threshold_question_to_its_record(evidence, tmp_path, q
     assert len(model.calls) == 1 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
 
 
+def test_home_outcome_with_a_quoted_score_uses_the_same_named_record(evidence, tmp_path):
+    from src.agent.persistence import SQLiteAgentStateStore
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from tests.agent.test_result_readback import ReadModel
+    evidence['candidates'] = evidence['candidates'][1:]
+    evidence['query'] = '分析乙胺（CCN）的 ADMET。'
+    evidence['candidates'][0]['admet']['endpoints']['DILI'].update(threshold=.4, hit=True)
+    claim = '一定会让肝细胞受损'
+    read = dict(source='admet', field='assess_outcome', positions=[1], endpoints=['DILI'],
+                subject_ref='乙胺', judgment=claim, scope='existing', remaining='',
+                number_refs=[dict(position=1, endpoint='DILI', literal='0.40007')])
+    model = ReadModel(read, read)
+    store = SQLiteAgentStateStore(tmp_path / 'outcome.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [{'candidate_evidence': evidence}]
+    question = f'从 DILI 的 0.40007，就能断言乙胺{claim}吗？'
+    answer, _ = run_web_turn(handler, question, history, 'owner')
+    assert answer['status'] == 'completed' and all(term in answer['content'] for term in
+        ('CCN', '0.40007', '0.4，命中', '不能', claim)), answer
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    answer, _ = run_web_turn(handler, question.replace('乙胺', '乙醇'), history, 'owner')
+    assert answer['status'] == 'partial' and 'CCN' not in answer['content'] and '0.40007' not in answer['content']
+    assert len(model.calls) == 2 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
 def test_threshold_followup_reuses_endpoint_with_each_rows_own_cutoff(evidence, tmp_path):
     from src.agent.persistence import SQLiteAgentStateStore
     from tests.agent.pi_web_support import make_web_handler, run_web_turn
