@@ -685,15 +685,15 @@ def compile_web_requirements(context, *, allowed_tools):
                 raise ValueError('task_requirements_not_authorized')
             compiled = PlanCompiler().compile(plan, policy)
             plan, dependencies = compiled.plan, compiled.dependencies
-    if context.metadata.get('local_search_topic_required') is True:
-        from src.agent.contracts.retrieval_scope import local_retrieval_in_scope
-        if (plan.workflow_name != 'rag_search' or len(plan.steps) != 1 or context.resolved_molecule
-                or context.active_skill or not local_retrieval_in_scope(context.query)):
-            raise ValueError('task_requirements_not_authorized')
     raw = dict(version='1', profile=WEB_PROFILE_REVISION, workflow_name=plan.workflow_name,
         request=original, steps=[_step_wire(s) for s in plan.steps],
         dependencies=plain_json(dependencies), metadata=plain_json(plan.metadata),
         forbidden_tools=sorted(forbidden))
+    if original['metadata'].get('local_search_topic_required') is True:
+        from src.agent.contracts.retrieval_scope import local_retrieval_in_scope
+        if (plan.workflow_name != 'rag_search' or len(plan.steps) != 1 or original['resolved_molecule']
+                or original['active_skill'] or not local_retrieval_in_scope(original['query'])):
+            raise ValueError('task_requirements_not_authorized')
     raw['plan_sha256'] = web_plan_digest(raw)
     return parse_web_requirements(raw)
 
