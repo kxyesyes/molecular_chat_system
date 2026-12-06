@@ -794,6 +794,9 @@ def prior_catalog_projection(projection, history):
                                 s.get('tool_name') == 'property_calculator' and s.get('evidence_id')))
                 previous_group('descriptors', (candidates['trace_id'], sources[0] if len(sources) == 1 else sources),
                                {'descriptor_candidates': candidates})
+        generated = entry.get('generated_candidate_evidence')
+        if isinstance(generated, dict) and generated.get('session_id') == owner:
+            previous_group('generated_candidate', generated.get('trace_id'), {'generated_candidate_evidence': generated})
         activity = entry.get('activity_evidence')
         if isinstance(activity, dict) and activity.get('session_id') == owner:
             previous_group('activity', activity.get('trace_id'), {key: entry[key] for key in ('activity_evidence',

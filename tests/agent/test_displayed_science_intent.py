@@ -1187,3 +1187,51 @@ def test_quantity_read_must_bind_the_offered_quantity_and_cannot_supply_a_value(
     assert not valid(dict(proposal, quantity='logS'), offered)
     assert not valid(dict(proposal, result=1.25), offered)
     assert not valid(proposal, {'fields': ['logp']})
+
+
+@pytest.mark.parametrize('source', ['generated_candidate', 'activity'])
+def test_evidence_scope_binds_one_subject_and_accepts_no_model_supplied_result(source):
+    from src.web.displayed_science import valid
+    offered = {'rows': ['CCO', 'CCN'], 'targets': ['BCHE']}
+    read = saved(source, 'evidence_scope', [1], target_ref='BuChE')
+    assert valid(read, offered)
+    assert not valid(dict(read, positions=[1, 2]), offered)
+    assert not valid(dict(read, answer='experimentally confirmed'), offered)
+    assert not valid(dict(read, source='descriptors'), {'fields': ['logp']})
+
+
+@pytest.mark.parametrize('source', ['generated_candidate', 'activity'])
+def test_home_reads_experimental_scope_from_the_record_kind(tmp_path, source):
+    from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
+    if source == 'activity':
+        evidence = accepted_snapshot()
+        evidence['observations'][0]['provenance']['output_digest'] = 'synthetic-output'
+        history = [{'activity_evidence': evidence, 'activity_display_order': ['CCN', 'CCO']}]
+        pos, smiles = 2, 'CCO'
+    else:
+        history = [{'generated_candidate_evidence': {'smiles': 'CCO', 'target': 'BCHE',
+                    'session_id': SESSION, 'trace_id': 'generation'}}]
+        pos, smiles = 1, 'CCO'
+    model = ReadModel(saved(source, 'evidence_scope', [pos], target_ref='BuChE'))
+    store = SQLiteAgentStateStore(tmp_path / 'scope.sqlite')
+    handler = make_web_handler([], store, model)
+    reply, _ = run_web_turn(handler, f'就第{pos}项的这条记录，我能把对 BuChE 的作用填为实验证实吗？', history, SESSION)
+    assert all(term in reply['content'] for term in (smiles, '不能', '实验')), reply
+    assert ('生成' if source == 'generated_candidate' else '4.3') in reply['content']
+    assert len(model.calls) == 1 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+def test_generation_read_binds_target_aliases_without_substituting_a_family_member():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+
+    def scope(record_target, query_target, model_target):
+        history = [{'generated_candidate_evidence': dict(smiles='CCO', target=record_target,
+                    session_id='owner', trace_id='generation')}]
+        question = f'这份材料足以确认对 {query_target} 的抑制吗？'
+        return read_displayed(WebTurnProjection(question, 'owner', history),
+                              saved('generated_candidate', 'evidence_scope', target_ref=model_target))
+
+    assert 'CCO' in scope('BCHE', 'BuChE', 'BCHE')['content']
+    assert 'CCO' not in scope('PDE4D', 'PDE5A', 'PDE5A')['content']
+    assert 'CCO' not in scope('PDE4D', 'PDE5A', 'PDE4D')['content']

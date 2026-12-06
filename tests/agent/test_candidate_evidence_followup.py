@@ -312,10 +312,15 @@ def test_generated_candidate_does_not_prove_requested_target_activity():
     evidence = accepted_generated_candidate_evidence(result, original, SESSION)
     question = '这是否证明该分子能抑制 BuChE？'
     history = [{'generated_candidate_evidence': evidence}]
-    answer = WebTurnProjection(question, SESSION, history).followup(enable_tools=True)
+    from src.web.displayed_science import read_displayed
+    from tests.agent.test_displayed_science_intent import saved
+    proposal = saved('generated_candidate', 'evidence_scope', [1], target_ref='BuChE')
+    answer = read_displayed(WebTurnProjection(question, SESSION, history), proposal)
     assert all(term in answer['content'] for term in ('CCO', '不能', '生成', '实验'))
-    assert 'CCO' not in WebTurnProjection(question, 'foreign', history).followup(enable_tools=True)['content']
-    assert 'CCO' not in WebTurnProjection(question.replace('BuChE', 'EGFR'), SESSION, history).followup(enable_tools=True)['content']
+    for query, owner, ref in [(question, 'foreign', 'BuChE'), (question.replace('BuChE', 'EGFR'), SESSION, 'EGFR'),
+                              ('SMILES: CCN 对 BuChE 的抑制已经证实了吗？', SESSION, 'BuChE'),
+                              (question.replace('BuChE', 'XYZ9'), SESSION, 'XYZ9')]:
+        assert 'CCO' not in read_displayed(WebTurnProjection(query, owner, history), dict(proposal, target_ref=ref))['content']
     assert WebTurnProjection(question + '请预测 CCO 的活性。', SESSION, history).followup(enable_tools=True) is None
     result['tool_result_sequence'].append(observation('activity_predictor', [], 'a'))
     assert accepted_generated_candidate_evidence(result, original, SESSION) is None

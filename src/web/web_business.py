@@ -926,18 +926,6 @@ class WebTurnProjection:
                     f'{measured["off"]} 的 IC50 = {reverse:g} 倍；反向的 {measured["off"]} ÷ '
                     f'{measured["target"]} = {forward:g} 倍。解读选择性时还需确认测定条件可比。',
                     'status': 'partial'}
-        generation_question = re.fullmatch(
-            r'\s*这(?:是否|能否|能不能)证明(?:该|这个)分子(?:能|可以)?抑制\s*'
-            r'(?P<target>[A-Za-z][A-Za-z0-9_-]{0,31})[？?。]?\s*', self.query, re.I)
-        if generation_question:
-            from src.target_identifiers import canonical_target_identifier
-            evidence = self.history[-1].get('generated_candidate_evidence') if self.history else None
-            if (not isinstance(evidence, dict) or not self.session_id or evidence.get('session_id') != self.session_id
-                    or evidence.get('target') != canonical_target_identifier(generation_question['target'])):
-                return {'content': '无法唯一核对当前会话中该靶点的生成候选；请重新选择候选并说明靶点。', 'status': 'partial'}
-            self.entry['generated_candidate_evidence'] = deepcopy(evidence)
-            return {'content': f"不能。`{evidence['smiles']}` 是生成的候选结构，生成本身不能证明它抑制该靶点。"
-                    '本次生成未进行活性预测；需要针对相应靶点和物种的实验验证。', 'status': 'partial'}
         from src.agent.contracts.docking_intent import docking_preparation_consultation
         if docking_preparation_consultation(self.query) or re.fullmatch(
             r'\s*(?:我想|我计划|我准备)(?:把|将|使用)\s*(?:'
@@ -2017,6 +2005,7 @@ class WebTurnProjection:
         if descriptors:
             facts['descriptor_carry'] = descriptors
         for key, fields in (
+            ('generated_candidate_evidence', ('session_id', 'trace_id', 'smiles', 'target')),
             ('activity_evidence', ('session_id', 'trace_id', 'query', 'smiles', 'observations')),
             ('candidate_evidence', ('session_id', 'trace_id', 'query', 'candidates', 'generated_order',
                                     'read_focus', 'displayed_descriptor_fields')),

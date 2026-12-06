@@ -10,7 +10,7 @@ from .property_comparison import descriptor_context, raw_descriptor_values, sign
 FIELDS = {'molecular_weight': ('分子量', ' Da'), 'logp': ('logP', ''), 'tpsa': ('TPSA', ' Å²'),
           'hba': ('氢键受体数', ''), 'hbd': ('氢键供体数', ''), 'qed': ('QED', ''),
           'rotatable_bonds': ('可旋转键数', '')}
-SOURCES = {'descriptors', 'activity', 'target', 'target_batch'}
+SOURCES = {'descriptors', 'generated_candidate', 'activity', 'target', 'target_batch'}
 FRESH = re.compile(r'重算|重新(?:计算|预测|评估|检查|检索)|再算一次|\b(?:recalculate|recompute|rerun|re-run)\b', re.I)
 
 
@@ -41,6 +41,9 @@ def read_prompt(catalog, *, repair=False):
         shape('activity', 'conversion', [2], unit='μM')
         shape('activity', 'inspect', [1])
         shape('activity', 'rank_consistent')
+    for source in ('generated_candidate', 'activity'):
+        if source in catalog:
+            shape(source, 'evidence_scope', [1], target_ref='')
     if 'target' in catalog:
         shape('target', 'lookup', fields=['function', 'resolution'])
     if 'target_batch' in catalog:
@@ -98,6 +101,10 @@ def read_prompt(catalog, *, repair=False):
             'For activity, inspect reads one candidate’s recorded prediction or failure. Choose it to explain '
             'a missing result, the classification, regression, or their consistency; a question about a failure '
             'does not request another run. '
+            'Choose evidence_scope when asked what a recorded generation or prediction establishes about '
+            'experimental activity, even if the user mentions the class label. Select the producing source. '
+            'Copy the target identifier from this question into target_ref, or use an empty string if implicit. '
+            'Use the named row, selected row or only row. Request new work only for an actual new computation. '
             'Use rank_consistent only to rank candidates, never to answer whether one prediction is consistent. '
             'For descriptors, difference is an absolute gap; for a signed change use subtract with '
             'minuend (final value) and subtrahend (initial value), independent of display order. '
@@ -239,13 +246,18 @@ def catalog(projection):
                 and list(condition.smiles) == result['descriptors']['rows']):
             result['descriptors']['filter'] = dict(metric=condition.metric, operator=condition.operator,
                                                    threshold=condition.threshold, unit=condition.unit)
+    generated = previous.get('generated_candidate_evidence')
+    if (isinstance(generated, dict) and projection.session_id and generated.get('session_id') == projection.session_id
+            and all(isinstance(generated.get(k), str) and generated[k] for k in ('trace_id', 'smiles', 'target'))):
+        result['generated_candidate'] = {'rows': [generated['smiles']], 'targets': [generated['target']]}
     record = previous.get('activity_evidence')
     if record and record.get('session_id') == projection.session_id and record.get('trace_id'):
         from src.agent.activity_evidence_inspection import valid_inspection_evidence
         from src.agent.evidence_followup import _accepted, _aligned_rows
         order = previous.get('activity_display_order') or record['smiles']
         observations = record.get('observations', [])
-        if (len(observations) == 1 and _accepted(observations[0]) and valid_inspection_evidence(record)
+        if (len(observations) == 1 and observations[0].get('tool_name') == 'activity_predictor'
+                and _accepted(observations[0]) and valid_inspection_evidence(record)
                 and _aligned_rows(observations[0], order) and set(order) == set(record['smiles'])):
             result['activity'] = {'rows': list(order), 'selected_position': previous.get('activity_position'),
                                   'previous_conversion': previous.get('activity_conversion'),
@@ -267,7 +279,7 @@ def catalog(projection):
 
 def receipt_backed(projection, offered):
     """Legacy records without a producing version still support their original readbacks."""
-    if 'target_batch' in offered:
+    if 'target_batch' in offered or 'generated_candidate' in offered:
         return True
     previous = projection.history[-1]
     if 'descriptors' in offered:
@@ -297,6 +309,10 @@ def valid(read, offered):
             or any(type(n) is not int or not 1 <= n <= 99 for n in positions) or len(set(positions)) != len(positions)):
         return False
     source, op = read['source'], read.get('operation')
+    if op == 'evidence_scope':
+        return (source in ('activity', 'generated_candidate') and len(positions) <= 1
+                and set(read) == keys | {'target_ref'} and isinstance(read['target_ref'], str)
+                and len(read['target_ref']) <= 64)
     if source == 'descriptors':
         if op == 'inspect_quantity':
             return (set(read) == keys | {'quantity', 'view'} and isinstance(read['quantity'], str)
@@ -375,8 +391,8 @@ def read_displayed(projection, read):
     projection._retain_acknowledged_results()
     positions = read['positions']
     from .default_tool_selection import selection_subjects
-    subjects = selection_subjects(query, for_read=source in ('descriptors', 'activity'))
-    if source in ('descriptors', 'activity') and not subjects:
+    subjects = selection_subjects(query, for_read=source in ('descriptors', 'activity', 'generated_candidate'))
+    if source in ('descriptors', 'activity', 'generated_candidate') and not subjects:
         from src.system.molecular_input_parser import _MARKER
         if any(re.match(r'[`\'"A-Za-z0-9\[]', query[m.end():]) for m in _MARKER.finditer(query)):
             return {'status': 'partial', 'content': '请核对指定的 SMILES 或提供原表编号。'}
@@ -405,7 +421,7 @@ def read_displayed(projection, read):
     except ValueError:
         named = [0]
     for key, value in subjects.items():
-        if source in ('descriptors', 'activity') and key.startswith('smiles:'):
+        if source in ('descriptors', 'activity', 'generated_candidate') and key.startswith('smiles:'):
             matches = descriptor_matches(value, order)
             if len(matches) > 1:
                 matches = [i for i in matches if i in named]
@@ -453,12 +469,24 @@ def read_displayed(projection, read):
         projection.entry['target_batch_evidence'] = views[-1]['batch']
         return {'status': 'completed' if all(view['status'] == 'completed' for view in views) else 'partial',
                 'content': '\n\n'.join(view['content'] for view in views)}
+    if source in ('generated_candidate', 'activity'):
+        from src.target_identifiers import canonical_target_identifier, target_mentions
+        named_targets = set(target_mentions(query))
+        ref = read.get('target_ref')
+        if ref:
+            target = canonical_target_identifier(ref)
+            if target is None or target not in named_targets:
+                return {'status': 'partial', 'content': '无法核对问题中指定的靶点。'}
+        if named_targets - {canonical_target_identifier(name) for name in offered['targets']}:
+            return {'status': 'partial', 'content': '指定靶点与本次记录不一致，请核对靶点。', 'awaiting_read_clarification': True}
+    if source == 'generated_candidate':
+        evidence = previous['generated_candidate_evidence']
+        return {'status': 'partial', 'content': (
+            f"`{evidence['smiles']}` 是针对 {evidence['target']} 生成的候选结构。"
+            '本次生成没有测定或预测活性，不能据此确认或排除抑制作用，需要相应的实验验证。')}
     if source == 'activity':
         from src.agent.activity_evidence_inspection import inspection_answer
         from src.agent.evidence_followup import _canonical, _converted_activity
-        from src.target_identifiers import canonical_target_identifier, target_mentions
-        if set(target_mentions(query)) - {canonical_target_identifier(name) for name in offered['targets']}:
-            return {'status': 'partial', 'content': '指定靶点与本批活性预测记录不一致。', 'awaiting_read_clarification': True}
         record = previous['activity_evidence']
         if op == 'rank_consistent':
             from src.agent.evidence_followup import _render
@@ -470,12 +498,16 @@ def read_displayed(projection, read):
         if not 1 <= position <= len(order):
             return {'status': 'partial', 'content': '请指定本批活性预测的分子序号或 SMILES。'}
         selected = order[position - 1]
+        row = next(row for row in record['observations'][0]['data'] if _canonical(row['smiles']) == selected)
+        if named_targets - {canonical_target_identifier(row['requested_target'])}:
+            return {'status': 'partial', 'content': '指定靶点与所选行的预测靶点不一致。'}
         projection.entry.update(activity_position=position, activity_display_order=order)
-        if op == 'inspect':
+        if op in ('inspect', 'evidence_scope'):
             projection.entry.pop('activity_conversion', None)
             result = inspection_answer(record, {'selectors': [selected], 'all': False, 'brief': True})
+            if op == 'evidence_scope':
+                result['final_answer'] += '这条模型记录不能证明或排除实验活性，仍需相应靶点的实验验证。'
         else:
-            row = next(row for row in record['observations'][0]['data'] if _canonical(row['smiles']) == selected)
             result = _converted_activity(row, read['unit'], False)
         return {'status': result['status'], 'content': result['final_answer']}
     context, rows = descriptor_rows(projection)

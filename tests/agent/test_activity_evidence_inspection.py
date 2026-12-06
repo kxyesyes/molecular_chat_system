@@ -562,9 +562,11 @@ def test_conversion_question_reuses_evidence_after_safety_followup():
     from src.web.web_business import WebTurnProjection
     evidence = accepted_activity_evidence(accepted_result([prediction('CCO', 4.3)]),
         '预测 CCO 对 BuChE 的活性', SESSION)
-    previous = followup_answer('这是否证明 CCO 对 BuChE 没有活性？',
-        [{'activity_evidence': evidence}], SESSION)
-    history = [{'activity_evidence': previous['activity_evidence']}]
+    from src.web.displayed_science import read_displayed
+    from tests.agent.test_displayed_science_intent import saved
+    projection = WebTurnProjection('这是否证明 CCO 对 BuChE 没有活性？', SESSION, [{'activity_evidence': evidence}])
+    read_displayed(projection, saved('activity', 'evidence_scope', [1], target_ref='BuChE'))
+    history = [projection.entry]
     query = '把刚才预测的 pIC50 换算成 IC50（nM）是多少？'
     answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
     assert answer['status'] == 'completed'
@@ -664,18 +666,29 @@ def test_natural_pic50_conversion_requires_unique_same_session_evidence():
     assert followup_answer(question + '再预测 CCN 的活性。', [{'activity_evidence': evidence}], SESSION) is None
 
 
+def read_activity_scope(query, history, owner=SESSION, positions=(), target='BuChE'):
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_displayed_science_intent import saved
+    return read_displayed(WebTurnProjection(query, owner, history),
+                          saved('activity', 'evidence_scope', positions, target_ref=target))
+
+
 def test_proof_question_reuses_exact_activity_evidence_without_experimental_claim():
     evidence = accepted_snapshot()
-    answer = followup_answer('这是否证明 CCO 对 BuChE 没有活性？', [{'activity_evidence': evidence}], SESSION)
+    answer = read_activity_scope('这是否证明 CCO 对 BuChE 没有活性？', [{'activity_evidence': evidence}], positions=[1])
     assert answer['status'] == 'completed'
-    assert '不能证明' in answer['final_answer'] and '实验' in answer['final_answer']
-    assert 'CCO' in answer['final_answer'] and 'BuChE' in answer['final_answer']
+    assert '不能证明' in answer['content'] and '实验' in answer['content']
+    assert 'CCO' in answer['content'] and 'BuChE' in answer['content']
 
 
 def test_inactive_class_followup_reuses_single_verified_activity_result(tmp_path):
     handler, activity, _ = handler_for(tmp_path, [prediction('CCO', 4.3)])
     history = []
     turn(handler, '请预测 SMILES: CCO 对 BuChE 的抑制活性。', history, SESSION)
+    from tests.agent.test_result_readback import ReadModel
+    from tests.agent.test_displayed_science_intent import saved
+    handler.decision_runtime.application.model = ReadModel(saved('activity', 'evidence_scope', [1], target_ref='BuChE'))
     complete, _ = turn(handler, '预测分类为无活性，是否意味着这个分子一定没有 BuChE 抑制作用？',
                        history, SESSION)
     assert complete['status'] == 'completed'
@@ -695,10 +708,11 @@ def test_inactive_class_followup_does_not_guess_evidence(mode):
     query = '预测分类为无活性，是否意味着这个分子一定没有 BuChE 抑制作用？'
     if mode == 'other_target':
         query = query.replace('BuChE', 'PDE5A')
-    answer = followup_answer(query, [] if mode == 'absent' else [{'activity_evidence': evidence}],
-                             'foreign' if mode == 'foreign' else SESSION)
-    assert answer['status'] == 'not_calculated'
-    assert '未重新计算' in answer['final_answer']
+    answer = read_activity_scope(query, [] if mode == 'absent' else [{'activity_evidence': evidence}],
+                                 'foreign' if mode == 'foreign' else SESSION,
+                                 target='PDE5A' if mode == 'other_target' else 'BuChE')
+    assert answer['status'] != 'completed'
+    assert '4.3' not in answer['content']
 
 
 def test_species_activity_question_uses_previous_prediction_without_conflating_scope():
@@ -754,13 +768,14 @@ def test_species_activity_question_reports_only_declared_scope(scope, expected):
     '这是否证明 CCO 对 PDE5A 没有活性？',
 ])
 def test_proof_question_does_not_reuse_other_molecule_or_target(query):
-    answer = followup_answer(query, [{'activity_evidence': accepted_snapshot()}], SESSION)
-    assert answer['status'] == 'not_calculated'
+    answer = read_activity_scope(query, [{'activity_evidence': accepted_snapshot()}], positions=[1],
+                                 target='PDE5A' if 'PDE5A' in query else 'BuChE')
+    assert answer['status'] == 'partial' and '4.3' not in answer['content']
 
 
 def test_proof_question_without_history_does_not_guess():
-    answer = followup_answer('这是否证明 CCO 对 BuChE 没有活性？', [], SESSION)
-    assert answer['status'] == 'not_calculated'
+    answer = read_activity_scope('这是否证明 CCO 对 BuChE 没有活性？', [], positions=[1])
+    assert answer['status'] == 'partial' and 'CCO' not in answer['content']
 
 
 def assert_conflict_report(text):

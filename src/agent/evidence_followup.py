@@ -444,31 +444,6 @@ def followup_answer(query, history, session_id):
                 '未提供经过验证的该结构适用域评估，因此无法判断它是否处于模型适用域内。'
                 '需要模型定义的适用域方法、训练数据及相应阈值，不能仅凭已有预测分数判断；未重新计算。'),
                 'status': 'partial', 'success': False, 'activity_evidence': evidence}
-    inactive_question = re.fullmatch(
-        r'\s*预测分类为无活性[，,]\s*是否意味着(?:这个|该)分子(?:一定|必然)没有\s*'
-        r'(?P<target>[A-Za-z][A-Za-z0-9_-]*)\s*(?:的)?抑制作用[？?。]?\s*', query, re.I)
-    if inactive_question:
-        previous = history[-1].get('activity_evidence') if history else None
-        evidence = None
-        if isinstance(previous, dict) and session_id and previous.get('session_id') == session_id:
-            evidence = accepted_activity_evidence(
-                {'trace_id': previous.get('trace_id'), 'tool_result_sequence': previous.get('observations')},
-                previous.get('query', ''), session_id)
-        rows = evidence['observations'][0]['data'] if evidence and valid_inspection_evidence(evidence) else []
-        from src.activity.family_contract import resolve_activity_family
-        try:
-            family = resolve_activity_family(inactive_question.group('target'))
-            matched = [row for row in rows if resolve_activity_family(row['requested_target']) == family]
-        except (ValueError, TypeError, KeyError):
-            matched = []
-        if len(rows) != 1 or len(matched) != 1 or matched[0].get('activity_class') != '无活性':
-            return {'final_answer': '无法核对上一轮唯一分子、靶点及无活性分类；请先完成对应预测。未重新计算。',
-                    'status': 'not_calculated', 'success': False}
-        row = matched[0]
-        answer = (f"不能。`{_cell(row['smiles'])}` 对 {_cell(row['requested_target'])} 的“无活性”"
-                  '是模型根据分类阈值得出的预测，并不证明没有抑制作用或实验活性。'
-                  '需要核查模型适用域、预测误差和实验条件，并通过合适的实验验证。')
-        return {'final_answer': answer, 'status': 'completed', 'success': True, 'activity_evidence': evidence}
     last = history[-1] if history else {}
     previous = last.get('activity_evidence')
     owned = isinstance(previous, dict) and session_id and previous.get('session_id') == session_id
@@ -558,28 +533,6 @@ def followup_answer(query, history, session_id):
                   f"活性概率为 {_cell(row.get('activity_probability'))}。{scope_text}{disagreement}"
                   '该结果未证明模型适用域覆盖此结构；需要结合适用域评估及人源实验验证。')
         return {'final_answer': answer, 'status': 'partial', 'success': False, 'activity_evidence': evidence}
-    proof = re.fullmatch(r'这是否证明\s+([^\s]+)\s+对\s+([^\s]+)\s+没有活性[？?。]?', query.strip())
-    if proof:
-        previous = history[-1].get('activity_evidence') if history else None
-        evidence = None
-        if isinstance(previous, dict) and previous.get('session_id') == session_id and session_id:
-            result = {'trace_id': previous.get('trace_id'), 'tool_result_sequence': previous.get('observations')}
-            evidence = accepted_activity_evidence(result, previous.get('query', ''), session_id)
-        from src.activity.family_contract import resolve_activity_family
-        try:
-            canonical = _canonical(proof.group(1))
-            family = resolve_activity_family(proof.group(2))
-            rows = evidence['observations'][0]['data'] if evidence and valid_inspection_evidence(evidence) else []
-            matched = [row for row in rows if _canonical(row['smiles']) == canonical
-                       and resolve_activity_family(row['requested_target']) == family]
-        except (ValueError, TypeError, KeyError):
-            matched = []
-        if len(matched) != 1:
-            return {'final_answer': '缺少该分子和靶点对应的已验证活性记录；未重新计算。',
-                    'status': 'not_calculated', 'success': False}
-        return {'final_answer': f'对 `{proof.group(1)}` 和 `{proof.group(2)}` 的模型预测不能证明该分子没有实验活性；'
-                '需要结合模型适用范围并通过实验验证。', 'status': 'completed', 'success': True,
-                'activity_evidence': evidence}
     inspection = inspection_request(query, batch=last if order else None)
     concept = is_concept_explanation(query)
     if inspection is False and not concept:
