@@ -36,7 +36,7 @@ from src.agent.contracts.ordinary_admission import (
 )
 from src.agent.decision_transport import IntentJournal
 from src.agent.contracts.consultation_request import (
-    asks_about_given_information, mentions_assay_concentration, selected_activity_values_requested,
+    asks_about_given_information, mentions_assay_concentration,
     tool_free_consultation_requested)
 from src.agent.pi_runtime.runtime import PiAgentRuntime
 from src.agent.scientific_session.decision_history import HistoryUpdate, history_pairs, history_prefix, retain_history_pair
@@ -1970,10 +1970,7 @@ class WebDecisionRuntime:
                         and len(initial_catalog['descriptors']['rows']) == 1
                         and DescriptorQuestion.parse(envelope.query)):
                     model_first = False
-            if (followup is None and not model_first and envelope.reference is None and envelope.selection is None
-                    and selected_activity_values_requested(envelope.query)):
-                followup = await settle_owned_call(projection.selected_activity_values, worker_owner=turn.worker_owner)
-            elif followup is None and not model_first and not turn.tool_free_consultation:
+            if followup is None and not model_first and not turn.tool_free_consultation:
                 followup = await settle_owned_call(
                     lambda: projection.followup(enable_tools=envelope.enable_tools, enable_rag=envelope.enable_rag,
                         activity_history=activity_history,

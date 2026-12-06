@@ -308,7 +308,13 @@ def test_brief_activity_clarification_survives_row_corrections_and_bounds(tmp_pa
     def ask(question):
         return turn(handler, question, history, SESSION)[0]
 
-    assert '序号或 SMILES' in ask(brief)['content']
+    from tests.agent.test_result_readback import ReadModel
+    from tests.agent.test_displayed_science_intent import saved
+    original = handler.decision_runtime.application.model
+    reader = ReadModel(saved('activity', 'inspect'))
+    handler.decision_runtime.application.model = reader
+    assert '序号或 SMILES' in ask(brief)['content'] and len(reader.calls) == 1
+    handler.decision_runtime.application.model = original
     assert '缺少所选分子' in ask('CCC')['content']
     for question, selected, result in (
         ('帮我看一下第二行。', 'CCN', '标签不一致'),
@@ -362,17 +368,25 @@ def test_colloquial_two_weights_are_calculated_and_compared(tmp_path, query):
     assert not activity.calls and not admet.calls
 
 
+def inspect_activity_row(query, history):
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_displayed_science_intent import saved
+    projection = WebTurnProjection(query, SESSION, history)
+    return read_displayed(projection, saved('activity', 'inspect')), projection.entry
+
+
 @pytest.mark.parametrize('position,smiles,score,conclusion', [(1, 'CCN', '6.7', '不一致'), (2, 'CCO', '4.3', '一致')])
 def test_one_sentence_checks_current_row_before_accepting_the_question(position, smiles, score, conclusion):
     selection = {'activity_evidence': accepted_snapshot(), 'activity_display_order': ['CCN', 'CCO'],
                  'activity_position': position, 'activity_conversion': {'unit': 'nM', 'explain': False}}
     question = '这两种估计怎么对不上，你能用一句话说说是怎么回事吗？'
-    view = followup_answer(question, [selection], SESSION)
-    assert view and smiles in view['final_answer'] and score in view['final_answer']
-    assert conclusion in view['final_answer']
-    assert ('需复核' in view['final_answer']) == (position == 1)
-    assert view['activity_conversion'] == selection['activity_conversion']
-    assert view['activity_position'] == position
+    view, retained = inspect_activity_row(question, [selection])
+    assert view and smiles in view['content'] and score in view['content']
+    assert conclusion in view['content']
+    assert ('需复核' in view['content']) == (position == 1)
+    assert retained['activity_conversion'] == selection['activity_conversion']
+    assert retained['activity_position'] == position
 
 
 @pytest.mark.parametrize('probability', [0.13, 0.0])
@@ -382,10 +396,10 @@ def test_brief_partial_row_keeps_the_successful_stage(probability):
     row.update(status='partial', success=False, execution_status='partial', activity_probability=probability,
                predicted_pIC50=None, errors={'regression': 'unavailable'}, classification_regression_consistent=None)
     history = [{'activity_evidence': evidence, 'activity_display_order': ['CCN', 'CCO'], 'activity_position': 2}]
-    view = followup_answer('这两项结果为什么不一致，请一句话解释原因。', history, SESSION)
+    view, _ = inspect_activity_row('这两项结果为什么不一致，请一句话解释原因。', history)
     assert view['status'] == 'partial'
-    assert f'活性概率 {probability:.4g}' in view['final_answer'] and '回归预测 pIC50 缺失' in view['final_answer']
-    assert '无法判断' in view['final_answer'] and '6.7' not in view['final_answer']
+    assert f'活性概率 {probability:.4g}' in view['content'] and '回归预测 pIC50 缺失' in view['content']
+    assert '无法判断' in view['content'] and '6.7' not in view['content']
 
 
 @pytest.mark.parametrize(('error', 'detail'), [
@@ -413,9 +427,9 @@ def test_one_sentence_preserves_failed_row_without_borrowing_a_sibling_predictio
         classification_regression_consistent=None, status='failed', execution_status='failed',
         success=False, errors={'classification': 'unavailable', 'regression': 'unavailable'})
     history = [{'activity_evidence': evidence, 'activity_display_order': ['CCN', 'CCO'], 'activity_position': 2}]
-    answer = followup_answer('这两项结果为什么不一致，请一句话解释原因。', history, SESSION)
-    assert answer['status'] == 'partial' and '无法判断' in answer['final_answer']
-    assert 'CCO' in answer['final_answer'] and '6.7' not in answer['final_answer']
+    answer, _ = inspect_activity_row('这两项结果为什么不一致，请一句话解释原因。', history)
+    assert answer['status'] == 'partial' and '无法判断' in answer['content']
+    assert 'CCO' in answer['content'] and '6.7' not in answer['content']
 
 
 def test_explicit_batch_reference_restores_the_original_display_order_and_unit(tmp_path):

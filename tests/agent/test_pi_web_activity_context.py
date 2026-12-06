@@ -68,16 +68,16 @@ def test_rejected_phrase_about_selected_activity_can_only_resume_as_explanation(
 
 
 def test_selected_activity_values_come_from_one_display_row_without_model_prose(actual_app):
-    from tests.agent.ordinary_chat_fixtures import intent_http_response
+    from tests.agent.test_displayed_science_intent import saved
 
     query = ('不要调用任何工具。请复述刚才选中的分子的 SMILES、活性概率和预测 pIC50，'
              '两项数值都保留四位有效数字。')
 
     async def run():
         async def respond(payload):
-            if len(bundle.calls) == 1:
-                return intent_http_response('general_knowledge')
-            return chat_decision('CCN 的活性概率为 0.3444，预测 pIC50 为 4.354。')
+            request = json.loads(payload['messages'][-1]['content'])
+            assert request['catalog']['activity']['rows'] == ['CCN', 'CCO']
+            return chat_decision(json.dumps(saved('activity', 'inspect')))
 
         async with actual_app(ordinary_policy=None, respond=respond) as bundle:
             async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
@@ -104,32 +104,38 @@ def test_selected_activity_values_come_from_one_display_row_without_model_prose(
                     assert ('需复核' in answer) == (smiles == 'CCN')
                     assert not bundle.app.agent_state_store.get_tool_executions(result_of(frames)['trace_id'])
                     assert sender.scientific_memory[-1]['activity_conversion']['unit'] == 'nM'
-                assert not bundle.calls
+                assert len(bundle.calls) == 2
 
     asyncio.run(run())
 
 
 def test_selected_activity_readback_requires_current_batch_and_session():
+    from src.web.displayed_science import read_displayed
+    from tests.agent.test_displayed_science_intent import saved
+    read = saved('activity', 'inspect')
     previous = {'activity_evidence': activity_evidence('owner'), 'activity_display_order': ['CCN', 'CCO']}
     own = WebTurnProjection('', 'owner', [previous])
-    assert '请先指定' in own.selected_activity_values()['content']
+    assert '序号或 SMILES' in read_displayed(own, read)['content']
     assert own.entry['activity_display_order'] == ['CCN', 'CCO']
     previous['activity_position'] = 2
     for session, history in [('other', [previous]), ('owner', [previous, {}])]:
         projection = WebTurnProjection('', session, history)
-        assert projection.selected_activity_values()['status'] == 'not_calculated'
+        assert read_displayed(projection, read)['status'] == 'partial'
         assert 'activity_evidence' not in projection.entry
 
 
-def test_selected_activity_readback_only_matches_the_requested_operation():
-    from src.agent.contracts.consultation_request import selected_activity_values_requested
-
+def test_selected_activity_read_cannot_consume_a_following_prediction():
+    from src.web.result_readback import propose_read
+    from tests.agent.test_displayed_science_intent import saved
+    from tests.agent.test_result_readback import ReadModel
     request = '列出当前选中候选的预测 pIC50 和活性概率'
-    assert selected_activity_values_requested(request + '，无需运行工具。')
-    assert selected_activity_values_requested('刚才选中的那个分子的活性概率和 pIC50 分别是多少？')
-    for query in (request + '，再预测 CCC 的活性。', request + '，并解释原因。',
-                  '请比较这两个候选的活性概率和预测 pIC50。', f'请翻译“{request}”。'):
-        assert not selected_activity_values_requested(query)
+    action = '再预测 CCC 的活性。'
+    catalog = {'activity': {'rows': ['CCN', 'CCO'], 'selected_position': 2, 'targets': ['PDE']}}
+    for suffix, expected in [('', None), (action, action)]:
+        model = ReadModel(saved('activity', 'inspect', remaining=suffix))
+        result = asyncio.run(propose_read(model, 'native', request + '，' + action, catalog,
+                             timeout_seconds=4, max_tokens=400, input_budget={}))
+        assert (result['remaining'] if result else None) == expected
 
 
 @pytest.mark.parametrize('query', [

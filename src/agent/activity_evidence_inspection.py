@@ -34,9 +34,6 @@ _ORDINAL_CONSISTENCY = re.compile(
     rf'(?:请\s*)?(?:(?:解释|说明|查看)\s*)?{_PRIOR_ZH}第\s*'
     rf'(?P<position>{ORDINAL})\s*个\s*(?:分子|候选(?:分子)?)的'
     r'分类(?:和|与)回归(?:预测|结果)?(?:是否一致|一致吗|为什么不一致)')
-_BRIEF_CONSISTENCY = re.compile(
-    r'(?:这|那)两(?:种|项|个)(?:估计|预测|结果)(?:怎么|为什么|为啥)(?:对不上|不一致|有分歧)'
-    r'[，,？?]\s*(?:你能|请)?(?:用)?一句话(?:说说|说明|解释)(?:是怎么回事|一下|原因)?(?:吗)?[？?。]?\s*')
 _EXPLAIN = re.compile(
     r'(?:请\s*)?(?:并\s*)?解释(?:分类(?:与|和)回归不一致(?:意味着什么|的含义|的原因)?|'
     r'(?:上一轮|上次|刚才|上述)(?:的)?活性(?:结果|预测))|'
@@ -87,8 +84,6 @@ def inspection_request(query, *, batch=None):
         return None
     if batch:
         current = batch.get('activity_position')
-        if _BRIEF_CONSISTENCY.fullmatch(query.strip()):
-            return {'selectors': (), 'all': False, 'positions': (current,) if current else (), 'brief': True}
         brief = batch.get('activity_brief', False)
         choices = batch.get('activity_display_order', ()) if current is not None or brief else ()
         position = batch_reply_position(query, current, choices=choices)

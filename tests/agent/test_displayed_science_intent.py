@@ -1245,3 +1245,22 @@ def test_prediction_scope_details_require_an_activity_record(detail):
     assert valid(read, table)
     assert not valid(dict(read, source='generated_candidate'), table)
     assert not valid(dict(read, detail='guessed_measurement'), table)
+
+
+def test_activity_inspection_uses_published_focus_and_keeps_its_conversion():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
+    history = [{'activity_evidence': accepted_snapshot(), 'activity_display_order': ['CCN', 'CCO'],
+                'activity_position': 1, 'activity_conversion': {'unit': 'nM', 'explain': False}}]
+    query = '对选中的那一行，把两个模型各自给的数字放在一起看看。'
+    view = WebTurnProjection(query, SESSION, history)
+    result = read_displayed(view, saved('activity', 'inspect'))
+    assert 'CCN' in result['content'] and '6.7' in result['content'] and 'CCO' not in result['content']
+    assert view.entry['activity_conversion'] == history[0]['activity_conversion']
+    wrong = read_displayed(WebTurnProjection(query, SESSION, history), saved('activity', 'inspect', [2]))
+    assert 'CCO' not in wrong['content'] and '4.3' not in wrong['content']
+    del history[0]['activity_display_order']
+    view = WebTurnProjection(query, SESSION, history)
+    assert '序号或 SMILES' in read_displayed(view, saved('activity', 'inspect'))['content']
+    assert view.entry['activity_brief'] and view.entry.get('activity_position') is None

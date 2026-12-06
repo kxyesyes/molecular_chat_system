@@ -99,7 +99,10 @@ def read_prompt(catalog, *, repair=False):
             'after the first clause. Otherwise use an empty string. For two requests separated by a dash read only '
             'the first and copy everything after the dash into remaining. A row identity (e.g., requested SMILES) '
             'uses operation identity; it needs no descriptor field. Use [] for a whole-table ranking. '
-            'For activity, inspect reads one candidate’s recorded prediction or failure. Choose it to explain '
+            'For activity, inspect reads both recorded model values and their agreement for ONE candidate. '
+            'Use it to restate the current row, explain a discrepancy, or check whether there really is one. '
+            'When no row is named, use positions [] to keep the current selection or ask for it. '
+            'Ignore the premise of agreement or disagreement when choosing a row. Choose inspect to explain '
             'a missing result, the classification, regression, or their consistency; a question about a failure '
             'does not request another run. '
             'Choose evidence_scope when asked what a recorded generation or prediction establishes about '
@@ -257,12 +260,16 @@ def catalog(projection):
     if record and record.get('session_id') == projection.session_id and record.get('trace_id'):
         from src.agent.activity_evidence_inspection import valid_inspection_evidence
         from src.agent.evidence_followup import _accepted, _aligned_rows
-        order = previous.get('activity_display_order') or record['smiles']
+        displayed_order = previous.get('activity_display_order')
+        order = displayed_order or record['smiles']
         observations = record.get('observations', [])
         if (len(observations) == 1 and observations[0].get('tool_name') == 'activity_predictor'
                 and _accepted(observations[0]) and valid_inspection_evidence(record)
                 and _aligned_rows(observations[0], order) and set(order) == set(record['smiles'])):
-            result['activity'] = {'rows': list(order), 'selected_position': previous.get('activity_position'),
+            selected = previous.get('activity_position')
+            if not displayed_order or type(selected) is not int or not 1 <= selected <= len(order):
+                selected = None
+            result['activity'] = {'rows': list(order), 'selected_position': selected,
                                   'previous_conversion': previous.get('activity_conversion'),
                                   'targets': list(dict.fromkeys(row['requested_target'] for row in record['observations'][0]['data']))}
     target = projection._target_facts(previous, projection.session_id)
@@ -503,6 +510,10 @@ def read_displayed(projection, read):
         if op == 'conversion':
             projection.entry['activity_conversion'] = {'unit': read['unit'], 'explain': False}
         if not 1 <= position <= len(order):
+            if op == 'inspect':
+                projection.entry.update(activity_display_order=order, activity_brief=True)
+                projection.entry.pop('activity_position', None)
+                projection.entry.pop('activity_conversion', None)
             return {'status': 'partial', 'content': '请指定本批活性预测的分子序号或 SMILES。'}
         selected = order[position - 1]
         row = next(row for row in record['observations'][0]['data'] if _canonical(row['smiles']) == selected)
@@ -510,7 +521,10 @@ def read_displayed(projection, read):
             return {'status': 'partial', 'content': '指定靶点与所选行的预测靶点不一致。'}
         projection.entry.update(activity_position=position, activity_display_order=order)
         if op in ('inspect', 'evidence_scope'):
-            projection.entry.pop('activity_conversion', None)
+            if op == 'evidence_scope' or position != offered['selected_position']:
+                projection.entry.pop('activity_conversion', None)
+            if op == 'inspect' and not projection.entry.get('activity_conversion'):
+                projection.entry['activity_brief'] = True
             result = inspection_answer(record, {'selectors': [selected], 'all': False, 'brief': True})
             if op == 'evidence_scope':
                 if read.get('detail') == 'applicability':
