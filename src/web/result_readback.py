@@ -261,25 +261,20 @@ async def repair_admet_refs(model, mode, question, read, catalog, gaps, **limits
     return {**read, 'endpoint_refs': checked} if checked else read
 
 
-async def review_row_atoms(model, mode, question, positions, count, subjects, reserve, **limits):
+async def review_row_atoms(model, mode, question, read, subjects, reserve, **limits):
     from .default_tool_selection import ambiguous_atom_words
     words = ambiguous_atom_words(question, subjects)
     if not words or reserve is None:
         return subjects, False
-    try:
-        if descriptor_positions(question, count) != positions:
-            return subjects, False
-    except ValueError:
-        return subjects, False
     if not reserve():
         return None, False
     prompt = ('Interpret the candidate words in the original message. Each spelling can be both a word or '
-              'label and a valid SMILES. For a request completely answered by reading the specified table '
-              'row(s), choose tool review_row_atoms with exactly {"prose":[...]}. Include a candidate only '
+              'label and a valid SMILES. If the proposed read from the published table covers the request, '
+              'choose tool review_row_atoms with exactly {"prose":[...]}. Include a candidate only '
               'when ALL its occurrences are ordinary language, not molecular structures. For genuine '
               'molecules use an empty list. If the request needs another action, or the role of a word is '
               'unclear, return {}. Never change the row, select a molecule, or supply measurements.')
-    decision = await _read_decision(model, mode, prompt, {'question': question, 'candidate_words': words},
+    decision = await _read_decision(model, mode, prompt, {'question': question, 'candidate_words': words, 'read': read},
                                     review_tool='review_row_atoms', **limits)
     if not decision or set(decision) != {'prose'}:
         return None, False
@@ -814,11 +809,12 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if read['source'] in displayed_science.SOURCES:
         from src.agent.planning.request_parsing import positive_intent_text
         subjects = row_subjects = None
-        if read['source'] in ('descriptors', 'activity', 'generated_candidate') and not remaining and read['positions']:
+        if read['source'] in ('descriptors', 'activity', 'generated_candidate') and not remaining:
             from .default_tool_selection import selection_subjects
             lexical = selection_subjects(read_part, for_read=True)
-            subjects, reviewed = await review_row_atoms(model, mode, read_part, read['positions'], len(source['rows']),
-                lexical, reserve_review, timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+            subjects, reviewed = await review_row_atoms(
+                model, mode, read_part, read, lexical, reserve_review,
+                timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
             if subjects is None:
                 return {'source': 'unresolved_read', 'remaining': ''}
             if reviewed:

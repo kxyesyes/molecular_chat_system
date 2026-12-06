@@ -1225,6 +1225,7 @@ def test_prose_that_is_also_an_atom_cannot_replace_a_published_row(tmp_path, que
 @pytest.mark.parametrize(('question', 'position', 'status'), [
     ('What is the mass of the third row? SMILES: I', 3, 'completed'),
     ('Show the first row. SMILES: I', 1, 'partial'),
+    ('Show the first row.\nI', 1, 'partial'),
     ('Show the first row with `I` please.', 1, 'partial'),
     ('For the first row compare CCO and I please.', 1, 'partial'),
 ])
@@ -1251,6 +1252,34 @@ def test_uncertain_or_literal_atom_does_not_authorize_a_conflicting_row(tmp_path
     record['batch_property_evidence']['tool_version'] = 'reported-version'
     result, _ = run_web_turn(handler, 'For the first row use I please.', [record], 'owner')
     assert result['status'] == 'partial' and '46.07' not in result['content'], result
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+def test_first_person_request_can_compare_the_whole_table_without_computing_iodine(tmp_path):
+    query = 'Could I see which entry is heavier?'
+    model = ReadModel(saved('descriptors', 'highest', field='molecular_weight'), {'prose': ['I']})
+    store = SQLiteAgentStateStore(tmp_path / 'whole.sqlite')
+    handler = make_web_handler([], store, model)
+    record = descriptor_table()
+    record['batch_property_evidence']['tool_version'] = 'reported-version'
+    result, _ = run_web_turn(handler, query, [record], 'owner')
+    assert result['status'] == 'completed' and 'CCO' in result['content'], result
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+@pytest.mark.parametrize(('structure', 'status'), [('CCO', 'completed'), ('CCN', 'partial')])
+def test_prose_word_cannot_hide_a_separately_labeled_structure(tmp_path, structure, status):
+    model = ReadModel(saved('descriptors', 'values', [1], field='molecular_weight'), {'prose': ['I']})
+    store = SQLiteAgentStateStore(tmp_path / 'mixed.sqlite')
+    handler = make_web_handler([], store, model)
+    record = descriptor_table()
+    record['batch_property_evidence']['tool_version'] = 'reported-version'
+    record['batch_property_evidence']['rows'].append({'smiles': 'I', 'molecular_weight': 127.912})
+    result, _ = run_web_turn(handler, f'What molecular weight did I ask about for the first row? SMILES: {structure}',
+                             [record], 'owner')
+    assert result['status'] == status, result
+    if status == 'completed':
+        assert 'CCO' in result['content']
     assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
 
 

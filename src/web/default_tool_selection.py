@@ -14,7 +14,7 @@ from src.agent.scientific_session.web_requirements import (
     PREDICTION_SKILLS, forbidden_analysis_tools, readonly_operation_text,
 )
 from src.agent.tools.base_tool import BaseMolecularTool
-from src.agent.tools.molecular_input import MolecularInputMissing, _MARKER, parse_molecular_smiles
+from src.agent.tools.molecular_input import MolecularInputMissing, _FIELD_END, _MARKER, parse_molecular_smiles
 from src.target_search.remote_clients import _is_uniprot_accession
 from src.target_search.exact_pdb import has_pdb_constraint
 from src.target_identifiers import MAX_TARGET_LOOKUPS
@@ -115,20 +115,22 @@ def selection_subjects(query, *, referenced_smiles=(), for_read=False):
 def ambiguous_atom_words(question, subjects):
     """Offer unmarked single-letter words in prose. A chemical field or list keeps its original authority."""
     values = [v for key, v in subjects.items() if key.startswith('smiles:')]
-    if not any(len(v) == 1 for v in values) or _MARKER.search(question):
+    if not any(len(value) == 1 for value in values):
         return []
-    # A list may be only part of the question, alongside an incidental atom-shaped word.
-    listed = set()
+    protected = {field.strip() for field in _FIELD_END.split(question)}
+    marked = {marker.end() for marker in _MARKER.finditer(question)}
     for left, right in zip(values, values[1:]):
         if re.search(re.escape(left) + _SMILES_SEPARATOR + re.escape(right), question):
-            listed.update((left, right))
+            protected.update((left, right))
     words = []
     for atom in dict.fromkeys(values):
-        if len(atom) != 1 or atom in listed:
+        if len(atom) != 1 or atom in protected:
             continue
         occurrences = list(re.finditer(r'(?<![A-Za-z0-9_])' + re.escape(atom) + r'(?![A-Za-z0-9_])', question))
-        if occurrences and all((not question[:m.start()] or question[m.start()-1].isspace())
-                               and (m.end() == len(question) or question[m.end()].isspace()) for m in occurrences):
+        if occurrences and all(
+            m.start() not in marked and (m.start() == 0 or question[m.start() - 1].isspace())
+            and (m.end() == len(question) or question[m.end()].isspace()) for m in occurrences
+        ):
             words.append(atom)
     return words
 
