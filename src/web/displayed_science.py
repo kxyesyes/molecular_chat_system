@@ -145,15 +145,25 @@ def descriptor_matches(smiles, rows):
 
 
 def read_card_fields(projection, smiles, fields):
-    _, rows = descriptor_rows(projection)
-    positions = descriptor_matches(smiles, [row['smiles'] for row in rows])
-    if len(positions) != 1:
-        projection._retain_acknowledged_results()
-        return {'status': 'not_calculated', 'content': '当前选中的候选没有可核对的唯一性质记录。'}
-    values = [read_displayed(projection, dict(source='descriptors', operation='values', scope='existing',
-                                              positions=positions, field=field, remaining='')) for field in fields]
-    return {'status': 'completed' if all(value['status'] == 'completed' for value in values) else 'partial',
-            'content': '\n'.join(value['content'] for value in values)}
+    projection._retain_acknowledged_results()
+    context, rows = descriptor_rows(projection)
+    single = context.get('property_evidence', {})
+    if single.get('canonical_smiles') == smiles:
+        row = single.get('descriptor_row') or single
+    else:
+        positions = descriptor_matches(smiles, [row['smiles'] for row in rows])
+        if len(positions) != 1:
+            return {'status': 'not_calculated', 'content': '当前选中的候选没有可核对的唯一性质记录。'}
+        row = rows[positions[0] - 1]
+    values = []
+    for field in fields:
+        label, unit = FIELDS[field]
+        raw = raw_descriptor_values([row], field)
+        value = raw[0] if raw else row.get(field)
+        if not finite_number(value):
+            return {'status': 'partial', 'content': f'当前选中的候选缺少可核对的{label}。'}
+        values.append(f'{label} {value:.6g}{unit}')
+    return {'status': 'completed', 'content': f'{smiles}：' + '、'.join(values) + '。'}
 
 
 def overlaps_property_rows(projection, molecules):

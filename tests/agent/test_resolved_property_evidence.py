@@ -120,6 +120,23 @@ def test_selected_card_takes_precedence_over_conversational_descriptor(tmp_path)
     assert properties.calls == ["CCO", "CCN"]
 
 
+def test_card_read_prefers_its_current_receipt_and_keeps_both_fields():
+    from src.web.displayed_science import read_card_fields
+    from src.web.web_business import WebTurnProjection
+    batch = {'session_id': 'owner', 'evidence_id': 'batch', 'trace_id': 'first', 'superseded_by_single': True,
+             'rows': [{'smiles': 'CCN', 'logp': -0.035, 'molecular_weight': 45.08}]}
+    single = {'session_id': 'owner', 'evidence_id': 'single', 'trace_id': 'fresh', 'canonical_smiles': 'CCN',
+              'logp': -0.0348, 'molecular_weight': 45.085, 'requested_metrics': ['mw', 'logp']}
+    entry = dict(agent_used=True, property_evidence=single, batch_property_evidence=batch)
+    view = WebTurnProjection('只读当前卡片的两个已算数值。', 'owner', [entry])
+    result = read_card_fields(view, 'CCN', ['molecular_weight', 'logp'])
+    assert result['status'] == 'completed'
+    assert all(value in result['content'] for value in ('CCN', '-0.0348', '45.085'))
+    assert '第 1 项' not in result['content']  # The property table cannot number a card.
+    assert view.entry['descriptor_carry']['property_evidence'] == single
+    assert view.entry['descriptor_carry']['batch_property_evidence'] == batch
+
+
 def test_card_switch_reuses_fields_but_never_another_cards_values(tmp_path):
     import json
     from src.agent.contracts.decision import FinishDecision
@@ -134,9 +151,8 @@ def test_card_switch_reuses_fields_but_never_another_cards_values(tmp_path):
             question = payload.get('question')
             if 'selected_card' in payload.get('catalog', {}):
                 assert payload['catalog']['selected_card'] == {'fields': ['molecular_weight']}
-                decision = ({'source': 'selected_card', 'fields': ['molecular_weight']} if question == inspect
-                            else {'route': 'new_work', 'request_ref': question} if question == repeat
-                            else {'route': 'clarify'})
+                decision = {inspect: {'source': 'selected_card', 'fields': ['molecular_weight']},
+                            repeat: {'route': 'new_work', 'request_ref': repeat}}.get(question, {'route': 'clarify'})
             elif 'focused_property_fields' in payload and question in (inspect, repeat):
                 decision = ({'intent': 'read_existing'} if question == inspect else
                             {'intent': 'new_work', 'reuse': 'focused_properties', 'input': 'selected_card'})
