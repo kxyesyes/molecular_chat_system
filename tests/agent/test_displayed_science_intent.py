@@ -1283,6 +1283,21 @@ def test_prose_word_cannot_hide_a_separately_labeled_structure(tmp_path, structu
     assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
 
 
+@pytest.mark.parametrize(('position', 'status'), [(1, 'partial'), (3, 'completed')])
+def test_reading_a_row_keeps_the_labeled_atom_even_if_the_pronoun_matches(tmp_path, position, status):
+    ordinal = 'first' if position == 1 else 'third'
+    query = f'Could I see the mass of the {ordinal} row? SMILES: I'
+    model = ReadModel(saved('descriptors', 'values', [position], field='molecular_weight'), {'prose': ['I']})
+    store = SQLiteAgentStateStore(tmp_path / 'occurrence.sqlite')
+    handler = make_web_handler([], store, model)
+    record = descriptor_table()
+    record['batch_property_evidence']['tool_version'] = 'reported-version'
+    record['batch_property_evidence']['rows'].append({'smiles': 'I', 'molecular_weight': 127.912})
+    result, _ = run_web_turn(handler, query, [record], 'owner')
+    assert result['status'] == status and ('127.912' in result['content']) == (status == 'completed'), result
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
 def test_comparison_uses_only_the_selected_current_or_historical_table():
     import asyncio
     from src.web.result_readback import propose_read

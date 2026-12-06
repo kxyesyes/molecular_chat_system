@@ -262,21 +262,32 @@ async def repair_admet_refs(model, mode, question, read, catalog, gaps, **limits
 
 
 async def review_row_atoms(model, mode, question, read, subjects, reserve, **limits):
-    from .default_tool_selection import ambiguous_atom_words
-    words = ambiguous_atom_words(question, subjects)
-    if not words or reserve is None:
+    from .default_tool_selection import ambiguous_atom_spans, bind_prose_words
+    from .decision_request import DecisionAdmissionError
+    values = [v for k, v in subjects.items() if k.startswith('smiles:')]
+    spans = ambiguous_atom_spans(question, values)
+    if not spans or reserve is None:
         return subjects, False
     if not reserve():
         return None, False
-    prose = await interpret_atom_words(model, mode, question, words, read=read, **limits)
+    prose = await interpret_atom_words(model, mode, question, spans, read=read, **limits)
     if prose is None:
         return None, False
-    return {k: v for k, v in subjects.items() if not (k.startswith('smiles:') and v in prose)}, True
+    if not prose:
+        return subjects, True
+    try:
+        _, bound = bind_prose_words(question, values, spans, prose)
+    except DecisionAdmissionError:
+        return None, False
+    return bound, True
 
 
-async def interpret_atom_words(model, mode, question, words, *, read=None, **limits):
+async def interpret_atom_words(model, mode, question, spans, *, read=None, **limits):
+    """Let Pi classify only the offered occurrences in the original request."""
     tool = 'review_row_atoms' if read else 'review_subject_words'
-    payload = {'question': question, 'candidate_words': words}
+    words = list(dict.fromkeys(spans.values()))
+    payload = {'question': question, 'candidate_words': words,
+               'occurrences': [{'start': pos, 'word': word} for pos, word in spans.items()]}
     if read:
         payload['read'] = read
         scope = 'If the proposed read from the published table covers the entire request'
@@ -284,8 +295,8 @@ async def interpret_atom_words(model, mode, question, words, *, read=None, **lim
         scope = ('For a different task return {"other":true}. If the entire message requests a new '
                  'property calculation or molecular rule check for the structures in the message')
     prompt = (f'{scope}, choose tool {tool} with exactly {{"prose":[...]}}. A candidate spelling can be '
-              'a word, a label or a valid SMILES. Include it only when ALL occurrences in the original '
-              'message are ordinary language or labels. For genuine molecular inputs use an empty list. '
+              'a word, a label or a valid SMILES. Classify only the listed positions (zero-based offsets). '
+              'Return a spelling only if ALL offered occurrences are prose or labels. Other occurrences are fixed inputs. '
               'If unclear, return {}. Do not choose a row or supply measurements, structures or tool inputs.')
     decision = await _read_decision(model, mode, prompt, payload, review_tool=tool, **limits)
     if not read and decision and set(decision) == {'other'} and decision['other'] is True:

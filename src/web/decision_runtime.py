@@ -1486,7 +1486,7 @@ class WebDecisionRuntime:
             self._finish_compiled_turn(sender, turn, context, result)
 
     async def _apply_default_selection(self, handler, sender, turn, destination, envelope, prepared, options,
-                                       *, conditional, only_prediction=None, fresh_row=False, subject_query=None):
+                                       *, conditional, only_prediction=None, fresh_row=False, reviewed_subjects=None):
         """Return the admitted Pi request, or deliver the explicitly selected read here."""
         from src.agent.contracts.decision import ToolDecision, ClarifyDecision
         from .default_tool_selection import chat_tool_catalog, eligible_default_question, propose_default_tool, selection_subjects
@@ -1505,7 +1505,7 @@ class WebDecisionRuntime:
                 raise DecisionAdmissionError('request_clarification_required')
             return prepared
         prior = descriptor_context(projection.history, envelope.session_id)
-        explicit = selection_subjects(subject_query or query)
+        explicit = selection_subjects(query) if reviewed_subjects is None else reviewed_subjects
         card = None
         if envelope.selection is not None and envelope.reference is not None and not explicit:
             # Offer one server-confirmed row to the semantic selector. Resolving
@@ -1783,6 +1783,7 @@ class WebDecisionRuntime:
         used_displayed_row = False
         fresh_descriptor_row = False
         atom_input = None
+        reviewed_subjects = None
         quantity_prediction = None
         if self.full_web and turn.waiting is None:
             from .web_business import WebTurnProjection
@@ -2663,16 +2664,16 @@ class WebDecisionRuntime:
                 from .result_readback import interpret_atom_words
                 offer = fresh_atom_candidates(compile_query)
                 if offer:
-                    subjects, words = offer
+                    values, spans = offer
                     if not self._reserve_display_review(turn):
                         raise DecisionAdmissionError('request_clarification_required')
                     await self.application._refresh_llm_config_from_env()
                     prose = await self._literature_model_request(handler, turn, interpret_atom_words,
-                        compile_query, words, timeout_seconds=25, max_tokens=400)
+                        compile_query, spans, timeout_seconds=25, max_tokens=400)
                     if prose is None:
                         raise DecisionAdmissionError('request_clarification_required')
                     if prose:
-                        atom_input = bind_prose_words(compile_query, subjects, prose)
+                        atom_input, reviewed_subjects = bind_prose_words(compile_query, values, spans, prose)
             if not quantity_prediction and not fresh_descriptor_row and not turn.tool_free_consultation and (_should_compile_scientific_plan(envelope)
                     or ((projection.contextual_property or projection.property_bound_question or projection.concept_calculation is not None or projection.property_explanation is not None
                          or projection.property_comparison_requested or projection.mixed_execution_query is not None)
@@ -2723,7 +2724,7 @@ class WebDecisionRuntime:
                     and (turn.scientific_plan is None or turn.scientific_plan.missing_fields == ('smiles',)
                          or turn.scientific_plan.status == 'ready' and
                          set(turn.scientific_plan.required_tools) <= {'property_calculator', 'drug_likeness_assessment'})):
-                subjects = selection_subjects(envelope.query)
+                subjects = selection_subjects(envelope.query) if reviewed_subjects is None else reviewed_subjects
                 conditional_selection = len(subjects) > 1
                 if not subjects and eligible_default_question(envelope.query):
                     from .goal_delivery import execute_goal, inherit_property_batch
@@ -2901,7 +2902,7 @@ class WebDecisionRuntime:
                             prepared = await self._apply_default_selection(handler, sender, turn,
                                 allocation_sender or _TurnSender(sender, turn), envelope, prepared, options,
                                 conditional=conditional_selection, only_prediction=only_prediction, fresh_row=fresh_descriptor_row,
-                                subject_query=atom_input)
+                                reviewed_subjects=reviewed_subjects)
                             if prepared is None:
                                 return
                         context = prepared.context

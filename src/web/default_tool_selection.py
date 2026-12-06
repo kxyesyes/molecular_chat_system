@@ -1,5 +1,6 @@
 """One structured model proposal for an otherwise unplanned homepage chat turn."""
 import asyncio
+from collections import Counter
 import json
 import re
 import time
@@ -112,30 +113,29 @@ def selection_subjects(query, *, referenced_smiles=(), for_read=False):
             **{f"uniprot:{i}": value for i, value in enumerate(accessions, 1)}}
 
 
-def ambiguous_atom_words(question, subjects):
-    """Offer unmarked single-letter words in prose. A chemical field or list keeps its original authority."""
-    values = [v for key, v in subjects.items() if key.startswith('smiles:')]
-    if not any(len(value) == 1 for value in values):
-        return []
-    protected = {field.strip() for field in _FIELD_END.split(question)}
-    marked = {marker.end() for marker in _MARKER.finditer(question)}
-    for left, right in zip(values, values[1:]):
-        if re.search(re.escape(left) + _SMILES_SEPARATOR + re.escape(right), question):
-            protected.update((left, right))
-    words = []
-    for atom in dict.fromkeys(values):
-        if len(atom) != 1 or atom in protected:
-            continue
-        occurrences = list(re.finditer(r'(?<![A-Za-z0-9_])' + re.escape(atom) + r'(?![A-Za-z0-9_])', question))
-        if occurrences and all(
-            m.start() not in marked and (m.start() == 0 or question[m.start() - 1].isspace())
-            and (m.end() == len(question) or question[m.end()].isspace()) for m in occurrences
-        ):
-            words.append(atom)
-    return words
-
-
 _ATOM_WORD = re.compile(r'(?<!\S)[BCNOPSFI](?!\S)')
+
+
+def ambiguous_atom_spans(question, values):
+    """Locate unmarked atom-shaped words without touching chemical fields or ordered lists."""
+    atoms = {value for value in values if len(value) == 1}
+    if not atoms:
+        return {}
+    protected = {marker.end() for marker in _MARKER.finditer(question)}
+    for left, right in zip(values, values[1:]):
+        if left in atoms or right in atoms:
+            pair = '(' + re.escape(left) + ')' + _SMILES_SEPARATOR + '(' + re.escape(right) + ')'
+            for match in re.finditer('(?=' + pair + ')', question):
+                protected.update((match.start(1), match.start(2)))
+    spans = {}
+    for match in _ATOM_WORD.finditer(question):
+        if match[0] not in atoms or match.start() in protected:
+            continue
+        before = _FIELD_END.split(question[:match.start()])[-1]
+        after = _FIELD_END.split(question[match.end():], maxsplit=1)[0]
+        if before.strip() or after.strip():
+            spans[match.start()] = match[0]
+    return spans
 
 
 def fresh_atom_candidates(question):
@@ -143,29 +143,42 @@ def fresh_atom_candidates(question):
     if not _ATOM_WORD.search(question) or not eligible_default_question(question):
         return None
     subjects = selection_subjects(question, for_read=True)
-    if not subjects and _ATOM_WORD.match(question.lstrip()):
-        # A structure-leading ASCII field is normally authoritative. Inspect its
-        # individual tokens as an alternative only while Pi reviews their roles.
-        subjects = selection_subjects('Request ' + question, for_read=True)
+    first = None
+    if not subjects:
+        text = question.lstrip()
+        first = _ATOM_WORD.match(text)
+        if not first:
+            return None
+        # Consider the leading word separately. The remaining source must pass
+        # the same whole-field checks, including any malformed suffix.
+        tail = text[first.end():].strip()
+        subjects = selection_subjects(tail, for_read=True)
+        if (not subjects or len(subjects) >= MAX_CANDIDATES or len(tail.split()) == 1
+                or tail.split()[0] in subjects.values()):
+            return None
     if any(not key.startswith('smiles:') for key in subjects):
         return None
-    words = ambiguous_atom_words(question, subjects)
-    if words and any(value not in words for value in subjects.values()):
-        return subjects, words
+    values = list(subjects.values())
+    if first:
+        values.insert(0, first[0])
+    spans = ambiguous_atom_spans(question, values)
+    if 0 < len(spans) < len(values):
+        return values, spans
     return None
 
 
-def bind_prose_words(question, subjects, prose):
-    """Preserve every other molecular field, including duplicates and their order."""
-    if not prose:
-        return question
-    cleaned = _ATOM_WORD.sub(lambda m: ' ' if m[0] in prose else m[0], question).strip()
+def bind_prose_words(question, values, spans, prose):
+    """Reparse the user's remaining fields and check that only approved occurrences were removed."""
+    removed = {pos: word for pos, word in spans.items() if word in prose}
+    cleaned = ''.join(' ' if pos in removed else ch for pos, ch in enumerate(question)).strip()
     if not _MARKER.search(cleaned) and cleaned.endswith(('?', '!')):
         cleaned = cleaned[:-1]
-    observed = selection_subjects(cleaned, for_read=True)
-    if list(observed.values()) != [value for value in subjects.values() if value not in prose]:
+    subjects = selection_subjects(cleaned, for_read=True)
+    observed = [v for k, v in subjects.items() if k.startswith('smiles:')]
+    original = iter(values)
+    if Counter(observed) + Counter(removed.values()) != Counter(values) or not all(v in original for v in observed):
         raise DecisionAdmissionError('request_clarification_required')
-    return cleaned
+    return cleaned, subjects
 
 
 def requested_goal_checks(query, *, referenced_smiles=()):

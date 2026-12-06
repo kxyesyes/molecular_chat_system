@@ -383,7 +383,9 @@ def test_direct_chat_and_clarification_need_no_scientific_calls():
 @pytest.mark.parametrize('query', [
     'What are the molecular weights of CCO and I please?',
     'Could I calculate the weight of SMILES: CCO invalid_suffix',
-    'Could I get the molecular weight of SMILES: I',
+    'I CCO invalid_suffix',
+    'I CCO',
+    'Calculate the molecular weight of SMILES: I',
     'Could I train and save a model for CCO?',
 ])
 def test_literal_or_unavailable_structure_cannot_be_reinterpreted_as_a_word(query):
@@ -392,7 +394,21 @@ def test_literal_or_unavailable_structure_cannot_be_reinterpreted_as_a_word(quer
 
 def test_fresh_word_review_keeps_a_separate_atom_and_an_ordered_list():
     query = 'Could I get molecular weights for CCN and C?'
-    subjects, words = selection.fresh_atom_candidates(query)
-    assert words == ['I']
-    resolved = selection.bind_prose_words(query, subjects, words)
-    assert list(selection.selection_subjects(resolved).values()) == ['CCN', 'C']
+    values, spans = selection.fresh_atom_candidates(query)
+    assert list(spans.values()) == ['I']
+    _, bound = selection.bind_prose_words(query, values, spans, ['I'])
+    assert list(bound.values()) == ['CCN', 'C']
+
+
+@pytest.mark.parametrize(('query', 'expected'), [
+    ('Could I calculate the molecular weight of SMILES: I', ['I']),
+    ('Could I calculate molecular weights for CCO and I please?', ['CCO', 'I']),
+    ('Could I get the molecular weight of `I` please?', ['I']),
+    ('Could I get the values?\nI\nCCO', ['I', 'CCO']),
+    ('Could I get molecular weights for CCN and I and I please?', ['CCN', 'I', 'I']),
+])
+def test_only_the_prose_occurrence_is_removed(query, expected):
+    values, spans = selection.fresh_atom_candidates(query)
+    assert list(spans.items()) == [(query.index(' I ') + 1, 'I')]
+    _, subjects = selection.bind_prose_words(query, values, spans, ['I'])
+    assert list(subjects.values()) == expected

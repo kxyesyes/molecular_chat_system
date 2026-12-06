@@ -661,8 +661,10 @@ def test_colloquial_uniprot_batch_requires_all_named_targets(actual_app, monkeyp
 
 @pytest.mark.parametrize('query, structures', [
     ('Could I get the molecular weight of CCO?', ['CCO']),
+    ('Could I see what CCO weighs?', ['CCO']),
     ('I would like the molecular weights of CCN and CCO', ['CCN', 'CCO']),
     ('Could I calculate the molecular weight of CCO?', ['CCO']),
+    ('Could I calculate the molecular weight of SMILES: I', ['I']),
     ('Could I get the molecular weight of SMILES: CCO', ['CCO']),
 ])
 def test_fresh_measurement_binds_structures_from_the_original_message(actual_app, query, structures):
