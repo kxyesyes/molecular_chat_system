@@ -399,6 +399,58 @@ def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_go
     asyncio.run(run())
 
 
+def test_numbered_rule_check_preserves_the_whole_table_answer_and_actual_input(actual_app):
+    from src.agent.evidence import EvidenceLedger
+
+    async def run():
+        heading = '两行谁更重？'
+        missing = '规则是对第一个查，不一定是最重的。'
+        named = 'Lipinski 规则是对第一个查，不一定是最重的。'
+
+        async def respond(payload):
+            prompt = json.loads(payload['messages'][-1]['content'])
+            if prompt.get('question') in (heading + missing, heading + named):
+                return dict(version='1', action='tool', tool_name='read_displayed_result', purpose='查看一行',
+                            arguments=dict(source='descriptors', operation='values', positions=[1],
+                                           field='molecular_weight', remaining=''))
+            if prompt.get('comparison') == heading:
+                assert prompt['continuation'] in (missing, named)
+                return dict(version='1', action='tool', tool_name='review_numbered_comparison', purpose='核对两个要求',
+                            arguments=dict(field='molecular_weight', order='max', intent='check'))
+            if 'subjects' in prompt:
+                return dict(version='1', action='tool', tool_name='property_calculator', purpose='比较本批',
+                            arguments={'subject_ids': list(prompt['subjects'])})
+            assert prompt['referenced_smiles'] == ['CCN']
+            rules = [r for r in prompt['observations'] if r['tool_name'] == 'drug_likeness_assessment']
+            if rules:
+                return dict(version='1', action='finish', response_kind='scientific', text='完成',
+                            evidence_ids=[r['id'] for r in rules])
+            return dict(version='1', action='tool', tool_name='plan_goal', purpose='检查指定行',
+                        arguments={'steps': [dict(tool_name='drug_likeness_assessment', arguments={'smiles': ['CCN']})]})
+
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            store = bundle.app.agent_state_store
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                seed = result_of(await socket.turn({'message': '比较 CCN 和 CCO 的分子量。'}))
+                assert seed['status'] == 'completed'
+                frames = await socket.turn({'message': heading + missing})
+                result = result_of(frames)
+                assert result['status'] == 'partial' and all(
+                    s in result['final_answer'] for s in ('CCO', '46.07', 'CCN', '哪项规则')), result
+                assert not store.get_tool_executions(result['trace_id'])
+                frames = await socket.turn({'message': heading + named, 'enable_tools': True})
+                result = result_of(frames)
+                assert result['status'] == 'completed' and all(
+                    s in result['final_answer'] for s in ('CCO', '46.07', 'CCN')), result
+                assert [f['tool'] for f in frames if f.get('phase') == 'running'] == ['drug_likeness_assessment']
+                receipt, = store.get_run(result['trace_id'])['metadata']['goal_receipts']
+                assert receipt['provenance']['input_digest'] == EvidenceLedger.output_digest(
+                    ['drug_likeness_assessment', receipt['tool_version'], {'query': 'CCN'}])
+
+    asyncio.run(run())
+
+
 def test_colloquial_comparison_displays_units_then_reads_the_recorded_difference(actual_app):
     async def run():
         async def respond(payload):

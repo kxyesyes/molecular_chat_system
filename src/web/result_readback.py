@@ -387,6 +387,64 @@ async def repair_assessment_basis(model, mode, question, read, offered, **limits
     return None
 
 
+async def numbered_comparison_plan(model, mode, question, read, table, reserve, **limits):
+    """Keep the table comparison and a later numbered action attached to their own clauses."""
+    from src.agent.planning.request_parsing import request_clauses
+    from .default_tool_selection import eligible_default_question, requested_goal_checks, selection_subjects
+    from .descriptor_display_intent import extremum_basis, verify_extrema
+    from .molecular_row_readback import has_row_reference
+
+    if read['operation'] not in ('values', 'highest', 'lowest') or len(table['rows']) < 2:
+        return None
+    clauses = request_clauses(question)
+    if len(clauses) < 2 or has_row_reference(clauses[0]):
+        return None
+    first, tail = clauses[0], ''.join(clauses[1:])
+    if not has_row_reference(tail) or selection_subjects(question, for_read=True):
+        return None
+    fields = [f for f in table['fields'] if f in ('molecular_weight', 'logp')]
+    missing_comparison = read['operation'] == 'values' and any(
+        extremum_basis(first, f, order) is True for f in fields for order in ('min', 'max'))
+    if not (missing_comparison or first.rstrip().endswith(('?', '？', '。', '.', ';', '；'))):
+        return None
+    if reserve is None or not reserve():
+        return {'source': 'unresolved_read', 'remaining': ''} if missing_comparison else None
+    prompt = ('Interpret the two parts independently. Does the first ask for a whole-table extremum, '
+              'and the rest request or defer a rule check on a separately numbered row? '
+              'Choose action "tool", tool_name "review_numbered_comparison", with arguments containing '
+              'exactly intent, field, order. Choose the field from fields. Pick intent "check" for a requested '
+              'rules check, including a rule whose name is unspecified, or "defer" if the user wants it withheld. '
+              'Use order "min" or "max" for the first part only. A contrast in the continuation does not '
+              'change the first comparison. Return {} for other tasks, a hypothetical, an unclear subject, '
+              'or additional independent actions. Never select a row, provide a value, or name a rule.')
+    choice = await _read_decision(model, mode, prompt, dict(comparison=first, continuation=tail, fields=fields),
+                                  review_tool='review_numbered_comparison', **limits)
+    if not choice:
+        return {'source': 'unresolved_read', 'remaining': ''} if missing_comparison else None
+    if (set(choice) != {'intent', 'field', 'order'} or choice['intent'] not in ('check', 'defer')
+            or choice['field'] not in fields or choice['order'] not in ('min', 'max')):
+        return {'source': 'unresolved_read', 'remaining': ''}
+    request = dict(field=choice['field'], order=choice['order'], request_ref=first)
+    if not await verify_extrema(model, mode, first, [request], reserve=reserve, **limits):
+        return {'source': 'unresolved_read', 'remaining': ''}
+    comparison = dict(source='descriptors', scope='existing', positions=[], field=choice['field'],
+                      operation='lowest' if choice['order'] == 'min' else 'highest', remaining=tail)
+    plan = dict(source='table_rule_check', remaining='', comparison=comparison, smiles=table['rows'])
+    if choice['intent'] == 'defer':
+        return dict(plan, action='read_only')
+    try:
+        positions = descriptor_positions(tail, len(table['rows']))
+    except ValueError:
+        positions = []
+    if len(positions) != 1 or not 1 <= positions[0] <= len(table['rows']):
+        return dict(plan, action='clarify_row')
+    selected = [table['rows'][positions[0] - 1]]
+    checks = requested_goal_checks(tail)
+    if not eligible_default_question(question) or checks != {'drug_likeness_assessment': []}:
+        return dict(plan, action='clarify_rules', selected_smiles=selected)
+    return dict(plan, action='check', selected_smiles=selected)
+
+
 async def resolve_comparison_rule(model, mode, question, read, table, reserve, **limits):
     from .default_tool_selection import (all_rule_subjects_requested, eligible_default_question,
                                          requested_goal_checks, selection_subjects)
@@ -669,6 +727,13 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
             or type(read['position']) is not int or read['position'] < 1
             or read['scope'] not in ('current', 'existing', 'refresh')):
         return None
+    if read['source'] == 'descriptors':
+        plan = await numbered_comparison_plan(model, mode, question, read, source, reserve_review,
+                        timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+        if plan:
+            if previous and not bound_previous:
+                plan['batch'] = previous
+            return plan
     remaining = read['remaining']
     read_part = question
     if remaining:

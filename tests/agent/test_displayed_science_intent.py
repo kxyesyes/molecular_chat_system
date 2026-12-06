@@ -1111,7 +1111,7 @@ def test_composite_candidate_evidence_can_read_properties_without_acquiring_exec
 @pytest.mark.parametrize(('tail', 'scope', 'quote', 'expected'), [
     ('只给它查 Lipinski 规则。', 'comparison', '它', 'table_rule_check'),
     ('改给 CCO 查 Lipinski 规则。', 'comparison', 'CCO', 'descriptors'),
-    ('给第一项查 Lipinski 规则。', 'comparison', '第一项', 'descriptors'),
+    ('给第一项查 Lipinski 规则。', 'comparison', '第一项', 'unresolved_read'),
     ('两个都分别检查 Lipinski 规则。', 'all', '两个都分别', 'table_rule_check'),
     ('我想查 Lipinski 规则。', 'unclear', '', 'unresolved_read'),
     ('只给它查 Lipinski 规则。', 'comparison', '例子里的分子', 'unresolved_read'),
@@ -1133,6 +1133,29 @@ def test_comparison_plan_binds_the_rule_clause_to_existing_rows(tail, scope, quo
             assert 'dependency' not in read
     elif expected == 'descriptors':
         assert read['remaining'] == tail
+
+
+@pytest.mark.parametrize(('tail', 'intent', 'action'), [
+    ('规则是对第一个查，不一定是最重的。', 'check', 'clarify_rules'),
+    ('Lipinski 规则是对第一个查，不一定是最重的。', 'check', 'check'),
+    ('第一个先别查 Lipinski 规则。', 'defer', 'read_only'),
+    ('对第三个做 Lipinski 检查。', 'check', 'clarify_row'),
+])
+def test_numbered_check_cannot_replace_the_comparison_with_a_cell_read(tail, intent, action):
+    import asyncio
+    from src.web.result_readback import propose_read
+    question = '两行谁更重？' + tail
+    catalog = {'descriptors': {'rows': ['CCN', 'CCO'], 'fields': ['molecular_weight', 'logp']}}
+    model = ReadModel(saved('descriptors', 'values', [1], field='molecular_weight'),
+                      dict(intent=intent, field='molecular_weight', order='max'))
+    plan = asyncio.run(propose_read(model, 'native', question, catalog, timeout_seconds=5, max_tokens=400,
+                                    input_budget=None, reserve_review=lambda: True))
+    assert plan['source'] == 'table_rule_check'
+    assert plan['comparison']['operation'] == 'highest' and plan['comparison']['remaining'] == tail
+    assert plan['comparison']['positions'] == [] and plan['smiles'] == ['CCN', 'CCO']
+    assert plan['action'] == action and 'dependency' not in plan
+    if action == 'check':
+        assert plan['selected_smiles'] == ['CCN']
 
 
 def test_comparison_uses_only_the_selected_current_or_historical_table():

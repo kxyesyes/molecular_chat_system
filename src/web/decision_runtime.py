@@ -2187,11 +2187,12 @@ class WebDecisionRuntime:
                         state = GoalState(envelope.query if dependency else comparison['remaining'])
                         state.rule_dependency = dependency
                         can_execute = envelope.enable_tools and not (card or historical or turn.tool_free_consultation)
-                        if can_execute:
+                        action = read.get('action', 'check')
+                        if can_execute and action == 'check' and view['status'] == 'completed':
                             inherit_property_batch(state, projection.history, envelope.session_id, GoalTools(self.registry))
                         if any(record['arguments']['smiles'] == read['smiles'] for record in state.previous.values()):
                             if not dependency:
-                                state.referenced_smiles = tuple(read['smiles'])
+                                state.referenced_smiles = tuple(read.get('selected_smiles', read['smiles']))
                                 state.prior_read = (view['content'], view['status'] == 'completed', True)
                             state.model_requests = turn.selection_model_requests
                             turn.goal = state
@@ -2200,7 +2201,12 @@ class WebDecisionRuntime:
                         reason = ('本次只查阅历史批次，请先选择用于规则检查的当前表。' if historical else
                                   '请先启用工具，再检查所选分子。' if not can_execute else
                                   '无法核对这批性质记录与当前工具版本，规则检查尚未执行。')
-                        followup = {**view, 'content': view['content'] + '\n\n' + reason, 'status': 'partial'}
+                        if action == 'clarify_row':
+                            reason = f"请指定本批 {len(read['smiles'])} 项中要检查的一个原始序号。"
+                        elif action == 'clarify_rules':
+                            reason = f"请说明要对 {read['selected_smiles'][0]} 检查哪项规则。"
+                        followup = view if action == 'read_only' or view['status'] != 'completed' else {
+                            **view, 'content': view['content'] + '\n\n' + reason, 'status': 'partial'}
                         read = None
                     if not read or read['source'] != 'admet' or read['remaining']:
                         turn.reading_current_admet = False
