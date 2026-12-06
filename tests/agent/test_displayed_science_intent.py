@@ -1108,6 +1108,62 @@ def test_composite_candidate_evidence_can_read_properties_without_acquiring_exec
     assert 'batch_property_evidence' not in history[-1] and 'property_evidence' not in history[-1]
 
 
+@pytest.mark.parametrize(('tail', 'scope', 'quote', 'expected'), [
+    ('只给它查 Lipinski 规则。', 'comparison', '它', 'ranked_rule_check'),
+    ('改给 CCO 查 Lipinski 规则。', 'comparison', 'CCO', 'descriptors'),
+    ('给第一项查 Lipinski 规则。', 'comparison', '第一项', 'descriptors'),
+    ('两个都分别检查 Lipinski 规则。', 'all', '两个都分别', 'descriptors'),
+    ('我想查 Lipinski 规则。', 'unclear', '', 'unresolved_read'),
+    ('只给它查 Lipinski 规则。', 'comparison', '例子里的分子', 'unresolved_read'),
+])
+def test_comparison_plan_binds_the_rule_clause_to_existing_rows(tail, scope, quote, expected):
+    import asyncio
+    from src.web.result_readback import propose_read
+    catalog = {'descriptors': {'rows': ['CCO', 'CCN'], 'fields': ['molecular_weight']}}
+    decision = saved('descriptors', 'lowest', field='molecular_weight', remaining=tail)
+    model = ReadModel(decision, {'scope': scope, 'quote': quote})
+    read = asyncio.run(propose_read(model, 'native', '表里哪个最轻？' + tail, catalog,
+        timeout_seconds=5, max_tokens=400, input_budget=None, reserve_review=lambda: True))
+    assert read and read['source'] == expected
+    if expected == 'ranked_rule_check':
+        assert read['dependency'] == dict(field='molecular_weight', order='min', smiles=['CCO', 'CCN'])
+    elif expected == 'descriptors':
+        assert read['remaining'] == tail
+
+
+def test_verified_comparison_with_an_independent_structure_reaches_pi_intact(tmp_path):
+    import json
+    from src.agent.tools.drug_likeness_assessment import DrugLikenessAssessment
+    from tests.agent.pi_web_support import PlannedWebModel
+
+    prior = descriptor_table()
+    prior['batch_property_evidence']['tool_version'] = 'saved'
+    tail = '检查 CCO 的 Lipinski 规则。'
+    question = '刚才两个分子中哪个分子量更小？再' + tail
+
+    class MixedModel(PlannedWebModel):
+        def __init__(self):
+            super().__init__()
+            self.read_questions = []
+
+        async def decide(self, messages, **kwargs):
+            if messages[0]['content'].startswith('Resolve a reference to a previously displayed result.'):
+                self.read_questions.append(json.loads(messages[-1]['content'])['question'])
+                return await ReadModel(saved('descriptors', 'lowest', field='molecular_weight',
+                                             remaining=tail)).decide(messages, **kwargs)
+            return await super().decide(messages, **kwargs)
+
+    model = MixedModel()
+    handler = make_web_handler([DrugLikenessAssessment()], SQLiteAgentStateStore(tmp_path / 'compound.sqlite'), model)
+    result, frames = run_web_turn(handler, question, [prior], 'owner')
+    assert model.read_questions == [question]
+    assert result['status'] == 'completed' and all(value in result['content'] for value in ('CCN', '45.08', 'CCO'))
+    final = next(frame for frame in frames if frame['type'] == 'agent_result')
+    tool, = final['tool_result_sequence']
+    assert tool['tool_name'] == 'drug_likeness_assessment'
+    assert [row['smiles'] for row in tool['data']] == ['CCO']
+
+
 def test_two_semantic_reads_deliver_both_clauses_from_the_same_owned_table(tmp_path):
     first = saved('descriptors','identity',[1])
     first['remaining'] = '圈出最轻的候选。'

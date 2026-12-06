@@ -153,6 +153,17 @@ def _has_supplied_structure(action):
         return False
 
 
+def legacy_mixed_property_read(query):
+    """Recover the original complete command when Pi has no read proposal."""
+    from .result_readback import independent_read_clause
+    prior, action = independent_read_clause(query)
+    rank = re.fullmatch(_PROPERTY_FOLLOWUP, prior, re.I) if action else None
+    if rank and _has_supplied_structure(action):
+        return {'source': 'descriptors', 'operation': 'highest' if rank['direction'] in ('高', '大') else 'lowest',
+                'field': 'molecular_weight' if rank['metric'] == '分子量' else 'logp', 'detail': 'values',
+                'positions': [], 'scope': 'existing', 'remaining': action}
+
+
 def named_admet_request(query):
     return re.fullmatch(
         r'\s*(?:请\s*)?预测\s*(?P<name>[\u4e00-\u9fffA-Za-z0-9_-]{2,32})的\s*ADMET'
@@ -206,20 +217,10 @@ class WebTurnProjection:
         from .result_readback import independent_read_clause
         prior, action = independent_read_clause(query.strip())
         mixed = None
-        self.mixed_property_read = None
-        # Only detach a new calculation with its own supplied structure. If it
-        # refers to the first answer, Pi needs both clauses to bind the subject.
-        rank = re.fullmatch(_PROPERTY_FOLLOWUP, prior, re.I) if action else None
         liver = action and any(re.fullmatch(pattern, prior, re.I)
                                for pattern in (_LIVER_FOLLOWUP, _NEGATIVE_LIVER_FOLLOWUP))
-        if (rank or liver) and _has_supplied_structure(action):
+        if liver and _has_supplied_structure(action):
             mixed = prior, action
-            if rank:
-                metric = re.sub(r'\s+', '', rank['metric']).casefold()
-                self.mixed_property_read = {
-                    'source': 'descriptors', 'operation': 'highest' if rank['direction'] in ('高', '大') else 'lowest',
-                    'field': 'molecular_weight' if metric == '分子量' else 'logp', 'detail': 'values',
-                    'positions': [], 'scope': 'existing', 'remaining': action}
         bioavailability_mixed = False
         docking_preparation_mixed = False
         self.mixed_activity_discussion = False
@@ -1505,9 +1506,10 @@ class WebTurnProjection:
             values = '，'.join(f'{label} {format(props[key], precision)}{unit}'
                                for key, label, precision, unit in metrics)
             return {'content': f"`{rows[0]['canonical_smiles']}` 的计算值：{values}。", 'status': 'completed'}
-        if self.mixed_property_read:
+        if read := legacy_mixed_property_read(self.query):
             from .displayed_science import read_displayed
-            self.mixed_history_view = read_displayed(self, self.mixed_property_read)
+            self.mixed_execution_query = read['remaining']
+            self.mixed_history_view = read_displayed(self, read)
             return None
         herg_comparison = re.fullmatch(
             r'(?:根据|基于)(?:刚才|上一轮|上次)(?:的)?结果[，,]\s*'

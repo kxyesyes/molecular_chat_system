@@ -387,6 +387,48 @@ async def repair_assessment_basis(model, mode, question, read, offered, **limits
     return None
 
 
+async def resolve_comparison_rule(model, mode, question, read, table, reserve, **limits):
+    from .default_tool_selection import (all_rule_subjects_requested, eligible_default_question,
+                                         requested_goal_checks, selection_subjects)
+    from .descriptor_display_intent import verify_extrema
+    from .molecular_row_readback import has_row_reference
+
+    clause = read['remaining']
+    if (read['field'] not in ('molecular_weight', 'logp') or has_row_reference(question)
+            or selection_subjects(question, for_read=True) or all_rule_subjects_requested(clause)
+            or not eligible_default_question(question) or not eligible_default_question(clause)
+            or requested_goal_checks(clause) != {'drug_likeness_assessment': []}):
+        return read
+    unresolved = {'source': 'unresolved_read', 'remaining': ''}
+    if reserve is None or not reserve():
+        return unresolved
+    # Interpret the subject separately from the operation. The table order and the winner
+    # are deliberately absent from this question; neither is for the model to calculate.
+    prompt = ('Identify the grammatical object of the rules-check clause in the original request. '
+              'Choose select_rule_subject with arguments {scope, quote}. Scope is "all" for every row, '
+              '"comparison" for only the one singled out by the previous comparison, "other" for a '
+              'separately named subject, or "unclear". Copy exactly the words in the rules clause identifying '
+              'that object. Plural pronouns, distributive expressions and both mean all even if the earlier '
+              'clause asked about a single winner. Never return molecules, positions, values or tools to run.')
+    choice = await _read_decision(model, mode, prompt, {'question': question, 'rules_clause': clause},
+                                  review_tool='select_rule_subject', **limits)
+    if not choice or set(choice) != {'scope', 'quote'} or not isinstance(choice['quote'], str):
+        return unresolved
+    quote = choice['quote']
+    if not quote.strip() or quote not in clause:
+        return unresolved
+    if choice['scope'] == 'all':
+        return read
+    if choice['scope'] != 'comparison':
+        return unresolved
+    order = 'min' if read['operation'] == 'lowest' else 'max'
+    request = dict(field=read['field'], order=order, request_ref=question[:-len(clause)].strip())
+    if not await verify_extrema(model, mode, question, [request], reserve=reserve, **limits):
+        return unresolved
+    return dict(source='ranked_rule_check', remaining='',
+                dependency=dict(field=read['field'], order=order, smiles=table['rows']))
+
+
 async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget, reserve_review=None):
     if contains_secret_material(question):
         return None
@@ -431,6 +473,10 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         prompt += (' The question specifies a table before its first clause separator. For a displayed result '
                    'identify its batch as current or previous and copy the supplied table_qualifier into batch_ref exactly. '
                    'If that previous table does not exist, still select previous; never substitute the current table.')
+    if 'descriptors' in catalog:
+        prompt += (' When the user compares the table and then requests a rules check, return the requested '
+                   'comparison and copy the entire rules clause into remaining, including the words selecting '
+                   'its subject. The planner will resolve that subject before executing.')
     if 'previous_tables' in catalog:
         prompt += (' previous_tables contains the earlier, distinct table of each listed source. '
                    'Decide the action before the table. For a fresh calculation using a row from the older table, '
@@ -668,6 +714,10 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                 return {'source': 'new_work', 'remaining': ''}
             if intent != 'read_existing':
                 return {'source': 'unresolved_read', 'remaining': ''}
+        if (remaining and set(catalog) == {'descriptors'} and not (previous or qualifier or bound_previous or focus_previous)
+                and read['operation'] in ('lowest', 'highest') and not read['positions'] and len(source['rows']) >= 2):
+            return await resolve_comparison_rule(model, mode, question, read, source, reserve_review,
+                                                 timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
         return read
     if read['source'] == 'rank_list':
         return read

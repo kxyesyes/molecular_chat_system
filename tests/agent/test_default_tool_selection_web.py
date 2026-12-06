@@ -315,8 +315,18 @@ def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_go
 
     async def run():
         followup = '只给较轻的那个查 Lipinski 规则。'
+        rule_clause = '只给它查 Lipinski 规则。'
+        compound = '表里哪个最轻？' + rule_clause
         async def respond(payload):
             prompt = json.loads(payload['messages'][-1]['content'])
+            if prompt.get('question') == compound:
+                if prompt.get('rules_clause') == rule_clause:
+                    return dict(version='1', action='tool', tool_name='select_rule_subject', purpose='解释指代',
+                                arguments={'scope': 'comparison', 'quote': '它'})
+                if 'descriptors' in prompt.get('catalog', {}):
+                    return dict(version='1', action='tool', tool_name='read_displayed_result', purpose='比较原表',
+                                arguments=dict(source='descriptors', operation='lowest', field='molecular_weight',
+                                               positions=[], remaining=rule_clause))
             if 'subjects' in prompt:
                 ids = list(prompt['subjects'])
                 if prompt['query'] == followup:
@@ -346,12 +356,13 @@ def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_go
             store = bundle.app.agent_state_store
             async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
                 await socket.ready()
-                for mode, batch, winner in [('chat', ['CCO', 'CCN'], 'CCN'), ('goal_start', ['CO', 'CCC'], 'CO')]:
+                for mode, batch, winner, question in [('chat', ['CCO', 'CCN'], 'CCN', compound),
+                        ('chat', ['CO', 'CCN'], 'CO', followup), ('goal_start', ['CO', 'CCC'], 'CO', followup)]:
                     first = result_of(await socket.turn({'type': 'chat', 'enable_tools': True,
                         'message': f'比较 {batch[0]} 和 {batch[1]} 的分子量。'}))
                     assert first['status'] == 'completed', first['final_answer']
                     assert [r['tool_name'] for r in store.get_tool_executions(first['trace_id'])] == ['property_calculator']
-                    frames = await socket.turn({'type': mode, 'message': followup, 'enable_tools': True})
+                    frames = await socket.turn({'type': mode, 'message': question, 'enable_tools': True})
                     result = result_of(frames)
                     assert result['status'] == 'completed', result['final_answer']
                     assert [f['tool'] for f in frames if f.get('phase') == 'running'] == ['drug_likeness_assessment']

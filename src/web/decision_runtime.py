@@ -2055,6 +2055,10 @@ class WebDecisionRuntime:
                         propose = partial(propose_read, reserve_review=lambda: self._reserve_display_review(turn))
                         candidate = await self._literature_model_request(handler, turn, propose, question,
                             available, timeout_seconds=30, max_tokens=400)
+                        if (not candidate and next_action and set(available) == {'descriptors'}
+                                and not (card or historical or turn.tool_free_consultation)):
+                            from .web_business import legacy_mixed_property_read
+                            candidate = legacy_mixed_property_read(envelope.query)
                         if not candidate and 'activity' in available:
                             from src.agent.evidence_followup import recorded_ranking_requested
                             if recorded_ranking_requested(question):
@@ -2144,6 +2148,20 @@ class WebDecisionRuntime:
                     if read is None and followup is None:
                         read = await resolve_read(read_question, catalog,
                             needs_verified=protected_read or bool((named_activity or viewed_activity) and historical))
+                    if read and read['source'] == 'ranked_rule_check':
+                        from .goal_delivery import execute_goal, inherit_property_batch
+                        from .goal_planning import GoalState
+                        from .goal_tools import GoalTools
+                        state = GoalState(envelope.query)
+                        rule = state.rule_dependency = read['dependency']
+                        if envelope.enable_tools and not (card or historical or turn.tool_free_consultation):
+                            inherit_property_batch(state, projection.history, envelope.session_id, GoalTools(self.registry))
+                        if any(record['arguments']['smiles'] == rule['smiles'] for record in state.previous.values()):
+                            state.model_requests = turn.selection_model_requests
+                            turn.goal = state
+                            await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
+                            return
+                        read = {'source': 'unresolved_read', 'remaining': ''}
                     selected = None
                     if card_fields and read and read['source'] in ('selected_card', 'repeat_focused_properties'):
                         selected = await settle_owned_call(lambda: resolve_selection(envelope.query, conditional_goal=True),
