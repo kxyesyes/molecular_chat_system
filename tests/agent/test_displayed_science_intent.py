@@ -691,6 +691,23 @@ def test_only_a_current_implicit_focus_can_repeat_the_displayed_properties(selec
     assert result == {'source': expected, 'remaining': ''}
 
 
+@pytest.mark.parametrize(('question', 'first', 'review'), [
+    ('给这张卡另外做一份。', {'route': 'new_work', 'request_ref': '另外做一份'},
+     {'intent': 'new_work', 'reuse': 'focused_properties', 'input': 'previous_card'}),
+    ('刚才说过另做一份，我只想看记录。', {'route': 'new_work', 'request_ref': '另做一份'},
+     {'intent': 'read_existing'}),
+    ('读回这张卡的 TPSA。', {'source': 'selected_card', 'fields': ['logp']}, None),
+])
+def test_card_proposal_cannot_switch_the_input_or_the_requested_field(question, first, review):
+    import asyncio
+    from src.web.result_readback import propose_read
+    model = ReadModel(first, review)
+    result = asyncio.run(propose_read(model, 'native', question, {'selected_card': {'fields': ['logp', 'tpsa']}},
+        timeout_seconds=3, max_tokens=400, input_budget={'max_chars': 8000, 'history_max_chars': 0, 'history': []},
+        reserve_review=lambda: True))
+    assert result == {'source': 'unresolved_read', 'remaining': ''}
+
+
 def test_versioned_read_cannot_take_over_a_new_calculation(tmp_path):
     from src.web.result_readback import propose_read
     import asyncio

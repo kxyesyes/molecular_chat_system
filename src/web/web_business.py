@@ -836,7 +836,7 @@ class WebTurnProjection:
             if descriptor is not None:
                 self.entry.update(descriptor.pop('history_update', {}))
                 return descriptor
-        if enable_tools and self.prepare_property_repeat(legacy_command=True, selected_card=resolve_selection is not None):
+        if enable_tools and resolve_selection is None and self.prepare_property_repeat(legacy_command=True):
             return None
         salt_question = re.fullmatch(
             r'\s*(?:刚才|上一轮)的分子量包含氯离子吗[？?]\s*'

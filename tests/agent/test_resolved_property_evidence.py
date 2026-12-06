@@ -120,6 +120,51 @@ def test_selected_card_takes_precedence_over_conversational_descriptor(tmp_path)
     assert properties.calls == ["CCO", "CCN"]
 
 
+def test_card_switch_reuses_fields_but_never_another_cards_values(tmp_path):
+    import json
+    from src.agent.contracts.decision import FinishDecision
+    from src.agent.decision_transport import DecisionResponse
+    from tests.agent.pi_web_support import PlannedWebModel
+
+    inspect = '把眼前这张卡上那个项目已有的数值抄给我。'
+    repeat = '这张卡也按之前相同的项目独立做一份。'
+    class CardModel(PlannedWebModel):
+        async def decide(self, messages, **kwargs):
+            payload = json.loads(messages[-1]['content']) if messages[-1]['content'].startswith('{') else {}
+            question = payload.get('question')
+            if 'selected_card' in payload.get('catalog', {}):
+                assert payload['catalog']['selected_card'] == {'fields': ['molecular_weight']}
+                decision = ({'source': 'selected_card', 'fields': ['molecular_weight']} if question == inspect
+                            else {'route': 'new_work', 'request_ref': question} if question == repeat
+                            else {'route': 'clarify'})
+            elif 'focused_property_fields' in payload and question in (inspect, repeat):
+                decision = ({'intent': 'read_existing'} if question == inspect else
+                            {'intent': 'new_work', 'reuse': 'focused_properties', 'input': 'selected_card'})
+            else:
+                return await super().decide(messages, **kwargs)
+            return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                text=json.dumps(decision, ensure_ascii=False), evidence_ids=[]), None, 'card', {})
+
+    store, _, pointer = confirmed(tmp_path)
+    properties = RecordingProperties()
+    chat = make_web_handler([properties], store, model=CardModel())
+    history = []
+    def select(ordinal, question):
+        return turn(chat, question, history, reference=pointer, selection={'ordinal': ordinal})
+    assert '46.07' in select(1, '它的分子量是多少？')['content']
+    missing = select(2, inspect)
+    assert missing['status'] == 'not_calculated' and '46.07' not in missing['content']
+    assert properties.calls == ['CCO']
+    fresh = select(2, repeat)
+    assert fresh['status'] == 'completed' and '45.08' in fresh['content'], fresh
+    assert history[-1]['property_evidence']['requested_metrics'] == ['mw']
+    assert properties.calls == ['CCO', 'CCN']
+    reread = select(2, inspect)
+    assert reread['status'] == 'completed' and '45.08' in reread['content']
+    assert select(1, '重新算一次')['status'] == 'partial'
+    assert properties.calls == ['CCO', 'CCN']
+
+
 def test_repeat_direct_two_metric_card_request(tmp_path):
     store, references, pointer = confirmed(tmp_path)
     chat, properties = handler(store, references)

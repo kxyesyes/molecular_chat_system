@@ -144,6 +144,18 @@ def descriptor_matches(smiles, rows):
     return [i for i, row in enumerate(rows, 1) if identity and _canonical(row) == identity]
 
 
+def read_card_fields(projection, smiles, fields):
+    _, rows = descriptor_rows(projection)
+    positions = descriptor_matches(smiles, [row['smiles'] for row in rows])
+    if len(positions) != 1:
+        projection._retain_acknowledged_results()
+        return {'status': 'not_calculated', 'content': '当前选中的候选没有可核对的唯一性质记录。'}
+    values = [read_displayed(projection, dict(source='descriptors', operation='values', scope='existing',
+                                              positions=positions, field=field, remaining='')) for field in fields]
+    return {'status': 'completed' if all(value['status'] == 'completed' for value in values) else 'partial',
+            'content': '\n'.join(value['content'] for value in values)}
+
+
 def overlaps_property_rows(projection, molecules):
     """Only a submitted list with physical row sources can gain row-reuse authority."""
     if len(molecules) < 2:

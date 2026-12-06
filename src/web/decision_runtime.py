@@ -1996,8 +1996,18 @@ class WebDecisionRuntime:
                 if historical and SOURCES.intersection(catalog):
                     prior_projection = read_projection
                     catalog = {**catalog, 'bound_previous_table': True}
+                card_fields = []
+                new_work = False
                 if card:
                     catalog = {key: record for key, record in catalog.items() if key == 'properties'}
+                    if (envelope.selection and envelope.reference and envelope.enable_tools
+                            and not (projection.property_calculation_query or next_action or turn.tool_free_consultation)):
+                        from .displayed_science import focused_property_fields
+                        evidence = table.get('property_evidence', {})
+                        if evidence.get('tool_version') or evidence.get('row_sources'):
+                            card_fields = focused_property_fields(table)
+                        if card_fields:
+                            catalog['selected_card'] = {'fields': card_fields}
                 elif previous_tables and not historical:
                     catalog = {**catalog, 'previous_tables': previous_tables}
                 if identities and not historical:
@@ -2084,9 +2094,16 @@ class WebDecisionRuntime:
                                 return {'source':'unresolved_read','remaining':''}
                         return candidate or ({'source':'unresolved_read','remaining':''} if needs_verified or absent else None)
                     read = await resolve_read(read_question, catalog, needs_verified=protected_read)
+                    selected = None
+                    if card_fields and read and read['source'] in ('selected_card', 'repeat_focused_properties'):
+                        selected = await settle_owned_call(lambda: resolve_selection(envelope.query, conditional_goal=True),
+                                                           worker_owner=turn.worker_owner)
+                        if selected is None:
+                            read = {'source': 'unresolved_read', 'remaining': ''}
                     if read and read['source'] == 'repeat_focused_properties':
-                        if (current_receipt and envelope.enable_tools and not (card or historical or next_action
-                                or turn.tool_free_consultation) and projection.prepare_property_repeat()):
+                        if ((selected or current_receipt and not card) and envelope.enable_tools
+                                and not (historical or next_action or turn.tool_free_consultation)
+                                and projection.prepare_property_repeat(selected_card=selected is not None)):
                             read = {'source': 'new_work', 'remaining': ''}
                         else:
                             read = {'source': 'unresolved_read', 'remaining': ''}
@@ -2122,7 +2139,11 @@ class WebDecisionRuntime:
                             read['remaining'] = next_action
                         if historical:
                             projection._retain_acknowledged_results()
-                        if read['source'] in identities:
+                        if read['source'] == 'selected_card':
+                            from .displayed_science import read_card_fields
+                            followup = await settle_owned_call(lambda: read_card_fields(read_projection,
+                                selected.canonical_smiles, read['fields']), worker_owner=turn.worker_owner)
+                        elif read['source'] in identities:
                             followup = await settle_owned_call(lambda: read_table(read['source'].removeprefix('list_'),
                                 read['position'], read_question.removesuffix(read['remaining']) if read['remaining'] else read_question),
                                 worker_owner=turn.worker_owner)
@@ -2183,6 +2204,9 @@ class WebDecisionRuntime:
                 elif historical and available_reads(projection):
                     projection._retain_acknowledged_results()
                     followup = {'content': '没有可核对的上一批记录。', 'status': 'partial'}
+                if (envelope.selection and not followup and not new_work and envelope.enable_tools
+                        and not (projection.property_calculation_query or next_action or turn.tool_free_consultation)):
+                    projection.prepare_property_repeat(legacy_command=True, selected_card=True)
             if followup and followup.get('research_question'):
                 from src.literature.research import request_search_plan
                 await self.application._refresh_llm_config_from_env()
