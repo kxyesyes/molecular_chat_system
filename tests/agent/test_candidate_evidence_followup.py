@@ -648,6 +648,8 @@ def test_given_pic50_extreme_value_is_not_rendered_as_zero_or_infinity():
 
 
 def test_logp_logd_followup_preserves_single_molecule_and_does_not_guess():
+    from src.web.displayed_science import read_displayed
+    from tests.agent.test_displayed_science_intent import saved
     from src.web.web_business import WebTurnProjection
     result = {'trace_id': 'property-trace', 'tool_result_sequence': [
         observation('property_calculator', [{'smiles': 'CCN', 'properties': {
@@ -655,16 +657,17 @@ def test_logp_logd_followup_preserves_single_molecule_and_does_not_guess():
     evidence = accepted_candidate_evidence(result, '计算 CCN 的 logP。', SESSION)
     query = '刚才的 logP 能直接当作这个分子在 pH 7.4 下的 logD 吗？为什么？'
     history = [{'candidate_evidence': evidence}]
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    read = saved('descriptors', 'inspect_quantity', [1], quantity='logD', view='inference')
+    answer = read_displayed(WebTurnProjection(query, SESSION, history), read)
     assert answer['status'] == 'completed'
     assert all(word in answer['content'] for word in ('CCN', '-0.035', '不能', '离子', '未计算'))
-    foreign = WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)
-    assert foreign['status'] == 'not_calculated' and '-0.035' not in foreign['content']
+    foreign = read_displayed(WebTurnProjection(query, 'foreign', history), read)
+    assert foreign['status'] == 'partial' and '-0.035' not in foreign['content']
     multiple = deepcopy(evidence)
     multiple['candidates'].append({'canonical_smiles': 'CCO', 'properties': {'logp': 1.2},
                                     'sources': [{'tool_name': 'property_calculator', 'evidence_id': 'other'}]})
-    ambiguous = WebTurnProjection(query, SESSION, [{'candidate_evidence': multiple}]).followup(enable_tools=True)
-    assert ambiguous['status'] == 'not_calculated' and '-0.035' not in ambiguous['content']
+    ambiguous = read_displayed(WebTurnProjection(query, SESSION, [{'candidate_evidence': multiple}]), read)
+    assert ambiguous['status'] == 'partial' and '-0.035' not in ambiguous['content']
     assert WebTurnProjection(query + '再计算 CCO 的 logP。', SESSION, history).followup(enable_tools=True) is None
 
 

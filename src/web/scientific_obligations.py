@@ -424,9 +424,10 @@ _NAMED_MOLECULE_HINT = re.compile(
     r"\b(?:of|for)\s+[A-Za-z][A-Za-z0-9 -]{1,40}(?=$|[,.!?;，。；])",
     re.I,
 )
+LOGD_METRIC = re.compile(r'(?<![A-Za-z0-9_])log\s*d(?![A-Za-z0-9_])|分布系数', re.I)
 _UNREVIEWED_METRICS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ionization_fraction", re.compile(r"电离(?:比例|分数|百分比|率)|离子化(?:比例|分数|百分比|率)|\bioniz(?:ed|ation)\s+(?:fraction|percentage)\b", re.I)),
-    ("logd", re.compile(r"(?<![A-Za-z0-9_])log\s*d(?![A-Za-z0-9_])", re.I)),
+    ("logd", LOGD_METRIC),
     ("pic50", re.compile(r"(?<![A-Za-z0-9_])p\s*ic50(?![A-Za-z0-9_])", re.I)),
     ("pki", re.compile(r"(?<![A-Za-z0-9_])p\s*ki(?![A-Za-z0-9_])", re.I)),
     ("pkd", re.compile(r"(?<![A-Za-z0-9_])p\s*kd(?![A-Za-z0-9_])", re.I)),

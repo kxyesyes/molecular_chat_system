@@ -1139,3 +1139,29 @@ def test_duplicate_smiles_keep_displayed_row_numbers(operation, positions, query
     answer = read_displayed(projection, saved('descriptors', operation, positions, field='molecular_weight'))
     assert answer['status'] == 'completed'
     assert all(answer['content'].count(label) == 1 for label in labels)
+
+
+@pytest.mark.parametrize(('query', 'quantity', 'view', 'expected'), [
+    ('在 pH 6.2，要填的 logD 能从已有两行推出吗？', 'logD', 'inference', 'completed'),
+    ('请从这份记录摘出 pH 6.2 的 logD 读数。', 'logD', 'value', 'not_calculated'),
+    ('已有清单给过 pH 6.2 的分布系数吗？有读数就抄出来。', '分布系数', 'value', 'not_calculated'),
+])
+def test_logd_read_checks_the_displayed_quantity_without_execution(tmp_path, query, quantity, view, expected):
+    model = ReadModel(saved('descriptors', 'inspect_quantity', quantity=quantity, view=view))
+    store = SQLiteAgentStateStore(tmp_path / 'quantity.sqlite')
+    handler = make_web_handler([], store, model)
+    table = descriptor_table()
+    reply, _ = run_web_turn(handler, query, [table], 'owner')
+    assert reply['status'] == expected, reply
+    assert all(word in reply['content'] for word in ('CCO', 'CCN', 'logP', 'logD', '未计算', '离子'))
+    assert len(model.calls) == 1 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+def test_quantity_read_must_bind_the_offered_quantity_and_cannot_supply_a_value():
+    from src.web.displayed_science import valid
+    offered = {'fields': ['logp'], 'related_quantity': 'logD'}
+    proposal = saved('descriptors', 'inspect_quantity', quantity='logD', view='value')
+    assert valid(proposal, offered)
+    assert not valid(dict(proposal, quantity='logS'), offered)
+    assert not valid(dict(proposal, result=1.25), offered)
+    assert not valid(proposal, {'fields': ['logp']})

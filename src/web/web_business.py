@@ -1445,54 +1445,6 @@ class WebTurnProjection:
             content, status = convert_measurement(self.query, reading=reading,
                 quantity='pIC50' if supplied_pic50 else 'IC50', output=match['unit'] if supplied_pic50 else 'pIC50')
             return {'content': content, 'status': status}
-        logd_question = re.fullmatch(
-            r'(?:刚才|上一轮)(?:的)?\s*log\s*p\s*(?:能否|能不能|能)直接当作'
-            r'(?:这个|该)分子在\s*pH\s*\d{1,2}(?:\.\d{1,2})?\s*下的\s*log\s*d\s*吗[？?]'
-            r'\s*(?:为什么[？?。]?)?', self.query.strip(), re.I)
-        batch_logd_question = re.fullmatch(
-            r'(?:这些|上述|刚才的)结果(?:能否|能不能|能)直接(?:推断|确定)\s*'
-            r'pH\s*\d{1,2}(?:\.\d{1,2})?\s*(?:时|下)的\s*log\s*d\s*吗[？?。]?',
-            self.query.strip(), re.I)
-        batch_logd_value = re.fullmatch(
-            r'(?:那|那么)?\s*在\s*pH\s*\d{1,2}(?:\.\d{1,2})?\s*下'
-            r'(?:它们|这两个分子|这些分子)的\s*log\s*d\s*(?:呢|是多少)[？?。]?',
-            self.query.strip(), re.I)
-        if batch_logd_question or batch_logd_value:
-            evidence, rows = self._prior_candidate_rows()
-            if (rows
-                    and all(isinstance(row, dict) and isinstance(row.get('canonical_smiles'), str)
-                            and type(row.get('properties', {}).get('logp')) in (int, float)
-                            and math.isfinite(row['properties']['logp'])
-                            and any(source.get('tool_name') == 'property_calculator' and source.get('evidence_id')
-                                    for source in row.get('sources', [])) for row in rows)):
-                self.entry['candidate_evidence'] = deepcopy(evidence)
-                if batch_logd_value:
-                    molecules = '、'.join(f"`{row['canonical_smiles']}`" for row in rows)
-                    return {'content': (f'上一轮的分子为 {molecules}。本次未计算指定 pH 下的 logD；'
-                            'logP 不能直接代替 logD，需要相关电离状态及各形式的分配信息。'),
-                            'status': 'not_calculated'}
-                return {'content': ('不能直接推断。logP 描述中性形式的分配；logD 还受指定 pH 下'
-                        '离子化状态及各形式分配的影响。本次未计算该 pH 下的 logD，'
-                        '仅凭这些 logP 结果不能确定其数值。'), 'status': 'completed'}
-            return {'content': '无法确认上一轮的 logP 记录；请提供结构并重新计算。',
-                    'status': 'not_calculated'}
-        if logd_question:
-            evidence, rows = self._prior_candidate_rows()
-            if (len(rows) == 1
-                    and isinstance(rows[0].get('canonical_smiles'), str)
-                    and type(rows[0].get('properties', {}).get('logp')) in (int, float)
-                    and math.isfinite(rows[0]['properties']['logp'])
-                    and any(source.get('tool_name') == 'property_calculator' and source.get('evidence_id')
-                            for source in rows[0].get('sources', []))):
-                row = rows[0]
-                self.entry['candidate_evidence'] = deepcopy(evidence)
-                return {'content': (f"不能直接等同。上一轮 `{row['canonical_smiles']}` 的计算 logP 为 "
-                        f"{row['properties']['logp']:.3f}。logP 描述中性形式在两相间的分配；"
-                        'logD 还受指定 pH 下离子化状态及各形式分配的影响。'
-                        '本次未计算该 pH 下的 logD，不能从这个 logP 单独确定其数值。'),
-                        'status': 'completed'}
-            return {'content': '无法确认上一轮单个分子的 logP 记录；请提供结构并重新计算。',
-                    'status': 'not_calculated'}
         property_question = property_comparison.deictic_property_match(self.query)
         if enable_tools and self.history and property_question:
             evidence = self.history[-1].get('candidate_evidence')

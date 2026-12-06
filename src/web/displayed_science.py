@@ -24,6 +24,8 @@ def read_prompt(catalog, *, repair=False):
         field = next(iter(catalog['descriptors']['fields']), 'molecular_weight')
         shape('descriptors', 'values', [1], field=field)
         shape('descriptors', 'identity', [1])
+        if 'related_quantity' in catalog['descriptors']:
+            shape('descriptors', 'inspect_quantity', quantity=catalog['descriptors']['related_quantity'], view='inference')
         shape('descriptors', 'assess_outcome', judgment='<verbatim outcome>', basis=[], checks=[])
         shape('descriptors', 'assess_outcome', judgment='<verbatim outcome>',
               basis=[{'field': field, 'quote': '<verbatim criterion>'}], checks=[])
@@ -80,6 +82,11 @@ def read_prompt(catalog, *, repair=False):
               'question about a previous ranking, choose comparison_scope when offered. On either read, '
               'choose detail:"oral_absorption" specifically for interpreting oral absorption. A request to '
               'retrieve or calculate another endpoint is a different operation.' if 'descriptors' in catalog else '')
+            + (' For the related quantity named in this question, inspect_quantity checks the recorded logP '
+               'against logD at the requested pH. Use view "inference" for whether the recorded value establishes '
+               'logD or can stand in for it; use "value" when asked for the logD reading itself. Verify existing '
+               'records only. Use [] for the batch and clarify an unbound singular subject. A request for a new '
+               'computation goes to the planner.' if 'related_quantity' in catalog.get('descriptors', {}) else '')
             + ('. selection_basis explains why rows qualified or failed the displayed filter, including why '
                'selection changed. Use this when asked for a reason with supporting measurements. Those measurements '
                'are part of the same explanation; use an empty remaining. Use [] to explain the whole batch.'
@@ -208,6 +215,10 @@ def catalog(projection):
             'rows': [row['smiles'] for row in rows], 'fields': [k for k in FIELDS if any(k in row for row in rows)],
             'selected': context.get('property_evidence', {}).get('canonical_smiles'),
             'previous_field': context.get('descriptor_metric')}
+        from .scientific_obligations import LOGD_METRIC
+        quantity = LOGD_METRIC.search(projection.query)
+        if quantity and 'logp' in result['descriptors']['fields']:
+            result['descriptors']['related_quantity'] = quantity.group()
         repeat_fields = focused_property_fields(context)
         if repeat_fields:
             result['descriptors']['repeat_fields'] = repeat_fields
@@ -285,6 +296,9 @@ def valid(read, offered):
         return False
     source, op = read['source'], read.get('operation')
     if source == 'descriptors':
+        if op == 'inspect_quantity':
+            return (set(read) == keys | {'quantity', 'view'} and isinstance(read['quantity'], str)
+                    and read['quantity'] == offered.get('related_quantity') and read['view'] in ('inference', 'value'))
         if op == 'assess_outcome':
             basis = read.get('basis')
             if (not isinstance(basis, list) or len(basis) > len(offered['fields'])
@@ -463,6 +477,17 @@ def read_displayed(projection, read):
             result = _converted_activity(row, read['unit'], False)
         return {'status': result['status'], 'content': result['final_answer']}
     context, rows = descriptor_rows(projection)
+    if op == 'inspect_quantity':
+        from src.agent.planning.request_parsing import positive_intent_text
+        if read['quantity'] not in positive_intent_text(query):
+            return {'status': 'partial', 'content': '请确认要核对的性质。'}
+        selected = [rows[i - 1] for i in positions] if positions else rows
+        if not all(finite_number(row.get('logp')) for row in selected):
+            return {'status': 'not_calculated', 'content': '所选分子的 logP 记录不完整，无法核对。'}
+        source_values = '、'.join(f"`{row['smiles']}` 的 logP 为 {row['logp']:.12g}" for row in selected)
+        return {'status': 'completed' if read['view'] == 'inference' else 'not_calculated',
+                'content': f'已有计算记录：{source_values}。本次未计算指定 pH 下的 logD。'
+                           'logP 描述中性形式的分配，不能直接给出 logD，后者还取决于该 pH 下的离子化状态及各形式的分配。'}
     if op == 'assess_outcome':
         if not assessment_matches_question(read, query):
             return {'status': 'partial', 'content': '请核对希望判断的结局及其描述符依据。'}

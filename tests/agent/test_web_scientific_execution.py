@@ -1291,32 +1291,42 @@ def test_natural_lipophilicity_question_keeps_unknown_metric_rejected(web_handle
     assert result['tool_result_sequence'] == []
 
 
-def test_batch_logd_followup_does_not_invent_values_or_formula(web_handler):
+def test_batch_logd_followup_does_not_invent_values_or_formula(web_handler, monkeypatch):
+    from tests.agent.test_displayed_science_intent import saved
+    from tests.agent.test_result_readback import ReadModel
     history = []
     session = 'batch-logd-followup'
     _, first = run_web_turn(web_handler, '请计算 CCO 和 CCN 的 logP，哪个更亲脂？',
                             history=history, session=session)
     assert result_of(first)['status'] == 'completed'
+    reader = ReadModel(saved('descriptors', 'inspect_quantity', quantity='logD', view='inference'))
+    monkeypatch.setattr(web_handler.model, 'decide', reader.decide)
     _, frames = run_web_turn(web_handler, '这些结果能直接推断 pH 7.4 时的 logD 吗？',
                              history=history, session=session)
     complete = next(frame for frame in frames if frame['type'] == 'complete')
     assert complete['status'] == 'completed'
     assert all(value in complete['content'] for value in ('不能', 'logP', 'logD', '未计算'))
     assert '10^' not in complete['content']
+    assert len(reader.calls) == 1 and result_of(frames)['tool_result_sequence'] == []
 
 
-def test_batch_logd_value_followup_recognizes_previous_molecules(web_handler):
+def test_batch_logd_value_followup_recognizes_previous_molecules(web_handler, monkeypatch):
+    from tests.agent.test_displayed_science_intent import saved
+    from tests.agent.test_result_readback import ReadModel
     history = []
     session = 'batch-logd-value-followup'
     _, first = run_web_turn(web_handler, '请计算 CCO 和 CCN 的 logP，哪个更亲脂？',
                             history=history, session=session)
     assert result_of(first)['status'] == 'completed'
+    reader = ReadModel(saved('descriptors', 'inspect_quantity', quantity='logD', view='value'))
+    monkeypatch.setattr(web_handler.model, 'decide', reader.decide)
     _, frames = run_web_turn(web_handler, '那在 pH 7.4 下它们的 logD 呢？',
                              history=history, session=session)
     complete = next(frame for frame in frames if frame['type'] == 'complete')
     assert complete['status'] == 'not_calculated'
     assert all(value in complete['content'] for value in ('CCO', 'CCN', 'logD', '未计算'))
     assert '请提供分子' not in complete['content']
+    assert len(reader.calls) == 1 and result_of(frames)['tool_result_sequence'] == []
 
 
 def test_optimization_choice_followup_reuses_calculated_descriptors(web_handler, monkeypatch):
