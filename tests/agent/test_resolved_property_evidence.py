@@ -145,11 +145,13 @@ def test_card_switch_reuses_fields_but_never_another_cards_values(tmp_path):
 
     inspect = '把眼前这张卡上那个项目已有的数值抄给我。'
     repeat = '这张卡也按之前相同的项目独立做一份。'
+    proposed_questions = []
     class CardModel(PlannedWebModel):
         async def decide(self, messages, **kwargs):
             payload = json.loads(messages[-1]['content']) if messages[-1]['content'].startswith('{') else {}
             question = payload.get('question')
             if 'selected_card' in payload.get('catalog', {}):
+                proposed_questions.append(question)
                 assert payload['catalog']['selected_card'] == {'fields': ['molecular_weight']}
                 decision = {inspect: {'source': 'selected_card', 'fields': ['molecular_weight']},
                             repeat: {'route': 'new_work', 'request_ref': repeat}}.get(question, {'route': 'clarify'})
@@ -178,6 +180,8 @@ def test_card_switch_reuses_fields_but_never_another_cards_values(tmp_path):
     reread = select(2, inspect)
     assert reread['status'] == 'completed' and '45.08' in reread['content']
     assert select(1, '重新算一次')['status'] == 'partial'
+    select(1, '谢谢')
+    assert proposed_questions == [inspect, repeat, inspect, '重新算一次']
     assert properties.calls == ['CCO', 'CCN']
 
 

@@ -1999,15 +1999,16 @@ class WebDecisionRuntime:
                 card_fields = []
                 new_work = False
                 if card:
+                    focused_receipt = table.get('property_evidence', {})
+                    offered_fields = catalog.get('descriptors', {}).get('repeat_fields')
+                    if (offered_fields and envelope.selection and envelope.reference and envelope.enable_tools
+                            and not (projection.property_calculation_query or next_action or turn.tool_free_consultation)
+                            and (focused_receipt.get('tool_version') or focused_receipt.get('row_sources'))
+                            and not selection_subjects(envelope.query, for_read=True)):
+                        card_fields = offered_fields
                     catalog = {key: record for key, record in catalog.items() if key == 'properties'}
-                    if (envelope.selection and envelope.reference and envelope.enable_tools
-                            and not (projection.property_calculation_query or next_action or turn.tool_free_consultation)):
-                        from .displayed_science import focused_property_fields
-                        evidence = table.get('property_evidence', {})
-                        if evidence.get('tool_version') or evidence.get('row_sources'):
-                            card_fields = focused_property_fields(table)
-                        if card_fields:
-                            catalog['selected_card'] = {'fields': card_fields}
+                    if card_fields:
+                        catalog['selected_card'] = {'fields': card_fields}
                 elif previous_tables and not historical:
                     catalog = {**catalog, 'previous_tables': previous_tables}
                 if identities and not historical:
