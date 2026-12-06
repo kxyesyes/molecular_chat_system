@@ -18,8 +18,195 @@ def descriptor_table():
 
 
 def saved(table, operation, positions=(), **options):
+    if table == 'descriptors' and operation == 'assess_outcome':
+        options.setdefault('basis', [])
     return {'source': table, 'operation': operation, 'positions': list(positions),
             'scope': 'existing', 'remaining': '', **options}
+
+
+def test_home_assesses_a_quoted_outcome_from_the_current_descriptor_table(tmp_path):
+    question = '如果做成片剂，这三行能看出哪一种在水里溶得更多吗？还需要什么证据？'
+    outcome = '哪一种在水里溶得更多'
+    model = ReadModel(saved('descriptors', 'assess_outcome', judgment=outcome, checks=['solubility']))
+    store = SQLiteAgentStateStore(tmp_path / 'scope.sqlite')
+    handler = make_web_handler([], store, model)
+    table = descriptor_table()
+    table['batch_property_evidence']['rows'].append({'smiles': 'CO', 'logp': -.391, 'molecular_weight': 32.04})
+    answer, _ = run_web_turn(handler, question, [table], 'owner')
+    assert answer['status'] == 'partial' and all(s in answer['content'] for s in (
+        outcome, '第 3 项', 'CO', '32.04', 'CCO', 'CCN', '不足', 'pH', '实测')), answer
+    assert len(model.calls) == 1 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+@pytest.mark.parametrize('question,judgment', [
+    ('根据刚才的性质，哪个分子更适合继续优化？还需要哪些证据？', '更适合继续优化'),
+    ('手头这几行能决定下一轮把精力投给谁吗？决定之前缺什么？', '下一轮把精力投给谁'),
+])
+def test_candidate_priority_can_be_refined_to_a_measured_criterion(tmp_path, question, judgment):
+    table = descriptor_table()
+    table['batch_property_evidence']['rows'].append({'smiles': 'CO', 'molecular_weight': 32.04})
+    model = ReadModel(saved('descriptors', 'assess_outcome', judgment=judgment, checks=['objective', 'activity']),
+                      saved('descriptors', 'lowest', field='molecular_weight'))
+    store = SQLiteAgentStateStore(tmp_path / 'priority.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [table]
+    answer, _ = run_web_turn(handler, question, history, 'owner')
+    assert answer['status'] == 'partial' and all(value in answer['content'] for value in (
+        '第 1 项 `CCO`', '第 2 项 `CCN`', '第 3 项 `CO`', '32.04', '优化目标', '实测活性')), answer
+    assert len(model.calls) == 1 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    answer, _ = run_web_turn(handler, '那就只比较分子量，最低的是哪一项？', history, 'owner')
+    assert answer['status'] == 'completed' and 'CO' in answer['content'] and '32.04' in answer['content'], answer
+    assert len(model.calls) == 2 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+def test_missing_preference_asks_for_a_criterion_without_prescribing_an_experiment():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    query = '如果只推进一个，你会选谁？'
+    read = saved('descriptors', 'assess_outcome', judgment='只推进一个', checks=['objective'])
+    view = read_displayed(WebTurnProjection(query, 'owner', [descriptor_table()]), read)
+    assert view['status'] == 'partial' and '优化目标' in view['content'] and '？' in view['content']
+    assert '实测' not in view['content']
+
+
+@pytest.mark.parametrize('repair', ['none', 'rebind', 'unknown', 'widen', 'change_row'])
+def test_home_assesses_only_the_current_basis_after_an_unrelated_descriptor_mention(tmp_path, repair):
+    query = '上一页已经谈过 logP。这次只凭能给出氢键的位点个数，能判断谁更适合先做实验吗？'
+    criterion = '能给出氢键的位点个数'
+    criterion_column = {'field': 'hbd', 'quote': criterion}
+    read = saved('descriptors', 'assess_outcome', judgment='谁更适合先做实验',
+                 basis=[criterion_column], checks=['activity'])
+    decisions = [read]
+    if repair != 'none':
+        decisions = [dict(read, basis=[criterion_column, {'field': 'hba', 'quote': criterion}]),
+                     {'rebind': {'choices': {'1': 'hbd'}}, 'widen': {'choices': {'1': None}},
+                      'change_row': {'choices': {'1': 'hbd'}, 'positions': [2]},
+                      'unknown': {'choices': {'1': 'absent_field'}}}[repair]]
+    model = ReadModel(*decisions)
+    store = SQLiteAgentStateStore(tmp_path / 'basis.sqlite')
+    handler = make_web_handler([], store, model)
+    table = descriptor_table()
+    for row, count in zip(table['batch_property_evidence']['rows'], (1, 0)):
+        row.update(hbd=count, hba=1)
+    reply, _ = run_web_turn(handler, query, [table], 'owner')
+    assert len(model.calls) == len(decisions) and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    if repair not in ('none', 'rebind'):
+        assert reply['status'] != 'completed' and 'CCO' not in reply['content'] and 'CCN' not in reply['content']
+        return
+    assert reply['status'] == 'partial' and 'CCO' in reply['content'] and 'CCN' in reply['content']
+    assert '氢键供体数 1' in reply['content'] and '氢键供体数 0' in reply['content']
+    assert all(label not in reply['content'] for label in ('logP', '分子量', '氢键受体数'))
+
+
+@pytest.mark.parametrize('choice', ['hbd', None])
+def test_basis_review_can_change_only_the_conflicting_criterion(monkeypatch, choice):
+    import asyncio
+    from src.web import result_readback
+    phrase = '能给出氢键的位点个数'
+    question = f'只凭 logP 和{phrase}能确定谁先做实验吗？'
+    logp = {'field': 'logp', 'quote': 'logP'}
+    donor = {'field': 'hbd', 'quote': phrase}
+    read = saved('descriptors', 'assess_outcome', judgment='谁先做实验',
+                 basis=[logp, donor, {'field': 'hba', 'quote': phrase}])
+    async def decide(model, mode, prompt, payload, **limits):
+        assert payload['phrase_ids'] == {'1': phrase}
+        return {'choices': {'1': choice}}
+    monkeypatch.setattr(result_readback, '_read_decision', decide)
+    result = asyncio.run(result_readback.repair_assessment_basis(
+        None, 'native', question, read, {'fields': ['logp', 'hbd', 'hba']}))
+    assert result == (dict(read, basis=[logp, donor]) if choice else None)
+
+
+def test_outcome_read_requires_an_owned_table_and_a_quote_from_this_question():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    query = '第二项的这些数能支持体内暴露更好吗？'
+    read = saved('descriptors', 'assess_outcome', [2], judgment='体内暴露更好', checks=['exposure'])
+    for owner, request in [('foreign', read), ('owner', dict(read, judgment='其他未询问的结局')),
+                           ('owner', dict(read, positions=[1])), ('owner', dict(read, checks=['invented']))]:
+        reply = read_displayed(WebTurnProjection(query, owner, [descriptor_table()]), request)
+        assert '45.08' not in reply['content'] and '46.07' not in reply['content']
+    reply = read_displayed(WebTurnProjection(query, 'owner', [descriptor_table()]), read)
+    assert '45.08' in reply['content'] and '46.07' not in reply['content']
+    restricted = WebTurnProjection('只看第二项的 logP，能支持体内暴露更好吗？', 'owner', [descriptor_table()])
+    scoped = dict(read, basis=[{'field': 'logp', 'quote': 'logP'}])
+    reply = read_displayed(restricted, scoped)
+    assert '-0.035' in reply['content'] and '45.08' not in reply['content']
+    for invalid in (dict(read, basis=[{'field': 'molecular_weight', 'quote': 'logP'}]),
+                    dict(read, basis=[{'field': 'logp', 'quote': '前一批的依据'}]),
+                    {key: value for key, value in read.items() if key != 'basis'}):
+        conflict = read_displayed(restricted, invalid)
+        assert '45.08' not in conflict['content'] and '-0.035' not in conflict['content'] and '核对' in conflict['content']
+
+
+def test_assessment_keeps_requested_order_and_marks_a_missing_cell_on_the_current_row():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+
+    table = descriptor_table()
+    table['batch_property_evidence']['rows'][0].update(hbd=1, hba=1)
+    table['batch_property_evidence']['rows'][1]['hba'] = 0
+    query = '用氢键供体和受体数看第二项：能支持体内暴露更好吗？'
+    basis = [{'field': field, 'quote': '氢键供体和受体数'} for field in ('hbd', 'hba')]
+    read = saved('descriptors', 'assess_outcome', [2], judgment='体内暴露更好', basis=basis)
+    view = read_displayed(WebTurnProjection(query, 'owner', [table]), read)
+    assert 'CCN' in view['content'] and 'CCO' not in view['content']
+    assert '氢键供体数 缺少记录；氢键受体数 0' in view['content']
+    paraphrase = query.replace('氢键供体和受体数', '能给出氢键的位置数')
+    duplicated = dict(read, basis=[dict(item, quote='能给出氢键的位置数') for item in basis])
+    view = read_displayed(WebTurnProjection(paraphrase, 'owner', [table]), duplicated)
+    assert '核对' in view['content'] and '氢键受体数 0' not in view['content']
+    new_table = descriptor_table()
+    for history, owner in (([table, new_table], 'owner'), ([table], 'other')):
+        reply = read_displayed(WebTurnProjection(query, owner, history), read)
+        assert '氢键受体数 0' not in reply['content'] and 'CCN' not in reply['content']
+
+
+@pytest.mark.parametrize(('question', 'read', 'status', 'term'), [
+    ('这两个分子哪个更疏水？请基于刚才的计算结果说明原因。',
+     saved('descriptors', 'highest', field='logp', detail='limits'), 'completed', '亲脂'),
+    ('根据刚才的结果，能判断哪个分子在水中的溶解度更高吗？为什么？',
+     saved('descriptors', 'assess_outcome', judgment='在水中的溶解度更高', checks=['solubility']), 'partial', 'pH'),
+    ('结合这些性质，你推荐哪个优先作为口服先导？为什么？',
+     saved('descriptors', 'assess_outcome', judgment='优先作为口服先导', checks=['activity', 'exposure']), 'partial', '活性'),
+])
+def test_original_comparison_questions_use_the_same_pi_read(tmp_path, question, read, status, term):
+    from src.agent.candidate_evidence_followup import accepted_candidate_evidence
+    from tests.agent.test_candidate_evidence_followup import observation
+    rows = [dict(smiles=r['smiles'], properties={'molecular_weight': r['molecular_weight'], 'logp': r['logp']})
+            for r in descriptor_table()['batch_property_evidence']['rows']]
+    record = accepted_candidate_evidence(dict(trace_id='test', tool_result_sequence=[
+        observation('property_calculator', rows, 'p')]), '比较 CCO 和 CCN 的性质。', 'owner')
+    model = ReadModel(read, {'extrema': [{'clause': 0, 'field': 'logp', 'order': 'max'}]})
+    store = SQLiteAgentStateStore(tmp_path / 'prior.sqlite')
+    handler = make_web_handler([], store, model)
+    answer, _ = run_web_turn(handler, question, [{'candidate_evidence': record}], 'owner')
+    assert answer['status'] == status and all(t in answer['content'] for t in ('CCO', 'CCN', term)), answer
+    assert model.calls and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+def test_home_uses_recorded_solubility_when_interpreting_a_candidate_comparison(tmp_path):
+    from src.agent.candidate_evidence_followup import accepted_candidate_evidence
+    from tests.agent.test_candidate_evidence_followup import observation
+    properties = []
+    predictions = []
+    for smiles, weight, logp, solubility in [('CCO', 46.07, -.001, -1.419), ('CCN', 45.08, -.035, -1.172)]:
+        properties.append(dict(smiles=smiles, properties=dict(molecular_weight=weight, logp=logp)))
+        predictions.append(dict(smiles=smiles, admet=dict(risk_endpoint_ids=[], endpoints={
+            'Solubility_AqSolDB': dict(value=solubility, unit='log(mol/L)', task_type='regression', source='admet_ai_model')})))
+    record = accepted_candidate_evidence(dict(trace_id='batch', tool_result_sequence=[
+        observation('property_calculator', properties, 'p'), observation('admet_predictor', predictions, 'a')]),
+        '比较两者的性质及水溶解度', 'owner')
+    outcome = '第二个更值得做成口服制剂'
+    model = ReadModel(dict(source='admet', field='assess_outcome', judgment=outcome, checks=['activity', 'exposure'],
+                           compare_batch=True, positions=[1, 2], endpoints=['Solubility_AqSolDB'], scope='existing', remaining=''))
+    store = SQLiteAgentStateStore(tmp_path / 'both.sqlite')
+    handler = make_web_handler([], store, model)
+    answer, _ = run_web_turn(handler, f'从刚才的水溶解度预测，能认定{outcome}吗？还要验证什么？',
+                             [{'candidate_evidence': record}], 'owner')
+    assert answer['status'] == 'completed', answer
+    assert all(s in answer['content'] for s in ('-1.419', '-1.172', 'log(mol/L)', '不能', '暴露'))
+    assert '46.07' not in answer['content'] and not store.get_tool_executions(handler.web_turns[-1].trace_id)
 
 
 def test_comparison_scope_follows_the_verified_ranking_not_the_previous_wording(tmp_path):
@@ -144,6 +331,7 @@ def test_unspecified_pair_in_a_larger_batch_still_needs_row_numbers():
 @pytest.mark.parametrize('read', [
     saved('descriptors', 'values', [1], field='logp', batch='current', batch_ref='只读已有表格'),
     saved('descriptors', 'identity', [1]),
+    None,
 ])
 def test_descriptor_read_matches_equivalent_smiles_in_the_owned_table(tmp_path, read):
     model = ReadModel(read)
@@ -390,6 +578,136 @@ def test_real_receipt_always_asks_pi_before_the_old_single_table_shortcut(tmp_pa
     assert 'CCN' in complete['content'] and len(model.calls) == 1
 
 
+@pytest.mark.parametrize(('question', 'review'), [
+    ('你说过可以重新计算，我只想抄下第二项表里的亲脂性数值。', [{'intent': 'read_existing'}]),
+    ('帮我把第二项那格反映亲脂性的数值抄到笔记里。', []),
+])
+def test_abstaining_reader_recovers_the_requested_cell_after_the_first_proposal(tmp_path, question, review):
+    decisions = [{}, saved('descriptors', 'values', [2], field='logp'), *review]
+    model = ReadModel(*decisions)
+    store = SQLiteAgentStateStore(tmp_path / 'recover-read.sqlite')
+    handler = make_web_handler([], store, model)
+    table = descriptor_table()
+    table['batch_property_evidence']['tool_version'] = '1'
+    result, _ = run_web_turn(handler, question, [table], 'owner')
+    assert result['status'] == 'completed' and '-0.0348' in result['content'], result
+    assert 'CCN' in result['content'] and 'CCO' not in result['content']
+    assert len(model.calls) == len(decisions)
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+def test_unresolved_previous_calculation_mention_does_not_start_a_new_run(tmp_path):
+    model = ReadModel({}, {})
+    store = SQLiteAgentStateStore(tmp_path / 'unresolved-read.sqlite')
+    handler = make_web_handler([], store, model)
+    table = descriptor_table()
+    table['batch_property_evidence']['tool_version'] = '1'
+    answer, _ = run_web_turn(handler, '你说过可以重新计算，我只想抄下第二项表里的亲脂性数值。', [table], 'owner')
+    assert answer['status'] == 'partial' and '确认' in answer['content']
+    assert len(model.calls) == 2 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+def test_past_calculation_mention_allows_reading_the_current_value(tmp_path):
+    query = '你提过可以重新计算。我这次只想看现有表里第二项的 logP。'
+    model = ReadModel(saved('descriptors', 'values', [2], field='logp'),
+                      {'intent': 'read_existing'})
+    store = SQLiteAgentStateStore(tmp_path / 'past-calculation.sqlite')
+    handler = make_web_handler([], store, model)
+    record = descriptor_table()
+    record['batch_property_evidence']['tool_version'] = '1'
+    result, _ = run_web_turn(handler, query, [record], 'owner')
+    assert result['status'] == 'completed' and '-0.0348' in result['content'], result
+    assert 'CCN' in result['content'] and 'CCO' not in result['content']
+    assert len(model.calls) == 2 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+@pytest.mark.parametrize('ref,intent,expected', [
+    ('你提过可以重新计算', 'read_existing', 'unresolved_read'),
+    ('完全不在本轮的要求', 'new_work', 'unresolved_read'),
+    ('核对第二项', 'new_work', 'unresolved_read'),
+    ('请独立跑一遍复核', 'new_work', 'current_descriptor_work'),
+])
+def test_fresh_proposal_requires_current_evidence_of_intent(ref, intent, expected):
+    import asyncio
+    from src.agent.contracts.decision import ToolDecision
+    from src.agent.decision_transport import DecisionResponse
+    from src.web.result_readback import propose_read
+
+    question = ('上一轮只用已有记录。这次请独立跑一遍复核第二行的 logP。' if ref == '请独立跑一遍复核' else
+                '你提过可以重新计算。我这次只想看现有表里第二项的 logP。')
+    if ref == '核对第二项':
+        question = '只用已有记录核对第二项的 logP。'
+    class Model(ReadModel):
+        async def decide(self, messages, **kwargs):
+            if self.calls:
+                return await super().decide(messages, **kwargs)
+            self.calls.append(messages)
+            decision = ToolDecision(version='1', action='tool', tool_name='request_new_work',
+                                    arguments={'request_ref': ref}, purpose='判定本轮操作')
+            return DecisionResponse(decision, None, 'proposal', {})
+    model = Model({'intent': intent})
+    reply = asyncio.run(propose_read(model, 'native', question,
+        {'descriptors': {'fields': ['logp'], 'rows': ['CCO', 'CCN']}}, timeout_seconds=3,
+        max_tokens=400, input_budget={'max_chars': 8000, 'history_max_chars': 0, 'history': []},
+        reserve_review=lambda: True))
+    assert reply == {'source': expected, 'remaining': ''}
+    assert len(model.calls) == (1 if ref in ('完全不在本轮的要求', '核对第二项') else 2)
+
+
+@pytest.mark.parametrize('batch,expected', [('current', 'current_descriptor_work'), ('previous', 'unresolved_read'),
+                                            ('unclear', 'unresolved_read'), (None, 'unresolved_read')])
+def test_reviewed_execution_binds_the_table_before_reusing_an_ordinal(batch, expected):
+    import asyncio
+    from src.web.result_readback import propose_read
+    table = '眼前这张表' if batch == 'current' else '被替换的那张表'
+    query = f'请按原设置独立复核{table}的第二项。'
+    review = {'intent': 'new_work'}
+    if batch:
+        review['batch'] = batch
+    model = ReadModel({'route': 'new_work', 'request_ref': query}, review)
+    catalog = {'descriptors': {'rows': ['CCO', 'CCN'], 'fields': ['logp']},
+               'previous_tables': {'descriptors': {'rows': ['CO', 'CCC'], 'fields': ['logp']}}}
+    result = asyncio.run(propose_read(model, 'native', query, catalog, timeout_seconds=3, max_tokens=400,
+        input_budget={'max_chars': 8000, 'history_max_chars': 0, 'history': []}, reserve_review=lambda: True))
+    assert result['source'] == expected
+
+
+@pytest.mark.parametrize(('selected', 'question', 'expected'), [
+    ('CCN', '沿用刚才那个结构和项目，另跑一份数值供我交叉核对。', 'repeat_focused_properties'),
+    (None, '沿用刚才那个结构和项目，另跑一份数值供我交叉核对。', 'unresolved_read'),
+    ('CO', '沿用刚才那个结构和项目，另跑一份数值供我交叉核对。', 'unresolved_read'),
+    ('CCN', '用 CCO 另跑一份数值。', 'unresolved_read'),
+    ('CCN', '改用第一项另跑一份数值。', 'unresolved_read'),
+    ('CCN', '沿用同一结构改算 TPSA。', 'unresolved_read'),
+])
+def test_only_a_current_implicit_focus_can_repeat_the_displayed_properties(selected, question, expected):
+    import asyncio
+    from src.web.result_readback import propose_read
+    model = ReadModel({'route': 'new_work', 'request_ref': question}, {'intent': 'new_work', 'reuse': 'focused_properties'})
+    table = {'rows': ['CCO', 'CCN'], 'fields': ['logp'], 'selected': selected, 'repeat_fields': ['logp']}
+    result = asyncio.run(propose_read(model, 'native', question, {'descriptors': table}, timeout_seconds=3,
+        max_tokens=400, input_budget={'max_chars': 8000, 'history_max_chars': 0, 'history': []},
+        reserve_review=lambda: True))
+    assert result == {'source': expected, 'remaining': ''}
+
+
+@pytest.mark.parametrize(('question', 'first', 'review'), [
+    ('给这张卡另外做一份。', {'route': 'new_work', 'request_ref': '另外做一份'},
+     {'intent': 'new_work', 'reuse': 'focused_properties', 'input': 'previous_card'}),
+    ('刚才说过另做一份，我只想看记录。', {'route': 'new_work', 'request_ref': '另做一份'},
+     {'intent': 'read_existing'}),
+    ('读回这张卡的 TPSA。', {'source': 'selected_card', 'fields': ['logp']}, None),
+])
+def test_card_proposal_cannot_switch_the_input_or_the_requested_field(question, first, review):
+    import asyncio
+    from src.web.result_readback import propose_read
+    model = ReadModel(first, review)
+    result = asyncio.run(propose_read(model, 'native', question, {'selected_card': {'fields': ['logp', 'tpsa']}},
+        timeout_seconds=3, max_tokens=400, input_budget={'max_chars': 8000, 'history_max_chars': 0, 'history': []},
+        reserve_review=lambda: True))
+    assert result == {'source': 'unresolved_read', 'remaining': ''}
+
+
 def test_versioned_read_cannot_take_over_a_new_calculation(tmp_path):
     from src.web.result_readback import propose_read
     import asyncio
@@ -513,6 +831,49 @@ def test_model_can_point_to_a_verbatim_separate_clause_after_an_em_dash():
     read = asyncio.run(propose_read(model, 'native', query, {'descriptors':{'rows':['CCO','CCN'],'fields':['logp']}},
         timeout_seconds=3, max_tokens=300,input_budget={'max_chars':5000,'history_max_chars':0,'history':[]}))
     assert read and read['remaining'] == rest
+
+
+def test_descriptor_read_examples_distinguish_requested_values_identity_and_judgment():
+    import json
+    from src.web.displayed_science import read_prompt
+    prompt = read_prompt({'descriptors': {'rows': ['CCO', 'CCN'], 'fields': ['tpsa', 'hba']}})
+    start = prompt.index('[{')
+    examples, _ = json.JSONDecoder().raw_decode(prompt[start:])
+    cells = [row for row in examples if row['operation'] == 'values']
+    assert any(len(row['positions']) == 1 and row['field'] == 'tpsa' for row in cells)
+    assert all('field' not in row for row in examples if row['operation'] == 'identity')
+    judgments = [row for row in examples if row['operation'] == 'assess_outcome']
+    assert any(row.get('basis') == [] for row in judgments)
+    assert any([part['field'] for part in row['basis']] == ['tpsa'] for row in judgments)
+
+
+def test_home_can_read_a_previously_hidden_column_without_widening_the_default_report(tmp_path):
+    from src.agent.contracts import AgentContext, AgentResult
+    from src.system.scientific_contracts import ToolProvenance, ToolResult
+    from src.system.scientific_status import RunOutcome
+    from src.web.web_business import WebTurnProjection
+    rows = [{'smiles': smiles, 'properties': {'molecular_weight': mw, 'logp': logp, 'tpsa': area,
+             'hbd': 1, 'hba': 1}, 'raw_properties': {'tpsa': area}}
+            for smiles, mw, logp, area in [('CCO', 46.07, -.001, 20.23), ('CCN', 45.08, -.035, 26.02)]]
+    turn = WebTurnProjection('比较 CCO 和 CCN 的分子量和 logP。', 'owner', [])
+    receipt = ToolResult.success_result('property_calculator', rows, quality={'validated': True, 'evidence_id': 'p'},
+                                        provenance=ToolProvenance('property_calculator', input_digest='p'))
+    turn.capture(AgentResult('calc', True, 'done', tool_results=[receipt], final_answer='done',
+                 outcome=RunOutcome.COMPLETED, metadata={'binding_profile': 'medchat-web-v1'}),
+                 context=AgentContext(turn.query, 'calc', session_id='owner', metadata={'metrics': ['mw', 'logp']}))
+    model = ReadModel(saved('descriptors', 'assess_outcome', judgment='适合优先推进', checks=['activity']),
+                      saved('descriptors', 'values', [2], field='tpsa'))
+    store = SQLiteAgentStateStore(tmp_path / 'captured.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [turn.entry]
+    summary, _ = run_web_turn(handler, '这两项记录能看出哪一个适合优先推进吗？', history, 'owner')
+    assert summary['status'] == 'partial' and all(x in summary['content'] for x in ('46.07', '45.08'))
+    assert all(x not in summary['content'] for x in ('TPSA', '氢键'))
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    answer, _ = run_web_turn(handler, '第二行，描述极性表面积的那个数给我就好。', history, 'owner')
+    assert answer['status'] == 'completed' and all(x in answer['content'] for x in ('CCN', '26.02', 'Å²'))
+    assert all(x not in answer['content'] for x in ('logP', '分子量', '氢键', 'CCO'))
+    assert len(model.calls) == 2 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
 
 
 def test_composite_candidate_evidence_can_read_properties_without_acquiring_execution_authority(tmp_path):

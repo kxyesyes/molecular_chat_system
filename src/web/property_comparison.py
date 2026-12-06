@@ -9,7 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 
 from src.agent.planning.request_parsing import positive_intent_text, restricted_properties
-from src.agent.property_constraints import LIPINSKI_LIMITS, finite_number, lipinski_checks
+from src.agent.property_constraints import LIPINSKI_LIMITS, finite_number, lipinski_checks, recorded_descriptor_cells
 from src.agent.utils.validators import InputValidator
 from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, displayed_row_position
 
@@ -410,8 +410,11 @@ def accepted_property_evidence(result, query, session_id):
                   else row.get("assessment", {}).get("molecular_properties"))
     if type(properties) is not dict:
         return None
-    values = {key: properties.get(key) for key in ("molecular_weight", "logp")}
-    if any(type(value) not in (int, float) or not math.isfinite(value) for value in values.values()):
+    if item['tool_name'] == 'property_calculator':
+        values = recorded_descriptor_cells(row)
+    else:
+        values = {key: properties[key] for key in ('molecular_weight', 'logp') if finite_number(properties.get(key))}
+    if not {'molecular_weight', 'logp'} <= values.keys():
         return None
     from src.system.molecular_input_parser import parse_molecular_inputs
     from src.agent.tools.base_tool import BaseMolecularTool
@@ -474,14 +477,10 @@ def accepted_batch_property_evidence(result, query, session_id):
         properties = row.get('properties')
         if canonical not in expected or canonical in rows or not isinstance(properties, dict):
             return None
-        values = {key: properties.get(key) for key in ('molecular_weight', 'logp', 'hba', 'hbd')}
-        raw = row.get('raw_properties')
-        if any(type(value) not in (int, float) or not math.isfinite(value) for value in values.values()):
+        values = recorded_descriptor_cells(row)
+        if not {'molecular_weight', 'logp', 'hba', 'hbd'} <= values.keys():
             return None
         rows[canonical] = values
-        if isinstance(raw, dict):
-            rows[canonical]['raw_properties'] = {key: raw[key] for key in ('molecular_weight', 'logp')
-                                                if finite_number(raw.get(key))}
     labels = {m['smiles']: m['label'] for m in _NAMED_COMPARISON_MEMBER.finditer(query)}
     for identity in identities:
         if identity.smiles in labels:

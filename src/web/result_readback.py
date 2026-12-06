@@ -199,9 +199,14 @@ async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_t
         return None
     if review_tool and isinstance(decision, ToolDecision) and decision.tool_name == review_tool:
         return decision.arguments
+    if local_view and isinstance(decision, ToolDecision) and decision.tool_name == 'request_new_work':
+        if set(decision.arguments) == {'request_ref'}:
+            return {'route': 'new_work', 'request_ref': decision.arguments['request_ref']}
+        return {'route': 'clarify'}
     if local_view and isinstance(decision, ToolDecision) and decision.tool_name == 'read_displayed_result':
         source = decision.arguments.get('source')
-        if set(decision.arguments) != {'route'} and (not isinstance(source, str) or source not in displayed_science.SOURCES):
+        if set(decision.arguments) != {'route'} and (not isinstance(source, str)
+                or source not in displayed_science.SOURCES | {'selected_card'}):
             return None
         content = json.dumps(decision.arguments, ensure_ascii=False)
     elif isinstance(decision, FinishDecision) and decision.response_kind == 'chat' and not decision.evidence_ids:
@@ -267,7 +272,122 @@ def descriptor_subject_conflict(question, rows, *, existing_only):
     return None
 
 
-async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget):
+def named_property_fields(question):
+    from src.agent.planning.request_parsing import positive_intent_text
+    from .scientific_obligations import explicit_descriptor_metrics
+    return {'molecular_weight' if metric == 'mw' else metric
+            for metric in explicit_descriptor_metrics(positive_intent_text(question))}
+
+
+async def review_display_intent(model, mode, question, catalog, **limits):
+    """Classify the requested action independently of the first model proposal."""
+    prompt = ('Classify only the current user intent: read an existing result, or produce a new one. '
+              'The server resolves table rows and validates structures, parameters and permissions later. '
+              'Missing execution inputs do not make a clearly requested action ambiguous. '
+              'Use read_existing for inspection of prior evidence and new_work for an independent run. '
+              'Distinguish the current instruction from past or hypothetical actions. Choose clarify '
+              'only when the requested action itself is unclear or both are requested. '
+              'Return a single tool decision with version "1", action "tool", tool_name "review_display_intent", '
+              'arguments containing intent and any applicable scope below, and a short purpose. '
+              'The read-only form is {"version":"1","action":"tool","tool_name":"review_display_intent",'
+              '"arguments":{"intent":"read_existing"},"purpose":"inspect the recorded result"}.')
+    payload = {'question': question, 'available_tables': sorted(displayed_science.SOURCES.intersection(catalog))}
+    if 'descriptors' in catalog:
+        payload['descriptor_row_count'] = len(catalog['descriptors']['rows'])
+    descriptors = catalog.get('descriptors', {})
+    card_fields = catalog.get('selected_card', {}).get('fields')
+    repeat_fields = card_fields or descriptors.get('repeat_fields')
+    focus = descriptors.get('selected')
+    can_repeat = bool(card_fields) or bool(repeat_fields and focus and descriptors['rows'].count(focus) == 1
+                      and set(catalog) <= {'descriptors', 'previous_tables'}
+                      and not descriptor_positions(question, len(descriptors['rows'])))
+    if can_repeat:
+        from .default_tool_selection import selection_subjects
+        named_fields = named_property_fields(question)
+        can_repeat = (not selection_subjects(question, for_read=True)
+                      and (not named_fields or named_fields == set(repeat_fields)))
+    if can_repeat:
+        payload['focused_property_fields'] = repeat_fields
+        prompt += (' For new_work also specify reuse: "focused_properties" when the user wants another execution '
+                   'on the focused molecule with the same property fields, or "other" when requesting different '
+                   'inputs or work. A fresh independent result can reuse the same structure, fields and settings. '
+                   'An implicit repeat refers to the current computation. Decide reuse separately from intent; '
+                   'choose clarify if the reference is unclear. For example, a request to make another independent '
+                   'measurement using the same setup is {"intent":"new_work","reuse":"focused_properties"}.')
+    if card_fields:
+        payload['selected_card_is_input'] = True
+        prompt += (' The selected card can differ from the previously computed molecule. For a new run on '
+                   'the current card using those fields, add input:"selected_card" to the reuse decision. '
+                   'Use read_existing for merely inspecting saved values. A request about a different card '
+                   'does not authorize running on the current selection.')
+    previous = catalog.get('previous_tables', {}).get('descriptors')
+    needs_batch = bool(previous and 'descriptors' in catalog
+                       and descriptor_positions(question, payload['descriptor_row_count']))
+    if needs_batch:
+        payload['previous_descriptor_row_count'] = len(previous['rows'])
+        prompt += (' Two distinct tables have reusable row numbers. For new_work also return batch as current, '
+                   'previous or unclear according to which table supplies the input in the complete question.')
+    if can_repeat and previous:
+        payload['previous_descriptor_row_count'] = len(previous['rows'])
+        prompt += ' An older table also exists. For reuse focused_properties explicitly confirm batch as current.'
+    reply = await _read_decision(model, mode, prompt, payload, review_tool='review_display_intent', **limits)
+    if can_repeat and isinstance(reply, dict) and reply.get('intent') == 'new_work':
+        if reply.get('reuse') == 'focused_properties':
+            expected = {'intent': 'new_work', 'reuse': 'focused_properties'}
+            if card_fields:
+                expected['input'] = 'selected_card'
+            if previous:
+                expected['batch'] = 'current'
+            return 'repeat_focused_properties' if reply == expected else None
+        return 'new_work' if reply == {'intent': 'new_work', 'reuse': 'other'} else None
+    if reply == {'intent': 'read_existing'}:
+        return 'read_existing'
+    expected = {'intent': 'new_work', 'batch': 'current'} if needs_batch else {'intent': 'new_work'}
+    if reply == expected:
+        return 'new_work'
+    return None
+
+
+async def repair_assessment_basis(model, mode, question, read, offered, **limits):
+    """Rebind just the columns of a read. Rows, table, outcome and remaining work stay fixed."""
+    groups = {}
+    for item in read['basis']:
+        groups.setdefault(item['quote'], []).append(item)
+    phrases = [quote for quote, items in groups.items()
+               if not displayed_science.assessment_matches_question(dict(read, basis=items), question)]
+    if not phrases or any(phrase not in question for phrase in phrases):
+        return None
+    prompt = ('每个短语描述候选分子的一项测量。把 phrase_ids 中的每一个编号映射为一个列名，'
+              '背景信息、用户排除的指标或无法判断的短语填 null。判断氢键角色时看候选分子本身：'
+              '能提供氢原子的位点是供体，能接受该氢键的位点是受体。'
+              '调用 review_descriptor_basis。arguments 的唯一键是 choices，值是编号到单个列名的对象。'
+              '每个编号只能取一个标量，遵循输入编号，无需返回行号、数值或解释。')
+    phrase_ids = {str(i): phrase for i, phrase in enumerate(phrases, 1)}
+    payload = {'question': question, 'judgment': read['judgment'], 'phrase_ids': phrase_ids,
+               'columns': {key: displayed_science.FIELDS[key][0] for key in offered['fields']}}
+    reply = await _read_decision(model, mode, prompt, payload, review_tool='review_descriptor_basis', **limits)
+    choices = reply.get('choices') if isinstance(reply, dict) and set(reply) == {'choices'} else None
+    if not isinstance(choices, dict) or choices.keys() != phrase_ids.keys():
+        return None
+    if any(not isinstance(field, str) for field in choices.values()):
+        return None
+    replacements = {phrase: choices[i] for i, phrase in phrase_ids.items()}
+    basis, replaced = [], set()
+    for item in read['basis']:
+        quote = item['quote']
+        if quote in replacements:
+            if quote in replaced:
+                continue
+            item = {'field': replacements[quote], 'quote': quote}
+            replaced.add(quote)
+        basis.append(item)
+    corrected = dict(read, basis=basis)
+    if displayed_science.valid(corrected, offered) and displayed_science.assessment_matches_question(corrected, question):
+        return corrected
+    return None
+
+
+async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget, reserve_review=None):
     if contains_secret_material(question):
         return None
     catalog = dict(catalog)
@@ -285,6 +405,17 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                    'return {"route":"new_work"}. Never select an earlier paper to answer a different topic.')
     if science and not only_science:
         prompt += ' ' + displayed_science.read_prompt(catalog, repair=repair)
+    card_fields = catalog.get('selected_card', {}).get('fields')
+    if card_fields:
+        card_prompt = ('Resolve a reference to a previously displayed result. Determine whether the user wants '
+                       'a new independent computation on the current card, or an existing value from its record. '
+                       'selected_card lists only the FIELDS of a previous run. It supplies no values. '
+                       'When asked to do the same work on the selected card, choose a tool decision with tool_name '
+                       'request_new_work and arguments {"request_ref":"<exact words requesting a new run>"}. '
+                       'When asked to inspect recorded values choose read_displayed_result with arguments '
+                       '{"source":"selected_card","fields":["<requested field>"]}. The server checks availability. '
+                       'Return {} for unrelated tasks or {"route":"clarify"} for an ambiguous request.')
+        prompt = card_prompt if set(catalog) == {'selected_card'} else card_prompt + ' ' + prompt
     qualifier = table_qualifier(question) if science else None
     payload = {'question': question, 'catalog': catalog}
     if 'descriptors' in catalog:
@@ -302,10 +433,13 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                    'If that previous table does not exist, still select previous; never substitute the current table.')
     if 'previous_tables' in catalog:
         prompt += (' previous_tables contains the earlier, distinct table of each listed source. '
-                   'Only for an explicit reference to a replaced or earlier table, add batch:"previous" '
+                   'Decide the action before the table. For a fresh calculation using a row from the older table, '
+                   'choose request_new_work and include the table reference in request_ref. Only when READING '
+                   'a recorded result from an explicitly referenced earlier table, add batch:"previous" '
                    'and batch_ref containing the exact reference words from the question. Otherwise omit both.')
     if bound_previous:
-        prompt += ' The catalog already contains only the historical batch explicitly requested by the user.'
+        prompt += (' This catalog contains only the requested historical batch. Reading its rows and rerunning a '
+                   'calculation using them are different operations; choose request_new_work for the latter.')
     elif focus_previous:
         prompt += (' The preceding clause selected the historical table. An implicit continuation stays there; '
                    'when the user switches back to the latest table use batch:"current".')
@@ -313,13 +447,13 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         from src.agent.admet_readback import READ_INSTRUCTION
         prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
     read = await _read_decision(model, mode, prompt, payload,
-        timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget, local_view=bool(science))
+        timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget, local_view=bool(science or card_fields))
     if set(catalog) == {'admet'}:
         from src.agent.admet_readback import whole_table_sort
         sort = whole_table_sort(question, catalog['admet'])
         if sort:
             return sort
-    if (set(catalog) == {'descriptors'} and not (focus_previous or bound_previous)
+    if ((not read or 'route' not in read) and set(catalog) == {'descriptors'} and not (focus_previous or bound_previous)
             and qualifier and re.fullmatch(r'(?:只|仅)?(?:读|看|查看|使用)?(?:已有|现有|当前|本批)(?:的)?表格?', qualifier)):
         from .property_comparison import DescriptorQuestion
         cell = DescriptorQuestion.parse(question[len(qualifier):].lstrip(' ，,；;'))
@@ -330,16 +464,50 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                             scope='existing', remaining='')
     if read is None:
         return None
-    if read == {'route': 'new_work'} and (displayed_science.SOURCES.intersection(catalog) or 'papers' in catalog):
-        if 'descriptors' in catalog and _EXISTING.search(question):
+    if read.get('source') == 'selected_card':
+        fields = read.get('fields')
+        named = named_property_fields(question)
+        if (not card_fields or set(read) != {'source', 'fields'} or not isinstance(fields, list)
+                or not fields or not all(isinstance(field, str) and field in card_fields for field in fields)
+                or len(set(fields)) != len(fields) or named and named != set(fields)
+                or reserve_review is None or not reserve_review()):
+            return {'source': 'unresolved_read', 'remaining': ''}
+        intent = await review_display_intent(model, mode, question, catalog,
+            timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+        if intent != 'read_existing':
+            return {'source': 'unresolved_read', 'remaining': ''}
+        return {'source': 'selected_card', 'fields': fields, 'remaining': ''}
+    if read.get('route') == 'new_work' and (science or card_fields or 'papers' in catalog):
+        if set(read) == {'route', 'request_ref'}:
+            from src.agent.planning.request_parsing import positive_intent_text
+            ref = read['request_ref']
+            if (not (science or card_fields) or not isinstance(ref, str) or not 0 < len(ref.strip()) <= 500
+                    or ref not in question or ref not in positive_intent_text(question)
+                    or bound_previous or focus_previous or reserve_review is None or not reserve_review()):
+                return {'source': 'unresolved_read', 'remaining': ''}
+            before, _, after = question.partition(ref)
+            current = re.split(r'[。！？!?\n]|\.(?=\s|$)', before)[-1] + ref + after
+            if _EXISTING.search(current):
+                return {'source': 'unresolved_read', 'remaining': ''}
+            intent = await review_display_intent(model, mode, question, catalog,
+                timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+            if intent == 'repeat_focused_properties':
+                return {'source': intent, 'remaining': ''}
+            if intent != 'new_work':
+                return {'source': 'unresolved_read', 'remaining': ''}
+        elif set(read) != {'route'} or 'descriptors' in catalog and _EXISTING.search(question):
             return {'source': 'unresolved_read', 'remaining': ''}
         if 'descriptors' in catalog and set(catalog) <= {'descriptors', 'previous_tables'}:
             conflict = descriptor_subject_conflict(question, catalog['descriptors']['rows'],
                                                   existing_only=bound_previous or qualifier)
             if conflict:
                 return conflict
+        if ('request_ref' in read and 'descriptors' in catalog
+                and set(catalog) <= {'descriptors', 'properties', 'list_properties', 'previous_tables'}
+                and len(descriptor_positions(question, len(catalog['descriptors']['rows']))) == 1):
+            return {'source': 'current_descriptor_work', 'remaining': ''}
         return {'source': 'new_work', 'remaining': ''}
-    if read == {'route': 'clarify'} and science:
+    if read == {'route': 'clarify'} and (science or card_fields):
         return {'source': 'unresolved_read', 'remaining': ''}
     previous = read.pop('batch', None) if isinstance(read, dict) else None
     if qualifier and not (previous or bound_previous or focus_previous) and read.get('source') in displayed_science.SOURCES:
@@ -391,6 +559,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         return None
     if read['source'] in displayed_science.SOURCES:
         if not displayed_science.valid(read, source):
+            if read['source'] == 'descriptors' and read.get('operation') == 'assess_outcome':
+                return {'source': 'unresolved_read', 'remaining': ''}
             return None
     elif read['source'] == 'admet':
         from src.agent.admet_readback import valid_admet_read
@@ -433,9 +603,30 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                                                   existing_only=previous or bound_previous or qualifier or remaining)
             if conflict:
                 return conflict
+        if (read['source'] == 'descriptors' and read['operation'] == 'assess_outcome'
+                and not displayed_science.assessment_matches_question(read, read_part)):
+            if (read['judgment'] in read_part and read['basis'] and reserve_review is not None
+                    and reserve_review()):
+                read = await repair_assessment_basis(model, mode, read_part, read, source,
+                    timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+            else:
+                read = None
+            if read is None:
+                return {'source': 'unresolved_read', 'remaining': ''}
         if previous and not bound_previous:
             read['batch'] = previous
-        return None if displayed_science.FRESH.search(positive_intent_text(read_part)) else read
+        if displayed_science.FRESH.search(positive_intent_text(read_part)):
+            if reserve_review is None:
+                return None
+            if remaining or not reserve_review():
+                return {'source': 'unresolved_read', 'remaining': ''}
+            intent = await review_display_intent(model, mode, read_part, catalog,
+                timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+            if intent == 'new_work' and not (previous or bound_previous or focus_previous or _EXISTING.search(read_part)):
+                return {'source': 'new_work', 'remaining': ''}
+            if intent != 'read_existing':
+                return {'source': 'unresolved_read', 'remaining': ''}
+        return read
     if read['source'] == 'rank_list':
         return read
     if read['source'] == 'admet':

@@ -88,6 +88,104 @@ def test_cached_comparison_cannot_substitute_different_rows(actual_app, followup
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('abstain_first', [False, True])
+def test_homepage_separates_reading_a_previous_value_from_an_independent_run(actual_app, abstain_first):
+    async def run():
+        inspect = '你提过可以重新计算。我这次只想看现有表里第二项的 logP。'
+        repeat = '请用同一个结构和参数独立跑一遍以复核第二项的 logP。'
+        out_of_range = repeat.replace('第二项', '第九项')
+        offers = []
+        attempted = set()
+        async def respond(payload):
+            request = json.loads(payload['messages'][-1]['content'])
+            offers.append((sorted(request), sorted(request.get('catalog', {})), request.get('subjects')))
+            if 'catalog' in request and 'question' in request:
+                question = request['question']
+                if abstain_first and question not in attempted:
+                    attempted.add(question)
+                    return chat_decision('{}')
+                if question in (repeat, out_of_range):
+                    name, args = 'request_new_work', {'request_ref': request['question']}
+                else:
+                    name, args = 'read_displayed_result', dict(source='descriptors', operation='values',
+                                                               positions=[2], field='logp', remaining='')
+                return dict(version='1', action='tool', tool_name=name, arguments=args, purpose='解析本轮请求')
+            if 'available_tables' in request:
+                assert request['descriptor_row_count'] == 2
+                intent = 'new_work' if request['question'] in (repeat, out_of_range) else 'read_existing'
+                review = {'intent': intent}
+                if intent == 'new_work' and 'previous_descriptor_row_count' in request:
+                    review['batch'] = 'current'
+                return chat_decision(json.dumps(review))
+            return dict(version='1', action='tool', tool_name='property_calculator', purpose='计算指定分子的性质',
+                        arguments={'subject_ids': list(request['subjects'])})
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                initial = result_of(await socket.turn({'message': 'CCO 和 CCN，谁更重？'}))
+                assert initial['status'] == 'completed', initial['final_answer']
+                original, = initial['tool_result_sequence']
+                assert [r['smiles'] for r in original['data']] == ['CCO', 'CCN']
+                shown = result_of(await socket.turn({'message': inspect}))
+                assert shown['status'] == 'completed' and 'CCN' in shown['final_answer'], shown['final_answer']
+                assert not bundle.app.agent_state_store.get_tool_executions(shown['trace_id'])
+                offers.clear()
+                fresh = result_of(await socket.turn({'message': repeat}))
+                assert fresh['status'] == 'completed', (fresh['final_answer'], offers)
+                assert [subjects for _, _, subjects in offers if subjects] == [{'smiles:1': 'CCN'}]
+                receipt, = fresh['tool_result_sequence']
+                assert receipt['tool_name'] == 'property_calculator'
+                assert [row['smiles'] for row in receipt['data']] == ['CCN']
+                assert len(bundle.app.agent_state_store.get_tool_executions(fresh['trace_id'])) == 1
+                unavailable = result_of(await socket.turn({'message': out_of_range}))
+                assert unavailable['status'] in ('partial', 'rejected'), unavailable['final_answer']
+                assert not bundle.app.agent_state_store.get_tool_executions(unavailable['trace_id'])
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(('field', 'label'), [('logp', 'logP'), ('tpsa', 'TPSA')])
+def test_homepage_repeats_only_the_focused_calculation_and_honors_clarification(actual_app, field, label):
+    request = '沿用刚才那个结构和项目，另跑一份数值供我交叉核对。'
+    offers = []
+    async def respond(payload):
+        message = json.loads(payload['messages'][-1]['content'])
+        if 'catalog' in message and 'question' in message:
+            question = message['question']
+            if question == request:
+                return dict(version='1', action='tool', tool_name='request_new_work', purpose='复核当前计算',
+                            arguments={'request_ref': question})
+            if question == '重新算一次':
+                return chat_decision('{"route":"clarify"}')
+            return dict(version='1', action='tool', tool_name='read_displayed_result', purpose='读第二行',
+                        arguments=dict(source='descriptors', operation='values', positions=[2], field=field, remaining=''))
+        if 'available_tables' in message:
+            offers.append(message)
+            return chat_decision('{"intent":"new_work","reuse":"focused_properties","batch":"current"}'
+                                 if 'previous_descriptor_row_count' in message else '{"intent":"new_work","reuse":"focused_properties"}')
+        return dict(version='1', action='tool', tool_name='property_calculator', purpose='计算分子性质',
+                    arguments={'subject_ids': list(message['subjects'])})
+
+    async def run():
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                first = result_of(await socket.turn({'message': 'CCO 和 CCN，谁更重？'}))
+                assert first['status'] == 'completed', first['final_answer']
+                focus = result_of(await socket.turn({'message': f'从现有结果抄下第二项的 {label}。'}))
+                assert focus['status'] == 'completed' and 'CCN' in focus['final_answer']
+                assert not bundle.app.agent_state_store.get_tool_executions(focus['trace_id'])
+                fresh = result_of(await socket.turn({'message': request}))
+                assert fresh['status'] == 'completed', (fresh['final_answer'], offers)
+                receipt, = fresh['tool_result_sequence']
+                assert receipt['tool_name'] == 'property_calculator' and [r['smiles'] for r in receipt['data']] == ['CCN']
+                assert fresh['metadata']['metrics'] == [field], fresh['metadata']
+                assert len(bundle.app.agent_state_store.get_tool_executions(fresh['trace_id'])) == 1
+                assert [offer['focused_property_fields'] for offer in offers] == [[field]]
+                unclear = result_of(await socket.turn({'message': '重新算一次'}))
+                assert unclear['status'] == 'partial' and not bundle.app.agent_state_store.get_tool_executions(unclear['trace_id'])
+    asyncio.run(run())
+
+
 def test_ordinary_chat_ordinal_without_any_displayed_table(actual_app):
     async def run():
         async with actual_app(ordinary_policy=None) as bundle:

@@ -1076,39 +1076,84 @@ def test_batch_property_followup_reuses_verified_values(web_handler, monkeypatch
     assert 'CCO` 的计算分子量最高' in complete['content']
 
 
-def test_oral_interpretation_preserves_actual_descriptor_evidence(web_handler):
+def test_oral_interpretation_preserves_actual_descriptor_evidence(web_handler, monkeypatch):
+    from tests.agent.test_displayed_science_intent import saved
+    from tests.agent.test_result_readback import ReadModel
     history = []
     session = 'oral-evidence-chain'
     run_web_turn(web_handler, '请计算 SMILES: CC(=O)Oc1ccccc1C(=O)O 的 LogP 和 TPSA。',
                  history=history, session=session)
-    explanation, _ = run_web_turn(web_handler,
-        '根据刚才的结果，这个分子的口服生物利用度一定很高吗？还需要哪些数据才能判断？',
-        history=history, session=session)
-    assert all(term in explanation['content'] for term in ('1.31', '63.60', '不能'))
+    reader = ReadModel(saved('descriptors', 'assess_outcome', judgment='口服生物利用度一定很高',
+                             checks=['solubility', 'permeability', 'exposure']))
+    with monkeypatch.context() as patch:
+        patch.setattr(web_handler.model, 'decide', reader.decide)
+        explanation, frames = run_web_turn(web_handler,
+            '根据刚才的结果，这个分子的口服生物利用度一定很高吗？还需要哪些数据才能判断？',
+            history=history, session=session)
+    assert explanation['status'] == 'partial' and all(term in explanation['content'] for term in
+        ('1.31', '63.6', '不足', '溶解度', '渗透性', '暴露'))
+    assert len(reader.calls) == 1 and not result_of(frames)['tool_result_sequence']
     values, frames = run_web_turn(web_handler,
         '刚才该分子的 LogP 和 TPSA 分别是多少？请引用实际计算值。', history=history, session=session)
     assert all(term in values['content'] for term in ('1.31', '63.60'))
     assert not result_of(frames)['tool_result_sequence']
 
 
-def test_oral_interpretation_does_not_guess_ambiguous_evidence(web_handler):
+def test_oral_interpretation_does_not_guess_ambiguous_evidence(web_handler, monkeypatch):
+    from tests.agent.test_displayed_science_intent import saved
+    from tests.agent.test_result_readback import ReadModel
     history = []
     session = 'oral-ambiguous'
     run_web_turn(web_handler, '比较 CCO 和 CCN 的 logP 和 TPSA。', history=history, session=session)
-    complete, _ = run_web_turn(web_handler,
+    reader = ReadModel({'route': 'clarify'}, saved('descriptors', 'assess_outcome', [2],
+                       judgment='能充分吸收', checks=['permeability']))
+    monkeypatch.setattr(web_handler.model, 'decide', reader.decide)
+    complete, frames = run_web_turn(web_handler,
         '根据刚才的结果，这个分子的口服生物利用度一定很高吗？还需要哪些数据才能判断？',
         history=history, session=session)
-    assert '无法' in complete['content'] or '多个' in complete['content']
+    assert complete['status'] == 'partial' and '哪一项' in complete['content']
+    assert '20.23' not in complete['content'] and '26.02' not in complete['content']
+    assert len(reader.calls) == 1 and not result_of(frames)['tool_result_sequence']
+    complete, frames = run_web_turn(web_handler, '只看第二个，这些数值足以说明它口服后能充分吸收吗？',
+                                    history=history, session=session)
+    assert complete['status'] == 'partial' and all(value in complete['content'] for value in
+        ('第 2 项', 'CCN', '26.02', '不足', '渗透性'))
+    assert 'CCO' not in complete['content'] and '20.23' not in complete['content']
+    assert len(reader.calls) == 2 and not result_of(frames)['tool_result_sequence']
 
 
-def test_property_recall_does_not_invent_unrequested_tpsa(web_handler):
+def test_property_recall_uses_unshown_tpsa_only_when_the_original_receipt_contains_it(web_handler):
+    from copy import deepcopy
+    from src.agent.persistence.result_details import read_result_details
     history = []
-    session = 'oral-missing-tpsa'
-    run_web_turn(web_handler, '计算 CCO 的 LogP。', history=history, session=session)
-    complete, frames = run_web_turn(web_handler,
-        '刚才该分子的 LogP 和 TPSA 分别是多少？请引用实际计算值。', history=history, session=session)
-    assert '无法确认' in complete['content']
-    assert not result_of(frames)['tool_result_sequence']
+    session = 'descriptor-recall'
+    store = web_handler.agent_system.state_store
+    def home_turn(question, memory):
+        return run_web_turn(web_handler, question, history=memory, session=session, result_format='summary_details_v1')
+
+    first, frames = home_turn('计算 CCO 的 LogP。', history)
+    published = result_of(frames)
+    ref = published['details']
+    details = read_result_details(store, published['trace_id'], session_id=session,
+                                  view_id=ref['view_id'], revision=ref['revision'])
+    receipt, = details['payload']['tool_result_sequence']
+    assert receipt['tool_name'] == 'property_calculator'
+    assert 'logP' in first['content'] and 'TPSA' not in first['content']
+    measured = receipt['data'][0]['properties']
+    old = deepcopy(history[-1]['candidate_evidence'])
+    question = '刚才该分子的 LogP 和 TPSA 分别是多少？请引用实际计算值。'
+    answer, frames = home_turn(question, history)
+    assert answer['status'] == 'completed'
+    assert f"logP {measured['logp']:.3f}" in answer['content']
+    assert f"TPSA {measured['tpsa']:.2f} Å²" in answer['content']
+    assert not store.get_tool_executions(result_of(frames)['trace_id'])
+
+    row, = old['candidates']
+    del row['properties']['tpsa']
+    row.get('raw_properties', {}).pop('tpsa', None)
+    answer, frames = home_turn(question, [{'candidate_evidence': old}])
+    assert '无法确认' in answer['content'] and f"{measured['tpsa']:.2f}" not in answer['content']
+    assert not store.get_tool_executions(result_of(frames)['trace_id'])
 
 
 @pytest.mark.parametrize(('query', 'expected', 'excluded'), [
@@ -1274,17 +1319,23 @@ def test_batch_logd_value_followup_recognizes_previous_molecules(web_handler):
     assert '请提供分子' not in complete['content']
 
 
-def test_optimization_choice_followup_reuses_calculated_descriptors(web_handler):
+def test_optimization_choice_followup_reuses_calculated_descriptors(web_handler, monkeypatch):
+    from tests.agent.test_displayed_science_intent import saved
+    from tests.agent.test_result_readback import ReadModel
     history = []
     session = 'optimization-choice'
     _, first = run_web_turn(web_handler, '请比较 CCO 和 CCN 的分子量、logP 和 TPSA。',
                             history=history, session=session)
     assert result_of(first)['status'] == 'completed'
+    assert len(result_of(first)['tool_result_sequence']) == 1
+    reader = ReadModel(saved('descriptors', 'assess_outcome', judgment='更适合继续优化', checks=['objective', 'activity']))
+    monkeypatch.setattr(web_handler.model, 'decide', reader.decide)
     _, frames = run_web_turn(web_handler, '根据刚才的性质，哪个分子更适合继续优化？还需要哪些证据？',
                              history=history, session=session)
     complete = next(frame for frame in frames if frame['type'] == 'complete')
     assert complete['status'] == 'partial'
-    assert all(value in complete['content'] for value in ('CCO', 'CCN', '20.23', '26.02', '不能', '靶点'))
+    assert all(value in complete['content'] for value in ('CCO', 'CCN', '20.23', '26.02', '不足以确定', '靶点'))
+    assert len(reader.calls) == 1 and result_of(frames)['tool_result_sequence'] == []
 
 
 def test_lipophilicity_comparison_does_not_hide_unknown_metric(web_handler):

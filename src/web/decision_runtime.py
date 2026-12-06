@@ -1486,7 +1486,7 @@ class WebDecisionRuntime:
             self._finish_compiled_turn(sender, turn, context, result)
 
     async def _apply_default_selection(self, handler, sender, turn, destination, envelope, prepared, options,
-                                       *, conditional, only_prediction=None):
+                                       *, conditional, only_prediction=None, fresh_row=False):
         """Return the admitted Pi request, or deliver the explicitly selected read here."""
         from src.agent.contracts.decision import ToolDecision, ClarifyDecision
         from .default_tool_selection import chat_tool_catalog, eligible_default_question, propose_default_tool, selection_subjects
@@ -1501,7 +1501,7 @@ class WebDecisionRuntime:
         if projection.acknowledgement or SOCIAL_TURN.fullmatch(query) or not eligible_default_question(query):
             if prediction_operation_text(query) is None:
                 raise DecisionAdmissionError('prediction_row_clarification_required')
-            if only_prediction:
+            if only_prediction or fresh_row:
                 raise DecisionAdmissionError('request_clarification_required')
             return prepared
         prior = descriptor_context(projection.history, envelope.session_id)
@@ -1542,10 +1542,16 @@ class WebDecisionRuntime:
             positions = []
         row = rows[positions[0] - 1] if len(positions) == 1 else None
         row_smiles = {str(i): rows[i - 1]['smiles'] for i in positions}
-        subjects = selection_subjects(bind_descriptor_ordinals(query, row_smiles, row_count)) if positions else explicit
+        if fresh_row:
+            if (not row or not (batch.get('tool_version') or batch.get('row_sources'))
+                    or explicit and list(explicit.values()) != [row['smiles']]):
+                raise DecisionAdmissionError('request_clarification_required')
+            subjects = {'smiles:1': row['smiles']}
+        else:
+            subjects = selection_subjects(bind_descriptor_ordinals(query, row_smiles, row_count)) if positions else explicit
         table = None
         row_by_smiles = {r['smiles']: i for i, r in enumerate(rows, 1)}
-        if not only_prediction and batch and (not explicit or positions and set(explicit.values()) <= row_by_smiles.keys()):
+        if not (fresh_row or only_prediction) and batch and (not explicit or positions and set(explicit.values()) <= row_by_smiles.keys()):
             table = {'rows': [{k: r[k] for k in ('smiles', 'molecular_weight', 'logp')} for r in batch['rows']],
                      'selected_smiles': row['smiles'] if row else prior.get('property_evidence', {}).get('canonical_smiles')}
         previous_batch = False
@@ -1564,7 +1570,7 @@ class WebDecisionRuntime:
         if only_prediction:
             catalog = {name: entry for name, entry in catalog.items() if name == only_prediction}
         if not catalog and not table:
-            if conditional or only_prediction:
+            if conditional or only_prediction or fresh_row:
                 raise DecisionAdmissionError('request_clarification_required')
             return prepared
         turn.selection_model_requests += 1
@@ -1579,7 +1585,7 @@ class WebDecisionRuntime:
             raise DecisionAdmissionError('request_clarification_required',
                 question=checked_clarification_question(proposal.question))
         if not isinstance(proposal, ToolDecision):
-            if only_prediction or conditional:
+            if only_prediction or conditional or fresh_row:
                 raise DecisionAdmissionError('request_clarification_required')
             if (stated_smiles and not (envelope.reference or envelope.selection)
                     and prepared is not None and prepared.request_kind == 'chat'):
@@ -1775,6 +1781,7 @@ class WebDecisionRuntime:
             raise DecisionAdmissionError('consultation_requires_clarification')
         conditional_selection = False
         used_displayed_row = False
+        fresh_descriptor_row = False
         quantity_prediction = None
         if self.full_web and turn.waiting is None:
             from .web_business import WebTurnProjection
@@ -1920,10 +1927,6 @@ class WebDecisionRuntime:
                                           prior_catalog_projection, table_qualifier)
             initial_catalog = available_reads(projection) if followup is None and not (
                 envelope.selection or envelope.reference or table_question) else {}
-            if set(initial_catalog) == {'descriptors'}:
-                from .web_business import DESCRIPTOR_REPEAT
-                if DESCRIPTOR_REPEAT.fullmatch(envelope.query):
-                    initial_catalog = {}
             identities = {}
             if (followup is None and not envelope.selection and not table_question and has_row_reference(envelope.query) and
                     (envelope.reference or getattr(sender, '_ligand_preflight', None))):
@@ -1993,8 +1996,19 @@ class WebDecisionRuntime:
                 if historical and SOURCES.intersection(catalog):
                     prior_projection = read_projection
                     catalog = {**catalog, 'bound_previous_table': True}
+                card_fields = []
+                new_work = False
                 if card:
+                    focused_receipt = table.get('property_evidence', {})
+                    offered_fields = catalog.get('descriptors', {}).get('repeat_fields')
+                    if (offered_fields and envelope.selection and envelope.reference and envelope.enable_tools
+                            and not (projection.property_calculation_query or next_action or turn.tool_free_consultation)
+                            and (focused_receipt.get('tool_version') or focused_receipt.get('row_sources'))
+                            and not selection_subjects(envelope.query, for_read=True)):
+                        card_fields = offered_fields
                     catalog = {key: record for key, record in catalog.items() if key == 'properties'}
+                    if card_fields:
+                        catalog['selected_card'] = {'fields': card_fields}
                 elif previous_tables and not historical:
                     catalog = {**catalog, 'previous_tables': previous_tables}
                 if identities and not historical:
@@ -2027,7 +2041,9 @@ class WebDecisionRuntime:
                     repaired_read = False
                     async def resolve_read(question, available, *, needs_verified):
                         nonlocal repaired_read
-                        candidate = await self._literature_model_request(handler, turn, propose_read, question,
+                        from functools import partial
+                        propose = partial(propose_read, reserve_review=lambda: self._reserve_display_review(turn))
+                        candidate = await self._literature_model_request(handler, turn, propose, question,
                             available, timeout_seconds=30, max_tokens=400)
                         if not candidate and 'activity' in available:
                             from src.agent.evidence_followup import recorded_ranking_requested
@@ -2035,9 +2051,21 @@ class WebDecisionRuntime:
                                 # The original explicit, whole-batch ranking command has a single owned source.
                                 candidate = {'source':'activity', 'operation':'rank_consistent', 'scope':'existing',
                                              'positions':[], 'remaining':''}
+                        if (not candidate and model_first and not (card or historical or next_action or turn.tool_free_consultation)
+                                and question == envelope.query and set(initial_catalog) == {'descriptors'}
+                                and envelope.enable_tools and projection.prepare_property_repeat(legacy_command=True)):
+                            return {'source': 'new_work', 'remaining': ''}
+                        recover_row = False
+                        if not candidate and not needs_verified and model_first:
+                            from src.agent.planning.request_parsing import positive_intent_text
+                            from .displayed_science import FRESH
+                            needs_verified = bool(FRESH.search(positive_intent_text(question)))
+                            # A row can be an input to another tool. An unsuccessful read proposal
+                            # alone cannot supersede the ordinary tool selector or the typed reader.
+                            recover_row = 'descriptors' in available and has_row_reference(question)
                         absent = candidate and candidate['source'] == 'unbound_descriptor_inputs'
                         seconds = read_deadline - time.monotonic()
-                        if ((absent or not candidate and needs_verified) and not repaired_read and seconds > 0
+                        if ((absent or recover_row or not candidate and needs_verified) and not repaired_read and seconds > 0
                                 and turn.selection_model_requests + 1 < self.max_model_requests):
                             repaired_read = True
                             turn.selection_model_requests += 1
@@ -2046,13 +2074,12 @@ class WebDecisionRuntime:
                                 return await self._literature_model_request(handler, turn, review_descriptor_scope,
                                     question, candidate['subjects'], available['descriptors']['rows'],
                                     timeout_seconds=seconds, max_tokens=200) or {'source':'unresolved_read','remaining':''}
-                            candidate = await self._literature_model_request(handler, turn, propose_read, question,
+                            candidate = await self._literature_model_request(handler, turn, propose, question,
                                 {**available, 'repair_scientific_read': True}, timeout_seconds=seconds, max_tokens=400)
                         if candidate and candidate['source'] == 'unbound_descriptor_inputs':
                             return {'source': 'unresolved_read', 'remaining': ''}
                         if (candidate and candidate.get('source') == 'descriptors'
                                 and candidate.get('operation') in ('lowest', 'highest')):
-                            from functools import partial
                             from .descriptor_display_intent import extremum_basis, verify_extrema
                             basis = question.removesuffix(candidate['remaining']) if candidate['remaining'] else question
                             order = 'min' if candidate['operation'] == 'lowest' else 'max'
@@ -2068,7 +2095,23 @@ class WebDecisionRuntime:
                                 return {'source':'unresolved_read','remaining':''}
                         return candidate or ({'source':'unresolved_read','remaining':''} if needs_verified or absent else None)
                     read = await resolve_read(read_question, catalog, needs_verified=protected_read)
-                    new_work = bool(read and read['source'] == 'new_work')
+                    selected = None
+                    if card_fields and read and read['source'] in ('selected_card', 'repeat_focused_properties'):
+                        selected = await settle_owned_call(lambda: resolve_selection(envelope.query, conditional_goal=True),
+                                                           worker_owner=turn.worker_owner)
+                        if selected is None:
+                            read = {'source': 'unresolved_read', 'remaining': ''}
+                    if read and read['source'] == 'repeat_focused_properties':
+                        if ((selected or current_receipt and not card) and envelope.enable_tools
+                                and not (historical or next_action or turn.tool_free_consultation)
+                                and projection.prepare_property_repeat(selected_card=selected is not None)):
+                            read = {'source': 'new_work', 'remaining': ''}
+                        else:
+                            read = {'source': 'unresolved_read', 'remaining': ''}
+                    fresh_descriptor_row = bool(read and read['source'] == 'current_descriptor_work'
+                                                and not (card or historical or next_action or turn.tool_free_consultation)
+                                                and envelope.enable_tools)
+                    new_work = bool(read and read['source'] in ('new_work', 'current_descriptor_work'))
                     if new_work:
                         read = None
                         if not card and not turn.tool_free_consultation:
@@ -2097,7 +2140,11 @@ class WebDecisionRuntime:
                             read['remaining'] = next_action
                         if historical:
                             projection._retain_acknowledged_results()
-                        if read['source'] in identities:
+                        if read['source'] == 'selected_card':
+                            from .displayed_science import read_card_fields
+                            followup = await settle_owned_call(lambda: read_card_fields(read_projection,
+                                selected.canonical_smiles, read['fields']), worker_owner=turn.worker_owner)
+                        elif read['source'] in identities:
                             followup = await settle_owned_call(lambda: read_table(read['source'].removeprefix('list_'),
                                 read['position'], read_question.removesuffix(read['remaining']) if read['remaining'] else read_question),
                                 worker_owner=turn.worker_owner)
@@ -2152,15 +2199,15 @@ class WebDecisionRuntime:
                         elif model_first and not (competing or historical or turn.tool_free_consultation):
                             # A provider may not implement this read proposal. Only a single table's
                             # verified, local display is eligible here. No lookup or new calculation.
-                            from .displayed_science import FRESH
-                            from src.agent.planning.request_parsing import positive_intent_text
-                            if not FRESH.search(positive_intent_text(read_question)):
-                                followup = await settle_owned_call(
-                                    lambda: projection.followup(enable_tools=False, activity_history=activity_history),
-                                    worker_owner=turn.worker_owner)
+                            followup = await settle_owned_call(
+                                lambda: projection.followup(enable_tools=False, activity_history=activity_history),
+                                worker_owner=turn.worker_owner)
                 elif historical and available_reads(projection):
                     projection._retain_acknowledged_results()
                     followup = {'content': '没有可核对的上一批记录。', 'status': 'partial'}
+                if (envelope.selection and not followup and not new_work and envelope.enable_tools
+                        and not (projection.property_calculation_query or next_action or turn.tool_free_consultation)):
+                    projection.prepare_property_repeat(legacy_command=True, selected_card=True)
             if followup and followup.get('research_question'):
                 from src.literature.research import request_search_plan
                 await self.application._refresh_llm_config_from_env()
@@ -2512,7 +2559,7 @@ class WebDecisionRuntime:
                             safely_displayed=True)
                     return
             compile_query = envelope.query if turn.tool_free_consultation else projection.execution_query()
-            if not quantity_prediction and not turn.tool_free_consultation and (_should_compile_scientific_plan(envelope)
+            if not quantity_prediction and not fresh_descriptor_row and not turn.tool_free_consultation and (_should_compile_scientific_plan(envelope)
                     or ((projection.contextual_property or projection.property_bound_question or projection.concept_calculation is not None or projection.property_explanation is not None
                          or projection.property_comparison_requested or projection.mixed_execution_query is not None)
                         and envelope.enable_tools
@@ -2544,7 +2591,7 @@ class WebDecisionRuntime:
                             turn.scientific_plan = bound
                             projection.repeated_batch = prior['batch_property_evidence']
                             used_displayed_row = True
-            execution_payload = turn.payload if turn.tool_free_consultation else {**turn.payload, 'message': (
+            execution_payload = turn.payload if turn.tool_free_consultation or fresh_descriptor_row else {**turn.payload, 'message': (
                 projection.query if (projection.property_explanation is not None
                                      or projection.mixed_execution_query is not None)
                 and not projection.mixed_activity_discussion
@@ -2712,6 +2759,8 @@ class WebDecisionRuntime:
                             if envelope.enable_tools and isinstance(exc.__cause__, UnroutedPrediction):
                                 only_prediction = exc.__cause__.tool_name
                                 prepared = None
+                            elif fresh_descriptor_row and exc.code == 'molecular_input_required':
+                                prepared = None
                             elif (isinstance(exc.__cause__, UnroutedDocking)
                                   and callable(getattr(model, 'propose_ordinary_intent', None))
                                   or exc.code == 'activity_target_conflict_or_unknown' and mentions_assay_concentration(envelope.query)
@@ -2726,14 +2775,15 @@ class WebDecisionRuntime:
                                 prepared = prepare(execution_payload, **options)
                             else:
                                 raise
-                        if (self.full_web and (only_prediction or prepared.request_kind == 'chat' and turn.scientific_plan is None
+                        if (self.full_web and (only_prediction or fresh_descriptor_row and prepared is None
+                                or prepared.request_kind == 'chat' and turn.scientific_plan is None
                                 or conditional_selection and prepared.required_tools <= {'property_calculator', 'drug_likeness_assessment'})
                                 and envelope.enable_tools and not turn.tool_free_consultation
                                 and ((envelope.reference is None) == (envelope.selection is None))
                                 and envelope.query == execution_payload['message']):
                             prepared = await self._apply_default_selection(handler, sender, turn,
                                 allocation_sender or _TurnSender(sender, turn), envelope, prepared, options,
-                                conditional=conditional_selection, only_prediction=only_prediction)
+                                conditional=conditional_selection, only_prediction=only_prediction, fresh_row=fresh_descriptor_row)
                             if prepared is None:
                                 return
                         context = prepared.context

@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from src.agent.contracts.displayed_row import descriptor_positions, displayed_row_position
 from src.agent.property_constraints import finite_number
+from src.agent.contracts.outcome_evidence import CHECK_INSTRUCTION, suggested_checks, valid_checks
 from .property_comparison import descriptor_context, raw_descriptor_values, signed_descriptor_difference, subtraction_rows
 
 FIELDS = {'molecular_weight': ('分子量', ' Da'), 'logp': ('logP', ''), 'tpsa': ('TPSA', ' Å²'),
@@ -20,12 +21,17 @@ def read_prompt(catalog, *, repair=False):
     def shape(source, operation, positions=(), **keys):
         examples.append(dict(source=source, operation=operation, positions=list(positions), **keys, remaining=''))
     if 'descriptors' in catalog:
+        field = next(iter(catalog['descriptors']['fields']), 'molecular_weight')
+        shape('descriptors', 'values', [1], field=field)
         shape('descriptors', 'identity', [1])
+        shape('descriptors', 'assess_outcome', judgment='<verbatim outcome>', basis=[], checks=[])
+        shape('descriptors', 'assess_outcome', judgment='<verbatim outcome>',
+              basis=[{'field': field, 'quote': '<verbatim criterion>'}], checks=[])
         if 'filter' in catalog['descriptors']:
             shape('descriptors', 'selection_basis', [2])
-        field = next(iter(catalog['descriptors']['fields']), 'molecular_weight')
-        for operation in ('lowest', 'highest', 'values', 'difference'):
-            shape('descriptors', operation, [1, 2] if operation == 'difference' else [], field=field)
+        for operation in ('lowest', 'highest'):
+            shape('descriptors', operation, field=field)
+        shape('descriptors', 'difference', [1, 2], field=field)
         shape('descriptors', 'subtract', [1, 2], field=field, minuend=2, subtrahend=1)
         if catalog['descriptors'].get('last_comparison'):
             shape('descriptors', 'comparison_scope')
@@ -37,13 +43,38 @@ def read_prompt(catalog, *, repair=False):
         shape('target', 'lookup', fields=['function', 'resolution'])
     if 'target_batch' in catalog:
         shape('target_batch', 'lookup', [1], fields=['function', 'experimental'])
-    return ('Resolve a reference to a previously displayed result. Propose one local view with action "tool", '
-            'tool_name "read_displayed_result", arguments containing the chosen object below, and a short purpose. '
+    return ('Resolve a reference to a previously displayed result. First choose between reading the table and '
+            'asking the planner for new work. A row can be the INPUT '
+            'to a new computation. For a requested fresh run, including independent verification using the same '
+            'inputs, propose action "tool", tool_name "request_new_work", with arguments {"request_ref":'
+            '"<exact words requesting execution>"}. For an existing result propose action "tool", tool_name '
+            '"read_displayed_result", arguments containing the selected local view, and a short purpose. '
+            'Choose using the current request as a whole, including qualifications about earlier work. '
             'This is a read proposal only. The server computes all values. Do not invent a value or write an answer. '
             + ('The preceding proposal did not bind a view. Choose the table, the FIRST operation and its field/position, '
                'then copy any other requested operation into remaining. ' if repair else '')
             + 'Use one of these argument shapes, replacing example values with the ones requested: '
             + json.dumps(examples, ensure_ascii=False, separators=(',', ':'))
+            + (' Row positions select subjects. Choose the operation by what the user wants returned: '
+               'a number uses values plus its field; the molecule or structure itself uses identity; '
+               'a judgment about an outcome uses assess_outcome; an extremum uses highest or lowest. '
+               'Choose the field by meaning from catalog.fields. molecular_weight is molecular mass; '
+               'tpsa is topological polar surface area; hbd counts hydrogen-bond donors, hba counts acceptors; '
+               'logp measures lipophilicity, qed is a drug-likeness descriptor, rotatable_bonds counts rotors. '
+               'For a question about what the recorded descriptors establish about a different outcome, '
+               'use assess_outcome and quote that outcome from this question in judgment. Use [] for the batch. '
+               'basis describes what the CURRENT judgment should use. Use [] to keep the original display '
+               'for an unrestricted assessment. For a restricted assessment put each requested column '
+               'and the exact words naming it in basis, in the requested order. Interpret paraphrases by '
+               'meaning. Select one column for each distinct criterion. Hydrogen-bond donation (供体, HBD) '
+               'and acceptance (受体, HBA) are independent criteria: choose both only if the user asks for both. '
+               'Do not reuse one phrase for extra related columns. Background observations, a previous task, '
+               'and excluded columns are not criteria. '
+               'All fields in the available catalog are eligible even when the first display omitted them. '
+               'For a directly comparable descriptor use highest/lowest instead. When the requested prediction '
+               'is in the ADMET table, read its recorded endpoints. Do not substitute descriptors for that evidence. '
+               + CHECK_INSTRUCTION
+               if 'descriptors' in catalog else '')
             + ('. More lipophilic means higher logP. On highest/lowest add detail:"values" for the supporting '
               'numbers. Use detail:"limits" when asked whether the ranking proves another outcome. For that '
               'question about a previous ranking, choose comparison_scope when offered. On either read, '
@@ -66,7 +97,7 @@ def read_prompt(catalog, *, repair=False):
             'catalog has no previous table. Otherwise omit batch. Positions use original one-based numbering. '
             'For an implicit ordinal quote row_ref. Activity conversion uses unit μM or nM. '
             'rank_consistent uses the entire activity batch, ranks accepted predictions and explains excluded rows. '
-            'For a new task, changed entity, rerun, or general explanation return {"route":"new_work"}. '
+            'For other new tasks, changed entities or general explanations return {"route":"new_work"}. '
             'For an ambiguous reference return {"route":"clarify"}.')
 
 
@@ -113,6 +144,28 @@ def descriptor_matches(smiles, rows):
     return [i for i, row in enumerate(rows, 1) if identity and _canonical(row) == identity]
 
 
+def read_card_fields(projection, smiles, fields):
+    projection._retain_acknowledged_results()
+    context, rows = descriptor_rows(projection)
+    single = context.get('property_evidence', {})
+    if single.get('canonical_smiles') == smiles:
+        row = single.get('descriptor_row') or single
+    else:
+        positions = descriptor_matches(smiles, [row['smiles'] for row in rows])
+        if len(positions) != 1:
+            return {'status': 'not_calculated', 'content': '当前选中的候选没有可核对的唯一性质记录。'}
+        row = rows[positions[0] - 1]
+    values = []
+    for field in fields:
+        label, unit = FIELDS[field]
+        raw = raw_descriptor_values([row], field)
+        value = raw[0] if raw else row.get(field)
+        if not finite_number(value):
+            return {'status': 'partial', 'content': f'当前选中的候选缺少可核对的{label}。'}
+        values.append(f'{label} {value:.6g}{unit}')
+    return {'status': 'completed', 'content': f'{smiles}：' + '、'.join(values) + '。'}
+
+
 def overlaps_property_rows(projection, molecules):
     """Only a submitted list with physical row sources can gain row-reuse authority."""
     if len(molecules) < 2:
@@ -123,12 +176,27 @@ def overlaps_property_rows(projection, molecules):
                 and set(molecules).intersection(row['smiles'] for row in rows))
 
 
+def descriptor_record(projection, context):
+    entry = projection.history[-1]
+    return (context.get('batch_property_evidence') or context.get('property_evidence')
+            or entry.get('descriptor_candidates') or entry['candidate_evidence'])
+
+
 def comparison_table_ref(projection, context, order):
     from .property_rows import table_identity
-    entry = projection.history[-1]
-    record = (context.get('batch_property_evidence') or context.get('property_evidence')
-              or entry.get('descriptor_candidates') or entry['candidate_evidence'])
+    record = descriptor_record(projection, context)
     return [projection.session_id, record['trace_id'], table_identity(record), order]
+
+
+def focused_property_fields(context):
+    focused = context.get('property_evidence')
+    if not focused:
+        return []
+    metric = context.get('descriptor_metric')
+    if metric:
+        return [metric] if metric in FIELDS else []
+    fields = ['molecular_weight' if key == 'mw' else key for key in focused.get('requested_metrics', ())]
+    return fields if all(field in FIELDS for field in fields) else []
 
 
 def catalog(projection):
@@ -140,6 +208,12 @@ def catalog(projection):
             'rows': [row['smiles'] for row in rows], 'fields': [k for k in FIELDS if any(k in row for row in rows)],
             'selected': context.get('property_evidence', {}).get('canonical_smiles'),
             'previous_field': context.get('descriptor_metric')}
+        repeat_fields = focused_property_fields(context)
+        if repeat_fields:
+            result['descriptors']['repeat_fields'] = repeat_fields
+        displayed = descriptor_record(projection, context).get('displayed_descriptor_fields')
+        if isinstance(displayed, list):
+            result['descriptors']['displayed_fields'] = [field for field in displayed if field in result['descriptors']['fields']]
         comparison = previous.get('descriptor_comparison')
         if comparison and comparison['table'] == comparison_table_ref(projection, context, result['descriptors']['rows']):
             result['descriptors']['last_comparison'] = comparison['read']
@@ -211,6 +285,16 @@ def valid(read, offered):
         return False
     source, op = read['source'], read.get('operation')
     if source == 'descriptors':
+        if op == 'assess_outcome':
+            basis = read.get('basis')
+            if (not isinstance(basis, list) or len(basis) > len(offered['fields'])
+                    or not all(isinstance(item, dict) and set(item) == {'field', 'quote'}
+                               and item['field'] in offered['fields'] and isinstance(item['quote'], str)
+                               and 0 < len(item['quote'].strip()) <= 180 for item in basis)):
+                return False
+            return (set(read) - {'checks'} == keys | {'judgment', 'basis'}
+                    and len({item['field'] for item in basis}) == len(basis) and isinstance(read['judgment'], str)
+                    and 0 < len(read['judgment'].strip()) <= 180 and valid_checks(read.get('checks', [])))
         if op == 'comparison_scope':
             if 'detail' in read:
                 if read['detail'] not in ('limits', 'oral_absorption'):
@@ -240,6 +324,27 @@ def valid(read, offered):
             and set(read) == keys | {'fields'}
             and isinstance(fields, list) and 0 < len(fields) <= 2 and all(k in offered['fields'] for k in fields)
             and len(set(fields)) == len(fields))
+
+
+def assessment_matches_question(read, question):
+    """Verify the quoted outcome and each proposed criterion against this part of the turn."""
+    from src.agent.planning.request_parsing import positive_intent_text
+    from .scientific_obligations import explicit_descriptor_metrics
+
+    positive = positive_intent_text(question)
+    if read['judgment'] not in question or read['judgment'] not in positive:
+        return False
+    fields_by_quote = {}
+    for item in read['basis']:
+        quote = item['quote']
+        if quote not in question or quote not in positive:
+            return False
+        fields_by_quote.setdefault(quote, set()).add(item['field'])
+    for quote, fields in fields_by_quote.items():
+        named = {'molecular_weight' if key == 'mw' else key for key in explicit_descriptor_metrics(quote)}
+        if (named and named != fields) or (not named and len(fields) != 1):
+            return False
+    return True
 
 
 def read_displayed(projection, read):
@@ -358,6 +463,25 @@ def read_displayed(projection, read):
             result = _converted_activity(row, read['unit'], False)
         return {'status': result['status'], 'content': result['final_answer']}
     context, rows = descriptor_rows(projection)
+    if op == 'assess_outcome':
+        if not assessment_matches_question(read, query):
+            return {'status': 'partial', 'content': '请核对希望判断的结局及其描述符依据。'}
+        fields = [item['field'] for item in read['basis']] or offered.get('displayed_fields', offered['fields'])
+        lines = []
+        for i in positions or range(1, len(rows) + 1):
+            row = rows[i - 1]
+            values = []
+            for key in fields:
+                label, unit = FIELDS[key]
+                if finite_number(row.get(key)):
+                    values.append(f'{label} {row[key]:.12g}{unit}')
+                elif read['basis']:
+                    values.append(f'{label} 缺少记录')
+            lines.append(f"第 {i} 项 `{row['smiles']}`：" + ('；'.join(values) or '缺少可核对的描述符') + '。')
+        checks = read.get('checks', [])
+        limit = '。' if 'objective' in checks else '，需要与该结局对应的实测证据。'
+        lines.append(f'这些计算性质不足以确定“{read["judgment"]}”' + limit + suggested_checks(checks))
+        return {'status': 'partial', 'content': '\n'.join(lines)}
     interpreting = op == 'comparison_scope'
     if interpreting:
         prior = offered['last_comparison']
@@ -450,7 +574,10 @@ def read_displayed(projection, read):
             if read['detail'] == 'oral_absorption':
                 content += '仅凭该描述符不能确定哪个分子的口服吸收更好，还需溶解度、渗透性等证据。'
             elif read['detail'] == 'limits':
-                content += f'这份记录只比较计算得到的{label}，不能单凭这项排序推断其他性质或实验表现。'
+                if field == 'logp':
+                    content += '计算 logP 越高表示越亲脂。单凭它不能推断水溶解度或实验表现。'
+                else:
+                    content += f'这份记录只比较计算得到的{label}，不能单凭这项排序推断其他性质或实验表现。'
             return {'status': 'completed', 'content': content}
     else:
         cells = list(zip(row_numbers, numeric))

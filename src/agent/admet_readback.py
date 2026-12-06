@@ -5,6 +5,7 @@ import math
 import re
 from decimal import Decimal
 from itertools import groupby
+from src.agent.contracts.outcome_evidence import CHECK_INSTRUCTION, valid_checks
 
 
 _ENDPOINT = re.compile(r'[A-Za-z0-9_-]{1,100}')
@@ -53,7 +54,9 @@ READ_INSTRUCTION = (
     'Use focus to resolve omitted subjects and endpoints. previous_operation is historical: reuse it only '
     'when the current question also omits the action. An explicit new request replaces that operation. '
     'Include all positions for the whole batch. '
-    'Leave ambiguous singular references empty. Never turn a rerun or a new molecule into a read.')
+    'Leave ambiguous singular references empty. Never turn a rerun or a new molecule into a read. '
+    'If the conclusion compares a named row with its whole batch, add compare_batch:true and list the batch '
+    'in original order. Omit it for a conclusion about one row. ' + CHECK_INSTRUCTION)
 
 
 def whole_table_sort(query, table):
@@ -78,9 +81,11 @@ def whole_table_sort(query, table):
 
 
 def valid_admet_read(read):
-    return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'model_source_ref', 'judgment', 'directions', 'endpoint_refs'}
+    return (set(read) - {'minuend', 'subtrahend', 'include_explanation', 'model_source_ref', 'judgment', 'directions', 'endpoint_refs', 'checks', 'compare_batch'}
             == {'source', 'field', 'positions', 'endpoints', 'scope', 'remaining'}
             and read['source'] == 'admet' and read['field'] in READ_FIELDS
+            and ('checks' not in read or read['field'] == 'assess_outcome' and valid_checks(read['checks']))
+            and ('compare_batch' not in read or read['field'] == 'assess_outcome' and read['compare_batch'] is True)
             and ('judgment' not in read or read['field'] == 'assess_outcome'
                  and isinstance(read['judgment'], str) and 0 < len(read['judgment']) <= 180)
             and ('directions' not in read or read['field'] in ('compare', *PRIORITY_READS)
