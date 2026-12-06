@@ -293,12 +293,10 @@ def test_dili_score_probability_question_uses_only_matching_previous_evidence():
     assert WebTurnProjection(question + '预测 CCN 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 
-def test_missing_activity_model_does_not_mean_inactive():
+def test_reported_model_failure_requires_model_interpretation():
     from src.web.web_business import WebTurnProjection
     question = '没找到模型是否意味着这个分子对人 BuChE 没有抑制活性？'
-    answer = WebTurnProjection(question, SESSION, []).followup(enable_tools=True)
-    assert '不能' in answer['content'] and '活性' in answer['content'] and '实验' in answer['content']
-    assert '未重新预测' in answer['content']
+    assert WebTurnProjection(question, SESSION, []).followup(enable_tools=True) is None
     assert WebTurnProjection(question + '请预测 CCO 的 ADMET。', SESSION, []).followup(enable_tools=True) is None
 
 

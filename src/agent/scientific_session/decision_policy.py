@@ -112,6 +112,8 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
     query = request.get('query', '').casefold()
     scientific_concept_guidance = (
         'Potency depends on target and assay; in-vitro potency is not clinical efficacy. '
+        'A missing model or failed prediction supplies no evidence for activity or inactivity. '
+        'A reported failure is a premise unless a matching observation verifies its cause. '
         'Log transformation does not guarantee normality. Intestinal absorption differs from '
         'bioavailability: first-pass metabolism reduces the latter, not the absorbed fraction. '
         'LogP or LogD alone cannot determine permeability or absorption; ionization, solubility '

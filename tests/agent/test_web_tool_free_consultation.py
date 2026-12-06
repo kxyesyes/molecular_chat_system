@@ -24,6 +24,8 @@ QUESTIONS = [QUESTION,
     ('为什么 Ki 和 IC50 不能当作同一个指标？', False),
     ('科研新人常把 ADMET 模型不可用理解成化合物安全，错在哪里？', False),
     ('如果软件提示活性模型不可用，这代表分子没有活性吗？', True),
+    ('没找到模型是否意味着这个分子对人 BuChE 没有抑制活性？', False),
+    ('人 BuChE 的活性一栏没有数值，这能当成分子无效的证据吗？', True),
     ('为什么通过 Lipinski 规则仍不能证明一种药物安全？', True),
 ])
 def test_unbound_concepts_are_interpreted_before_a_predictor_claim(actual_app, query, previous):
@@ -41,6 +43,8 @@ def test_unbound_concepts_are_interpreted_before_a_predictor_claim(actual_app, q
             assert marker in prompt
             assert 'state each unverified premise conditionally before the inference' in prompt
             assert 'Do not attach invented example measurements' in prompt
+            if 'BuChE' in query:
+                assert 'failed prediction supplies no evidence for activity or inactivity' in prompt
             requirements, _ = json.JSONDecoder().raw_decode(prompt.split(marker,1)[1])
             assert requirements['steps'] == []
             meta = requirements['request']['metadata']

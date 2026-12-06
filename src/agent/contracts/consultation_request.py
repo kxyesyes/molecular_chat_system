@@ -12,7 +12,8 @@ def unbound_molecular_question(query):
     families = set(named_analysis_tools(query))
     return (bool(families) and families <= {'activity_predictor', 'admet_predictor', 'property_calculator',
                                             'drug_likeness_assessment'}
-            and not has_explicit_molecule(query) and not target_mentions(query)
+            and not has_explicit_molecule(query)
+            and (families == {'activity_predictor'} or not target_mentions(query))
             and not (external_operation_requested(query) or requests_activity_training(query)
                      or is_bare_generic_activity_request(query)))
 

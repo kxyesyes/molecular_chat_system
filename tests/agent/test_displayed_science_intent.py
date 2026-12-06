@@ -403,6 +403,24 @@ def test_model_reads_selected_activity_row_in_display_order(tmp_path):
     assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
+def test_pi_inspects_the_selected_failed_activity_row_without_retry(tmp_path):
+    from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
+    evidence = accepted_snapshot()
+    observation = evidence['observations'][0]
+    observation['provenance']['output_digest'] = 'synthetic-output'
+    observation['data'][0].update(activity_class=None, activity_probability=None, predicted_pIC50=None,
+        classification_regression_consistent=None, status='failed', execution_status='failed',
+        success=False, errors={'bundle': 'species_model_unavailable'}, provenance={})
+    history = [{'activity_evidence': evidence, 'activity_display_order': ['CCN', 'CCO']}]
+    model = ReadModel(saved('activity', 'inspect', [2]))
+    store = SQLiteAgentStateStore(tmp_path / 'failed-row.sqlite')
+    handler = make_web_handler([], store, model)
+    reply, _ = run_web_turn(handler, '第二项空着，可以把它归为无效吗？', history, SESSION)
+    assert reply['status'] == 'partial' and all(term in reply['content'] for term in ('CCO', '物种', '实验'))
+    assert 'CCN' not in reply['content'] and '6.7' not in reply['content']
+    assert len(model.calls) == 1 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
 def test_no_recalculation_reads_previous_activity_batch_in_its_display_order(tmp_path):
     from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
 

@@ -388,6 +388,24 @@ def test_brief_partial_row_keeps_the_successful_stage(probability):
     assert '无法判断' in view['final_answer'] and '6.7' not in view['final_answer']
 
 
+@pytest.mark.parametrize(('error', 'detail'), [
+    ({'bundle': 'species_model_unavailable'}, '物种'),
+    ({'bundle': 'family_model_bundle_unavailable_or_invalid'}, '模型包'),
+    ({'classification': 'classification_failed_or_invalid_output'}, '分类阶段'),
+])
+def test_failed_activity_read_reports_the_recorded_reason_without_assigning_inactivity(error, detail):
+    from src.agent.activity_evidence_inspection import inspection_answer
+    evidence = accepted_snapshot()
+    row = evidence['observations'][0]['data'][0]
+    row.update(activity_class=None, activity_probability=None, predicted_pIC50=None,
+               classification_regression_consistent=None, status='failed', execution_status='failed',
+               success=False, errors=error)
+    view = inspection_answer(evidence, {'selectors': [row['smiles']], 'all': False, 'brief': True})
+    assert view['status'] == 'partial' and all(word in view['final_answer'] for word in (
+        row['smiles'], row['requested_target'], detail, '实验', '无法判断'))
+    assert '6.7' not in view['final_answer']
+
+
 def test_one_sentence_preserves_failed_row_without_borrowing_a_sibling_prediction():
     evidence = accepted_snapshot()
     evidence['observations'][0]['data'][0].update(

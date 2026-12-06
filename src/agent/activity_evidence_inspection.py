@@ -211,6 +211,8 @@ def inspection_answer(evidence, selection):
                            "回归预测 pIC50 缺失，无法判断两者是否一致")
         else:
             explanation = '分类和回归都缺少可核对的预测值，无法判断两者是否一致'
+            if reason:
+                explanation = f'{reason}，{explanation}；判断该分子是否有活性仍需实验验证'
         if complete and reason and consistent is not False:
             explanation += '，' + reason
         partial = not complete or reason is not None

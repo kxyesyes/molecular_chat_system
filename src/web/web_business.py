@@ -926,11 +926,6 @@ class WebTurnProjection:
                     f'{measured["off"]} 的 IC50 = {reverse:g} 倍；反向的 {measured["off"]} ÷ '
                     f'{measured["target"]} = {forward:g} 倍。解读选择性时还需确认测定条件可比。',
                     'status': 'partial'}
-        if re.fullmatch(r'\s*(?:没找到|未找到|没有|缺少)(?:可用的?)?模型(?:是否|是不是|能否)'
-                        r'(?:意味着|说明|证明)(?:这个|该)分子对(?:人|人源)?\s*'
-                        r'[A-Za-z][A-Za-z0-9_-]{0,31}\s*(?:没有|无)(?:抑制)?活性[？?。]?\s*', self.query, re.I):
-            return {'content': '没有可用模型不能说明该分子有或没有靶点活性，也不能推断活性强弱；'
-                    '需要针对相应靶点和物种进行实验验证。本次未重新预测。', 'status': 'partial'}
         generation_question = re.fullmatch(
             r'\s*这(?:是否|能否|能不能)证明(?:该|这个)分子(?:能|可以)?抑制\s*'
             r'(?P<target>[A-Za-z][A-Za-z0-9_-]{0,31})[？?。]?\s*', self.query, re.I)

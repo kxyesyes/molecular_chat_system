@@ -201,6 +201,17 @@ def _exclusion(row):
     from src.activity.prediction_service import summarize_predictions
     if row.get("classification_regression_consistent") is False:
         return "分类与回归不一致，需复核"
+    if row.get("status") == "failed":
+        errors = row.get("errors") or {}
+        if isinstance(errors, dict):
+            if errors.get("bundle") == "species_model_unavailable":
+                return "未找到匹配请求物种的活性模型"
+            if errors.get("bundle") == "family_model_bundle_unavailable_or_invalid":
+                return "该家族的模型包不可用或未通过校验"
+            stages = [label for key, label in (("classification", "分类阶段"), ("regression", "回归阶段"))
+                      if key in errors]
+            if stages:
+                return "、".join(stages) + "未返回可用预测"
     if row.get("status") != "passed" or row.get("success") is not True:
         return "预测未通过检查或阶段失败"
     try:
