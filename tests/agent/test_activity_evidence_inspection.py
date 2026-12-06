@@ -333,23 +333,40 @@ def test_brief_activity_clarification_survives_row_corrections_and_bounds(tmp_pa
     assert len(tool.calls) == 1
 
 
-@pytest.mark.parametrize('query', ['能把刚才那个微摩尔数值帮我换算成 nM 吗？', '那用纳摩尔呢？', '改用 nM'])
-def test_change_only_the_unit_of_the_selected_row(query):
+@pytest.mark.parametrize('query', ['能把刚才那个微摩尔数值帮我换算成 nM 吗？', '那用纳摩尔呢？', '改用 nM',
+                                  '这个 pIC50 换算成多少 nM？'])
+def test_change_only_the_unit_of_the_selected_row(tmp_path, query):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.pi_web_support import make_web_handler
+    from tests.agent.test_displayed_science_intent import saved
+    from tests.agent.test_result_readback import ReadModel
     selection = {'activity_evidence': accepted_snapshot(), 'activity_display_order': ['CCN', 'CCO'],
-                 'activity_position': 1, 'activity_conversion': {'unit': 'μM', 'explain': False}}
-    changed = followup_answer(query, [selection], SESSION)
-    assert changed and '199.5 nM' in changed['final_answer'] and 'CCO' not in changed['final_answer']
-    assert '需复核' in changed['final_answer']
-    following = followup_answer('那第二个呢？', [{**selection, **changed}], SESSION)
-    assert '5.012e+04 nM' in following['final_answer'] and 'CCO' in following['final_answer']
-    back = followup_answer('剩下那个呢？', [{**selection, **following}], SESSION)
-    assert '199.5 nM' in back['final_answer'] and '需复核' in back['final_answer']
-    assert 'CCN' in back['final_answer'] and 'CCO' not in back['final_answer']
-    assert followup_answer(query, [selection], 'other') is None
+                 'activity_position': 1, 'activity_conversion': {'unit': 'μM', 'explain': True}}
+    selection['activity_evidence']['observations'][0]['provenance']['output_digest'] = 'synthetic-output'
+    history = [selection]
+    convert = saved('activity', 'conversion', unit='nM')
+    model = ReadModel(convert, saved('activity', 'conversion', [2], unit='nM'),
+                      saved('activity', 'conversion', [1], unit='nM'))
+    store = SQLiteAgentStateStore(tmp_path / 'unit.sqlite')
+    handler = make_web_handler([], store, model)
+    for question, smiles, value in [(query, 'CCN', '199.5 nM'), ('那第二个呢？', 'CCO', '5.012e+04 nM'),
+                                     ('剩下那个呢？', 'CCN', '199.5 nM')]:
+        answer, _ = turn(handler, question, history, SESSION)
+        assert smiles in answer['content'] and value in answer['content'], answer
+        assert ('需复核' in answer['content']) == (smiles == 'CCN')
+        assert ('CCO' if smiles == 'CCN' else 'CCN') not in answer['content']
+        assert history[-1]['activity_conversion'] == {'unit': 'nM', 'explain': True}
+        assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    assert len(model.calls) == 3 and query in model.calls[0][-1]['content']
+    foreign = read_displayed(WebTurnProjection(query, 'other', [selection]), convert)
+    assert 'CCN' not in foreign['content'] and '199.5' not in foreign['content']
     assert followup_answer(query + ' 再预测 CCC。', [selection], SESSION) is None
-    waiting = followup_answer(query, [{**selection, 'activity_position': None}], SESSION)
-    assert waiting['status'] == 'not_calculated' and '序号或 SMILES' in waiting['final_answer']
-    assert waiting['activity_conversion']['unit'] == 'nM'
+    missing = WebTurnProjection(query, SESSION, [{**selection, 'activity_position': None}])
+    waiting = read_displayed(missing, convert)
+    assert waiting['status'] == 'partial' and '序号或 SMILES' in waiting['content']
+    assert missing.entry['activity_conversion'] == {'unit': 'nM', 'explain': True}
 
 
 @pytest.mark.parametrize('query', [

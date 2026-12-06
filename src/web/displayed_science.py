@@ -117,7 +117,12 @@ def read_prompt(catalog, *, repair=False):
             'A superlative asks for the lowest/highest value, never a difference. If an earlier/replaced table '
             'is requested, always include batch:"previous" and batch_ref with its exact reference, even if the '
             'catalog has no previous table. Otherwise omit batch. Positions use original one-based numbering. '
-            'For an implicit ordinal quote row_ref. Activity conversion uses unit μM or nM. '
+            'For an implicit ordinal quote row_ref. Activity conversion reads the original predicted pIC50 '
+            'in the requested concentration unit (μM or nM). A change of units keeps the selected row. '
+            'Use the destination, including when the source unit is also named. A row-only continuation of '
+            'a conversion keeps previous_conversion.unit. Ask which unit if the destination is unresolved. '
+            'For conversion with a classification/regression explanation include explain:true. '
+            'Leave remaining empty when this completes the question. '
             'rank_consistent uses the entire activity batch, ranks accepted predictions and explains excluded rows. '
             'For other new tasks, changed entities or general explanations return {"route":"new_work"}. '
             'For an ambiguous reference return {"route":"clarify"}.')
@@ -362,6 +367,10 @@ def valid(read, offered):
         return (set(read) == keys | {'field'} and op in ('values', 'lowest', 'highest', 'difference')
                 and read['field'] in offered['fields'] and (op != 'difference' or len(positions) == 2))
     if source == 'activity':
+        if op == 'conversion' and 'explain' in read:
+            if type(read['explain']) is not bool:
+                return False
+            keys.add('explain')
         return (len(positions) <= 1 and (op == 'inspect' and set(read) == keys
                 or op == 'rank_consistent' and not positions and set(read) == keys
                 or op == 'conversion' and set(read) == keys | {'unit'} and read['unit'] in ('nM', 'μM')))
@@ -508,8 +517,16 @@ def read_displayed(projection, read):
             return {'status': view['status'], 'content': view['final_answer'], 'summary_content': view['summary_answer']}
         position = next(iter(positions), offered.get('selected_position') or (1 if len(order) == 1 else 0))
         if op == 'conversion':
-            projection.entry['activity_conversion'] = {'unit': read['unit'], 'explain': False}
+            from .activity_measurement import prediction_unit_matches
+            prior = offered.get('previous_conversion')
+            prior = prior if isinstance(prior, dict) else {}
+            if not prediction_unit_matches(query, read['unit'], prior.get('unit')):
+                return {'status': 'partial', 'content': '请确认目标浓度单位（μM 或 nM）。'}
+            conversion = {'unit': read['unit'], 'explain': read.get('explain', prior.get('explain') is True)}
         if not 1 <= position <= len(order):
+            if op == 'conversion':
+                projection.entry.update(activity_display_order=order, activity_conversion=conversion)
+                projection.entry.pop('activity_position', None)
             if op == 'inspect':
                 projection.entry.update(activity_display_order=order, activity_brief=True)
                 projection.entry.pop('activity_position', None)
@@ -536,7 +553,8 @@ def read_displayed(projection, read):
                     result['status'] = 'partial'
                 result['final_answer'] += '这条模型记录不能证明或排除实验活性，仍需相应靶点的实验验证。'
         else:
-            result = _converted_activity(row, read['unit'], False)
+            projection.entry['activity_conversion'] = conversion
+            result = _converted_activity(row, **conversion)
         return {'status': result['status'], 'content': result['final_answer']}
     context, rows = descriptor_rows(projection)
     if op == 'inspect_quantity':

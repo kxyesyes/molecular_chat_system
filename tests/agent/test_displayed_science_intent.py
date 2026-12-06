@@ -1264,3 +1264,22 @@ def test_activity_inspection_uses_published_focus_and_keeps_its_conversion():
     view = WebTurnProjection(query, SESSION, history)
     assert '序号或 SMILES' in read_displayed(view, saved('activity', 'inspect'))['content']
     assert view.entry['activity_brief'] and view.entry.get('activity_position') is None
+
+
+@pytest.mark.parametrize('question,unit', [
+    ('给选中的那行换成纳摩尔。', 'μM'),
+    ('那第二行也照上面的单位写。', 'nM'),
+    ('用 pM 写这行的预测浓度。', 'nM'),
+    ('不要用 nM，只用微摩尔。', 'nM'),
+])
+def test_activity_read_rejects_an_unbound_unit_without_changing_focus(question, unit):
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_activity_evidence_inspection import SESSION, accepted_snapshot
+    prior = {'activity_evidence': accepted_snapshot(), 'activity_display_order': ['CCN', 'CCO'],
+             'activity_position': 1, 'activity_conversion': {'unit': 'μM', 'explain': True}}
+    view = WebTurnProjection(question, SESSION, [prior])
+    result = read_displayed(view, saved('activity', 'conversion', [2] if '第二' in question else [], unit=unit))
+    assert result['status'] == 'partial' and '单位' in result['content']
+    assert '199.5' not in result['content'] and '50.12' not in result['content']
+    assert view.entry['activity_conversion'] == prior['activity_conversion'] and view.entry['activity_position'] == 1

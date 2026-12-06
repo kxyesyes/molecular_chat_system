@@ -37,11 +37,6 @@ _NAMED_ACTIVITY_BATCH = re.compile(
     r'(?:含\s*(?P<anchor>[A-Za-z0-9@+\-\[\]().=#\\/:%*]+)\s*的\s*)?'
     r'(?P<target>[A-Za-z][A-Za-z0-9_-]*)\s*(?:的)?活性预测(?:结果)?\s*[，,:：]\s*'
     r'(?P<question>.+?)(?:\s*(?:只|仅)使用已有结果[。.!！]?)?\s*', re.I | re.S)
-_CHANGE_CONCENTRATION_UNIT = re.compile(
-    r'\s*(?:能否?|可以|请|那)?(?:把|将)?(?:刚才)?(?:那个|这个)?'
-    r'(?:(?:微摩尔|纳摩尔|[μµun]M)?(?:数值|结果))?(?:帮我)?'
-    r'(?:换算[成为]|换[成为]|改用|换用|用)\s*(?P<unit>微摩尔|纳摩尔|[μµun]M)'
-    r'\s*(?:表示)?(?:吗|呢)?[？?。！!]?\s*', re.I)
 
 
 def comparison_tools(query):
@@ -361,8 +356,14 @@ def _converted_activity(row, unit, explain):
                    if probability is not None else ' 原始活性概率不可用。')
         if (row.get('label_threshold') == LABEL_THRESHOLD
                 and row.get('probability_threshold') == PROBABILITY_THRESHOLD):
-            answer += (f' 分类概率阈值为 {PROBABILITY_THRESHOLD}，回归 pIC50 的活性标签阈值为 {LABEL_THRESHOLD}。'
-                       '分类与回归分别预测；不一致表示两者给出的活性标签不同，具体原因无法由这些结果确定，需复核并以实验验证。')
+            answer += f' 分类概率阈值为 {PROBABILITY_THRESHOLD}，回归 pIC50 的活性标签阈值为 {LABEL_THRESHOLD}。'
+            consistency = row.get('classification_regression_consistent')
+            if consistency is True:
+                answer += '分类和回归按各自阈值得到相同的活性标签。'
+            elif consistency is False:
+                answer += '分类和回归给出的活性标签不一致，具体原因无法由这些结果确定，需复核并以实验验证。'
+            else:
+                answer += '本行缺少可核对的一致性结论。'
         else:
             answer += ' 未提供可验证的阈值信息，无法进一步解释一致性。'
     return {'final_answer': answer, 'status': 'partial' if review else 'completed',
@@ -436,12 +437,7 @@ def followup_answer(query, history, session_id):
             position = batch_reply_position(conversion['position'], current)
     elif owned and last.get('activity_conversion'):
         from .activity_evidence_inspection import batch_reply_position
-        unit_change = _CHANGE_CONCENTRATION_UNIT.fullmatch(query)
-        if unit_change:
-            unit = unit_change['unit']
-            request = {**last['activity_conversion'],
-                       'unit': 'nM' if unit.casefold() in ('nm', '纳摩尔') else 'μM'}
-        elif (position := batch_reply_position(query, current, choices=order)) is not None:
+        if (position := batch_reply_position(query, current, choices=order)) is not None:
             request = last['activity_conversion']
         elif current is None and re.fullmatch(r'[A-Za-z0-9@+\-\[\]().=#\\/:%*]+', query.strip()):
             if _canonical(query.strip()) is not None:

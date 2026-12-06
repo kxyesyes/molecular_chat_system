@@ -98,6 +98,21 @@ def _requested_outputs(text, source):
     return outputs
 
 
+def prediction_unit_matches(query, proposed, previous=None):
+    """Bind a concentration display unit to this question or its retained conversion."""
+    def concentration_text(text):
+        # A predicted IC50 is already a concentration. Spoken units may omit “per litre”.
+        text = re.sub(r'([毫微纳皮])摩尔(?!/升)', r'\1摩尔/升', text)
+        return re.sub(r'\b(micro|nano|milli|pico)molar\b',
+                      lambda m: {'micro': 'μM', 'nano': 'nM', 'milli': 'mM', 'pico': 'pM'}[m[1].lower()],
+                      text, flags=re.I)
+
+    text = concentration_text(query)
+    if _OUTPUT_UNIT.search(text):
+        return proposed in _requested_outputs(text, None)
+    return isinstance(previous, str) and _UNITS.get(concentration_text(previous)) == proposed
+
+
 def measurement_options(query):
     """Present a single explicitly labelled operand to Pi without choosing a user operation."""
     from src.agent.planning.request_parsing import positive_intent_text
