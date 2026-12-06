@@ -590,6 +590,43 @@ def test_viewed_activity_receipt_requires_same_active_trace_owner_and_published_
         assert viewed_activity_entry({**current, 'viewed_activity_batch': {**receipt, **invalid}}, [old], SESSION) is None
 
 
+@pytest.mark.parametrize('with_row', [True, False])
+def test_resume_previous_activity_table_by_relative_order(tmp_path, with_row):
+    from tests.agent.test_activity_evidence_inspection import SESSION
+
+    ref = '此后都以上一批活性表为准'
+    question = ref + ('，第二行换成 nM。' if with_row else '。')
+    read = (saved('activity', 'conversion', [2], unit='nM') if with_row else saved('activity', 'resume'))
+    read.update(batch='previous', batch_ref='上一批', focus_ref=ref)
+    unit = 'nM' if with_row else 'μM'
+    model = ReadModel(read, saved('activity', 'conversion', [1], unit=unit))
+    store = SQLiteAgentStateStore(tmp_path / 'relative.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [_activity_entry('first', 'CCN', 4.3), _activity_entry('previous', 'CCC', 4.8),
+               _activity_entry('latest', 'CCCC', 4.5)]
+    result, _ = run_web_turn(handler, question, history, SESSION)
+    assert '当前' in result['content'] and 'CCC' in result['content'], result
+    if with_row:
+        assert '1.585e+04 nM' in result['content']
+    assert history[-1]['activity_evidence']['trace_id'] == 'previous'
+    next_row, _ = run_web_turn(handler, '那第一项呢？', history, SESSION)
+    assert '`CCC`' in next_row['content'] and unit in next_row['content']
+    assert len(model.calls) == 2
+    assert all(not store.get_tool_executions(turn.trace_id) for turn in handler.web_turns)
+
+
+def test_explicit_current_activity_read_wins_after_a_mention_of_the_previous_batch(tmp_path):
+    from tests.agent.test_activity_evidence_inspection import SESSION
+
+    history = [_activity_entry('older', 'CCN', 4.3), _activity_entry('latest', 'CCCC', 4.5)]
+    model = ReadModel(saved('activity', 'inspect', [2], batch='current', batch_ref='眼前这批'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'current.sqlite'), model)
+    view, frames = run_web_turn(handler, '上一批先放一边，我要眼前这批第二行的原始 pIC50。', history, SESSION)
+    assert '4.5' in view['content'] and '4.3' not in view['content'], view
+    assert history[-1]['activity_evidence']['trace_id'] == 'latest'
+    assert len(model.calls) == 1 and not any(frame.get('tool_result_sequence') for frame in frames)
+
+
 def test_ambiguous_resume_keeps_the_active_table(tmp_path):
     from tests.agent.test_activity_evidence_inspection import SESSION
 

@@ -437,6 +437,22 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                    'choose request_new_work and include the table reference in request_ref. Only when READING '
                    'a recorded result from an explicitly referenced earlier table, add batch:"previous" '
                    'and batch_ref containing the exact reference words from the question. Otherwise omit both.')
+    if ('activity' in catalog and bound_previous) or 'activity' in catalog.get('previous_tables', {}):
+        prompt += (' A temporary read of an earlier activity table does not change focus. If the user explicitly '
+                   'sets that earlier batch as the active table for future turns, add focus_ref quoting the '
+                   'entire focus instruction to the activity read. If both earlier and current tables are mentioned, '
+                   'specify which one the requested value belongs to with batch "current" or "previous" and quote '
+                   'that reference in batch_ref. A table set aside or mentioned for contrast is not the requested table. '
+                   'For a switch alone use operation "resume" '
+                   'with positions [], remaining "", and focus_ref; do not invent a row lookup. For a switch '
+                   'that also asks about a row use a single read_displayed_result decision. Put the row '
+                   'operation, positions, unit (for conversion), and focus_ref in its arguments with remaining:"". '
+                   'Example arguments for a combined switch and conversion: '
+                   '{"source":"activity","batch":"previous","batch_ref":"<older table words>",'
+                   '"focus_ref":"<words setting future focus>","operation":"conversion","positions":[2],'
+                   '"unit":"nM","remaining":""}. Use the actual requested position and unit. '
+                   'Leave the row question out of focus_ref. Never change focus for a hypothetical, negated '
+                   'instruction or one-time read.')
     if bound_previous:
         prompt += (' This catalog contains only the requested historical batch. Reading its rows and rerunning a '
                    'calculation using them are different operations; choose request_new_work for the latter.')
@@ -510,6 +526,21 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if read == {'route': 'clarify'} and (science or card_fields):
         return {'source': 'unresolved_read', 'remaining': ''}
     previous = read.pop('batch', None) if isinstance(read, dict) else None
+    focus = read.pop('focus_ref', None)
+    if (previous is None and not (bound_previous or focus_previous or qualifier) and science == {'activity'}
+            and read.get('source') == 'activity' and 'activity' in catalog.get('previous_tables', {})):
+        # Earlier providers can return a row read without its batch. Preserve their explicit previous-table command.
+        from src.agent.planning.request_parsing import positive_intent_text
+        clauses = [part.strip() for part in re.split(r'[，,；;。！？!?\n]', positive_intent_text(question)) if part.strip()]
+        subject = focus if isinstance(focus, str) else (clauses[0] if len(clauses) == 1 else '')
+        reference = _PREVIOUS_BATCH.search(subject)
+        if reference:
+            previous = 'previous'
+            read.setdefault('batch_ref', reference.group())
+    if focus is not None and (read.get('source') != 'activity' or previous == 'current'
+                              or not (previous == 'previous' or bound_previous or focus_previous)
+                              or not grounded_activity_focus(question, focus)):
+        return {'source': 'unresolved_read', 'remaining': ''}
     if qualifier and not (previous or bound_previous or focus_previous) and read.get('source') in displayed_science.SOURCES:
         return None
     if focus_previous and previous is None and read.get('source') in displayed_science.SOURCES:
@@ -539,6 +570,15 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         if read.get('scope') in (None, 'current'):
             read['scope'] = 'existing'
         read.setdefault('remaining', '')
+        if read.get('operation') == 'resume':
+            if (not focus or read != {'source': 'activity', 'operation': 'resume', 'positions': [],
+                                      'remaining': '', 'scope': 'existing'}
+                    or _remaining_activity_question(question, focus, ref if previous else None)):
+                return {'source': 'unresolved_read', 'remaining': ''}
+            result = {'source': 'resume_activity', 'remaining': ''}
+            if previous and not bound_previous:
+                result['batch'] = previous
+            return result
         if 'position' in read and 'positions' not in read:
             read['positions'] = [read.pop('position')]
         if read['source'] == 'descriptors' and read.get('field') == 'identity' and read.get('operation') in (None, 'identity'):
@@ -615,6 +655,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                 return {'source': 'unresolved_read', 'remaining': ''}
         if previous and not bound_previous:
             read['batch'] = previous
+        if focus:
+            read['resume_activity'] = True
         if displayed_science.FRESH.search(positive_intent_text(read_part)):
             if reserve_review is None:
                 return None
@@ -712,8 +754,17 @@ def read_result(projection, read, *, enable_tools, resolve_selection=None):
         projection._retain_acknowledged_results()
         return {'status':'partial', 'content': ('没有可核对的上一批记录。' if source == 'missing_batch'
                 else '请确认要读哪一份结果、哪一项或哪个字段。'), 'awaiting_read_clarification': True}
+    resume = source == 'resume_activity' or (source == 'activity' and read.pop('resume_activity', False))
+    if resume and (not projection.history or not projection.history[-1].get('activity_display_order')):
+        return {'status': 'partial', 'content': '无法核对该活性批次的原始展示顺序。'}
+    if source == 'resume_activity':
+        projection.resume_activity_requested = True
+        return {'status': 'completed', 'content': ''}
     if source in displayed_science.SOURCES:
-        return displayed_science.read_displayed(projection, read)
+        result = displayed_science.read_displayed(projection, read)
+        if resume and getattr(projection, 'read_activity_trace', None):
+            projection.resume_activity_requested = True
+        return result
     if source == 'rank_list':
         pointer = projection.history[-1].get('reverse_target_evidence')
         content = projection.reverse_boundary.render_prefix(pointer, session_id=projection.session_id,
@@ -804,10 +855,7 @@ async def choose_activity_batch(model, mode, question, references, viewed=False,
     scope = selected.get('scope')
     focus = selected.get('focus_ref')
     if scope in ('resume', 'resume_viewed'):
-        from src.agent.planning.request_parsing import positive_intent_text
-        if (not isinstance(focus, str) or not focus.strip() or question.count(focus) != 1
-                or focus not in positive_intent_text(question) or _CONDITION.search(question)
-                or displayed_science.FRESH.search(focus)):
+        if not grounded_activity_focus(question, focus):
             return None
         if scope == 'resume_viewed':
             if not viewed or set(selected) != {'scope', 'focus_ref'} or activity_batch_entities(focus):
@@ -845,6 +893,14 @@ async def choose_activity_batch(model, mode, question, references, viewed=False,
                     absent_anchors=sorted(absent_anchors), absent_target=bool(other), latest=bool(latest))
     row_question = _remaining_activity_question(question, ref, focus)
     return (row_question, entities, scope == 'resume') if row_question or scope == 'resume' else None
+
+
+def grounded_activity_focus(question, focus):
+    from src.agent.planning.request_parsing import positive_intent_text
+
+    return (isinstance(focus, str) and bool(focus.strip()) and question.count(focus) == 1
+            and focus in positive_intent_text(question) and not _CONDITION.search(question)
+            and not displayed_science.FRESH.search(focus))
 
 
 def _remaining_activity_question(question, *quotes):

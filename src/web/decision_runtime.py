@@ -1986,7 +1986,10 @@ class WebDecisionRuntime:
                                               repair_admet_refs, unbound_admet_fields)
                 card = envelope.selection is not None or envelope.reference is not None
                 read_question, next_action = independent_read_clause(envelope.query)
-                historical = not card and previous_batch_requested(read_question)
+                # When both activity tables have receipts, Pi can distinguish selecting a table
+                # from merely mentioning it. Older single-table records retain the explicit lookup.
+                activity_tables = current_receipt and set(initial_catalog) == {'activity'} and 'activity' in previous_tables
+                historical = not (card or activity_tables) and previous_batch_requested(read_question)
                 read_projection = ((prior_projection or prior_catalog_projection(projection, activity_history))
                                    if historical else projection)
                 catalog = (available_reads(read_projection, separate_action=bool(next_action))
@@ -2140,7 +2143,7 @@ class WebDecisionRuntime:
                                     worker_owner=turn.worker_owner)
                     if read is None and followup is None:
                         read = await resolve_read(read_question, catalog,
-                            needs_verified=protected_read or bool(named_activity and historical))
+                            needs_verified=protected_read or bool((named_activity or viewed_activity) and historical))
                     selected = None
                     if card_fields and read and read['source'] in ('selected_card', 'repeat_focused_properties'):
                         selected = await settle_owned_call(lambda: resolve_selection(envelope.query, conditional_goal=True),
@@ -2186,9 +2189,7 @@ class WebDecisionRuntime:
                             read['remaining'] = next_action
                         if historical:
                             projection._retain_acknowledged_results()
-                        if read['source'] == 'resume_activity':
-                            followup = {'status': 'completed', 'content': ''}
-                        elif read['source'] == 'selected_card':
+                        if read['source'] == 'selected_card':
                             from .displayed_science import read_card_fields
                             followup = await settle_owned_call(lambda: read_card_fields(read_projection,
                                 selected.canonical_smiles, read['fields']), worker_owner=turn.worker_owner)
@@ -2225,7 +2226,7 @@ class WebDecisionRuntime:
                                 break
                             turn.selection_model_requests += 1
                             next_read = await resolve_read(tail, next_catalog, needs_verified=True)
-                            if next_read['source'] not in SOURCES | {'unresolved_read', 'missing_batch'}:
+                            if next_read['source'] not in SOURCES | {'unresolved_read', 'missing_batch', 'resume_activity'}:
                                 break
                             historical = next_read.pop('batch', None) == 'previous'
                             if historical:
@@ -2240,10 +2241,11 @@ class WebDecisionRuntime:
                                 projection.entry.update({k: v for k, v in next_view.entry.items()
                                                          if k not in ('user', 'agent_used')})
                             read = next_read
-                        if (historical and prior_projection and (read['source'] == 'resume_activity'
+                        if (historical and prior_projection and (getattr(prior_projection, 'resume_activity_requested', False)
                                 or getattr(prior_projection, 'read_activity_trace', None))):
                             from .result_readback import retain_activity_view
-                            notice = retain_activity_view(projection, prior_projection, resume=resume_activity)
+                            notice = retain_activity_view(projection, prior_projection,
+                                resume=resume_activity or getattr(prior_projection, 'resume_activity_requested', False))
                             if notice:
                                 for key in ('content', 'summary_content'):
                                     if key in followup:
