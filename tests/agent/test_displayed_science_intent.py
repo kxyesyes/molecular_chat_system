@@ -448,14 +448,26 @@ def test_no_recalculation_reads_previous_activity_batch_in_its_display_order(tmp
     assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
+def test_named_activity_reference_cannot_select_part_of_a_structure():
+    import asyncio
+    from src.web.result_readback import choose_activity_batch, named_activity_options
+
+    query = '含 NCC 的那份表第二行的浓度是多少？'
+    options = named_activity_options(query)
+    model = ReadModel({'scope': 'named', 'reference': 'CC 的那份表', 'absent': []})
+    result = asyncio.run(choose_activity_batch(model, 'native', query, options,
+        timeout_seconds=5, max_tokens=200, input_budget={'max_chars': 16000, 'history_max_chars': 0, 'history': []}))
+    assert options and result is None
+
+
 def test_explicit_reprediction_is_not_offered_as_a_historical_batch():
     from src.web.result_readback import named_activity_options
 
     assert not named_activity_options('重新预测 NCC 对 BuChE 的活性，然后显示第二项。')
 
 
-@pytest.mark.parametrize('prefix', [True, False])
-def test_read_named_activity_batch_uses_its_original_order_without_switching_focus(tmp_path, prefix):
+@pytest.mark.parametrize('layout', ['prefix', 'suffix', 'inline'])
+def test_read_named_activity_batch_uses_its_original_order_without_switching_focus(tmp_path, layout):
     from src.agent.evidence_followup import accepted_activity_evidence
     from tests.agent.test_activity_evidence_inspection import SESSION
     from tests.agent.test_browser_evidence_followup import accepted_result, prediction
@@ -473,12 +485,16 @@ def test_read_named_activity_batch_uses_its_original_order_without_switching_foc
 
     ref = '我记得有份 BuChE 的表里收了 NCC'
     row_question = '里面第二个候选折成 nM 是多少'
-    question = ref + '，' + row_question + '？' if prefix else row_question + '？' + ref + '。'
+    question = {'prefix': ref + '，' + row_question + '？', 'suffix': row_question + '？' + ref + '。',
+                'inline': ref + row_question + '？'}[layout]
     generic = '之前给 BuChE 算的那份'
+    exclusions = '没收 CCN 和 CCCC 的 BuChE 活性表'
     history = [entry('oldest', 'CCN', 4.3), entry('middle', 'CCC', 4.8),
                entry('foreign', 'CCN', 6.0, 'elsewhere'), entry('latest', 'CCCC', 4.5)]
-    model = ReadModel({'scope': 'named', 'reference': ref}, saved('activity', 'conversion', [2], unit='nM'),
-                      saved('activity', 'conversion', [1], unit='μM'), {'scope': 'named', 'reference': generic})
+    model = ReadModel({'scope': 'named', 'reference': ref, 'absent': []}, saved('activity', 'conversion', [2], unit='nM'),
+                      saved('activity', 'conversion', [1], unit='μM'), {'scope': 'named', 'reference': generic, 'absent': []},
+                      {'scope': 'named', 'reference': exclusions, 'absent': ['CCN', 'CCCC']},
+                      saved('activity', 'conversion', [2], unit='nM'))
     store = SQLiteAgentStateStore(tmp_path / 'named.sqlite')
     handler = make_web_handler([], store, model)
     old, _ = run_web_turn(handler, question, history, SESSION)
@@ -490,7 +506,10 @@ def test_read_named_activity_batch_uses_its_original_order_without_switching_foc
     ambiguous, _ = run_web_turn(handler, generic + '，第二项怎么判的？', history, SESSION)
     assert '多个' in ambiguous['content'] and '0.1995' not in ambiguous['content']
     assert history[-1]['activity_evidence']['trace_id'] == 'latest'
-    assert len(model.calls) == 4
+    excluded, _ = run_web_turn(handler, exclusions + '第二行折成 nM 是多少？', history, SESSION)
+    assert 'CCO' in excluded['content'] and '1.585e+04 nM' in excluded['content'], excluded
+    assert history[-1]['activity_evidence']['trace_id'] == 'latest'
+    assert len(model.calls) == 6
     assert all(not store.get_tool_executions(t.trace_id) for t in handler.web_turns)
 
 

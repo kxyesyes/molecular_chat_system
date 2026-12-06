@@ -2098,15 +2098,15 @@ class WebDecisionRuntime:
                         return candidate or ({'source':'unresolved_read','remaining':''} if needs_verified or absent else None)
                     if named_activity:
                         from .result_readback import choose_activity_batch
-                        ref = None
+                        selected_batch = None
                         if self._reserve_display_review(turn):
-                            ref = await self._literature_model_request(handler, turn, choose_activity_batch, read_question,
-                                list(named_activity), timeout_seconds=20, max_tokens=200)
-                        if ref is None:
+                            selected_batch = await self._literature_model_request(handler, turn, choose_activity_batch,
+                                read_question, named_activity, timeout_seconds=20, max_tokens=200)
+                        if selected_batch is None:
                             read = {'source': 'unresolved_read', 'remaining': ''}
-                        elif ref:
+                        elif selected_batch:
                             from src.agent.evidence_followup import locate_activity_batch
-                            row_question, constraints = named_activity[ref]
+                            row_question, constraints = selected_batch
                             entry, message = locate_activity_batch(activity_history, envelope.session_id, **constraints)
                             if entry is None:
                                 read = {'source': 'activity_batch_unavailable', 'remaining': '', 'message': message}

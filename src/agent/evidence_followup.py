@@ -381,12 +381,14 @@ def named_activity_request(query):
         return name
 
 
-def locate_activity_batch(history, session_id, *, target=None, anchors=(), latest=False):
+def locate_activity_batch(history, session_id, *, target=None, anchors=(), absent_anchors=(), absent_target=False,
+                          latest=False):
     """Bind an explicit batch identity to one published trace owned by this session."""
     from src.target_identifiers import canonical_target_identifier
 
     target_id = canonical_target_identifier(target) or (target.casefold() if target else None)
     anchor_ids = {_canonical(value) for value in anchors}
+    excluded_ids = {_canonical(value) for value in absent_anchors}
     matches = {}
     for entry in reversed(history or ()):
         record = entry.get('activity_evidence')
@@ -394,17 +396,21 @@ def locate_activity_batch(history, session_id, *, target=None, anchors=(), lates
         if not (session_id and isinstance(record, dict) and record.get('session_id') == session_id
                 and record.get('trace_id') and isinstance(order, (list, tuple)) and order):
             continue
-        if anchor_ids and (None in anchor_ids or not anchor_ids.issubset({_canonical(value) for value in order})):
-            continue
+        if anchor_ids or excluded_ids:
+            identities = {_canonical(value) for value in order}
+            if None in identities or not anchor_ids.issubset(identities) or excluded_ids.intersection(identities):
+                continue
         observations = record.get('observations')
         if not isinstance(observations, list) or len(observations) != 1 or not isinstance(observations[0], dict):
             continue
         rows = observations[0].get('data')
         if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
             continue
-        if target_id and any((canonical_target_identifier(row.get('requested_target'))
-                or str(row.get('requested_target')).casefold()) != target_id for row in rows):
-            continue
+        if target_id:
+            row_targets = {canonical_target_identifier(row.get('requested_target'))
+                           or str(row.get('requested_target') or '').casefold() for row in rows}
+            if '' in row_targets or (target_id in row_targets if absent_target else row_targets != {target_id}):
+                continue
         matches.setdefault(record['trace_id'], entry)
         if latest:
             break

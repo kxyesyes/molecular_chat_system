@@ -767,12 +767,17 @@ async def choose_activity_batch(model, mode, question, references, *, timeout_se
               'new predictions, reruns, questions about the current table, example molecules and general questions. '
               'A clause asking to perform work is an instruction, not the name of a table. Only if the user '
               'refers to a previously produced batch by its target or by a molecule it contained, return '
-              '{"scope":"named","reference":"<one exact supplied phrase>"}. Choose it even if several '
+              '{"scope":"named","reference":"<exact quote describing the batch>","absent":[]}. '
+              'List in absent every molecule or target that the user says was ABSENT from that batch; '
+              'copy its literal identifier from the quote. All other identities in the quote must be present. '
+              'For a table without compound X, absent must contain X. Copy just the batch description '
+              'from a supplied passage. Leave out the question about the row even when there is no punctuation '
+              'between them. Choose the named scope even if several '
               'batches may match or it may be missing; the server checks that. The molecule identifying the '
               'table may differ from the requested row. For a question about a row of the current table, '
               'a relative previous table, an example, or a request for a new calculation, choose ordinary. Use clarify only for ambiguous intent. '
               'Return a single decision with version "1", action "tool", tool_name "select_activity_batch", '
-              'arguments {"scope":"ordinary"}, {"scope":"named","reference":"<verbatim phrase>"} or '
+              'arguments {"scope":"ordinary"}, {"scope":"named","reference":"<verbatim batch description>","absent":[...]} or '
               '{"scope":"clarify"}, and a short purpose. Do not answer the scientific question or ask for inputs.')
     if contains_secret_material(question):
         return None
@@ -781,38 +786,61 @@ async def choose_activity_batch(model, mode, question, references, *, timeout_se
         review_tool='select_activity_batch')
     if selected == {'scope': 'ordinary'}:
         return ''
-    if (isinstance(selected, dict) and set(selected) == {'scope', 'reference'} and selected['scope'] == 'named'
-            and isinstance(selected['reference'], str) and selected['reference'] in references):
-        return selected['reference']
-    return None
+    if not (isinstance(selected, dict) and set(selected) == {'scope', 'reference', 'absent'}
+            and selected['scope'] == 'named' and isinstance(selected['reference'], str)):
+        return None
+    ref = selected['reference'].strip()
+    if not 0 < len(ref) <= 120 or question.count(ref) != 1:
+        return None
+    entities = activity_batch_entities(ref)
+    if not entities:
+        return None
+    # A substring of a SMILES or target ID must never identify a different batch.
+    if not any(ref in text and (not entities['target'] or entities['target'] == original['target'])
+               and set(entities['anchors']).issubset(original['anchors']) for text, original in references.items()):
+        return None
+    from src.target_identifiers import canonical_target_identifier
+    absent = selected['absent']
+    if not isinstance(absent, list) or any(not isinstance(value, str) or not value or value not in ref for value in absent):
+        return None
+    absent_anchors = set(absent).intersection(entities['anchors'])
+    other = set(absent) - absent_anchors
+    if other and (not entities['target'] or any(canonical_target_identifier(word) != entities['target'] for word in other)):
+        return None
+    entities.update(anchors=[value for value in entities['anchors'] if value not in absent_anchors],
+                    absent_anchors=sorted(absent_anchors), absent_target=bool(other))
+    before, _, after = question.partition(ref)
+    punctuation = ' ，,；;。！？!?：:\t\n'
+    row_question = ' '.join(part for part in (before.strip(punctuation), after.strip(punctuation)) if part)
+    return (row_question, entities) if row_question else None
 
 
-def named_activity_options(question):
-    """Offer literal table descriptions with their entity constraints and the remaining row question."""
+def activity_batch_entities(text):
     from src.agent.planning.request_parsing import positive_intent_text
     from src.target_identifiers import target_mentions
     from .default_tool_selection import selection_subjects
 
-    question = question.strip()
+    positive = positive_intent_text(text)
+    if displayed_science.FRESH.search(positive):
+        return None
+    targets = target_mentions(text)
+    if len(targets) > 1 or target_mentions(positive) != targets:
+        return None
+    anchors = [value for key, value in selection_subjects(text, for_read=True).items() if key.startswith('smiles:')]
+    if targets or anchors:
+        return {'target': next(iter(targets), None), 'anchors': anchors}
+    return None
+
+
+def named_activity_options(question):
+    """Offer text containing an explicit entity; Pi can quote a batch description inside it."""
+    from .molecular_row_readback import has_row_reference
+
     parts = [part.strip() for part in re.split(r'[，,；;。！？!?：:\n]+', question) if part.strip()]
-    options = {}
-    if len(parts) < 2:
-        return options
-    for ref in dict.fromkeys((parts[0], parts[-1])):
-        if len(ref) > 120:
-            continue
-        positive = positive_intent_text(ref)
-        if displayed_science.FRESH.search(positive):
-            continue
-        targets = target_mentions(ref)
-        subjects = selection_subjects(ref, for_read=True)
-        anchors = [value for key, value in subjects.items() if key.startswith('smiles:')]
-        if len(targets) > 1 or not (targets or anchors) or target_mentions(positive) != targets:
-            continue
-        row_question = (question[len(ref):] if ref == parts[0] else question[:question.rfind(ref)])
-        row_question = row_question.strip(' ，,；;。！？!?：:\t\n')
-        options[ref] = (row_question, {'target': next(iter(targets), None), 'anchors': anchors})
-    return options
+    if not parts or (len(parts) == 1 and not has_row_reference(question)):
+        return {}
+    return {text: entities for text in dict.fromkeys((parts[0], parts[-1]))
+            if (entities := activity_batch_entities(text))}
 
 
 def prior_catalog_projection(projection, history):
