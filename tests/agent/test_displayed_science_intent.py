@@ -1212,7 +1212,8 @@ def test_verified_comparison_with_an_independent_structure_reaches_pi_intact(tmp
             if '"review_descriptor_display"' in messages[0]['content']:
                 return await ReadModel({'extrema': [{'clause': 0, 'field': 'molecular_weight', 'order': 'min'}]}
                                        ).decide(messages, **kwargs)
-            if 'Immutable result requirements' not in messages[0]['content']:
+            if 'previous_descriptor_record' in messages[-1]['content']:
+                # An origin lookup is a separate intent from a comparison of two recorded values.
                 return await ReadModel({}).decide(messages, **kwargs)
             return await super().decide(messages, **kwargs)
 
