@@ -40,13 +40,14 @@ def extremum_basis(text, field, order):
     return True if len(metrics) == 1 else None
 
 
-async def verify_extrema(model, mode, question, requests, *, reserve, timeout_seconds, max_tokens, input_budget):
+async def verify_extrema(model, mode, question, requests, *, reserve, timeout_seconds, max_tokens, input_budget, previous_goal=None):
     checks = [extremum_basis(r['request_ref'], r['field'], r['order']) for r in requests]
     if False in checks:
         return False
     if all(checks):
         return True
-    if timeout_seconds <= 0 or contains_secret_material(question) or (reserve is not None and not reserve()):
+    if (timeout_seconds <= 0 or contains_secret_material(question) or previous_goal and contains_secret_material(previous_goal)
+            or reserve is not None and not reserve()):
         return False
     clauses = list(dict.fromkeys(r['request_ref'] for r in requests))
     from .displayed_science import FIELDS
@@ -60,7 +61,13 @@ async def verify_extrema(model, mode, question, requests, *, reserve, timeout_se
               'criterion. A hypothetical statement about a candidate does not itself ask for a winner. '
               'For calculated logP, more hydrophobic means higher logP and less hydrophobic means lower logP. '
               'For a list, difference, illustration, or an excluded or ambiguous ranking return an empty array.')
-    content = json.dumps({'question': question, 'clauses': clauses}, ensure_ascii=False)
+    payload = {'question': question, 'clauses': clauses}
+    if previous_goal is not None:
+        payload['previous_goal'] = previous_goal
+        prompt += (' The question revises the previous goal. Infer an implicit measure from that context. '
+                   'Selecting a row for a subsequent check also requests an extreme. Determine the direction '
+                   'from the current instruction even when it differs from the previous one.')
+    content = json.dumps(payload, ensure_ascii=False)
     try:
         response = await asyncio.wait_for(ModelProviderAdapter(model, mode).request(
             [{'role': 'user', 'content': content}], timeout_seconds,

@@ -112,11 +112,10 @@ async def propose_descriptor_goal(model, mode, clauses, record, *, timeout_secon
 
 
 def comparison_rule_inputs(question, reviewed_subjects, plan):
-    from .default_tool_selection import all_rule_subjects_requested, eligible_default_question, requests_ranked_rule_check
+    from .default_tool_selection import eligible_default_question
     if plan.missing_capabilities != ('metric:unreviewed',):
         if (plan.required_tools != ('property_calculator', 'drug_likeness_assessment')
-                or plan.metrics not in (('mw',), ('logp',)) or not plan.smiles or '\n' not in plan.smiles
-                or requests_ranked_rule_check(question) or all_rule_subjects_requested(question)):
+                or plan.metrics not in (('mw',), ('logp',)) or not plan.smiles or '\n' not in plan.smiles):
             return None
         clauses = request_clauses(question)
         if not any('drug_likeness_assessment' in named_analysis_tools(c) for c in clauses[1:]):
@@ -124,7 +123,7 @@ def comparison_rule_inputs(question, reviewed_subjects, plan):
     tools = set(named_analysis_tools(question))
     if ('drug_likeness_assessment' not in tools or tools - {'property_calculator', 'drug_likeness_assessment'}
             or not eligible_default_question(question) or positive_intent_text(question).strip() != question.strip()
-            or preview_requested(question) or threshold_request(question)):
+            or threshold_request(question)):
         return None
     subjects = selection_subjects(question) if reviewed_subjects is None else reviewed_subjects
     if len(subjects) >= 2 and all(key.startswith('smiles:') for key in subjects):
@@ -141,9 +140,10 @@ async def review_comparison_steps(model, mode, question, input_text, rows, reser
     prompt = ('Does the complete request ask for a comparison of one property across all supplied molecules, '
               'followed by a molecular rule check now? If so return version 1, action tool, tool_name '
               'review_comparison_steps, a short purpose and arguments with exactly '
-              '{rules_clause, order}. Copy the entire final action verbatim from its verb through the end, '
+              '{rules_clause, order}. Copy the entire final clause through the end, including subjects or qualifications before its verb, '
               'including every modifier and punctuation, excluding the connecting conjunction. Use min/max '
-              'for a check only on the extreme of the measured property, or all for a check on every input. '
+              'for a single extreme, min_ties/max_ties when every row sharing the extreme is explicitly requested, '
+              'or all when every input is checked regardless of its measured value. '
               'Return {} for a different task, extra measurements, separate subjects, a preview, an unspecified '
               'or conditional instruction, or a later choice. Do not supply molecules, values or a winner. '
               'For example the complete decision is {"version":"1","action":"tool","tool_name":"review_comparison_steps",'
@@ -155,7 +155,7 @@ async def review_comparison_steps(model, mode, question, input_text, rows, reser
         return None
     clause, order = proposal['rules_clause'], proposal['order']
     punctuation = ' \t\r\n。.!！?？'
-    if not isinstance(clause, str) or order not in ('min', 'max', 'all'):
+    if not isinstance(clause, str) or order not in ('min', 'max', 'min_ties', 'max_ties', 'all'):
         return None
     suffix = clause.strip().rstrip(punctuation)
     body = question.rstrip(punctuation)
@@ -178,12 +178,16 @@ async def review_comparison_steps(model, mode, question, input_text, rows, reser
     if not reserve():
         return None
     choice = await review_rule_subject(model, mode, question, clause, **limits)
-    if not choice or choice['scope'] != ('all' if order == 'all' else 'comparison'):
+    if not choice or (order == 'all') != (choice['scope'] == 'all'):
         return None
     if order == 'all':
         return compiler.with_batch_rule_check(question, table), None
     field = 'molecular_weight' if table.metrics == ('mw',) else 'logp'
+    order, _, ties = order.partition('_')
     criterion = {'field': field, 'order': order, 'request_ref': choice['quote']}
     if not await verify_extrema(model, mode, question, [criterion], reserve=reserve, **limits):
         return None
-    return table, dict(field=field, order=order, smiles=rows)
+    dependency = dict(field=field, order=order, smiles=rows)
+    if ties and choice['scope'] == 'all_matches':
+        dependency['include_ties'] = True
+    return table, dependency

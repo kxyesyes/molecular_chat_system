@@ -169,6 +169,10 @@ def test_default_chat_runs_only_the_conditional_readonly_steps(actual_app, quest
             current = json.loads(payload['messages'][-1]['content'])
             def tool(name, arguments):
                 return dict(version='1', action='tool', tool_name=name, arguments=arguments, purpose='分析此问题')
+            if 'comparison_fields' in current:
+                return tool('review_comparison_steps', {'rules_clause': question.split('，')[-1], 'order': 'min'})
+            if 'rules_clause' in current:
+                return tool('select_rule_subject', {'scope': 'comparison', 'quote': '较轻的那个'})
             if 'subjects' in current:
                 assert current['required_decision'] == 'rank_then_check', 'The first lookup alone cannot answer this goal'
                 return tool('plan_goal', {'dependency': {
@@ -217,7 +221,15 @@ def test_conditional_chat_requires_a_bound_observation_before_planning(actual_ap
 
 def test_comparing_weight_then_checking_both_runs_rules_on_both_in_order(actual_app):
     async def scenario():
-        async with actual_app(ordinary_policy=None) as bundle:
+        async def decide(payload):
+            current = json.loads(payload['messages'][-1]['content'])
+            if 'comparison_fields' in current:
+                name, arguments = 'review_comparison_steps', {'rules_clause': '再对两者分别做 Lipinski 规则检查。', 'order': 'all'}
+            else:
+                assert 'rules_clause' in current
+                name, arguments = 'select_rule_subject', {'scope': 'all', 'quote': '两者'}
+            return dict(version='1', action='tool', tool_name=name, arguments=arguments, purpose='理解检查范围')
+        async with actual_app(ordinary_policy=None, respond=decide) as bundle:
             async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as ws:
                 await ws.ready()
                 result = result_of(await ws.turn(dict(
@@ -238,6 +250,9 @@ def test_comparing_weight_then_checking_both_runs_rules_on_both_in_order(actual_
      'apply Lipinski to the heavier one?', 'the heavier one', 'comparison', 'max', ['CCO']),
     ('Compare the molecular weights of CCN and CCO and apply Lipinski to both.',
      'apply Lipinski to both.', 'both', 'all', 'all', ['CCN', 'CCO']),
+    ('Compare logP for CCN and CCO; run Lipinski on all candidates that share the highest logP.',
+     'run Lipinski on all candidates that share the highest logP.', 'all candidates that share the highest logP',
+     'all_matches', 'max_ties', ['CCO']),
     ('Compare logP for CCN and CCO; run Lipinski only on whoever has the higher logP.',
      'run Lipinski only on whoever has the higher logP.', 'whoever has the higher logP', 'comparison', 'max', ['CCO']),
 ])
@@ -256,7 +271,7 @@ def test_fresh_comparison_binds_later_rules_to_the_requested_subject(actual_app,
                 return tool('select_rule_subject', {'scope':scope, 'quote':object_text})
             if 'clauses' in args:
                 field = 'logp' if 'logP' in question else 'molecular_weight'
-                return tool('review_descriptor_display', {'extrema': [{'clause': 0, 'field': field, 'order': order}]})
+                return tool('review_descriptor_display', {'extrema': [{'clause': 0, 'field': field, 'order': order.split('_')[0]}]})
             observations = args['observations']
             steps = [dict(tool_name='property_calculator', arguments={'smiles':table})]
             if observations:

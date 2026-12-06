@@ -105,9 +105,9 @@ the bound rows; use exactly those SMILES in order for an authorized rule check. 
 to preview needs only the property receipt. When the user authorizes execution after a preview, keep the
 previous_condition metric, operator, threshold and unit and change action to drug_likeness_assessment.
 If rule_dependency is present, first request property_calculator for its complete ordered SMILES batch. After its
-verified observation arrives, propose drug_likeness_assessment for the single row
-selected by its field and min/max order. Compare raw_properties when available; only a tie at the available
-precision requires asking which molecule to use. Send just steps
+verified observation arrives, propose drug_likeness_assessment for the extreme selected by its field and min/max order.
+Compare raw_properties when available. If include_ties is true, check every row sharing that raw extreme in original
+input order. Otherwise ask which molecule to use when the extreme is tied. Send just steps
 while this dependency remains bound. If you repeat dependency, keep its field, order and ordered subjects unchanged.
 If review_rule_subjects is present, bind the user's current ranking request to those verified subjects. In the same plan_goal
 arguments as steps include dependency: {"field":"molecular_weight" or "logp","order":"min" or "max",
@@ -745,14 +745,15 @@ class _GoalRun:
             raise ValueError('本批性质计算未完成，无法确定应检查哪个候选。')
         rows = observation['facts']
         field = dependency['field']
-        values = raw_descriptor_values(rows, field)
+        raw_values = raw_descriptor_values(rows, field)
+        values = raw_values
         if values is None:
             if field == 'logp':
                 raise ValueError('本批记录缺少原始 logP，请指定要检查的候选或重新计算性质。')
             values = [row[field] for row in rows]
         extreme = min(values) if dependency['order'] == 'min' else max(values)
         winners = [row['smiles'] for row, value in zip(rows, values) if value == extreme]
-        if len(winners) != 1:
+        if len(winners) != 1 and not (dependency.get('include_ties') and raw_values is not None):
             raise ValueError('候选的比较值并列，请指定要做类药规则检查的分子。')
         if rules[0].arguments['smiles'] != winners:
             raise ValueError('拟检查的候选与本批性质结果不一致，请核对要使用的分子。')
@@ -822,7 +823,7 @@ class _GoalRun:
         return {'content': json.dumps({'status': status}), 'terminate': True}
 
     def _plan_requirements(self):
-        from .default_tool_selection import all_rule_subjects_requested, requested_goal_checks, requests_ranked_rule_check, selection_subjects
+        from .default_tool_selection import requested_goal_checks, requests_ranked_rule_check, selection_subjects
         from src.agent.scientific_session.web_requirements import named_analysis_tools
         selection = self.selection if self.state.revision == 1 else None
         text = selection['goal'] if selection else self.state.goal
@@ -858,8 +859,45 @@ class _GoalRun:
         batch = self.required_checks.get('property_calculator', [])
         self.offered_rule_subjects = (
             {f'smiles:{i}': value for i, value in enumerate(batch, 1)}
-            if len(batch) >= 2 and batch == self.required_checks.get('drug_likeness_assessment')
-            and not all_rule_subjects_requested(text) else {})
+            if len(batch) >= 2 and batch == self.required_checks.get('drug_likeness_assessment') else {})
+
+    async def _review_revised_rule(self, rule, subjects):
+        """Verify a new goal's rule scope before releasing the previous ranking."""
+        from .default_tool_selection import bind_rule_slots
+        from .descriptor_display_intent import verify_extrema
+        from .result_readback import review_rule_subject
+
+        revision = self.state.revision
+        def reserve():
+            if (self.state.model_requests >= self.model_budget or self.state.revision != revision
+                    or self.cancelled() or time.monotonic() >= self.deadline):
+                return False
+            self.state.model_requests += 1
+            return True
+
+        question = self.state.goal
+        timeout = min(30, self.deadline - time.monotonic())
+        if timeout <= 0 or not reserve():
+            raise ValueError('尚未核对新目标中规则检查的范围。')
+        limits = dict(timeout_seconds=timeout, max_tokens=400,
+                      input_budget={'max_chars': self.input_limit, 'history_max_chars': 0, 'history': []})
+        model, mode = self.provider.model, self.provider.mode
+        scope = await review_rule_subject(model, mode, question, question, **limits)
+        if scope is None or (scope['scope'] == 'all') != (rule is None):
+            raise ValueError('请确认新目标要求检查全部候选，还是只检查某一端的候选。')
+        if rule is None:
+            return None
+        slots = [slot for slot in subjects if slot.startswith('smiles:')]
+        if isinstance(rule, dict) and rule.get('subject_ids') == [subjects[slot] for slot in slots]:
+            rule = {**rule, 'subject_ids': slots}
+        bound = bind_rule_slots(rule, subjects)
+        criterion = dict(field=bound['field'], order=bound['order'], request_ref=scope['quote'])
+        if not await verify_extrema(model, mode, question, [criterion], reserve=reserve,
+                                    previous_goal=self.state.user_texts[-2], **limits):
+            raise ValueError('新计划中的性质或排序方向与当前请求不一致。')
+        if scope['scope'] == 'all_matches':
+            bound['include_ties'] = True
+        return bound
 
     def _review_rule_scope(self):
         return (self.rule_goal != self.state.goal.strip()
@@ -1141,11 +1179,26 @@ class _GoalRun:
                 subjects = self.review_subjects if reviewing else self.offered_rule_subjects
                 query = self.review_query if reviewing else self.state.goal
                 try:
-                    dependency = bind_rule_dependency(args.pop('dependency'), subjects, query)
-                    if dependency is None and requests_ranked_rule_check(query):
-                        raise ValueError('请选择比较的性质和方向，再对符合条件的候选检查规则。')
-                except ValueError as exc:
-                    return self._revise_rank_plan(str(exc))
+                    rule = args.pop('dependency')
+                    planned = args.get('steps')
+                    proposes_rules = isinstance(planned, list) and any(isinstance(step, dict)
+                        and step.get('tool_name') == 'drug_likeness_assessment' for step in planned)
+                    if reviewing and revision > 1 and (rule is not None or proposes_rules
+                            or 'drug_likeness_assessment' in self.required_checks):
+                        remaining = min(30, self.deadline - time.monotonic())
+                        dependency = await asyncio.wait_for(self._review_revised_rule(rule, subjects), remaining)
+                        self._check_cancel()
+                        if self.state.revision != revision:
+                            return {'content': 'Goal revised.'}
+                    else:
+                        dependency = bind_rule_dependency(rule, subjects, query)
+                        if dependency is None and requests_ranked_rule_check(query):
+                            raise ValueError('请选择比较的性质和方向，再对符合条件的候选检查规则。')
+                except (asyncio.TimeoutError, ValueError) as exc:
+                    self._check_cancel()
+                    if self.state.revision != revision:
+                        return {'content': 'Goal revised.'}
+                    return self._revise_rank_plan(str(exc) or '尚未核对新目标的规则检查范围。')
                 self.rule_dependency = dependency
                 self.rule_goal = self.state.goal.strip()
                 self.rule_subjects = subjects
@@ -1158,7 +1211,10 @@ class _GoalRun:
                 if isinstance(echoed, dict) and 'display_order' in echoed:
                     rank['display_order'] = rule.get('display_order', 'input')
                 slots = [f'smiles:{i}' for i in range(1, len(rule['smiles']) + 1)]
-                if echoed not in (rule, {**rank, 'subject_ids': slots}, {**rank, 'subject_ids': rule['smiles']}):
+                if isinstance(echoed, dict) and 'include_ties' in echoed and echoed['include_ties'] is rule.get('include_ties', False):
+                    echoed = {k: v for k, v in echoed.items() if k != 'include_ties'}
+                if echoed not in ({**rank, 'smiles': rule['smiles']}, {**rank, 'subject_ids': slots},
+                                  {**rank, 'subject_ids': rule['smiles']}):
                     return self._stop('计划中的比较条件或候选顺序与当前目标不一致，请确认要比较的性质和候选。')
                 decision = decision.model_copy(update={'arguments': args})
             try:
