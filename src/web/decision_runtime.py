@@ -1966,7 +1966,7 @@ class WebDecisionRuntime:
                 from .property_comparison import DescriptorQuestion
                 if ('activity' in initial_catalog and (inspection_request(envelope.query) is not None
                         or named_activity_request(envelope.query)
-                        or not current_receipt and activity_conversion(envelope.query))
+                        or (competing or not current_receipt) and activity_conversion(envelope.query))
                         or set(initial_catalog) == {'descriptors'}
                         and len(initial_catalog['descriptors']['rows']) == 1
                         and DescriptorQuestion.parse(envelope.query)):
