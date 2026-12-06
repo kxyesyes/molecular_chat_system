@@ -545,6 +545,40 @@ async def review_rule_subject(model, mode, question, clause, **limits):
     return choice
 
 
+async def review_rule_dependency(model, mode, question, rule, subjects, *, reserve, previous_goal=None,
+                                 infer_missing=False, **limits):
+    """Independently bind a proposed check to the rule object in the user's words."""
+    from .default_tool_selection import bind_rule_slots
+    from .descriptor_display_intent import extremum_basis, read_extrema, verify_extrema
+
+    bound = bind_rule_slots(rule, subjects) if rule is not None else None
+    if reserve is not None and not reserve():
+        raise ValueError('尚未核对规则检查的范围。')
+    scope = await review_rule_subject(model, mode, question, question, **limits)
+    if scope is None or scope['scope'] == 'all' and bound is not None:
+        raise ValueError('请确认规则检查的范围。')
+    if scope['scope'] == 'all':
+        return None
+    if bound is None:
+        if not infer_missing:
+            raise ValueError('请说明如何用比较结果选择要检查的候选。')
+        choices = await read_extrema(model, mode, question, [scope['quote']], reserve=reserve,
+                                     previous_goal=previous_goal, **limits)
+        if not choices or len(choices) != 1 or set(choices[0]) != {'field', 'order', 'clause'} or choices[0]['clause'] != 0:
+            raise ValueError('未能核对规则检查所需的性质和排序方向。')
+        choice, = choices
+        bound = bind_rule_slots(dict(field=choice['field'], order=choice['order'], subject_ids=list(subjects)), subjects)
+        if extremum_basis(scope['quote'], bound['field'], bound['order']) is False:
+            raise ValueError('规则检查引用的排序方向与原文不符。')
+    else:
+        criterion = dict(field=bound['field'], order=bound['order'], request_ref=scope['quote'])
+        if not await verify_extrema(model, mode, question, [criterion], reserve=reserve, previous_goal=previous_goal, **limits):
+            raise ValueError('拟选择的性质或排序方向与当前请求不一致。')
+    if scope['scope'] == 'all_matches':
+        bound['include_ties'] = True
+    return bound
+
+
 async def resolve_comparison_rule(model, mode, question, read, table, reserve, **limits):
     from .default_tool_selection import (eligible_default_question,
                                          requested_goal_checks, selection_subjects)
@@ -581,7 +615,38 @@ async def resolve_comparison_rule(model, mode, question, read, table, reserve, *
     return result
 
 
-async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget, reserve_review=None):
+async def bind_descriptor_table_action(model, mode, question, qualifier, *, last_reply_has_table, has_older_table, **limits):
+    """Resolve a qualified action before handing its complete subject to the goal planner."""
+    action = question.strip()[len(qualifier):].lstrip(' ，,；;')
+    binding = await _read_decision(model, mode,
+        'Which table supplies the subjects of this action? If the only instruction after the table '
+        'reference is to apply a drug-likeness check, choose apply_rules. A description selecting '
+        'its subject is part of that action. An independent question, preview, cancellation, or '
+        'hypothetical is other. Active means the latest available descriptor table, including the '
+        'one displayed in the immediately preceding reply. Superseded explicitly refers to a '
+        'different batch preceding that table. Choose unclear if indeterminate. Return a tool '
+        'decision bind_table_action with arguments {intent:"apply_rules",table:"active"|"superseded"'
+        '|"unclear",table_ref:<verbatim table reference>,action:<verbatim entire action including '
+        'its subject and punctuation>}, or {intent:"other"}.',
+        dict(question=question, table_ref=qualifier, action_clause=action,
+             last_reply_has_active_table=last_reply_has_table,
+             superseded_table_available=has_older_table),
+        review_tool='bind_table_action', **limits)
+    if binding != {'intent': 'other'}:
+        source = 'unresolved_read'
+        if (isinstance(binding, dict) and set(binding) == {'intent', 'table', 'table_ref', 'action'}
+                and binding['intent'] == 'apply_rules' and binding['table_ref'] == qualifier
+                and binding['action'] == action):
+            if binding['table'] == 'active' and not previous_batch_requested(question):
+                source = 'new_work'
+            elif binding['table'] == 'superseded' and not has_older_table:
+                source = 'missing_batch'
+        return source
+    return None
+
+
+async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget, reserve_review=None,
+                       last_reply_has_table=False):
     if contains_secret_material(question):
         return None
     catalog = dict(catalog)
@@ -620,15 +685,33 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         if matches:
             catalog['descriptors'] = {**catalog['descriptors'], 'matched_positions': matches}
             prompt += ' matched_positions gives original row numbers if a spelling denotes a molecule. A word or label spelled like an atom does not by itself select its chemical row.'
+    if (qualifier and not (bound_previous or focus_previous)
+            and science == {'descriptors'} and set(catalog) <= {'descriptors', 'properties', 'previous_tables'}
+            and len(rows) > 1 and not matches):
+        from .default_tool_selection import batch_rule_request
+        if batch_rule_request(question):
+            if reserve_review is None or not reserve_review():
+                return {'source': 'unresolved_read', 'remaining': ''}
+            source = await bind_descriptor_table_action(model, mode, question, qualifier,
+                last_reply_has_table=last_reply_has_table, has_older_table='descriptors' in catalog.get('previous_tables', {}),
+                timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+            if source:
+                return {'source': source, 'remaining': ''}
     if qualifier and not bound_previous:
         payload['table_qualifier'] = qualifier
         prompt += (' The question specifies a table before its first clause separator. For a displayed result '
                    'identify its batch as current or previous and copy the supplied table_qualifier into batch_ref exactly. '
-                   'If that previous table does not exist, still select previous; never substitute the current table.')
+                   'Current is the active table, which can be the table produced by the preceding reply. Previous '
+                   'means a different batch that preceded the active one. Referring back to the table just produced '
+                   'does not by itself request a superseded batch. If a superseded table was requested but does not '
+                   'exist, still select previous. Clarify if the intended table is ambiguous.')
     if 'descriptors' in catalog:
         prompt += (' When the user compares the table and then requests a rules check, return the requested '
                    'comparison and copy the entire rules clause into remaining, including the words selecting '
-                   'its subject. The planner will resolve that subject before executing.')
+                   'its subject. The planner will resolve that subject before executing. If the table supplies '
+                   'the subject of a new rule check and no separate comparison answer is requested, choose '
+                   'request_new_work with request_ref quoting the action and its entire subject. Keeping the '
+                   'measurements and running a different check on a selected row is new work, not a repeat.')
     if 'previous_tables' in catalog:
         prompt += (' previous_tables contains the earlier, distinct table of each listed source. '
                    'Decide the action before the table. For a fresh calculation using a row from the older table, '

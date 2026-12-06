@@ -46,10 +46,19 @@ async def verify_extrema(model, mode, question, requests, *, reserve, timeout_se
         return False
     if all(checks):
         return True
+    clauses = list(dict.fromkeys(r['request_ref'] for r in requests))
+    reviews = await read_extrema(model, mode, question, clauses, reserve=reserve, timeout_seconds=timeout_seconds,
+                                 max_tokens=max_tokens, input_budget=input_budget, previous_goal=previous_goal)
+    if reviews is None:
+        return False
+    expected = [{'clause': clauses.index(r['request_ref']), 'field': r['field'], 'order': r['order']} for r in requests]
+    return len(reviews) == len(expected) and all(r in reviews for r in expected)
+
+
+async def read_extrema(model, mode, question, clauses, *, reserve, timeout_seconds, max_tokens, input_budget, previous_goal=None):
     if (timeout_seconds <= 0 or contains_secret_material(question) or previous_goal and contains_secret_material(previous_goal)
             or reserve is not None and not reserve()):
-        return False
-    clauses = list(dict.fromkeys(r['request_ref'] for r in requests))
+        return None
     from .displayed_science import FIELDS
     prompt = ('Independently interpret the original question. Choose action "tool", tool_name '
               '"review_descriptor_display", with a short purpose and arguments containing only "extrema", an array. '
@@ -58,7 +67,7 @@ async def verify_extrema(model, mode, question, requests, *, reserve, timeout_se
               '"order" ("max" for the greatest value or "min" for the least). This is an intent review; '
               'never return a molecule, row, measurement, or scientific answer. An if-clause can state the '
               'criterion for selecting a row: include it when the question asks which candidate meets that '
-              'criterion. A hypothetical statement about a candidate does not itself ask for a winner. '
+              'criterion, including selection for a subsequent check. A hypothetical statement about a candidate does not itself ask for a winner. '
               'For calculated logP, more hydrophobic means higher logP and less hydrophobic means lower logP. '
               'For a list, difference, illustration, or an excluded or ambiguous ranking return an empty array.')
     payload = {'question': question, 'clauses': clauses}
@@ -74,23 +83,22 @@ async def verify_extrema(model, mode, question, requests, *, reserve, timeout_se
             system_message={'role': 'system', 'content': prompt}, temperature=0,
             max_tokens=min(max_tokens, 350), input_budget=input_budget), timeout_seconds)
     except (asyncio.TimeoutError, DecisionProtocolError):
-        return False
+        return None
     if not response.success:
-        return False
+        return None
     decision = response.decision
     if isinstance(decision, FinishDecision) and decision.response_kind == 'chat' and not decision.evidence_ids:
         try:
             data = decode_protocol_json(decision.text, max_bytes=2048, max_depth=4)
         except DecisionProtocolError:
-            return False
+            return None
     elif isinstance(decision, ToolDecision) and decision.tool_name == 'review_descriptor_display':
         data = decision.arguments
     else:
-        return False
+        return None
     if not isinstance(data, dict) or set(data) != {'extrema'} or not isinstance(data['extrema'], list):
-        return False
+        return None
     reviews = data['extrema']
     if any(not isinstance(r, dict) or type(r.get('clause')) is not int for r in reviews):
-        return False
-    expected = [{'clause': clauses.index(r['request_ref']), 'field': r['field'], 'order': r['order']} for r in requests]
-    return len(reviews) == len(expected) and all(r in reviews for r in expected)
+        return None
+    return reviews

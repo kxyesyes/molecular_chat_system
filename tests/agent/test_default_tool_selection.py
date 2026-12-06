@@ -116,12 +116,17 @@ def test_scoped_descriptor_prohibition_cannot_be_overridden_for_an_equivalent_or
     assert prepared.context.query == query
 
 
-def run_proposal(decision, *, timeout=6, subjects=None, catalog=None, query=None, **extra):
+def run_proposal(decision, *, timeout=6, subjects=None, catalog=None, query=None, rule_scope=None, **extra):
     class MainModel:
         async def decide(self, messages, **opts):
             self.messages = messages
             self.opts = opts
             self.calls += 1
+            payload = json.loads(messages[-1]['content'])
+            if rule_scope and 'rules_clause' in payload:
+                scope, quote = rule_scope
+                assert quote in payload['rules_clause']
+                return SimpleNamespace(success=True, decision=proposal('select_rule_subject', {'scope': scope, 'quote': quote}))
             return SimpleNamespace(success=True, decision=decision)
 
     model = MainModel()
@@ -269,7 +274,8 @@ def test_dependent_read_only_request_hands_off_only_an_empty_plan_control():
 def test_ranking_dependency_covers_all_original_subjects(change, valid):
     rule = {"field": "molecular_weight", "order": "min", "subject_ids": ["smiles:1", "smiles:2"], **change}
     catalog = {name: {"description": "read only"} for name in ("property_calculator", "drug_likeness_assessment")}
-    _, select = run_proposal(proposal("plan_goal", {"dependency": rule}), catalog=catalog)
+    _, select = run_proposal(proposal("plan_goal", {"dependency": rule}), catalog=catalog,
+        query='比较 CCO 和 CCN，只对较轻的那个做 Lipinski。', rule_scope=('comparison', '较轻的那个'))
     if valid:
         assert select.arguments == {"dependency": {
             "field": "molecular_weight", "order": "min", "smiles": ["CCO", "CCN"]}}
@@ -282,7 +288,7 @@ def test_rank_declaration_cannot_reverse_explicit_rule_subject(field, order):
     catalog = {name: {"description": "read only"} for name in ("property_calculator", "drug_likeness_assessment")}
     rule = {"field": field, "order": order, "subject_ids": ["smiles:1", "smiles:2"]}
     _, select = run_proposal(proposal("plan_goal", {"dependency": rule}), catalog=catalog,
-        query="先看看 CCO 和 CCN 哪个重，再只对较轻那个检查类药规则。")
+        query="先看看 CCO 和 CCN 哪个重，再只对较轻那个检查类药规则。", rule_scope=("comparison", "较轻那个"))
     assert isinstance(select, ClarifyDecision)
 
 
@@ -290,7 +296,28 @@ def test_model_cannot_narrow_an_explicit_whole_batch_rules_check():
     catalog = {name: {"description": "read only"} for name in ("property_calculator", "drug_likeness_assessment")}
     rule = {"field": "molecular_weight", "order": "min", "subject_ids": ["smiles:1", "smiles:2"]}
     _, decision = run_proposal(proposal("plan_goal", {"dependency": rule}), catalog=catalog,
-        query="CCO 和 CCN 哪个更轻，再对两者分别做 Lipinski 规则检查。")
+        query="CCO 和 CCN 哪个更轻，再对两者分别做 Lipinski 规则检查。", rule_scope=("all", "两者"))
+    assert isinstance(decision, ClarifyDecision)
+
+
+@pytest.mark.parametrize(('scope', 'expected_batch'), [('all', ['CCO', 'CCN']), ('comparison', None)])
+def test_batch_scope_needs_agreement_before_checking_every_input(scope, expected_batch):
+    quote = '每个分子' if scope == 'all' else '偏向油相的那一份'
+    query = f'比较 CCO 和 CCN 的亲油程度，给{quote}做 Lipinski 检查。'
+    catalog = {name: {'description': 'read only'} for name in ('property_calculator', 'drug_likeness_assessment')}
+    _, result = run_proposal(proposal('plan_goal', {'dependency': None}), catalog=catalog, query=query,
+                             batch_rules=True, rule_scope=(scope, quote))
+    if expected_batch:
+        assert result.arguments == {'rule_batch': expected_batch}
+    else:
+        assert isinstance(result, ClarifyDecision)
+
+
+def test_unrequested_ranking_cannot_add_a_lipinski_check_to_a_plain_table():
+    catalog = {name: {'description': 'read only'} for name in ('property_calculator', 'drug_likeness_assessment')}
+    rule = {'field': 'logp', 'order': 'max', 'subject_ids': ['smiles:1', 'smiles:2']}
+    _, decision = run_proposal(proposal('plan_goal', {'dependency': rule}), catalog=catalog,
+                               query='把 CCO 和 CCN 的亲油程度列成表。')
     assert isinstance(decision, ClarifyDecision)
 
 

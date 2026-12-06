@@ -34,7 +34,8 @@ def test_model_can_bind_a_rule_to_an_ordered_table_before_a_winner_exists(initia
             return plan(measurement, check)
         return finish(*(row['id'] for row in observations))
 
-    result = asyncio.run(run(GoalState(query), Model(decide), tools))
+    result = asyncio.run(run(GoalState(query), Model(decide,
+        rule_scope=('comparison', '排头的那一行', 'molecular_weight', 'min')), tools, calls=9))
     assert tools.calls == [measurement, check]
     assert result['status'] == 'completed'
     assert result['text'].index('| 2 | `CCN`') < result['text'].index('| 1 | `CCO`')
@@ -146,12 +147,23 @@ def finish(*ids):
 
 
 class Model:
-    def __init__(self, decide):
+    def __init__(self, decide, *, rule_scope=None):
+        self.rule_scope = rule_scope
         self.decisions = decide
         self.inputs = []
 
     async def decide(self, messages, **kwargs):
         current = json.loads(messages[-1]["content"])
+        if self.rule_scope and ('rules_clause' in current or 'clauses' in current):
+            scope, quote, field, order = self.rule_scope
+            if 'rules_clause' in current:
+                assert quote in current['rules_clause']
+                name, arguments = 'select_rule_subject', {'scope': scope, 'quote': quote}
+            else:
+                assert current['clauses'] == [quote]
+                name, arguments = 'review_descriptor_display', {'extrema': [{'field': field, 'order': order, 'clause': 0}]}
+            return DecisionResponse(ToolDecision(version='1', action='tool', tool_name=name,
+                                    arguments=arguments, purpose='Interpret the requested rule object'), None, 'review', {})
         self.inputs.append(current)
         decision = await self.decisions(current, len(self.inputs))
         return DecisionResponse(decision, None, "c1", {})
@@ -1079,11 +1091,13 @@ def test_logp_selectors_must_resolve_to_two_different_rows():
 
 @pytest.mark.parametrize('field,order', [('molecular_weight', 'max'), ('logp', 'min')])
 def test_ranked_logp_request_rejects_a_different_model_condition(field, order):
-    from src.web.default_tool_selection import bind_rule_dependency
+    from src.web.result_readback import review_rule_dependency
     subjects = {'smiles:1': 'CCO', 'smiles:2': 'CCN'}
+    model = Model(None, rule_scope=('comparison', 'logP 较高的候选', 'logp', 'max'))
     with pytest.raises(ValueError):
-        bind_rule_dependency(dict(field=field, order=order, subject_ids=list(subjects)),
-                             subjects, '比较 CCO、CCN，只对 logP 较高的候选检查 Lipinski')
+        asyncio.run(review_rule_dependency(model, 'native', '比较 CCO、CCN，只对 logP 较高的候选检查 Lipinski',
+            dict(field=field, order=order, subject_ids=list(subjects)), subjects, reserve=None,
+            timeout_seconds=5, max_tokens=400, input_budget={'max_chars': 16000, 'history': [], 'history_max_chars': 0}))
 
 
 def test_goal_requires_original_batch_and_the_requested_difference():
@@ -1114,7 +1128,7 @@ def test_goal_shows_the_requested_metrics_and_comparison_first(verb):
     tools.execute_hook = actual
     async def decide(payload, n):
         return plan((PROPERTY[0], batch), (RULES[0], batch)) if n < 3 else finish('r1', 'r2')
-    answer = asyncio.run(run(state, Model(decide), tools))
+    answer = asyncio.run(run(state, Model(decide, rule_scope=('all', '这两个分子', None, None)), tools))
     assert answer['status'] == 'completed' and len(tools.calls) == 2
     assert all(s in answer['text'] for s in ('CCO', 'CCN', '46.07', '45.08', 'Lipinski'))
     assert 'QED' not in answer['text'] and 'Veber' not in answer['text']
@@ -1228,7 +1242,9 @@ def test_goal_verifies_the_rule_subjects_from_the_request_and_observed_batch(sco
             return plan(only_ccn)
         return finish("r1", "r2")
 
-    answer = asyncio.run(run(state, Model(decide), tools, calls=4))
+    answer = asyncio.run(run(state, Model(decide, rule_scope=(
+        ('all', '两个分子都', None, None) if scope == 'all' else ('comparison', '实算较轻的那个', 'molecular_weight', 'min')
+    )), tools, calls=8))
     if scope == "ranked":
         assert (answer["status"], tools.calls) == ("completed", [batch, only_ccn])
     elif scope == "wrong_order":
@@ -1271,7 +1287,8 @@ def test_native_rank_goal_can_measure_before_binding_the_followup(revision):
             'subject_ids': ['smiles:1', 'smiles:2']}
         return proposal
 
-    answer = asyncio.run(run(state, Model(decide), tools, calls=4))
+    answer = asyncio.run(run(state, Model(decide,
+        rule_scope=('comparison', '实算较轻的那个', 'molecular_weight', 'min')), tools, calls=8))
     assert (answer['status'], tools.calls) == ('completed', [batch, rules]), answer
     assert [r['id'] for r in state.completed_observations.values()] == ['r1', 'r2']
     assert '0.984 Da' in answer['text']
@@ -1319,7 +1336,10 @@ def test_single_rule_proposal_can_bind_directly_to_the_published_rank_operand(ca
     proposed = (RULES[0], {'smiles': ['CCO' if case in ('heavier', 'wrong_row') else 'CCN']})
     async def decide(payload, n):
         return plan(proposed) if n == 1 else finish('p1', 'r1')
-    answer = asyncio.run(run(state, Model(decide), tools, calls=2))
+    answer = asyncio.run(run(state, Model(decide, rule_scope=(
+        ('unclear', '较高的那个', None, None) if case == 'ambiguous' else
+        ('comparison', '较重的那个', 'molecular_weight', 'max') if case == 'heavier' else
+        ('comparison', '较轻的那个', 'molecular_weight', 'min'))), tools, calls=4))
     valid = case in ('lighter', 'heavier')
     assert (answer['status'] == 'completed') is valid
     assert tools.calls == ([proposed] if valid else [])

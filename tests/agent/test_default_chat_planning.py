@@ -172,9 +172,9 @@ def test_default_chat_runs_only_the_conditional_readonly_steps(actual_app, quest
             if 'comparison_fields' in current:
                 return tool('review_comparison_steps', {'rules_clause': question.split('，')[-1], 'order': 'min'})
             if 'rules_clause' in current:
-                return tool('select_rule_subject', {'scope': 'comparison', 'quote': '较轻的那个'})
+                return tool('select_rule_subject', {'scope': 'comparison', 'quote': '较轻'})
             if 'subjects' in current:
-                assert current['required_decision'] == 'rank_then_check', 'The first lookup alone cannot answer this goal'
+                assert current['required_decision'] == 'review_rule_scope', 'The first lookup alone cannot answer this goal'
                 return tool('plan_goal', {'dependency': {
                     'field': 'molecular_weight', 'order': 'min', 'subject_ids': ['smiles:1', 'smiles:2']}})
             assert 'observations' in current
@@ -328,3 +328,34 @@ def test_comparison_without_rule_request_keeps_the_property_only_plan():
     plan = ScientificObligationCompiler().compile(query)
     assert plan.required_tools == ('property_calculator',)
     assert comparison_rule_inputs(query, None, plan) is None
+
+
+def test_independent_rule_check_uses_only_the_confirmed_batch(actual_app):
+    from src.agent.evidence.ledger import EvidenceLedger
+    async def scenario():
+        smiles = ['CCN', 'CCO']
+        async def decide(payload):
+            request = json.loads(payload['messages'][-1]['content'])
+            def propose(name, args):
+                return dict(version='1', action='tool', tool_name=name, arguments=args, purpose='核对整批')
+            if request.get('required_decision') == 'review_rule_scope':
+                return propose('plan_goal', {'dependency': None})
+            if 'rules_clause' in request:
+                return propose('select_rule_subject', {'scope': 'all', 'quote': '两个分子都'})
+            observations = request['observations']
+            if observations:
+                return dict(version='1', action='finish', response_kind='scientific', text='完成',
+                            evidence_ids=[obs['id'] for obs in observations])
+            return propose('plan_goal', {'steps': [
+                {'tool_name': 'drug_likeness_assessment', 'arguments': {'smiles': smiles}}]})
+        async with actual_app(ordinary_policy=None, respond=decide) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as ws:
+                await ws.ready()
+                result = result_of(await ws.turn({'message': 'CCN 和 CCO，两个分子都做 Lipinski。'}))
+                assert result['status'] == 'completed', result['final_answer']
+                receipts = bundle.app.agent_state_store.get_run(result['trace_id'])['metadata']['goal_receipts']
+                only, = receipts
+                assert only['tool_name'] == 'drug_likeness_assessment'
+                assert only['provenance']['input_digest'] == EvidenceLedger.output_digest(
+                    [only['tool_name'], only['tool_version'], {'query': '\n'.join(smiles)}])
+    asyncio.run(scenario())

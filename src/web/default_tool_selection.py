@@ -32,25 +32,16 @@ def chat_tool_catalog(registry):
 _SMILES_SEPARATOR = r"\s*(?:[、，,；;\n]|和|与|以及|\band\b)\s*"
 _IDENTIFIER = re.compile(r"(?<![A-Za-z0-9_./-])(?:UniProt(?:\s+ID)?\s*[:：=]?\s*)?"
                          r"([A-Za-z0-9]{6,10})(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])", re.I)
-_WEIGHT_RANK = re.compile(r"(?:较|更|最)(轻|重)|\b(light(?:er|est)|heav(?:ier|iest))\b", re.I)
-_ONLY_BY_LOGP = re.compile(r"(?:只|仅)(?:对|看|给|查)?\s*log\s*p\s*(?:较|更|最)(高|低)"
-                           r"|\bonly\b[^,;.!?\n]*?\b(high(?:er|est)|low(?:er|est))\s+log\s*p\b", re.I)
-_RULE_NAME = r'(?:规则|类药|Lipinski|Veber|drug[- ]?likeness|rules?)'
-_RANK = r'(?:最|较|更)(?:轻|重|小|大|高|低|亲油|疏水)'
-_WHOLE_BATCH_RULES = re.compile(
-    rf'(?:两者|二者|两[个种]分子|全批|整批|全部候选|每个分子)\s*(?:分别|都|各自|逐个)?'
-    rf'\s*(?:做|进行|检查|评估|查|看)\s*(?:一下)?\s*{_RULE_NAME}'
-    rf'|{_RULE_NAME}[^,;.!?\n]{{0,24}}?\b(?:for|on)\s+(?:both|all)\b', re.I)
-_RANKED_RULE_SUBJECT = re.compile(
-    r'(?:(?:只|仅|再|接着|然后)(?:对|看|查|给)|如果|(?:检查|评估)其中)'
-    rf'[^，,；;。！？!?\n]*?{_RANK}'
-    rf'|{_RANK}(?:的)?(?:那个|那项|候选|分子)[^，,；;。！？!?\n]*?{_RULE_NAME}'
-    r'|\b(?:only|if|for|on)\b[^,;.!?\n]*?\b(?:lightest|heaviest|lighter|heavier|highest|lowest)\b', re.I)
 
 
-def requests_ranked_rule_check(query):
-    return bool(re.search(_RULE_NAME, query, re.I) and _RANKED_RULE_SUBJECT.search(query)
-                and not _WHOLE_BATCH_RULES.search(query))
+def batch_rule_request(query):
+    """Offer scope review for a request supported by the rule and descriptor tools."""
+    from src.agent.scientific_session.web_requirements import named_analysis_tools
+    from .goal_condition import threshold_request
+    from .molecular_row_readback import has_row_reference
+    tools = set(named_analysis_tools(positive_intent_text(query)))
+    return ('drug_likeness_assessment' in tools and tools <= {'property_calculator', 'drug_likeness_assessment'}
+            and eligible_default_question(query) and not (threshold_request(query) or has_row_reference(query)))
 
 
 def eligible_default_question(query):
@@ -261,30 +252,6 @@ from selected_smiles. Ask a clarification if the rows or field are ambiguous. Ne
 or difference. This comparison reads existing evidence and does not authorize a fresh scientific call."""
 
 
-def bind_rule_dependency(rule, subjects, query, *, infer_explicit=False):
-    """Verify a proposed ranking against this goal's complete, ordered subject slots."""
-    criteria = set()
-    for subject in _RANKED_RULE_SUBJECT.finditer(query):
-        for match in _WEIGHT_RANK.finditer(subject[0]):
-            word = (match[1] or match[2]).lower()
-            criteria.add(('molecular_weight', 'min' if word == '轻' or word.startswith('light') else 'max'))
-    for match in _ONLY_BY_LOGP.finditer(query):
-        word = (match[1] or match[2]).lower()
-        criteria.add(('logp', 'max' if word == '高' or word.startswith('high') else 'min'))
-    if rule is None and not criteria:
-        return None
-    if _WHOLE_BATCH_RULES.search(query):
-        raise ValueError("请对本次指定的全部候选检查类药规则。")
-    ids = [key for key in subjects if key.startswith("smiles:")]
-    if infer_explicit and rule is None and len(criteria) == 1:
-        field, order = next(iter(criteria))
-        rule = {'field': field, 'order': order, 'subject_ids': ids}
-    bound = bind_rule_slots(rule, subjects)
-    if criteria and criteria != {(rule['field'], rule['order'])}:
-        raise ValueError("拟选择的比较条件与请求不一致，请确认要检查的候选。")
-    return bound
-
-
 def bind_rule_slots(rule, subjects):
     """Bind a reviewed ranking to the exact ordered subject slots offered by the server."""
     ids = [key for key in subjects if key.startswith('smiles:')]
@@ -300,7 +267,7 @@ def bind_rule_slots(rule, subjects):
 
 
 async def propose_default_tool(model, *, mode, query, subjects, catalog, input_limit, timeout_seconds,
-                               descriptor_table=None, max_tokens=512, rank_then_check=False, reserve_review=None):
+                               descriptor_table=None, max_tokens=512, batch_rules=False, reserve_review=None):
     """Return one chat/clarification or a proposal with server-resolved GoalTools arguments."""
     unavailable = ClarifyDecision(version="1", action="clarify",
         question="模型选择的分析步骤与本次输入或要求不符。请确认要检查的对象和所需结果。", missing_fields=["analysis"])
@@ -336,19 +303,19 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
                         'catalog field IDs that answers the request, even when the user describes the property '
                         'informally. For an expressly general profile choose all applicable fields. '
                         'Never substitute a different field for an unavailable measurement.')
-    if rank_then_check:
-        request['required_decision'] = 'rank_then_check'
-        instruction = (
-            'The user asks for a descriptor comparison followed by a rules check on the winning row. '
-            'Your only task is to declare that dependency. Return a single MedChat decision with '
-            'version "1", action "tool", tool_name "plan_goal", a short purpose, and arguments '
-            '{"dependency":{"field":"molecular_weight","order":"min","subject_ids":["smiles:1","smiles:2"]}}. '
-            'Replace the example field, order and ID list with the user’s actual comparison. '
-            'For lipophilicity use "logp". Use min for the lighter/lower candidate and max for the heavier/higher. '
-            'Include every supplied SMILES ID in its given order. The executor will calculate and choose the row. '
-            'If the requested dependency cannot be represented, use action "clarify" with question and missing_fields.'
-        )
-    if can_compare:
+    if batch_rules:
+        request['required_decision'] = 'review_rule_scope'
+        instruction = ('Interpret the complete request about these supplied molecules. Determine exactly which rows '
+            'the user wants checked against the molecular rules. Return one version "1" decision. For a check '
+            'requested now choose action "tool", tool_name "plan_goal", purpose describing the request, and '
+            'arguments containing only "dependency". Use null for checks on every input independently of its value. '
+            'For an extreme use {"field":"molecular_weight" or "logp","order":"min" or "max",'
+            '"subject_ids":["smiles:1", ...]} with every actual ID in input order. A description of weighing or '
+            'partitioning may name the property implicitly. Choose the direction of the rule object, including '
+            'when the first step compares in a different direction. The executor will obtain the measurement. '
+            'Never return a measurement tool, a winner or invented values. Clarify an unclear referent, pending '
+            'choice, unsupported additional task or request to wait. Use finish/chat for a conceptual explanation.')
+    if can_compare and not batch_rules:
         request["descriptor_table"] = descriptor_table
         instruction += "\n" + _COMPARE
     content = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
@@ -367,11 +334,11 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
         from src.agent.decision_transport import model_failure_reason
         raise DecisionAdmissionError(model_failure_reason(response.error))
     decision = response.decision
-    if (not isinstance(decision, ClarifyDecision) and not rank_then_check and not can_compare
+    if (not isinstance(decision, ClarifyDecision) and not batch_rules and not can_compare
             and getattr(decision, 'tool_name', None) != 'plan_goal'):
         checks = requested_goal_checks(query)
         if len(checks) > 1 and set(checks) <= GOAL_TOOL_NAMES and set(checks) & available.keys():
-            if len(checks.get('target_database_search', ())) <= 1 and not requests_ranked_rule_check(query):
+            if len(checks.get('target_database_search', ())) <= 1:
                 return ToolDecision(version='1', action='tool', tool_name='plan_goal', arguments={},
                                     purpose='Plan every named check for the original subjects.')
     if isinstance(decision, FinishDecision):
@@ -386,13 +353,21 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
                 return unavailable  # A lone Web predictor already has its own subject-bound action.
             return decision if available.keys() & GOAL_TOOL_NAMES else unavailable
         rule = decision.arguments.get("dependency")
-        if (set(decision.arguments) != {"dependency"} or rule is None
+        if (set(decision.arguments) != {"dependency"} or rule is None and not batch_rules
                 or not {"property_calculator", "drug_likeness_assessment"} <= available.keys()):
             return unavailable
         try:
-            dependency = bind_rule_dependency(rule, subjects, query)
-        except ValueError:
+            from .result_readback import review_rule_dependency
+            remaining = deadline - time.monotonic()
+            dependency = await asyncio.wait_for(review_rule_dependency(model, mode, query, rule, subjects,
+                reserve=reserve_review, timeout_seconds=remaining, max_tokens=min(400, max_tokens),
+                input_budget={'max_chars': input_limit, 'history_max_chars': 0, 'history': []}), remaining)
+        except (asyncio.TimeoutError, ValueError):
             return unavailable
+        if dependency is None:
+            if not batch_rules or len(subjects) < 2 or any(not key.startswith('smiles:') for key in subjects):
+                return unavailable
+            return decision.model_copy(update={'arguments': {'rule_batch': list(subjects.values())}})
         return decision.model_copy(update={"arguments": {"dependency": dependency}})
     if decision.tool_name == "compare_recorded_values":
         args = decision.arguments

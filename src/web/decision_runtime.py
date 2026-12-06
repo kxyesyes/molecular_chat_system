@@ -1576,7 +1576,7 @@ class WebDecisionRuntime:
         turn.selection_model_requests += 1
         proposal = await propose_default_tool(self.application.model, mode=self.wire_mode, query=query, subjects=subjects,
             catalog=catalog, descriptor_table=table, input_limit=handler._input_limit(), timeout_seconds=self.timeout_seconds,
-            max_tokens=handler._model_max_tokens(self.application.model), rank_then_check=conditional,
+            max_tokens=handler._model_max_tokens(self.application.model), batch_rules=conditional,
             reserve_review=lambda: self._reserve_display_review(turn))
         if turn.cancel_event.is_set():
             raise asyncio.CancelledError()
@@ -1596,17 +1596,17 @@ class WebDecisionRuntime:
                 raise DecisionAdmissionError('scientific_reference_unavailable')
         if only_prediction and proposal.tool_name != only_prediction:
             raise DecisionAdmissionError('request_clarification_required')
-        if previous_batch and not (proposal.tool_name == 'compare_recorded_values'
-                or proposal.tool_name == 'plan_goal' and proposal.arguments.get('dependency')):
-            raise DecisionAdmissionError('request_clarification_required')
-        if conditional and (proposal.tool_name != 'plan_goal' or not proposal.arguments.get('dependency')):
+        needs_rule_scope = conditional or previous_batch and proposal.tool_name != 'compare_recorded_values'
+        if needs_rule_scope and not (proposal.tool_name == 'plan_goal'
+                and (proposal.arguments.get('dependency') or proposal.arguments.get('rule_batch'))):
             raise DecisionAdmissionError('request_clarification_required')
         if proposal.tool_name == 'plan_goal':
             from .goal_delivery import execute_chat_goal
             bound_row = ((card.canonical_smiles,) if card else
                          (row['smiles'],) if row and list(subjects.values()) == [row['smiles']] else ())
             await execute_chat_goal(self, handler, sender, turn, destination,
-                referenced_smiles=bound_row, dependency=proposal.arguments.get('dependency'))
+                referenced_smiles=bound_row, dependency=proposal.arguments.get('dependency'),
+                rule_batch=proposal.arguments.get('rule_batch', ()))
             return None
         if proposal.tool_name == 'compare_recorded_values':
             required_rows = set(positions) | {row_by_smiles[s] for s in explicit.values()}
@@ -2055,7 +2055,11 @@ class WebDecisionRuntime:
                     async def resolve_read(question, available, *, needs_verified):
                         nonlocal repaired_read
                         from functools import partial
-                        propose = partial(propose_read, reserve_review=lambda: self._reserve_display_review(turn))
+                        previous = projection.history[-1] if projection.history else {}
+                        published = previous.get('batch_property_evidence') or {}
+                        propose = partial(propose_read, reserve_review=lambda: self._reserve_display_review(turn),
+                            last_reply_has_table=bool(isinstance(published, dict)
+                                and published.get('session_id') == envelope.session_id and not historical))
                         candidate = await self._literature_model_request(handler, turn, propose, question,
                             available, timeout_seconds=30, max_tokens=400)
                         if (not candidate and next_action and set(available) == {'descriptors'}
@@ -2196,6 +2200,8 @@ class WebDecisionRuntime:
                         if any(record['arguments']['smiles'] == read['smiles'] for record in state.previous.values()):
                             if not dependency:
                                 state.referenced_smiles = tuple(read.get('selected_smiles', read['smiles']))
+                                state.rule_batch = state.referenced_smiles
+                                state.rank_subjects = None
                                 state.prior_read = (view['content'], view['status'] == 'completed', True)
                             state.model_requests = turn.selection_model_requests
                             turn.goal = state
@@ -2742,22 +2748,25 @@ class WebDecisionRuntime:
                 execution_payload = {**turn.payload, 'message': (
                     quantity_prediction.prediction or quantity_prediction.pending_prediction)}
             # A flat workflow cannot bind a later check to the winner of an earlier comparison.
-            from .default_tool_selection import eligible_default_question, requests_ranked_rule_check, selection_subjects
+            from .default_tool_selection import batch_rule_request, selection_subjects
             if (not turn.tool_free_consultation and envelope.enable_tools and envelope.reference is None
                     and envelope.selection is None
-                    and not reviewed_batch_rules and requests_ranked_rule_check(envelope.query)
+                    and not reviewed_batch_rules and batch_rule_request(envelope.query)
                     and (turn.scientific_plan is None or turn.scientific_plan.missing_fields == ('smiles',)
-                         or turn.scientific_plan.status == 'ready' and
-                         set(turn.scientific_plan.required_tools) <= {'property_calculator', 'drug_likeness_assessment'})):
+                         or turn.scientific_plan.status == 'ready' and (
+                             turn.scientific_plan.required_tools == ('drug_likeness_assessment',)
+                             or turn.scientific_plan.metrics in (('mw',), ('logp',)) and
+                             set(turn.scientific_plan.required_tools) <= {'property_calculator', 'drug_likeness_assessment'}))):
                 subjects = selection_subjects(envelope.query) if reviewed_subjects is None else reviewed_subjects
-                conditional_selection = len(subjects) > 1
-                if not subjects and eligible_default_question(envelope.query):
+                conditional_selection = len(subjects) > 1 and all(key.startswith("smiles:") for key in subjects)
+                if not subjects:
                     from .goal_delivery import execute_goal, inherit_property_batch
                     from .goal_planning import GoalState
                     from .goal_tools import GoalTools
                     state = GoalState(envelope.query)
                     inherit_property_batch(state, projection.history, envelope.session_id, GoalTools(self.registry))
-                    if state.previous:
+                    if state.rank_subjects:
+                        state.model_requests = turn.selection_model_requests
                         turn.goal = state
                         await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
                         return

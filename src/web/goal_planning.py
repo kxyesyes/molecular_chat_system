@@ -35,6 +35,7 @@ class GoalState:
         self.prior_property_rows = None
         self.rule_dependency = None
         self.rank_subjects = None
+        self.rule_batch = ()
         self.previous_condition = previous_condition
         self.filter_reply = filter_reply
         self.condition = None
@@ -373,7 +374,8 @@ class _GoalRun:
         self.required_checks = {}
         self.offered_rule_subjects = {}
         self.forbidden_checks = set()
-        self.rule_subjects = state.rank_subjects
+        self.rule_subjects = ({f'smiles:{i}': row for i, row in enumerate(state.rule_batch, 1)}
+                              if state.rule_batch else state.rank_subjects)
         self.difference = None
         self.previous_inputs = []
         self.observations = {}
@@ -682,13 +684,14 @@ class _GoalRun:
 
     def _bind_ranked_rules(self, steps, *, finishing=False):
         """Authorize the conditional rules call only from the original verified batch."""
+        if self.numeric_condition or self.rule_dependency or self.rule_subjects:
+            if any(step.tool_name not in ('property_calculator', 'drug_likeness_assessment')
+                   and step.tool_name not in self.required_checks for step in steps):
+                raise ValueError('筛选步骤包含本轮未要求的额外检查。')
         condition = self.state.condition
         if self.numeric_condition:
             if condition is None:
                 raise ValueError('需要先确认本轮的筛选条件。')
-            if any(s.tool_name not in ('property_calculator', 'drug_likeness_assessment')
-                   and s.tool_name not in self.required_checks for s in steps):
-                raise ValueError('筛选步骤包含本轮未要求的额外检查。')
             properties = [s for s in steps if s.tool_name == 'property_calculator']
             rules = [s for s in steps if s.tool_name == 'drug_likeness_assessment']
             if len(properties) != 1 or properties[0].arguments['smiles'] != list(condition.smiles):
@@ -727,9 +730,6 @@ class _GoalRun:
                 if [value for step in rules for value in step.arguments['smiles']] != rows:
                     raise ValueError('请明确新目标要检查整批候选，还是按某个性质选择其中一项。')
             return steps
-        if any(s.tool_name not in ('property_calculator', 'drug_likeness_assessment')
-               and s.tool_name not in self.required_checks for s in steps):
-            raise ValueError('比较和规则检查之外的操作需要在本轮目标中明确指定。')
         properties = [s for s in steps if s.tool_name == 'property_calculator']
         if len(properties) != 1 or properties[0].arguments['smiles'] != dependency['smiles']:
             raise ValueError('需要先按原顺序比较整批分子。请核对要比较的候选。')
@@ -823,7 +823,7 @@ class _GoalRun:
         return {'content': json.dumps({'status': status}), 'terminate': True}
 
     def _plan_requirements(self):
-        from .default_tool_selection import requested_goal_checks, requests_ranked_rule_check, selection_subjects
+        from .default_tool_selection import batch_rule_request, requested_goal_checks, selection_subjects
         from src.agent.scientific_session.web_requirements import named_analysis_tools
         selection = self.selection if self.state.revision == 1 else None
         text = selection['goal'] if selection else self.state.goal
@@ -833,7 +833,8 @@ class _GoalRun:
         self.state.condition = None
         self.numeric_condition = threshold_request(text, self.state.previous_condition,
             filter_reply=self.state.filter_reply if self.state.revision == 1 else None)
-        if not selection and not self.numeric_condition and not self.rule_dependency and requests_ranked_rule_check(text):
+        if (not selection and not self.numeric_condition and not self.rule_dependency
+                and not (self.state.rule_batch and self.state.revision == 1) and batch_rule_request(text)):
             subjects = selection_subjects(positive_intent_text(text), referenced_smiles=refs)
             if sum(slot.startswith('smiles:') for slot in subjects) >= 2:
                 self.rule_subjects = subjects
@@ -861,11 +862,8 @@ class _GoalRun:
             {f'smiles:{i}': value for i, value in enumerate(batch, 1)}
             if len(batch) >= 2 and batch == self.required_checks.get('drug_likeness_assessment') else {})
 
-    async def _review_revised_rule(self, rule, subjects):
-        """Verify a new goal's rule scope before releasing the previous ranking."""
-        from .default_tool_selection import bind_rule_slots
-        from .descriptor_display_intent import verify_extrema
-        from .result_readback import review_rule_subject
+    async def _bind_rule(self, rule, subjects, *, infer_missing=False):
+        from .result_readback import review_rule_dependency
 
         revision = self.state.revision
         def reserve():
@@ -875,29 +873,19 @@ class _GoalRun:
             self.state.model_requests += 1
             return True
 
-        question = self.state.goal
-        timeout = min(30, self.deadline - time.monotonic())
-        if timeout <= 0 or not reserve():
-            raise ValueError('尚未核对新目标中规则检查的范围。')
-        limits = dict(timeout_seconds=timeout, max_tokens=400,
-                      input_budget={'max_chars': self.input_limit, 'history_max_chars': 0, 'history': []})
-        model, mode = self.provider.model, self.provider.mode
-        scope = await review_rule_subject(model, mode, question, question, **limits)
-        if scope is None or (scope['scope'] == 'all') != (rule is None):
-            raise ValueError('请确认新目标要求检查全部候选，还是只检查某一端的候选。')
-        if rule is None:
-            return None
+        remaining = min(30, self.deadline - time.monotonic())
+        if remaining <= 0:
+            raise ValueError('尚未核对规则检查的范围。')
         slots = [slot for slot in subjects if slot.startswith('smiles:')]
         if isinstance(rule, dict) and rule.get('subject_ids') == [subjects[slot] for slot in slots]:
             rule = {**rule, 'subject_ids': slots}
-        bound = bind_rule_slots(rule, subjects)
-        criterion = dict(field=bound['field'], order=bound['order'], request_ref=scope['quote'])
-        if not await verify_extrema(model, mode, question, [criterion], reserve=reserve,
-                                    previous_goal=self.state.user_texts[-2], **limits):
-            raise ValueError('新计划中的性质或排序方向与当前请求不一致。')
-        if scope['scope'] == 'all_matches':
-            bound['include_ties'] = True
-        return bound
+        try:
+            return await asyncio.wait_for(review_rule_dependency(self.provider.model, self.provider.mode,
+                self.state.goal, rule, subjects, reserve=reserve, infer_missing=infer_missing,
+                previous_goal=self.state.user_texts[-2] if revision > 1 else None, timeout_seconds=remaining,
+                max_tokens=400, input_budget={'max_chars': self.input_limit, 'history_max_chars': 0, 'history': []}), remaining)
+        except asyncio.TimeoutError:
+            raise ValueError('尚未核对规则检查的范围。') from None
 
     def _review_rule_scope(self):
         return (self.rule_goal != self.state.goal.strip()
@@ -1174,26 +1162,20 @@ class _GoalRun:
             reviewing = self._review_rule_scope()
             if (decision.tool_name == 'plan_goal' and 'dependency' in decision.arguments
                     and (reviewing or self.offered_rule_subjects and not (self.rule_dependency or self.numeric_condition))):
-                from .default_tool_selection import bind_rule_dependency, requests_ranked_rule_check
                 args = dict(decision.arguments)
                 subjects = self.review_subjects if reviewing else self.offered_rule_subjects
-                query = self.review_query if reviewing else self.state.goal
                 try:
                     rule = args.pop('dependency')
                     planned = args.get('steps')
                     proposes_rules = isinstance(planned, list) and any(isinstance(step, dict)
                         and step.get('tool_name') == 'drug_likeness_assessment' for step in planned)
-                    if reviewing and revision > 1 and (rule is not None or proposes_rules
-                            or 'drug_likeness_assessment' in self.required_checks):
-                        remaining = min(30, self.deadline - time.monotonic())
-                        dependency = await asyncio.wait_for(self._review_revised_rule(rule, subjects), remaining)
+                    if rule is not None or proposes_rules or 'drug_likeness_assessment' in self.required_checks:
+                        dependency = await self._bind_rule(rule, subjects)
                         self._check_cancel()
                         if self.state.revision != revision:
                             return {'content': 'Goal revised.'}
                     else:
-                        dependency = bind_rule_dependency(rule, subjects, query)
-                        if dependency is None and requests_ranked_rule_check(query):
-                            raise ValueError('请选择比较的性质和方向，再对符合条件的候选检查规则。')
+                        dependency = None
                 except (asyncio.TimeoutError, ValueError) as exc:
                     self._check_cancel()
                     if self.state.revision != revision:
@@ -1282,18 +1264,20 @@ class _GoalRun:
                     self.rule_subjects = self.offered_rule_subjects
                     self.rule_goal = ''
                     return self._revise_rank_plan('请用 dependency 说明规则检查与排序的关系，再使用原批次的编号。')
-                if (revision == 1 and self._review_rule_scope() and len(steps) == 1
-                        and steps[0].tool_name == 'drug_likeness_assessment' and len(steps[0].arguments['smiles']) == 1):
-                    from .default_tool_selection import bind_rule_dependency
-                    subjects = [v for k, v in self.review_subjects.items() if k.startswith('smiles:')]
+                if revision == 1 and self._review_rule_scope():
+                    subjects = list(self.review_subjects.values())
+                    rule_steps = [s for s in steps if s.tool_name == 'drug_likeness_assessment']
                     batches = [r for r in self.observations.values() if r['tool_name'] == 'property_calculator' and r['ok']]
-                    if (len(batches) == 1 and batches[0]['arguments']['smiles'] == subjects
-                            and [row['smiles'] for row in batches[0]['facts']] == subjects):
-                        dependency = bind_rule_dependency(None, self.review_subjects, self.review_query, infer_explicit=True)
-                        if dependency is not None:
-                            self.rule_dependency = dependency
-                            self.rule_subjects = self.review_subjects
-                            self.rule_goal = self.state.goal.strip()
+                    have_batch = (len(batches) == 1 and batches[0]['arguments']['smiles'] == subjects
+                                  and [row['smiles'] for row in batches[0]['facts']] == subjects)
+                    if len(rule_steps) == 1 and (have_batch or rule_steps[0].arguments['smiles'] == subjects):
+                        dependency = await self._bind_rule(None, self.review_subjects, infer_missing=True)
+                        self._check_cancel()
+                        if self.state.revision != revision:
+                            return {'content': 'Goal revised.'}
+                        self.rule_dependency = dependency
+                        self.rule_subjects = self.review_subjects
+                        self.rule_goal = self.state.goal.strip()
                 for step in steps:
                     if step.tool_name in self.forbidden_checks:
                         raise ValueError
@@ -1328,6 +1312,9 @@ class _GoalRun:
                         for s in steps):
                     raise ValueError
             except ValueError as exc:
+                self._check_cancel()
+                if self.state.revision != revision:
+                    return {'content': 'Goal revised.'}
                 from .goal_admet import EndpointProjectionError
                 self.feedback = 'Plan rejected: use plan_goal, catalog arguments and explicit user inputs.'
                 if self.review_candidate_change and self.candidate_records and revision == 1:

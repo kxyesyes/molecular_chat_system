@@ -175,6 +175,23 @@ def test_mismatched_selection_or_omitted_action_is_never_bound_as_a_complete_rea
     assert decision is None
 
 
+@pytest.mark.parametrize('batch,action,expected', [
+    ('active', '偏向油相的那一份拿去做 Lipinski。', 'new_work'),
+    ('superseded', '偏向油相的那一份拿去做 Lipinski。', 'missing_batch'),
+    ('active', '拿去做 Lipinski。', 'unresolved_read'),
+])
+def test_qualified_rule_action_keeps_its_table_and_full_subject(batch, action, expected):
+    import asyncio
+    from src.web.result_readback import propose_read
+    qualifier = '沿用上张性质表'
+    question = qualifier + '，偏向油相的那一份拿去做 Lipinski。'
+    model = ReadModel(dict(intent='apply_rules', table=batch, table_ref=qualifier, action=action))
+    catalog = {'descriptors': {'fields': ['logp'], 'rows': ['CCN', 'CCO']}}
+    result = asyncio.run(propose_read(model, 'native', question, catalog, timeout_seconds=5,
+                                     max_tokens=400, input_budget=None, reserve_review=lambda: True))
+    assert result == {'source': expected, 'remaining': ''}
+
+
 def test_readback_refuses_another_explicit_molecule_instead_of_relabeling_the_source():
     import asyncio
     from src.web.result_readback import propose_read

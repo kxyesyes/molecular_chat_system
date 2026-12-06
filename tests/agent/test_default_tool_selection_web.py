@@ -315,12 +315,27 @@ def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_go
 
     async def run():
         followup = '只给较轻的那个查 Lipinski 规则。'
+        indirect = '上次称重读数靠下的那一份，拿去做 Lipinski。'
+        qualified = '沿用上张性质表，称重读数靠下的那一份拿去做 Lipinski。'
         rule_clause = '只给它查 Lipinski 规则。'
         compound = '表里哪个最轻？' + rule_clause
         every = '两个都分别检查 Lipinski 规则。'
         all_question = '表里哪个最轻？' + every
         async def respond(payload):
             prompt = json.loads(payload['messages'][-1]['content'])
+            if prompt.get('question') == qualified and 'action_clause' in prompt:
+                assert prompt['last_reply_has_active_table']
+                return dict(version='1', action='tool', tool_name='bind_table_action', purpose='核对刚展示的表',
+                            arguments=dict(intent='apply_rules', table='active', table_ref='沿用上张性质表',
+                                           action='称重读数靠下的那一份拿去做 Lipinski。'))
+            if prompt.get('question') in (followup, indirect, qualified):
+                if 'rules_clause' in prompt:
+                    quote = '较轻的那个' if prompt['question'] == followup else '称重读数靠下的那一份'
+                    return dict(version='1', action='tool', tool_name='select_rule_subject', purpose='核对对象',
+                                arguments={'scope': 'comparison', 'quote': quote})
+                if 'clauses' in prompt:
+                    return dict(version='1', action='tool', tool_name='review_descriptor_display', purpose='核对方向',
+                                arguments={'extrema': [{'field': 'molecular_weight', 'order': 'min', 'clause': 0}]})
             if prompt.get('question') in (compound, all_question):
                 tail = rule_clause if prompt['question'] == compound else every
                 if prompt.get('rules_clause') == tail:
@@ -369,7 +384,8 @@ def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_go
             async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
                 await socket.ready()
                 for mode, batch, winner, question in [('chat', ['CCO', 'CCN'], 'CCN', compound),
-                        ('chat', ['CN', 'CCCl'], 'CN', followup), ('goal_start', ['CO', 'CCC'], 'CO', followup)]:
+                        ('chat', ['CN', 'CCCl'], 'CN', followup), ('goal_start', ['CO', 'CCC'], 'CO', followup),
+                        ('chat', ['CCCl', 'CO'], 'CO', indirect), ('chat', ['CCCCl', 'CCCN'], 'CCCN', qualified)]:
                     first = result_of(await socket.turn({'type': 'chat', 'enable_tools': True,
                         'message': f'比较 {batch[0]} 和 {batch[1]} 的分子量。'}))
                     assert first['status'] == 'completed', first['final_answer']
