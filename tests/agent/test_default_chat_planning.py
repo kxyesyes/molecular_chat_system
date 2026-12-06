@@ -280,7 +280,7 @@ def test_fresh_comparison_binds_later_rules_to_the_requested_subject(actual_app,
                     from src.agent.evidence.ledger import EvidenceLedger
                     for receipt, molecules in zip(receipts, [table, expected]):
                         assert receipt['provenance']['input_digest'] == EvidenceLedger.output_digest(
-                            [receipt['tool_name'], receipt['tool_version'], '\n'.join(molecules)])
+                            [receipt['tool_name'], receipt['tool_version'], {'query': '\n'.join(molecules)}])
                     assert all((s + '：Lipinski' in result['final_answer']) == (s in expected) for s in table)
     asyncio.run(scenario())
 
