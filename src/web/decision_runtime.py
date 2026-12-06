@@ -1996,6 +1996,7 @@ class WebDecisionRuntime:
                     catalog = {**catalog, 'bound_previous_table': True}
                 card_fields = []
                 new_work = False
+                named_activity = {}
                 if card:
                     focused_receipt = table.get('property_evidence', {})
                     offered_fields = catalog.get('descriptors', {}).get('repeat_fields')
@@ -2009,6 +2010,9 @@ class WebDecisionRuntime:
                         catalog['selected_card'] = {'fields': card_fields}
                 elif previous_tables and not historical:
                     catalog = {**catalog, 'previous_tables': previous_tables}
+                    if 'activity' in previous_tables and 'activity' in initial_catalog:
+                        from .result_readback import named_activity_options
+                        named_activity = named_activity_options(read_question)
                 if identities and not historical:
                     catalog = {**catalog, **identities}
                 if catalog:
@@ -2092,7 +2096,34 @@ class WebDecisionRuntime:
                             if not matches:
                                 return {'source':'unresolved_read','remaining':''}
                         return candidate or ({'source':'unresolved_read','remaining':''} if needs_verified or absent else None)
-                    read = await resolve_read(read_question, catalog, needs_verified=protected_read)
+                    if named_activity:
+                        from .result_readback import choose_activity_batch
+                        ref = None
+                        if self._reserve_display_review(turn):
+                            ref = await self._literature_model_request(handler, turn, choose_activity_batch, read_question,
+                                list(named_activity), timeout_seconds=20, max_tokens=200)
+                        if ref is None:
+                            read = {'source': 'unresolved_read', 'remaining': ''}
+                        elif ref:
+                            from src.agent.evidence_followup import locate_activity_batch
+                            row_question, constraints = named_activity[ref]
+                            entry, message = locate_activity_batch(activity_history, envelope.session_id, **constraints)
+                            if entry is None:
+                                read = {'source': 'activity_batch_unavailable', 'remaining': '', 'message': message}
+                            else:
+                                read_question = row_question
+                                archive = WebTurnProjection(read_question, envelope.session_id, [entry],
+                                                            reverse_boundary=projection.reverse_boundary)
+                                read_projection = prior_projection = archive
+                                historical = True
+                                catalog = {'activity': available_reads(archive).get('activity'),
+                                           'bound_previous_table': True}
+                                if not catalog['activity']:
+                                    read = {'source': 'activity_batch_unavailable', 'remaining': '',
+                                            'message': '无法核对匹配批次的活性预测记录。'}
+                    if read is None:
+                        read = await resolve_read(read_question, catalog,
+                            needs_verified=protected_read or bool(named_activity and historical))
                     selected = None
                     if card_fields and read and read['source'] in ('selected_card', 'repeat_focused_properties'):
                         selected = await settle_owned_call(lambda: resolve_selection(envelope.query, conditional_goal=True),

@@ -381,36 +381,50 @@ def named_activity_request(query):
         return name
 
 
-def named_activity_readback(query, history, session_id):
-    """Resolve a named batch within this socket, then use ordinary read-only evidence handling."""
-    name = named_activity_request(query)
-    if not name or history is None:
-        return None
-    question = name['question']
-    batches = {}
-    target = name['target'].casefold()
-    for entry in reversed(history):
+def locate_activity_batch(history, session_id, *, target=None, anchors=(), latest=False):
+    """Bind an explicit batch identity to one published trace owned by this session."""
+    from src.target_identifiers import canonical_target_identifier
+
+    target_id = canonical_target_identifier(target) or (target.casefold() if target else None)
+    anchor_ids = {_canonical(value) for value in anchors}
+    matches = {}
+    for entry in reversed(history or ()):
         record = entry.get('activity_evidence')
         order = entry.get('activity_display_order')
-        if not (isinstance(record, dict) and order and session_id and record.get('session_id') == session_id
-                and record.get('trace_id') and (not name['anchor'] or name['anchor'] in order)):
+        if not (session_id and isinstance(record, dict) and record.get('session_id') == session_id
+                and record.get('trace_id') and isinstance(order, (list, tuple)) and order):
+            continue
+        if anchor_ids and (None in anchor_ids or not anchor_ids.issubset({_canonical(value) for value in order})):
             continue
         observations = record.get('observations')
         if not isinstance(observations, list) or len(observations) != 1 or not isinstance(observations[0], dict):
             continue
         rows = observations[0].get('data')
-        if isinstance(rows, list) and rows and all(
-                isinstance(row, dict) and str(row.get('requested_target')).casefold() == target for row in rows):
-            batches.setdefault(record['trace_id'], entry)
-            if name['latest']:
-                break
-    if len(batches) != 1:
-        content = (f"找不到本会话近期展示的匹配 {name['target']} 活性批次。"
-                   if not batches else
-                   f"近期有多个 {name['target']} 活性批次。请指定其中一批独有的 SMILES，或说“回到最近展示的 {name['target']} 活性预测”并附上问题。")
-        return {'final_answer': content, 'status': 'not_calculated', 'success': False}
-    source, = batches.values()
-    view = followup_answer(question, [source], session_id)
+        if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+            continue
+        if target_id and any((canonical_target_identifier(row.get('requested_target'))
+                or str(row.get('requested_target')).casefold()) != target_id for row in rows):
+            continue
+        matches.setdefault(record['trace_id'], entry)
+        if latest:
+            break
+    if len(matches) == 1:
+        return next(iter(matches.values())), ''
+    if matches:
+        return None, '本会话有多个匹配的活性批次，请指定其中一批独有的 SMILES。'
+    return None, '找不到本会话中与指定靶点或结构匹配的活性批次。'
+
+
+def named_activity_readback(query, history, session_id):
+    """Restore a named batch using the original explicit read-only command."""
+    name = named_activity_request(query)
+    if not name or history is None:
+        return None
+    source, message = locate_activity_batch(history, session_id, target=name['target'],
+        anchors=[name['anchor']] if name['anchor'] else (), latest=name['latest'])
+    if source is None:
+        return {'final_answer': message, 'status': 'not_calculated', 'success': False}
+    view = followup_answer(name['question'], [source], session_id)
     if view and view.get('activity_evidence') is not None:
         view['activity_display_order'] = source['activity_display_order']
     return view

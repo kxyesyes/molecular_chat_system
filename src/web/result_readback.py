@@ -705,6 +705,9 @@ def read_result(projection, read, *, enable_tools, resolve_selection=None):
     if source == 'missing_descriptor_inputs':
         projection._retain_acknowledged_results()
         return {'status':'partial', 'content': '当前性质表中没有这些结构：' + '、'.join(read['subjects']) + '。'}
+    if source == 'activity_batch_unavailable':
+        projection._retain_acknowledged_results()
+        return {'status': 'partial', 'content': read['message'], 'awaiting_read_clarification': True}
     if source in ('unresolved_read', 'missing_batch'):
         projection._retain_acknowledged_results()
         return {'status':'partial', 'content': ('没有可核对的上一批记录。' if source == 'missing_batch'
@@ -756,6 +759,60 @@ def read_result(projection, read, *, enable_tools, resolve_selection=None):
     if view.get('record'):
         projection.entry['ranked_structure_record'] = view['record']
     return {'content': view['content'], 'status': 'completed' if view['status'] == 'succeeded' else view['status']}
+
+
+async def choose_activity_batch(model, mode, question, references, *, timeout_seconds, max_tokens, input_budget):
+    """Pi decides whether an entity identifies a historical table or belongs to the ordinary request."""
+    prompt = ('Decide the user goal before interpreting an entity. Default to {"scope":"ordinary"} for '
+              'new predictions, reruns, questions about the current table, example molecules and general questions. '
+              'A clause asking to perform work is an instruction, not the name of a table. Only if the user '
+              'refers to a previously produced batch by its target or by a molecule it contained, return '
+              '{"scope":"named","reference":"<one exact supplied phrase>"}. Choose it even if several '
+              'batches may match or it may be missing; the server checks that. The molecule identifying the '
+              'table may differ from the requested row. For a question about a row of the current table, '
+              'a relative previous table, an example, or a request for a new calculation, choose ordinary. Use clarify only for ambiguous intent. '
+              'Return a single decision with version "1", action "tool", tool_name "select_activity_batch", '
+              'arguments {"scope":"ordinary"}, {"scope":"named","reference":"<verbatim phrase>"} or '
+              '{"scope":"clarify"}, and a short purpose. Do not answer the scientific question or ask for inputs.')
+    if contains_secret_material(question):
+        return None
+    selected = await _read_decision(model, mode, prompt, {'question': question, 'phrases': list(references)},
+        timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget,
+        review_tool='select_activity_batch')
+    if selected == {'scope': 'ordinary'}:
+        return ''
+    if (isinstance(selected, dict) and set(selected) == {'scope', 'reference'} and selected['scope'] == 'named'
+            and isinstance(selected['reference'], str) and selected['reference'] in references):
+        return selected['reference']
+    return None
+
+
+def named_activity_options(question):
+    """Offer literal table descriptions with their entity constraints and the remaining row question."""
+    from src.agent.planning.request_parsing import positive_intent_text
+    from src.target_identifiers import target_mentions
+    from .default_tool_selection import selection_subjects
+
+    question = question.strip()
+    parts = [part.strip() for part in re.split(r'[，,；;。！？!?：:\n]+', question) if part.strip()]
+    options = {}
+    if len(parts) < 2:
+        return options
+    for ref in dict.fromkeys((parts[0], parts[-1])):
+        if len(ref) > 120:
+            continue
+        positive = positive_intent_text(ref)
+        if displayed_science.FRESH.search(positive):
+            continue
+        targets = target_mentions(ref)
+        subjects = selection_subjects(ref, for_read=True)
+        anchors = [value for key, value in subjects.items() if key.startswith('smiles:')]
+        if len(targets) > 1 or not (targets or anchors) or target_mentions(positive) != targets:
+            continue
+        row_question = (question[len(ref):] if ref == parts[0] else question[:question.rfind(ref)])
+        row_question = row_question.strip(' ，,；;。！？!?：:\t\n')
+        options[ref] = (row_question, {'target': next(iter(targets), None), 'anchors': anchors})
+    return options
 
 
 def prior_catalog_projection(projection, history):

@@ -448,6 +448,52 @@ def test_no_recalculation_reads_previous_activity_batch_in_its_display_order(tmp
     assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
+def test_explicit_reprediction_is_not_offered_as_a_historical_batch():
+    from src.web.result_readback import named_activity_options
+
+    assert not named_activity_options('重新预测 NCC 对 BuChE 的活性，然后显示第二项。')
+
+
+@pytest.mark.parametrize('prefix', [True, False])
+def test_read_named_activity_batch_uses_its_original_order_without_switching_focus(tmp_path, prefix):
+    from src.agent.evidence_followup import accepted_activity_evidence
+    from tests.agent.test_activity_evidence_inspection import SESSION
+    from tests.agent.test_browser_evidence_followup import accepted_result, prediction
+
+    def entry(trace, first, value, owner=SESSION):
+        raw = accepted_result([prediction('CCO', value), prediction(first, 6.7, consistent=False)])
+        raw['trace_id'] = trace
+        observation = raw['tool_result_sequence'][0]
+        observation.update(status='partial', success=False)
+        observation['provenance']['output_digest'] = 'synthetic-output'
+        evidence = accepted_activity_evidence(raw, f'预测 CCO 和 {first} 对 BuChE 的活性。', owner)
+        assert evidence is not None
+        return {'activity_evidence': evidence, 'activity_display_order': [first, 'CCO'],
+                'activity_position': 1, 'activity_conversion': {'unit': 'μM', 'explain': False}}
+
+    ref = '我记得有份 BuChE 的表里收了 NCC'
+    row_question = '里面第二个候选折成 nM 是多少'
+    question = ref + '，' + row_question + '？' if prefix else row_question + '？' + ref + '。'
+    generic = '之前给 BuChE 算的那份'
+    history = [entry('oldest', 'CCN', 4.3), entry('middle', 'CCC', 4.8),
+               entry('foreign', 'CCN', 6.0, 'elsewhere'), entry('latest', 'CCCC', 4.5)]
+    model = ReadModel({'scope': 'named', 'reference': ref}, saved('activity', 'conversion', [2], unit='nM'),
+                      saved('activity', 'conversion', [1], unit='μM'), {'scope': 'named', 'reference': generic})
+    store = SQLiteAgentStateStore(tmp_path / 'named.sqlite')
+    handler = make_web_handler([], store, model)
+    old, _ = run_web_turn(handler, question, history, SESSION)
+    assert 'CCO' in old['content'] and '5.012e+04 nM' in old['content'], old
+    assert history[-1]['activity_evidence']['trace_id'] == 'latest'
+    assert history[-1]['activity_conversion']['unit'] == 'μM'
+    current, _ = run_web_turn(handler, '那当前第一行也按原单位写。', history, SESSION)
+    assert 'CCCC' in current['content'] and '0.1995 μM' in current['content'], current
+    ambiguous, _ = run_web_turn(handler, generic + '，第二项怎么判的？', history, SESSION)
+    assert '多个' in ambiguous['content'] and '0.1995' not in ambiguous['content']
+    assert history[-1]['activity_evidence']['trace_id'] == 'latest'
+    assert len(model.calls) == 4
+    assert all(not store.get_tool_executions(t.trace_id) for t in handler.web_turns)
+
+
 def test_model_reads_target_function_and_resolution_as_one_request(tmp_path):
     model = ReadModel(saved('target', 'lookup', fields=['function','resolution']))
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'saved.sqlite'), model)
