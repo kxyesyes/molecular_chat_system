@@ -268,22 +268,34 @@ async def review_row_atoms(model, mode, question, read, subjects, reserve, **lim
         return subjects, False
     if not reserve():
         return None, False
-    prompt = ('Interpret the candidate words in the original message. Each spelling can be both a word or '
-              'label and a valid SMILES. If the proposed read from the published table covers the request, '
-              'choose tool review_row_atoms with exactly {"prose":[...]}. Include a candidate only '
-              'when ALL its occurrences are ordinary language, not molecular structures. For genuine '
-              'molecules use an empty list. If the request needs another action, or the role of a word is '
-              'unclear, return {}. Never change the row, select a molecule, or supply measurements.')
-    decision = await _read_decision(model, mode, prompt, {'question': question, 'candidate_words': words, 'read': read},
-                                    review_tool='review_row_atoms', **limits)
-    if not decision or set(decision) != {'prose'}:
-        return None, False
-    prose = decision['prose']
-    if not isinstance(prose, list) or any(not isinstance(w, str) or w not in words for w in prose):
-        return None, False
-    if len(prose) != len(set(prose)):
+    prose = await interpret_atom_words(model, mode, question, words, read=read, **limits)
+    if prose is None:
         return None, False
     return {k: v for k, v in subjects.items() if not (k.startswith('smiles:') and v in prose)}, True
+
+
+async def interpret_atom_words(model, mode, question, words, *, read=None, **limits):
+    tool = 'review_row_atoms' if read else 'review_subject_words'
+    payload = {'question': question, 'candidate_words': words}
+    if read:
+        payload['read'] = read
+        scope = 'If the proposed read from the published table covers the entire request'
+    else:
+        scope = ('For a different task return {"other":true}. If the entire message requests a new '
+                 'property calculation or molecular rule check for the structures in the message')
+    prompt = (f'{scope}, choose tool {tool} with exactly {{"prose":[...]}}. A candidate spelling can be '
+              'a word, a label or a valid SMILES. Include it only when ALL occurrences in the original '
+              'message are ordinary language or labels. For genuine molecular inputs use an empty list. '
+              'If unclear, return {}. Do not choose a row or supply measurements, structures or tool inputs.')
+    decision = await _read_decision(model, mode, prompt, payload, review_tool=tool, **limits)
+    if not read and decision and set(decision) == {'other'} and decision['other'] is True:
+        return []
+    if not decision or set(decision) != {'prose'}:
+        return None
+    prose = decision['prose']
+    if not isinstance(prose, list) or any(not isinstance(w, str) or w not in words for w in prose):
+        return None
+    return prose if len(prose) == len(set(prose)) else None
 
 
 def descriptor_subject_conflict(question, rows, *, existing_only, subjects=None):

@@ -657,3 +657,55 @@ def test_colloquial_uniprot_batch_requires_all_named_targets(actual_app, monkeyp
             assert marker and second_section.rfind(second) > second_section.rfind(first), answer
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('query, structures', [
+    ('Could I get the molecular weight of CCO?', ['CCO']),
+    ('I would like the molecular weights of CCN and CCO', ['CCN', 'CCO']),
+    ('Could I calculate the molecular weight of CCO?', ['CCO']),
+    ('Could I get the molecular weight of SMILES: CCO', ['CCO']),
+])
+def test_fresh_measurement_binds_structures_from_the_original_message(actual_app, query, structures):
+    async def scenario():
+        decisions = []
+        async def respond(payload):
+            text = payload['messages'][-1]['content']
+            request = json.loads(text)
+            if 'candidate_words' in request:
+                assert request['question'] == query and request['candidate_words'] == ['I']
+                decisions.append('roles')
+                return dict(version='1', action='tool', tool_name='review_subject_words',
+                            arguments={'prose':['I']}, purpose='Identify the speaker.')
+            if 'subjects' in request:
+                assert request['query'] == query
+                assert list(request['subjects'].values()) == structures
+                return dict(version='1', action='tool', tool_name='property_calculator',
+                            arguments={'subject_ids':list(request['subjects']), 'metrics':['mw']},
+                            purpose='Return the requested molecular weights.')
+            return chat_decision('请核对分子。')
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message':query}))
+                assert result['status'] == 'completed', result['final_answer']
+                receipt, = result['tool_result_sequence']
+                assert receipt['tool_name'] == 'property_calculator'
+                assert [r['smiles'] for r in receipt['data']] == structures
+                assert len(bundle.app.agent_state_store.get_tool_executions(result['trace_id'])) == 1
+                assert decisions == ['roles']
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('proposed', [{}, {'prose':['CCO']}, {'prose':['I','I']}])
+def test_uncertain_new_structure_never_starts_a_calculation(actual_app, proposed):
+    async def scenario():
+        async def respond(payload):
+            return dict(version='1', action='tool', tool_name='review_subject_words',
+                        arguments=proposed, purpose='Review a possible molecular reference.')
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                result = result_of(await socket.turn({'message':'Could I get the molecular weight of CCO?'}))
+                assert result['status'] != 'completed'
+                assert not bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+    asyncio.run(scenario())

@@ -1486,7 +1486,7 @@ class WebDecisionRuntime:
             self._finish_compiled_turn(sender, turn, context, result)
 
     async def _apply_default_selection(self, handler, sender, turn, destination, envelope, prepared, options,
-                                       *, conditional, only_prediction=None, fresh_row=False):
+                                       *, conditional, only_prediction=None, fresh_row=False, subject_query=None):
         """Return the admitted Pi request, or deliver the explicitly selected read here."""
         from src.agent.contracts.decision import ToolDecision, ClarifyDecision
         from .default_tool_selection import chat_tool_catalog, eligible_default_question, propose_default_tool, selection_subjects
@@ -1505,7 +1505,7 @@ class WebDecisionRuntime:
                 raise DecisionAdmissionError('request_clarification_required')
             return prepared
         prior = descriptor_context(projection.history, envelope.session_id)
-        explicit = selection_subjects(query)
+        explicit = selection_subjects(subject_query or query)
         card = None
         if envelope.selection is not None and envelope.reference is not None and not explicit:
             # Offer one server-confirmed row to the semantic selector. Resolving
@@ -1782,6 +1782,7 @@ class WebDecisionRuntime:
         conditional_selection = False
         used_displayed_row = False
         fresh_descriptor_row = False
+        atom_input = None
         quantity_prediction = None
         if self.full_web and turn.waiting is None:
             from .web_business import WebTurnProjection
@@ -2655,6 +2656,23 @@ class WebDecisionRuntime:
                             safely_displayed=True)
                     return
             compile_query = envelope.query if turn.tool_free_consultation else projection.execution_query()
+            if (compile_query == envelope.query and envelope.enable_tools and not turn.tool_free_consultation
+                    and not quantity_prediction and not fresh_descriptor_row and not turn.repeat_evaluation
+                    and envelope.reference is None and envelope.selection is None):
+                from .default_tool_selection import bind_prose_words, fresh_atom_candidates
+                from .result_readback import interpret_atom_words
+                offer = fresh_atom_candidates(compile_query)
+                if offer:
+                    subjects, words = offer
+                    if not self._reserve_display_review(turn):
+                        raise DecisionAdmissionError('request_clarification_required')
+                    await self.application._refresh_llm_config_from_env()
+                    prose = await self._literature_model_request(handler, turn, interpret_atom_words,
+                        compile_query, words, timeout_seconds=25, max_tokens=400)
+                    if prose is None:
+                        raise DecisionAdmissionError('request_clarification_required')
+                    if prose:
+                        atom_input = bind_prose_words(compile_query, subjects, prose)
             if not quantity_prediction and not fresh_descriptor_row and not turn.tool_free_consultation and (_should_compile_scientific_plan(envelope)
                     or ((projection.contextual_property or projection.property_bound_question or projection.concept_calculation is not None or projection.property_explanation is not None
                          or projection.property_comparison_requested or projection.mixed_execution_query is not None)
@@ -2665,7 +2683,9 @@ class WebDecisionRuntime:
                 # explicit property/drug-likeness profile. Conceptual chat
                 # such as "解释 LogP 是什么" remains ordinary Pi chat.
                 compiler = ScientificObligationCompiler()
-                turn.scientific_plan = compiler.compile(compile_query)
+                turn.scientific_plan = compiler.compile(atom_input or compile_query)
+                if atom_input:
+                    turn.scientific_plan = turn.scientific_plan.model_copy(update={'original_query': compile_query})
                 if (turn.scientific_plan.missing_capabilities == ('metric:unreviewed',)
                         and compile_query == envelope.query and not (envelope.reference or envelope.selection)):
                     from .goal_delivery import bind_candidate_workflow, execute_goal
@@ -2844,7 +2864,8 @@ class WebDecisionRuntime:
                                            prediction_smiles=quantity_prediction.prediction_smiles)
                         only_prediction = None
                         try:
-                            prepared = prepare(execution_payload, **options)
+                            prepared = prepare({**execution_payload, 'message': atom_input} if atom_input
+                                               else execution_payload, **options)
                         except DecisionAdmissionError as exc:
                             # Review the unchanged inferential question, never a browser selection.
                             # The classifier cannot authorize computation or resolve a candidate.
@@ -2879,7 +2900,8 @@ class WebDecisionRuntime:
                                 and envelope.query == execution_payload['message']):
                             prepared = await self._apply_default_selection(handler, sender, turn,
                                 allocation_sender or _TurnSender(sender, turn), envelope, prepared, options,
-                                conditional=conditional_selection, only_prediction=only_prediction, fresh_row=fresh_descriptor_row)
+                                conditional=conditional_selection, only_prediction=only_prediction, fresh_row=fresh_descriptor_row,
+                                subject_query=atom_input)
                             if prepared is None:
                                 return
                         context = prepared.context

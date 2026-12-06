@@ -378,3 +378,21 @@ def test_direct_chat_and_clarification_need_no_scientific_calls():
               ClarifyDecision(version="1", action="clarify", question="想看哪一项？", missing_fields=["scope"])):
         _, result = run_proposal(d)
         assert result == d
+
+
+@pytest.mark.parametrize('query', [
+    'What are the molecular weights of CCO and I please?',
+    'Could I calculate the weight of SMILES: CCO invalid_suffix',
+    'Could I get the molecular weight of SMILES: I',
+    'Could I train and save a model for CCO?',
+])
+def test_literal_or_unavailable_structure_cannot_be_reinterpreted_as_a_word(query):
+    assert selection.fresh_atom_candidates(query) is None
+
+
+def test_fresh_word_review_keeps_a_separate_atom_and_an_ordered_list():
+    query = 'Could I get molecular weights for CCN and C?'
+    subjects, words = selection.fresh_atom_candidates(query)
+    assert words == ['I']
+    resolved = selection.bind_prose_words(query, subjects, words)
+    assert list(selection.selection_subjects(resolved).values()) == ['CCN', 'C']

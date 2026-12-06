@@ -135,6 +135,39 @@ def ambiguous_atom_words(question, subjects):
     return words
 
 
+_ATOM_WORD = re.compile(r'(?<!\S)[BCNOPSFI](?!\S)')
+
+
+def fresh_atom_candidates(question):
+    """Offer ambiguous words only alongside a complete validated molecular input."""
+    if not _ATOM_WORD.search(question) or not eligible_default_question(question):
+        return None
+    subjects = selection_subjects(question, for_read=True)
+    if not subjects and _ATOM_WORD.match(question.lstrip()):
+        # A structure-leading ASCII field is normally authoritative. Inspect its
+        # individual tokens as an alternative only while Pi reviews their roles.
+        subjects = selection_subjects('Request ' + question, for_read=True)
+    if any(not key.startswith('smiles:') for key in subjects):
+        return None
+    words = ambiguous_atom_words(question, subjects)
+    if words and any(value not in words for value in subjects.values()):
+        return subjects, words
+    return None
+
+
+def bind_prose_words(question, subjects, prose):
+    """Preserve every other molecular field, including duplicates and their order."""
+    if not prose:
+        return question
+    cleaned = _ATOM_WORD.sub(lambda m: ' ' if m[0] in prose else m[0], question).strip()
+    if not _MARKER.search(cleaned) and cleaned.endswith(('?', '!')):
+        cleaned = cleaned[:-1]
+    observed = selection_subjects(cleaned, for_read=True)
+    if list(observed.values()) != [value for value in subjects.values() if value not in prose]:
+        raise DecisionAdmissionError('request_clarification_required')
+    return cleaned
+
+
 def requested_goal_checks(query, *, referenced_smiles=()):
     """Bind named checks to the subjects of their clauses, independent of Pi's steps."""
     from src.agent.scientific_session.web_requirements import named_analysis_tools
