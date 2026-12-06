@@ -1235,3 +1235,13 @@ def test_generation_read_binds_target_aliases_without_substituting_a_family_memb
     assert 'CCO' in scope('BCHE', 'BuChE', 'BCHE')['content']
     assert 'CCO' not in scope('PDE4D', 'PDE5A', 'PDE5A')['content']
     assert 'CCO' not in scope('PDE4D', 'PDE5A', 'PDE4D')['content']
+
+
+@pytest.mark.parametrize('detail', ['species', 'applicability'])
+def test_prediction_scope_details_require_an_activity_record(detail):
+    from src.web.displayed_science import valid
+    read = saved('activity', 'evidence_scope', detail=detail, target_ref='BuChE')
+    table = {'rows': ['CCO'], 'targets': ['BuChE']}
+    assert valid(read, table)
+    assert not valid(dict(read, source='generated_candidate'), table)
+    assert not valid(dict(read, detail='guessed_measurement'), table)

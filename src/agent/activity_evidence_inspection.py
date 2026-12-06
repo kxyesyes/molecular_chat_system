@@ -175,6 +175,15 @@ def valid_inspection_evidence(evidence):
     return True
 
 
+def model_species_summary(row):
+    provenance = row.get('provenance')
+    scope = provenance.get('scope') if isinstance(provenance, dict) else None
+    species = scope.get('species') if isinstance(scope, dict) else None
+    names = {'mixed': '混合物种', 'human': '人源', 'mouse': '小鼠', 'rat': '大鼠', 'dog': '犬', 'pig': '猪'}
+    name = names.get(species, '未标明') if isinstance(species, str) else '未标明'
+    return f'模型物种范围：{name}' + ('；不能视为人源特异预测。' if species == 'mixed' else '。')
+
+
 def inspection_answer(evidence, selection):
     """Render immutable original rows, including excluded/partial predictions."""
     from .evidence_followup import _canonical, _cell, _exclusion
@@ -247,12 +256,7 @@ def inspection_answer(evidence, selection):
                 displayed = {'passed': '已完成', 'partial': '部分完成', 'failed': '失败',
                              'unavailable': '不可用'}.get(value, '未确定')
             summary_lines.append(f"| {label} | {_cell(displayed) if displayed is not None else '不可用'} |")
-        scope = (row.get('provenance') or {}).get('scope')
-        species = scope.get('species') if isinstance(scope, dict) else None
-        species_name = {'mixed': '混合物种', 'human': '人源', 'mouse': '小鼠',
-                        'rat': '大鼠', 'dog': '犬', 'pig': '猪'}.get(species, '未标明') if isinstance(species, str) else '未标明'
-        summary_lines.append(f'模型物种范围：{species_name}'
-                             + ('；不能视为人源特异预测。' if species == 'mixed' else '。'))
+        summary_lines.append(model_species_summary(row))
         lines.append('排除原因：' + reason + '。原始预测保留。' if reason else
                      '该候选未因一致性检查被排除；本次仅查看结果，不重新排序。')
         summary_lines.append(lines[-1])

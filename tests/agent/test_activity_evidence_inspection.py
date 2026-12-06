@@ -158,10 +158,10 @@ def test_activity_domain_followup_uses_same_session_evidence_without_guessing():
     query = '预测 CCO 对 BuChE 的活性。'
     evidence = accepted_activity_evidence(accepted_result([prediction('CCO', 4.3)]), query, SESSION)
     question = '刚才这个分子是否在 BuChE 模型的适用域内？依据是什么？'
-    answer = followup_answer(question, [{'activity_evidence': evidence}], SESSION)
+    answer = read_activity_scope(question, [{'activity_evidence': evidence}], SESSION, detail='applicability')
     assert answer['status'] == 'partial'
-    assert all(term in answer['final_answer'] for term in ('CCO', 'BuChE', '未', '适用域', '无法判断'))
-    assert 'CCO' not in followup_answer(question, [{'activity_evidence': evidence}], 'foreign')['final_answer']
+    assert all(term in answer['content'] for term in ('CCO', 'BuChE', '未', '适用域', '无法判断'))
+    assert 'CCO' not in read_activity_scope(question, [{'activity_evidence': evidence}], 'foreign', detail='applicability')['content']
     assert followup_answer(question + '再预测 CCN 的活性。', [{'activity_evidence': evidence}], SESSION) is None
 
 
@@ -666,12 +666,12 @@ def test_natural_pic50_conversion_requires_unique_same_session_evidence():
     assert followup_answer(question + '再预测 CCN 的活性。', [{'activity_evidence': evidence}], SESSION) is None
 
 
-def read_activity_scope(query, history, owner=SESSION, positions=(), target='BuChE'):
+def read_activity_scope(query, history, owner=SESSION, positions=(), target='BuChE', **options):
     from src.web.displayed_science import read_displayed
     from src.web.web_business import WebTurnProjection
     from tests.agent.test_displayed_science_intent import saved
     return read_displayed(WebTurnProjection(query, owner, history),
-                          saved('activity', 'evidence_scope', positions, target_ref=target))
+                          saved('activity', 'evidence_scope', positions, target_ref=target, **options))
 
 
 def test_proof_question_reuses_exact_activity_evidence_without_experimental_claim():
@@ -721,13 +721,14 @@ def test_species_activity_question_uses_previous_prediction_without_conflating_s
     raw['tool_result_sequence'][0]['data'][0]['provenance']['scope'] = {'species': 'mixed'}
     evidence = accepted_activity_evidence(raw, '预测 CCN 对 BuChE 的活性', SESSION)
     question = '这个结果能说明 CCN 对人源 BuChE 有活性吗？请说明依据和限制。'
-    answer = followup_answer(question, [{'activity_evidence': evidence}], SESSION)
+    answer = read_activity_scope(question, [{'activity_evidence': evidence}], positions=[1], detail='species')
     assert answer['status'] == 'partial'
-    assert all(part in answer['final_answer'] for part in ('CCN', 'BuChE', '混合物种', '不能', '实验', '不一致'))
+    assert all(part in answer['content'] for part in ('CCN', 'BuChE', '混合物种', '不能', '实验', '不一致'))
     assert followup_answer(question + '再预测 CCO 的活性。', [{'activity_evidence': evidence}], SESSION) is None
     for altered in (question.replace('CCN', 'CCC'), question.replace('BuChE', 'PDE5A')):
-        assert followup_answer(altered, [{'activity_evidence': evidence}], SESSION)['status'] == 'not_calculated'
-    assert followup_answer(question, [{'activity_evidence': evidence}], 'other-session')['status'] == 'not_calculated'
+        view = read_activity_scope(altered, [{'activity_evidence': evidence}], positions=[1], detail='species')
+        assert '6.7' not in view['content']
+    assert 'CCN' not in read_activity_scope(question, [{'activity_evidence': evidence}], 'other-session', detail='species')['content']
 
 
 def test_web_species_question_about_previous_value_reuses_unique_prediction(tmp_path):
@@ -736,6 +737,10 @@ def test_web_species_question_about_previous_value_reuses_unique_prediction(tmp_
     handler, activity, _ = handler_for(tmp_path, [row])
     history = []
     turn(handler, '预测 CCO 对 BuChE 的活性', history, SESSION)
+    from tests.agent.test_result_readback import ReadModel
+    from tests.agent.test_displayed_science_intent import saved
+    handler.decision_runtime.application.model = ReadModel(saved('activity', 'evidence_scope', [1],
+                                                                 target_ref='BuChE', detail='species'))
     result, _ = turn(handler, '这个预测值能否说明该分子对人源 BuChE 有活性？', history, SESSION)
     assert all(word in result['content'] for word in ('CCO', 'BuChE', '混合物种', '不能', '实验'))
     assert len(activity.calls) == 1
@@ -743,24 +748,24 @@ def test_web_species_question_about_previous_value_reuses_unique_prediction(tmp_
 
 def test_species_question_about_previous_value_requires_unique_result():
     question = '这个预测值能否说明该分子对人源 BuChE 有活性？'
-    answer = followup_answer(question, [{'activity_evidence': accepted_snapshot()}], SESSION)
-    assert answer['status'] == 'not_calculated'
+    answer = read_activity_scope(question, [{'activity_evidence': accepted_snapshot()}], SESSION, detail='species')
+    assert answer['status'] == 'partial' and '序号' in answer['content']
 
 
 @pytest.mark.parametrize(('scope', 'expected'), [
-    ('human', '模型范围标注为人源'),
-    (None, '物种范围未明确为人源'),
+    ('human', '模型物种范围：人源'),
+    (None, '模型物种范围：未标明'),
 ])
 def test_species_activity_question_reports_only_declared_scope(scope, expected):
     raw = accepted_result([prediction('CCN', 4.3)])
     if scope:
         raw['tool_result_sequence'][0]['data'][0]['provenance']['scope'] = {'species': scope}
     evidence = accepted_activity_evidence(raw, '预测 CCN 对 BuChE 的活性', SESSION)
-    answer = followup_answer('这个结果能说明 CCN 对人源 BuChE 有活性吗？',
-                             [{'activity_evidence': evidence}], SESSION)
-    assert expected in answer['final_answer']
-    assert '不能' in answer['final_answer'] and '实验' in answer['final_answer']
-    assert '混合物种' not in answer['final_answer']
+    answer = read_activity_scope('这个结果能说明 CCN 对人源 BuChE 有活性吗？',
+                             [{'activity_evidence': evidence}], SESSION, positions=[1], detail='species')
+    assert expected in answer['content']
+    assert '不能' in answer['content'] and '实验' in answer['content']
+    assert '混合物种' not in answer['content']
 
 
 @pytest.mark.parametrize('query', [

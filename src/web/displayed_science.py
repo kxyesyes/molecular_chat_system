@@ -41,6 +41,7 @@ def read_prompt(catalog, *, repair=False):
         shape('activity', 'conversion', [2], unit='μM')
         shape('activity', 'inspect', [1])
         shape('activity', 'rank_consistent')
+        shape('activity', 'evidence_scope', [1], target_ref='', detail='species')
     for source in ('generated_candidate', 'activity'):
         if source in catalog:
             shape(source, 'evidence_scope', [1], target_ref='')
@@ -104,6 +105,8 @@ def read_prompt(catalog, *, repair=False):
             'Choose evidence_scope when asked what a recorded generation or prediction establishes about '
             'experimental activity, even if the user mentions the class label. Select the producing source. '
             'Copy the target identifier from this question into target_ref, or use an empty string if implicit. '
+            'For activity scope, include detail "species" when the user asks about a particular organism, '
+            'or "applicability" when asking about model coverage of this structure. Omit detail otherwise. '
             'Use the named row, selected row or only row. Request new work only for an actual new computation. '
             'Use rank_consistent only to rank candidates, never to answer whether one prediction is consistent. '
             'For descriptors, difference is an absolute gap; for a signed change use subtract with '
@@ -310,6 +313,10 @@ def valid(read, offered):
         return False
     source, op = read['source'], read.get('operation')
     if op == 'evidence_scope':
+        if 'detail' in read:
+            if source != 'activity' or read['detail'] not in ('species', 'applicability'):
+                return False
+            keys.add('detail')
         return (source in ('activity', 'generated_candidate') and len(positions) <= 1
                 and set(read) == keys | {'target_ref'} and isinstance(read['target_ref'], str)
                 and len(read['target_ref']) <= 64)
@@ -485,7 +492,7 @@ def read_displayed(projection, read):
             f"`{evidence['smiles']}` 是针对 {evidence['target']} 生成的候选结构。"
             '本次生成没有测定或预测活性，不能据此确认或排除抑制作用，需要相应的实验验证。')}
     if source == 'activity':
-        from src.agent.activity_evidence_inspection import inspection_answer
+        from src.agent.activity_evidence_inspection import inspection_answer, model_species_summary
         from src.agent.evidence_followup import _canonical, _converted_activity
         record = previous['activity_evidence']
         if op == 'rank_consistent':
@@ -506,6 +513,13 @@ def read_displayed(projection, read):
             projection.entry.pop('activity_conversion', None)
             result = inspection_answer(record, {'selectors': [selected], 'all': False, 'brief': True})
             if op == 'evidence_scope':
+                if read.get('detail') == 'applicability':
+                    return {'status': 'partial', 'content': (
+                        f"`{selected}` 对 {row['requested_target']} 的预测记录未提供针对该结构的适用域评估，"
+                        '无法判断它是否处于模型适用域内。需要模型定义的适用域方法、训练数据和阈值。')}
+                if read.get('detail') == 'species':
+                    result['final_answer'] += model_species_summary(row)
+                    result['status'] = 'partial'
                 result['final_answer'] += '这条模型记录不能证明或排除实验活性，仍需相应靶点的实验验证。'
         else:
             result = _converted_activity(row, read['unit'], False)
