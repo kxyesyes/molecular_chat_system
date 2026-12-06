@@ -1938,7 +1938,7 @@ class WebTurnProjection:
 
     def _retain_activity_selection(self):
         previous = self.history[-1]
-        for key in ('activity_display_order', 'activity_position', 'activity_conversion', 'activity_brief'):
+        for key in evidence_followup.ACTIVITY_SELECTION:
             if key in previous:
                 self.entry[key] = previous[key]
 
@@ -1995,8 +1995,7 @@ class WebTurnProjection:
             if isinstance(record, dict) and record.get('session_id') == session_id:
                 facts[key] = {field: record[field] for field in fields if field in record}
         if 'activity_evidence' in facts:
-            facts.update({key: previous[key] for key in (
-                'activity_position', 'activity_display_order', 'activity_conversion', 'activity_brief') if key in previous})
+            facts.update({key: previous[key] for key in evidence_followup.ACTIVITY_SELECTION if key in previous})
         comparison = previous.get('descriptor_comparison')
         if (keep_comparison and comparison and comparison['table'][0] == session_id
                 and ('descriptor_carry' in facts or 'candidate_evidence' in facts)):

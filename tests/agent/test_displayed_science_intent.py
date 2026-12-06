@@ -466,22 +466,25 @@ def test_explicit_reprediction_is_not_offered_as_a_historical_batch():
     assert not named_activity_options('重新预测 NCC 对 BuChE 的活性，然后显示第二项。')
 
 
-@pytest.mark.parametrize('layout', ['prefix', 'suffix', 'inline'])
-def test_read_named_activity_batch_uses_its_original_order_without_switching_focus(tmp_path, layout):
+def _activity_entry(trace, first, value, owner=None):
     from src.agent.evidence_followup import accepted_activity_evidence
     from tests.agent.test_activity_evidence_inspection import SESSION
     from tests.agent.test_browser_evidence_followup import accepted_result, prediction
 
-    def entry(trace, first, value, owner=SESSION):
-        raw = accepted_result([prediction('CCO', value), prediction(first, 6.7, consistent=False)])
-        raw['trace_id'] = trace
-        observation = raw['tool_result_sequence'][0]
-        observation.update(status='partial', success=False)
-        observation['provenance']['output_digest'] = 'synthetic-output'
-        evidence = accepted_activity_evidence(raw, f'预测 CCO 和 {first} 对 BuChE 的活性。', owner)
-        assert evidence is not None
-        return {'activity_evidence': evidence, 'activity_display_order': [first, 'CCO'],
-                'activity_position': 1, 'activity_conversion': {'unit': 'μM', 'explain': False}}
+    raw = accepted_result([prediction('CCO', value), prediction(first, 6.7, consistent=False)])
+    raw['trace_id'] = trace
+    observation = raw['tool_result_sequence'][0]
+    observation.update(status='partial', success=False)
+    observation['provenance']['output_digest'] = 'synthetic-output'
+    evidence = accepted_activity_evidence(raw, f'预测 CCO 和 {first} 对 BuChE 的活性。', owner or SESSION)
+    assert evidence is not None
+    return {'activity_evidence': evidence, 'activity_display_order': [first, 'CCO'],
+            'activity_position': 1, 'activity_conversion': {'unit': 'μM', 'explain': False}}
+
+
+@pytest.mark.parametrize('layout', ['prefix', 'suffix', 'inline'])
+def test_read_named_activity_batch_uses_its_original_order_without_switching_focus(tmp_path, layout):
+    from tests.agent.test_activity_evidence_inspection import SESSION
 
     ref = '我记得有份 BuChE 的表里收了 NCC'
     row_question = '里面第二个候选折成 nM 是多少'
@@ -489,8 +492,8 @@ def test_read_named_activity_batch_uses_its_original_order_without_switching_foc
                 'inline': ref + row_question + '？'}[layout]
     generic = '之前给 BuChE 算的那份'
     exclusions = '没收 CCN 和 CCCC 的 BuChE 活性表'
-    history = [entry('oldest', 'CCN', 4.3), entry('middle', 'CCC', 4.8),
-               entry('foreign', 'CCN', 6.0, 'elsewhere'), entry('latest', 'CCCC', 4.5)]
+    history = [_activity_entry('oldest', 'CCN', 4.3), _activity_entry('middle', 'CCC', 4.8),
+               _activity_entry('foreign', 'CCN', 6.0, 'elsewhere'), _activity_entry('latest', 'CCCC', 4.5)]
     model = ReadModel({'scope': 'named', 'reference': ref, 'absent': []}, saved('activity', 'conversion', [2], unit='nM'),
                       saved('activity', 'conversion', [1], unit='μM'), {'scope': 'named', 'reference': generic, 'absent': []},
                       {'scope': 'named', 'reference': exclusions, 'absent': ['CCN', 'CCCC']},
@@ -511,6 +514,95 @@ def test_read_named_activity_batch_uses_its_original_order_without_switching_foc
     assert history[-1]['activity_evidence']['trace_id'] == 'latest'
     assert len(model.calls) == 6
     assert all(not store.get_tool_executions(t.trace_id) for t in handler.web_turns)
+
+
+@pytest.mark.parametrize('query,source,focus,read_row', [
+    ('后续都围绕含 NCC 的那份活性表。', 'resume', '后续都围绕含 NCC 的那份活性表', False),
+    ('后续都围绕含 NCC 的那份活性表，第二行用 nM 写。', 'resume', '后续都围绕含 NCC 的那份活性表', True),
+    ('我们后面的分析就沿用刚才翻看的那份。', 'resume_viewed', '我们后面的分析就沿用刚才翻看的那份', False),
+])
+def test_resume_activity_table_changes_subsequent_reads(tmp_path, query, source, focus, read_row):
+    from tests.agent.test_activity_evidence_inspection import SESSION
+
+    ref = '含 NCC 的那份活性表'
+    earlier = _activity_entry('old', 'CCN', 4.3)
+    latest = _activity_entry('latest', 'CCCC', 4.5)
+    history = [earlier, _activity_entry('foreign', 'CCN', 7.0, 'foreign-owner'), latest]
+    proposals = []
+    if source == 'resume_viewed':
+        proposals.extend([{'scope': 'named', 'reference': ref, 'absent': []},
+                          saved('activity', 'conversion', [2], unit='nM')])
+    choice = {'scope': source, 'focus_ref': focus}
+    if source == 'resume':
+        choice.update(reference=ref, absent=[])
+    proposals.append(choice)
+    if read_row:
+        proposals.append(saved('activity', 'conversion', [2], unit='nM'))
+    unit = 'nM' if read_row or source == 'resume_viewed' else 'μM'
+    proposals.append(saved('activity', 'conversion', [1], unit=unit))
+    model = ReadModel(*proposals)
+    store = SQLiteAgentStateStore(tmp_path / 'focus.sqlite')
+    handler = make_web_handler([], store, model)
+    if source == 'resume_viewed':
+        peek, _ = run_web_turn(handler, ref + '，第二行折成 nM 是多少？', history, SESSION)
+        assert '5.012e+04 nM' in peek['content'] and history[-1]['activity_evidence']['trace_id'] == 'latest'
+    result, _ = run_web_turn(handler, query, history, SESSION)
+    assert '当前' in result['content'] and 'CCN' in result['content'], result
+    if read_row:
+        assert '5.012e+04 nM' in result['content']
+    assert history[-1]['activity_evidence']['trace_id'] == 'old'
+    assert history[-1]['activity_display_order'] == ['CCN', 'CCO']
+    assert history[-1]['activity_conversion']['unit'] == unit
+    following, _ = run_web_turn(handler, '那第一项呢？', history, SESSION)
+    assert 'CCN' in following['content'] and ('199.5 nM' if unit == 'nM' else '0.1995 μM') in following['content']
+    assert len(model.calls) == len(proposals)
+    assert not any(store.get_tool_executions(turn.trace_id) for turn in handler.web_turns)
+
+
+@pytest.mark.parametrize('question,focus', [
+    ('别把刚看过的那份设为当前', '把刚看过的那份设为当前'),
+    ('如果接下来都用刚看过的那份，会怎样？', '接下来都用刚看过的那份'),
+])
+def test_ineligible_focus_quote_cannot_promote_a_viewed_table(question, focus):
+    import asyncio
+    from src.web.result_readback import choose_activity_batch
+
+    model = ReadModel({'scope': 'resume_viewed', 'focus_ref': focus})
+    result = asyncio.run(choose_activity_batch(model, 'native', question, {}, True,
+        timeout_seconds=5, max_tokens=200, input_budget={'max_chars': 16000, 'history_max_chars': 0, 'history': []}))
+    assert result is None
+
+
+def test_viewed_activity_receipt_requires_same_active_trace_owner_and_published_order():
+    from src.web.result_readback import viewed_activity_entry
+    from tests.agent.test_activity_evidence_inspection import SESSION
+
+    old = _activity_entry('old', 'CCN', 4.3)
+    active = _activity_entry('latest', 'CCCC', 4.5)
+    receipt = {'session_id': SESSION, 'active_trace': 'latest', 'viewed_trace': 'old',
+               'activity_display_order': ['CCN', 'CCO'], 'activity_position': 2}
+    current = {**active, 'viewed_activity_batch': receipt}
+    view = viewed_activity_entry(current, [old, active], SESSION)
+    assert view['activity_position'] == 2 and 'activity_conversion' not in view
+    assert viewed_activity_entry(current, [old, active], 'different') is None
+    assert viewed_activity_entry(current, [active], SESSION) is None
+    for invalid in [{'active_trace': 'replaced'}, {'session_id': 'another'}, {'activity_display_order': ['CCO', 'CCN']}]:
+        assert viewed_activity_entry({**current, 'viewed_activity_batch': {**receipt, **invalid}}, [old], SESSION) is None
+
+
+def test_ambiguous_resume_keeps_the_active_table(tmp_path):
+    from tests.agent.test_activity_evidence_inspection import SESSION
+
+    current = _activity_entry('latest', 'CCCC', 4.5)
+    history = [_activity_entry('old', 'CCN', 4.3), current]
+    question = '之后都用那份 BuChE 活性表'
+    model = ReadModel({'scope': 'resume', 'reference': '那份 BuChE 活性表', 'absent': [], 'focus_ref': question})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'ambiguous.sqlite'), model)
+    answer, frames = run_web_turn(handler, question, history, SESSION)
+    assert '多个' in answer['content']
+    assert history[-1]['activity_evidence']['trace_id'] == 'latest'
+    assert 'viewed_activity_batch' not in history[-1]
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
 def test_model_reads_target_function_and_resolution_as_one_request(tmp_path):

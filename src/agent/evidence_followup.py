@@ -14,6 +14,7 @@ from src.agent.persistence.redaction import contains_secret_material
 from src.agent.utils.validators import InputValidator
 
 
+ACTIVITY_SELECTION = ('activity_display_order', 'activity_position', 'activity_conversion', 'activity_brief')
 MAX_CANDIDATES = 16
 MAX_EVIDENCE_BYTES = 262144
 _FOLLOWUP = re.compile(

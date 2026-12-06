@@ -37,8 +37,10 @@ def read_prompt(catalog, *, repair=False):
         shape('descriptors', 'subtract', [1, 2], field=field, minuend=2, subtrahend=1)
         if catalog['descriptors'].get('last_comparison'):
             shape('descriptors', 'comparison_scope')
+    conversion = catalog.get('activity', {}).get('previous_conversion')
+    ongoing_unit = conversion.get('unit') if isinstance(conversion, dict) and conversion.get('unit') in ('nM', 'μM') else None
     if 'activity' in catalog:
-        shape('activity', 'conversion', [2], unit='μM')
+        shape('activity', 'conversion', [1], unit=ongoing_unit or 'μM')
         shape('activity', 'inspect', [1])
         shape('activity', 'rank_consistent')
         shape('activity', 'evidence_scope', [1], target_ref='', detail='species')
@@ -59,6 +61,9 @@ def read_prompt(catalog, *, repair=False):
             'This is a read proposal only. The server computes all values. Do not invent a value or write an answer. '
             + ('The preceding proposal did not bind a view. Choose the table, the FIRST operation and its field/position, '
                'then copy any other requested operation into remaining. ' if repair else '')
+            + (f'The active activity-table operation is conversion to {ongoing_unit}. When only the row changes, '
+               f'return operation "conversion" with unit "{ongoing_unit}", including after restoring a batch. '
+               'Change operation only when the user asks for a different kind of result. ' if ongoing_unit else '')
             + 'Use one of these argument shapes, replacing example values with the ones requested: '
             + json.dumps(examples, ensure_ascii=False, separators=(',', ':'))
             + (' Row positions select subjects. Choose the operation by what the user wants returned: '
@@ -514,6 +519,7 @@ def read_displayed(projection, read):
         if op == 'rank_consistent':
             from src.agent.evidence_followup import _render
             view = _render(order, record['observations'], record['trace_id'], ('activity_predictor',), reused=True)
+            projection.read_activity_trace = record['trace_id']
             return {'status': view['status'], 'content': view['final_answer'], 'summary_content': view['summary_answer']}
         position = next(iter(positions), offered.get('selected_position') or (1 if len(order) == 1 else 0))
         if op == 'conversion':
@@ -536,6 +542,7 @@ def read_displayed(projection, read):
         row = next(row for row in record['observations'][0]['data'] if _canonical(row['smiles']) == selected)
         if named_targets - {canonical_target_identifier(row['requested_target'])}:
             return {'status': 'partial', 'content': '指定靶点与所选行的预测靶点不一致。'}
+        projection.read_activity_trace = record['trace_id']
         projection.entry.update(activity_position=position, activity_display_order=order)
         if op in ('inspect', 'evidence_scope'):
             if op == 'evidence_scope' or position != offered['selected_position']:

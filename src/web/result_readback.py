@@ -761,7 +761,7 @@ def read_result(projection, read, *, enable_tools, resolve_selection=None):
     return {'content': view['content'], 'status': 'completed' if view['status'] == 'succeeded' else view['status']}
 
 
-async def choose_activity_batch(model, mode, question, references, *, timeout_seconds, max_tokens, input_budget):
+async def choose_activity_batch(model, mode, question, references, viewed=False, *, timeout_seconds, max_tokens, input_budget):
     """Pi decides whether an entity identifies a historical table or belongs to the ordinary request."""
     prompt = ('Decide the user goal before interpreting an entity. Default to {"scope":"ordinary"} for '
               'new predictions, reruns, questions about the current table, example molecules and general questions. '
@@ -779,18 +779,52 @@ async def choose_activity_batch(model, mode, question, references, *, timeout_se
               'Return a single decision with version "1", action "tool", tool_name "select_activity_batch", '
               'arguments {"scope":"ordinary"}, {"scope":"named","reference":"<verbatim batch description>","absent":[...]} or '
               '{"scope":"clarify"}, and a short purpose. Do not answer the scientific question or ask for inputs.')
+    prompt += (' A named lookup normally applies to this turn only. When the user explicitly instructs you '
+               'to make a particular past batch the active table for subsequent questions, choose scope "resume" '
+               'instead of "named", keep reference and absent, and add focus_ref quoting the ENTIRE instruction '
+               'to change future focus. Include the batch description if embedded. Leave any separate row '
+               'question outside focus_ref. Never resume for a temporary lookup, example, negation or hypothetical. '
+               'For an ordinary current-table question use ordinary. When the user explicitly chooses the '
+               'most recently displayed of several matching batches, include latest_ref quoting that '
+               'recency qualifier from reference. Otherwise do not pick between matching tables.')
+    if viewed:
+        prompt += (' A verified batch was just consulted while the active table stayed unchanged. If the user '
+                   'explicitly wants that just-viewed batch active going forward, return '
+                   '{"scope":"resume_viewed","focus_ref":"<entire exact focus instruction>"}. '
+                   'A bare row number still belongs to the active table.')
     if contains_secret_material(question):
         return None
     selected = await _read_decision(model, mode, prompt, {'question': question, 'phrases': list(references)},
         timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget,
         review_tool='select_activity_batch')
-    if selected == {'scope': 'ordinary'}:
+    if not selected or selected == {'scope': 'ordinary'}:
         return ''
-    if not (isinstance(selected, dict) and set(selected) == {'scope', 'reference', 'absent'}
-            and selected['scope'] == 'named' and isinstance(selected['reference'], str)):
+    if not isinstance(selected, dict):
+        return None
+    scope = selected.get('scope')
+    focus = selected.get('focus_ref')
+    if scope in ('resume', 'resume_viewed'):
+        from src.agent.planning.request_parsing import positive_intent_text
+        if (not isinstance(focus, str) or not focus.strip() or question.count(focus) != 1
+                or focus not in positive_intent_text(question) or _CONDITION.search(question)
+                or displayed_science.FRESH.search(focus)):
+            return None
+        if scope == 'resume_viewed':
+            if not viewed or set(selected) != {'scope', 'focus_ref'} or activity_batch_entities(focus):
+                return None
+            return _remaining_activity_question(question, focus), None, True
+    keys = {'scope', 'reference', 'absent'}
+    if scope == 'resume':
+        keys.add('focus_ref')
+    if 'latest_ref' in selected:
+        keys.add('latest_ref')
+    if scope not in ('named', 'resume') or set(selected) != keys or not isinstance(selected['reference'], str):
         return None
     ref = selected['reference'].strip()
     if not 0 < len(ref) <= 120 or question.count(ref) != 1:
+        return None
+    latest = selected.get('latest_ref')
+    if 'latest_ref' in selected and (not isinstance(latest, str) or not latest.strip() or latest not in ref):
         return None
     entities = activity_batch_entities(ref)
     if not entities:
@@ -808,11 +842,21 @@ async def choose_activity_batch(model, mode, question, references, *, timeout_se
     if other and (not entities['target'] or any(canonical_target_identifier(word) != entities['target'] for word in other)):
         return None
     entities.update(anchors=[value for value in entities['anchors'] if value not in absent_anchors],
-                    absent_anchors=sorted(absent_anchors), absent_target=bool(other))
-    before, _, after = question.partition(ref)
-    punctuation = ' ，,；;。！？!?：:\t\n'
-    row_question = ' '.join(part for part in (before.strip(punctuation), after.strip(punctuation)) if part)
-    return (row_question, entities) if row_question else None
+                    absent_anchors=sorted(absent_anchors), absent_target=bool(other), latest=bool(latest))
+    row_question = _remaining_activity_question(question, ref, focus)
+    return (row_question, entities, scope == 'resume') if row_question or scope == 'resume' else None
+
+
+def _remaining_activity_question(question, *quotes):
+    """Subtract verified spans; the batch description can be inside the instruction to change focus."""
+    cursor = 0
+    parts = []
+    for start, end in sorted((question.index(q), question.index(q) + len(q)) for q in quotes if q):
+        if start > cursor:
+            parts.append(question[cursor:start])
+        cursor = max(cursor, end)
+    parts.append(question[cursor:])
+    return ' '.join(part for text in parts if (part := text.strip(' ，,；;。！？!?：:\t\n')))
 
 
 def activity_batch_entities(text):
@@ -834,17 +878,58 @@ def activity_batch_entities(text):
 
 def named_activity_options(question):
     """Offer text containing an explicit entity; Pi can quote a batch description inside it."""
-    from .molecular_row_readback import has_row_reference
-
     parts = [part.strip() for part in re.split(r'[，,；;。！？!?：:\n]+', question) if part.strip()]
-    if not parts or (len(parts) == 1 and not has_row_reference(question)):
+    if not parts:
         return {}
     return {text: entities for text in dict.fromkeys((parts[0], parts[-1]))
             if (entities := activity_batch_entities(text))}
 
 
+def viewed_activity_entry(previous, history, session_id):
+    """Recover only the immediately preceding lookup while its original active batch still owns the turn."""
+    from src.agent.evidence_followup import ACTIVITY_SELECTION
+
+    receipt = previous.get('viewed_activity_batch')
+    active = previous.get('activity_evidence') or {}
+    if not (isinstance(receipt, dict) and isinstance(active, dict) and session_id and active.get('session_id') == session_id
+            and receipt.get('session_id') == session_id and active.get('trace_id')
+            and receipt.get('active_trace') == active['trace_id'] and receipt.get('viewed_trace')):
+        return None
+    for entry in reversed(history or ()):
+        record = entry.get('activity_evidence') or {}
+        if (isinstance(record, dict) and record.get('session_id') == session_id
+                and record.get('trace_id') == receipt['viewed_trace']
+                and entry.get('activity_display_order') == receipt.get('activity_display_order')):
+            return {'activity_evidence': record, **{k: receipt[k] for k in ACTIVITY_SELECTION if k in receipt}}
+    return None
+
+
+def retain_activity_view(projection, archive, *, resume):
+    """Publish the activity focus without carrying permissions or another table from the historical turn."""
+    from src.agent.evidence_followup import ACTIVITY_SELECTION
+
+    if 'activity_evidence' not in archive.entry:
+        archive._retain_acknowledged_results()
+    source = archive.entry
+    record = source['activity_evidence']
+    selection = {key: source[key] for key in ACTIVITY_SELECTION if key in source}
+    if resume:
+        for key in ACTIVITY_SELECTION:
+            projection.entry.pop(key, None)
+        projection.entry.update(activity_evidence=record, **selection)
+        projection.entry.pop('viewed_activity_batch', None)
+        first = source['activity_display_order'][0]
+        return f'当前活性预测表已切换，共 {len(source["activity_display_order"])} 项，第 1 项是 `{first}`。'
+    active = projection.entry.get('activity_evidence')
+    if active and active.get('trace_id') != record['trace_id']:
+        projection.entry['viewed_activity_batch'] = {'session_id': projection.session_id,
+            'active_trace': active['trace_id'], 'viewed_trace': record['trace_id'], **selection}
+    return ''
+
+
 def prior_catalog_projection(projection, history):
     """Present the previous distinct owned table for each readable source."""
+    from src.agent.evidence_followup import ACTIVITY_SELECTION
     from .web_business import WebTurnProjection
     owner = projection.session_id
     def identity(key, data):
@@ -884,8 +969,8 @@ def prior_catalog_projection(projection, history):
             previous_group('generated_candidate', generated.get('trace_id'), {'generated_candidate_evidence': generated})
         activity = entry.get('activity_evidence')
         if isinstance(activity, dict) and activity.get('session_id') == owner:
-            previous_group('activity', activity.get('trace_id'), {key: entry[key] for key in ('activity_evidence',
-                'activity_display_order', 'activity_position', 'activity_conversion', 'activity_brief') if key in entry})
+            previous_group('activity', activity.get('trace_id'), {key: entry[key] for key in
+                ('activity_evidence', *ACTIVITY_SELECTION) if key in entry})
         targets = WebTurnProjection._target_facts(entry, owner)
         if targets:
             batch = targets.get('target_batch_evidence', {})

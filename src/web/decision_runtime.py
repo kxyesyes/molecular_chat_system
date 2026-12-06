@@ -1965,7 +1965,7 @@ class WebDecisionRuntime:
                 from src.agent.evidence_followup import activity_conversion, named_activity_request
                 from .property_comparison import DescriptorQuestion
                 if ('activity' in initial_catalog and (inspection_request(envelope.query) is not None
-                        or named_activity_request(envelope.query)
+                        or not (current_receipt and 'activity' in previous_tables) and named_activity_request(envelope.query)
                         or (competing or not current_receipt) and activity_conversion(envelope.query))
                         or set(initial_catalog) == {'descriptors'}
                         and len(initial_catalog['descriptors']['rows']) == 1
@@ -1997,6 +1997,8 @@ class WebDecisionRuntime:
                 card_fields = []
                 new_work = False
                 named_activity = {}
+                viewed_activity = None
+                resume_activity = False
                 if card:
                     focused_receipt = table.get('property_evidence', {})
                     offered_fields = catalog.get('descriptors', {}).get('repeat_fields')
@@ -2011,8 +2013,11 @@ class WebDecisionRuntime:
                 elif previous_tables and not historical:
                     catalog = {**catalog, 'previous_tables': previous_tables}
                     if 'activity' in previous_tables and 'activity' in initial_catalog:
-                        from .result_readback import named_activity_options
+                        from .result_readback import named_activity_options, viewed_activity_entry
                         named_activity = named_activity_options(read_question)
+                        if (named_activity or not has_row_reference(read_question)
+                                or re.search(r'[，,；;。！？!?]\s*\S', read_question)):
+                            viewed_activity = viewed_activity_entry(projection.history[-1], activity_history, envelope.session_id)
                 if identities and not historical:
                     catalog = {**catalog, **identities}
                 if catalog:
@@ -2096,32 +2101,44 @@ class WebDecisionRuntime:
                             if not matches:
                                 return {'source':'unresolved_read','remaining':''}
                         return candidate or ({'source':'unresolved_read','remaining':''} if needs_verified or absent else None)
-                    if named_activity:
+                    if named_activity or viewed_activity:
                         from .result_readback import choose_activity_batch
                         selected_batch = None
                         if self._reserve_display_review(turn):
                             selected_batch = await self._literature_model_request(handler, turn, choose_activity_batch,
-                                read_question, named_activity, timeout_seconds=20, max_tokens=200)
+                                read_question, named_activity, viewed_activity is not None, timeout_seconds=20, max_tokens=300)
                         if selected_batch is None:
                             read = {'source': 'unresolved_read', 'remaining': ''}
                         elif selected_batch:
                             from src.agent.evidence_followup import locate_activity_batch
-                            row_question, constraints = selected_batch
-                            entry, message = locate_activity_batch(activity_history, envelope.session_id, **constraints)
+                            row_question, constraints, resume_activity = selected_batch
+                            if constraints is None:
+                                entry, message = viewed_activity, '没有可恢复的上次查阅记录。'
+                            else:
+                                entry, message = locate_activity_batch(activity_history, envelope.session_id, **constraints)
                             if entry is None:
                                 read = {'source': 'activity_batch_unavailable', 'remaining': '', 'message': message}
                             else:
                                 read_question = row_question
-                                archive = WebTurnProjection(read_question, envelope.session_id, [entry],
+                                archive = WebTurnProjection(read_question or envelope.query, envelope.session_id, [entry],
                                                             reverse_boundary=projection.reverse_boundary)
                                 read_projection = prior_projection = archive
                                 historical = True
-                                catalog = {'activity': available_reads(archive).get('activity'),
-                                           'bound_previous_table': True}
+                                from .displayed_science import catalog as scientific_tables
+                                catalog = {'activity': scientific_tables(archive).get('activity'), 'bound_previous_table': True}
                                 if not catalog['activity']:
                                     read = {'source': 'activity_batch_unavailable', 'remaining': '',
                                             'message': '无法核对匹配批次的活性预测记录。'}
-                    if read is None:
+                                elif resume_activity and not read_question:
+                                    read = {'source': 'resume_activity', 'remaining': ''}
+                        elif named_activity:
+                            # A provider without a batch choice can still serve the original restore command.
+                            from src.agent.evidence_followup import named_activity_request
+                            if named_activity_request(read_question):
+                                followup = await settle_owned_call(
+                                    lambda: projection.followup(enable_tools=False, activity_history=activity_history),
+                                    worker_owner=turn.worker_owner)
+                    if read is None and followup is None:
                         read = await resolve_read(read_question, catalog,
                             needs_verified=protected_read or bool(named_activity and historical))
                     selected = None
@@ -2169,7 +2186,9 @@ class WebDecisionRuntime:
                             read['remaining'] = next_action
                         if historical:
                             projection._retain_acknowledged_results()
-                        if read['source'] == 'selected_card':
+                        if read['source'] == 'resume_activity':
+                            followup = {'status': 'completed', 'content': ''}
+                        elif read['source'] == 'selected_card':
                             from .displayed_science import read_card_fields
                             followup = await settle_owned_call(lambda: read_card_fields(read_projection,
                                 selected.canonical_smiles, read['fields']), worker_owner=turn.worker_owner)
@@ -2221,7 +2240,15 @@ class WebDecisionRuntime:
                                 projection.entry.update({k: v for k, v in next_view.entry.items()
                                                          if k not in ('user', 'agent_used')})
                             read = next_read
-                    elif not next_action and not new_work:
+                        if (historical and prior_projection and (read['source'] == 'resume_activity'
+                                or getattr(prior_projection, 'read_activity_trace', None))):
+                            from .result_readback import retain_activity_view
+                            notice = retain_activity_view(projection, prior_projection, resume=resume_activity)
+                            if notice:
+                                for key in ('content', 'summary_content'):
+                                    if key in followup:
+                                        followup[key] = '\n\n'.join(filter(None, (notice, followup[key])))
+                    elif followup is None and not next_action and not new_work:
                         followup = clarify_paper_reference(read_question, catalog)
                         if followup:
                             projection._retain_acknowledged_results()
