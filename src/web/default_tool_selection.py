@@ -28,6 +28,7 @@ def chat_tool_catalog(registry):
     return GoalTools(registry).available_catalog(PREDICTION_SKILLS)
 
 
+_SMILES_SEPARATOR = r"\s*(?:[、，,；;\n]|和|与|以及|\band\b)\s*"
 _IDENTIFIER = re.compile(r"(?<![A-Za-z0-9_./-])(?:UniProt(?:\s+ID)?\s*[:：=]?\s*)?"
                          r"([A-Za-z0-9]{6,10})(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])", re.I)
 _WEIGHT_RANK = re.compile(r"(?:较|更|最)(轻|重)|\b(light(?:er|est)|heav(?:ier|iest))\b", re.I)
@@ -101,8 +102,7 @@ def selection_subjects(query, *, referenced_smiles=(), for_read=False):
     if not for_read and not markers and any(len(value) == 1 for value in smiles):
         # Single letters in prose (e.g. vitamin C) are ambiguous. A complete
         # ordered list, including CCO、CCN、C, identifies all its members.
-        separator = r"\s*(?:[、，,；;\n]|和|与|以及|\band\b)\s*"
-        if len(smiles) == 1 or not re.search(separator.join(map(re.escape, smiles)), query):
+        if len(smiles) == 1 or not re.search(_SMILES_SEPARATOR.join(map(re.escape, smiles)), query):
             return {}
     if not smiles and not accessions:
         smiles = referenced_smiles
@@ -110,6 +110,27 @@ def selection_subjects(query, *, referenced_smiles=(), for_read=False):
         return {}
     return {**{f"smiles:{i}": value for i, value in enumerate(smiles, 1)},
             **{f"uniprot:{i}": value for i, value in enumerate(accessions, 1)}}
+
+
+def ambiguous_atom_words(question, subjects):
+    """Offer unmarked single-letter words in prose. A chemical field or list keeps its original authority."""
+    values = [v for key, v in subjects.items() if key.startswith('smiles:')]
+    if not any(len(v) == 1 for v in values) or _MARKER.search(question):
+        return []
+    # A list may be only part of the question, alongside an incidental atom-shaped word.
+    listed = set()
+    for left, right in zip(values, values[1:]):
+        if re.search(re.escape(left) + _SMILES_SEPARATOR + re.escape(right), question):
+            listed.update((left, right))
+    words = []
+    for atom in dict.fromkeys(values):
+        if len(atom) != 1 or atom in listed:
+            continue
+        occurrences = list(re.finditer(r'(?<![A-Za-z0-9_])' + re.escape(atom) + r'(?![A-Za-z0-9_])', question))
+        if occurrences and all((not question[:m.start()] or question[m.start()-1].isspace())
+                               and (m.end() == len(question) or question[m.end()].isspace()) for m in occurrences):
+            words.append(atom)
+    return words
 
 
 def requested_goal_checks(query, *, referenced_smiles=()):

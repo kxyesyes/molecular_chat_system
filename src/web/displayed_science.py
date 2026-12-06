@@ -407,7 +407,7 @@ def assessment_matches_question(read, question):
     return True
 
 
-def read_displayed(projection, read):
+def read_displayed(projection, read, *, subjects=None):
     source = read['source']
     offered = catalog(projection).get(source) if projection.history else None
     query = projection.query.removesuffix(read['remaining']) if read['remaining'] else projection.query
@@ -419,7 +419,8 @@ def read_displayed(projection, read):
     projection._retain_acknowledged_results()
     positions = read['positions']
     from .default_tool_selection import selection_subjects
-    subjects = selection_subjects(query, for_read=source in ('descriptors', 'activity', 'generated_candidate'))
+    if subjects is None:
+        subjects = selection_subjects(query, for_read=source in ('descriptors', 'activity', 'generated_candidate'))
     if source in ('descriptors', 'activity', 'generated_candidate') and not subjects:
         from src.system.molecular_input_parser import _MARKER
         if any(re.match(r'[`\'"A-Za-z0-9\[]', query[m.end():]) for m in _MARKER.finditer(query)):

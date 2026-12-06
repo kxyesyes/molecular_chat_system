@@ -1203,6 +1203,57 @@ def test_only_a_confirmed_single_read_can_absorb_a_later_row_reference(choice, e
         assert plan['positions'] == [1] and not plan['remaining']
 
 
+@pytest.mark.parametrize(('question', 'mark', 'expected'), [
+    ('What did it weigh? I mean the first row.', ['I'], 'CCO'),
+    ('Would the second row show what I asked about?', ['I'], 'CCN'),
+    ('Can you read the first row for label B please?', ['B'], 'CCO'),
+])
+def test_prose_that_is_also_an_atom_cannot_replace_a_published_row(tmp_path, question, mark, expected):
+    atom, = mark
+    position = 1 if expected == 'CCO' else 2
+    model = ReadModel(saved('descriptors', 'values', [position], field='molecular_weight'), {'prose': mark})
+    store = SQLiteAgentStateStore(tmp_path / 'read.sqlite')
+    handler = make_web_handler([], store, model)
+    record = descriptor_table()
+    record['batch_property_evidence']['tool_version'] = 'reported-version'
+    record['batch_property_evidence']['rows'].append({'smiles': atom, 'molecular_weight': 999})
+    result, _ = run_web_turn(handler, question, [record], 'owner')
+    assert result['status'] == 'completed' and expected in result['content'], result
+    assert '999' not in result['content'] and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+@pytest.mark.parametrize(('question', 'position', 'status'), [
+    ('What is the mass of the third row? SMILES: I', 3, 'completed'),
+    ('Show the first row. SMILES: I', 1, 'partial'),
+    ('Show the first row with `I` please.', 1, 'partial'),
+    ('For the first row compare CCO and I please.', 1, 'partial'),
+])
+def test_a_literal_atom_cannot_be_dismissed_by_a_row_reference(tmp_path, question, position, status):
+    model = ReadModel(saved('descriptors', 'values', [position], field='molecular_weight'))
+    store = SQLiteAgentStateStore(tmp_path / 'literal.sqlite')
+    handler = make_web_handler([], store, model)
+    record = descriptor_table()
+    record['batch_property_evidence'].update(tool_version='reported-version')
+    record['batch_property_evidence']['rows'].append({'smiles': 'I', 'molecular_weight': 127.912})
+    result, _ = run_web_turn(handler, question, [record], 'owner')
+    assert result['status'] == status and len(model.calls) == 1, result
+    assert ('127.912' in result['content']) == (status == 'completed')
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+@pytest.mark.parametrize('reply', [{}, {'prose': ['CCO']}, {'prose': ['I','I']}, {'prose': []}])
+def test_uncertain_or_literal_atom_does_not_authorize_a_conflicting_row(tmp_path, reply):
+    model = ReadModel(saved('descriptors', 'values', [1], field='molecular_weight'), reply)
+    store = SQLiteAgentStateStore(tmp_path / 'ambiguous.sqlite')
+    handler = make_web_handler([], store, model)
+    record = descriptor_table()
+    record['batch_property_evidence']['rows'].append({'smiles': 'I', 'molecular_weight': 127.912})
+    record['batch_property_evidence']['tool_version'] = 'reported-version'
+    result, _ = run_web_turn(handler, 'For the first row use I please.', [record], 'owner')
+    assert result['status'] == 'partial' and '46.07' not in result['content'], result
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
 def test_comparison_uses_only_the_selected_current_or_historical_table():
     import asyncio
     from src.web.result_readback import propose_read

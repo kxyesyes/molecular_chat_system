@@ -261,10 +261,41 @@ async def repair_admet_refs(model, mode, question, read, catalog, gaps, **limits
     return {**read, 'endpoint_refs': checked} if checked else read
 
 
-def descriptor_subject_conflict(question, rows, *, existing_only):
+async def review_row_atoms(model, mode, question, positions, count, subjects, reserve, **limits):
+    from .default_tool_selection import ambiguous_atom_words
+    words = ambiguous_atom_words(question, subjects)
+    if not words or reserve is None:
+        return subjects, False
+    try:
+        if descriptor_positions(question, count) != positions:
+            return subjects, False
+    except ValueError:
+        return subjects, False
+    if not reserve():
+        return None, False
+    prompt = ('Interpret the candidate words in the original message. Each spelling can be both a word or '
+              'label and a valid SMILES. For a request completely answered by reading the specified table '
+              'row(s), choose tool review_row_atoms with exactly {"prose":[...]}. Include a candidate only '
+              'when ALL its occurrences are ordinary language, not molecular structures. For genuine '
+              'molecules use an empty list. If the request needs another action, or the role of a word is '
+              'unclear, return {}. Never change the row, select a molecule, or supply measurements.')
+    decision = await _read_decision(model, mode, prompt, {'question': question, 'candidate_words': words},
+                                    review_tool='review_row_atoms', **limits)
+    if not decision or set(decision) != {'prose'}:
+        return None, False
+    prose = decision['prose']
+    if not isinstance(prose, list) or any(not isinstance(w, str) or w not in words for w in prose):
+        return None, False
+    if len(prose) != len(set(prose)):
+        return None, False
+    return {k: v for k, v in subjects.items() if not (k.startswith('smiles:') and v in prose)}, True
+
+
+def descriptor_subject_conflict(question, rows, *, existing_only, subjects=None):
     from .default_tool_selection import selection_subjects
-    requested = [value for key, value in selection_subjects(question, for_read=True).items()
-                 if key.startswith('smiles:')]
+    if subjects is None:
+        subjects = selection_subjects(question, for_read=True)
+    requested = [value for key, value in subjects.items() if key.startswith('smiles:')]
     if any(not displayed_science.descriptor_matches(value, rows) for value in requested):
         if existing_only or _EXISTING.search(question):
             return {'source': 'unresolved_read', 'remaining': ''}
@@ -558,7 +589,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                    for key, value in selection_subjects(question, for_read=True).items() if key.startswith('smiles:')}
         if matches:
             catalog['descriptors'] = {**catalog['descriptors'], 'matched_positions': matches}
-            prompt += ' matched_positions gives verified original row numbers for each supplied SMILES spelling.'
+            prompt += ' matched_positions gives original row numbers if a spelling denotes a molecule. A word or label spelled like an atom does not by itself select its chemical row.'
     if qualifier and not bound_previous:
         payload['table_qualifier'] = qualifier
         prompt += (' The question specifies a table before its first clause separator. For a displayed result '
@@ -782,9 +813,19 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         return None
     if read['source'] in displayed_science.SOURCES:
         from src.agent.planning.request_parsing import positive_intent_text
+        subjects = row_subjects = None
+        if read['source'] in ('descriptors', 'activity', 'generated_candidate') and not remaining and read['positions']:
+            from .default_tool_selection import selection_subjects
+            lexical = selection_subjects(read_part, for_read=True)
+            subjects, reviewed = await review_row_atoms(model, mode, read_part, read['positions'], len(source['rows']),
+                lexical, reserve_review, timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+            if subjects is None:
+                return {'source': 'unresolved_read', 'remaining': ''}
+            if reviewed:
+                row_subjects = subjects
         if read['source'] == 'descriptors':
-            conflict = descriptor_subject_conflict(read_part, source['rows'],
-                                                  existing_only=previous or bound_previous or qualifier or remaining)
+            conflict = descriptor_subject_conflict(read_part, source['rows'], subjects=subjects,
+                existing_only=previous or bound_previous or qualifier or remaining or row_subjects is not None)
             if conflict:
                 return conflict
         if (read['source'] == 'descriptors' and read['operation'] == 'assess_outcome'
@@ -816,6 +857,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                 and read['operation'] in ('lowest', 'highest') and not read['positions'] and len(source['rows']) >= 2):
             return await resolve_comparison_rule(model, mode, question, read, source, reserve_review,
                                                  timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+        if row_subjects is not None:
+            read['bound_row_subjects'] = row_subjects
         return read
     if read['source'] == 'rank_list':
         return read
@@ -859,8 +902,9 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
 
 async def review_descriptor_scope(model, mode, question, requested, published, **limits):
     """Choose the scope of the user's request after a proposed read fails identity checks."""
-    prompt = ('Classify the complete user request independently. requested_smiles are explicitly named by the user; '
-              'published_smiles are the rows in an existing property table. Choose evaluate_inputs when the user '
+    prompt = ('Classify the complete user request independently. requested_smiles are candidate structures from '
+              'the input parser; a word or label alone does not request a calculation. published_smiles are '
+              'the rows in an existing property table. Choose evaluate_inputs when the user '
               'asks for an analysis or comparison of the requested molecules, even if those molecules differ from '
               'the published ones. Choose table_only for looking up membership or values in the existing records, '
               'or when calculation is forbidden. Choose clarify for an example, conditional or unclear request. '
@@ -909,7 +953,12 @@ def read_result(projection, read, *, enable_tools, resolve_selection=None):
         projection.resume_activity_requested = True
         return {'status': 'completed', 'content': ''}
     if source in displayed_science.SOURCES:
-        result = displayed_science.read_displayed(projection, read)
+        if 'bound_row_subjects' in read:
+            read = dict(read)
+            subjects = read.pop('bound_row_subjects')
+            result = displayed_science.read_displayed(projection, read, subjects=subjects)
+        else:
+            result = displayed_science.read_displayed(projection, read)
         if resume and getattr(projection, 'read_activity_trace', None):
             projection.resume_activity_requested = True
         return result
