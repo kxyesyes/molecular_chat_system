@@ -389,46 +389,70 @@ async def repair_assessment_basis(model, mode, question, read, offered, **limits
 
 async def numbered_comparison_plan(model, mode, question, read, table, reserve, **limits):
     """Keep the table comparison and a later numbered action attached to their own clauses."""
-    from src.agent.planning.request_parsing import request_clauses
+    from src.agent.planning.request_parsing import positive_intent_text, request_clauses
     from .default_tool_selection import eligible_default_question, requested_goal_checks, selection_subjects
-    from .descriptor_display_intent import extremum_basis, verify_extrema
+    from .descriptor_display_intent import verify_extrema
     from .molecular_row_readback import has_row_reference
 
     if read['operation'] not in ('values', 'highest', 'lowest') or len(table['rows']) < 2:
         return None
     clauses = request_clauses(question)
-    if len(clauses) < 2 or has_row_reference(clauses[0]):
+    if not 2 <= len(clauses) <= 64:
         return None
-    first, tail = clauses[0], ''.join(clauses[1:])
-    if not has_row_reference(tail) or selection_subjects(question, for_read=True):
+    first_row = next((i for i, part in enumerate(clauses) if has_row_reference(part)), 0)
+    if not first_row or selection_subjects(question, for_read=True):
+        return None
+    # The existing read-vs-recalculate review owns a mention of fresh work in the opening clause.
+    if displayed_science.FRESH.search(positive_intent_text(''.join(clauses[:first_row]))):
         return None
     fields = [f for f in table['fields'] if f in ('molecular_weight', 'logp')]
-    missing_comparison = read['operation'] == 'values' and any(
-        extremum_basis(first, f, order) is True for f in fields for order in ('min', 'max'))
-    if not (missing_comparison or first.rstrip().endswith(('?', '？', '。', '.', ';', '；'))):
+    if not (read['remaining'] or any(part.rstrip().endswith(('?', '？', '。', '.', ';', '；'))
+                                     for part in clauses[:first_row])):
         return None
-    if reserve is None or not reserve():
-        return {'source': 'unresolved_read', 'remaining': ''} if missing_comparison else None
+    if reserve is None:
+        return None
+    unresolved = {'source': 'unresolved_read', 'remaining': ''}
+    if not reserve():
+        return unresolved
     prompt = ('Interpret the two parts independently. Does the first ask for a whole-table extremum, '
               'and the rest request or defer a rule check on a separately numbered row? '
-              'Choose action "tool", tool_name "review_numbered_comparison", with arguments containing '
-              'exactly intent, field, order. Choose the field from fields. Pick intent "check" for a requested '
+              'Choose action "tool", tool_name "review_numbered_comparison". '
+              'Keep its rule name, conditions and negation together. Choose the field from fields. '
+              'Pick intent "check" for a requested '
               'rules check, including a rule whose name is unspecified, or "defer" if the user wants it withheld. '
               'Use order "min" or "max" for the first part only. A contrast in the continuation does not '
-              'change the first comparison. Return {} for other tasks, a hypothetical, an unclear subject, '
+              'change the first comparison. If the later clause merely identifies which row the first question '
+              'asks about, return only {"intent":"single_read"}. Return {} for other tasks, unclear scope, '
               'or additional independent actions. Never select a row, provide a value, or name a rule.')
-    choice = await _read_decision(model, mode, prompt, dict(comparison=first, continuation=tail, fields=fields),
-                                  review_tool='review_numbered_comparison', **limits)
+    if first_row == 1:
+        payload = dict(comparison=clauses[0], continuation=''.join(clauses[1:]), fields=fields)
+        prompt += ' For check/defer return exactly three argument keys: intent, field, order.'
+    else:
+        payload = dict(numbered_clauses=dict(enumerate(clauses, 1)), fields=fields, possible_ends=list(range(1, first_row + 1)))
+        prompt += (' For check/defer return exactly four argument keys: intent, field, order, through. '
+                   'Choose through from possible_ends: the final clause of the '
+                   'comparison, inclusive. All later clauses must stay in the continuation.')
+    choice = await _read_decision(model, mode, prompt, payload, review_tool='review_numbered_comparison', **limits)
+    if choice == {'intent': 'single_read'}:
+        checks = requested_goal_checks(''.join(clauses[first_row:]))
+        return unresolved if set(checks) - {'property_calculator'} else None
     if not choice:
-        return {'source': 'unresolved_read', 'remaining': ''} if missing_comparison else None
-    if (set(choice) != {'intent', 'field', 'order'} or choice['intent'] not in ('check', 'defer')
+        return None if read['remaining'] else unresolved
+    cut = choice.pop('through', 1 if first_row == 1 else None)
+    if (set(choice) != {'intent', 'field', 'order'} or type(cut) is not int or not 1 <= cut <= first_row
+            or choice['intent'] not in ('check', 'defer')
             or choice['field'] not in fields or choice['order'] not in ('min', 'max')):
-        return {'source': 'unresolved_read', 'remaining': ''}
+        return unresolved
+    first, tail = ''.join(clauses[:cut]), ''.join(clauses[cut:])
+    if set(requested_goal_checks(first)) - {'property_calculator'}:
+        return unresolved
     request = dict(field=choice['field'], order=choice['order'], request_ref=first)
     if not await verify_extrema(model, mode, first, [request], reserve=reserve, **limits):
-        return {'source': 'unresolved_read', 'remaining': ''}
+        return unresolved
     comparison = dict(source='descriptors', scope='existing', positions=[], field=choice['field'],
                       operation='lowest' if choice['order'] == 'min' else 'highest', remaining=tail)
+    if (read['operation'], read.get('field')) == (comparison['operation'], choice['field']) and read.get('detail'):
+        comparison['detail'] = read['detail']
     plan = dict(source='table_rule_check', remaining='', comparison=comparison, smiles=table['rows'])
     if choice['intent'] == 'defer':
         return dict(plan, action='read_only')
@@ -440,7 +464,9 @@ async def numbered_comparison_plan(model, mode, question, read, table, reserve, 
         return dict(plan, action='clarify_row')
     selected = [table['rows'][positions[0] - 1]]
     checks = requested_goal_checks(tail)
-    if not eligible_default_question(question) or checks != {'drug_likeness_assessment': []}:
+    if checks and checks != {'drug_likeness_assessment': []}:
+        return unresolved
+    if not (checks and eligible_default_question(question) and eligible_default_question(tail)):
         return dict(plan, action='clarify_rules', selected_smiles=selected)
     return dict(plan, action='check', selected_smiles=selected)
 

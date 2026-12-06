@@ -1158,6 +1158,51 @@ def test_numbered_check_cannot_replace_the_comparison_with_a_cell_read(tail, int
         assert plan['selected_smiles'] == ['CCN']
 
 
+def test_review_can_keep_the_introduction_and_rule_qualifiers_in_their_original_clauses():
+    import asyncio
+    from src.web.result_readback import propose_read
+    first = '请帮我看看，哪一行更重？'
+    tail = 'Lipinski 规则，只给第一项查。'
+    model = ReadModel(saved('descriptors', 'values', [1], field='molecular_weight'),
+                      dict(intent='check', field='molecular_weight', order='max', through=2))
+    plan = asyncio.run(propose_read(model, 'native', first + tail,
+        {'descriptors': {'fields': ['molecular_weight'], 'rows': ['CCN', 'CCO']}},
+        reserve_review=lambda: True, timeout_seconds=5, max_tokens=400, input_budget=None))
+    assert plan['source'] == 'table_rule_check' and plan['action'] == 'check'
+    assert plan['comparison']['remaining'] == tail and plan['selected_smiles'] == ['CCN']
+
+
+@pytest.mark.parametrize(('through', 'order'), [(True, 'max'), (3, 'max'), (2, 'max'), (1, 'min')])
+def test_numbered_review_cannot_drop_the_rule_name_or_reverse_the_first_question(through, order):
+    import asyncio
+    from src.web.result_readback import propose_read
+    query = '两行谁更重？Lipinski 规则，只给第一项查。'
+    model = ReadModel(saved('descriptors', 'values', [1], field='molecular_weight'),
+                      dict(intent='check', field='molecular_weight', order=order, through=through))
+    plan = asyncio.run(propose_read(model, 'native', query,
+        {'descriptors': {'fields': ['molecular_weight'], 'rows': ['CCN', 'CCO']}},
+        reserve_review=lambda: True, timeout_seconds=5, max_tokens=400, input_budget=None))
+    assert plan == {'source': 'unresolved_read', 'remaining': ''}
+
+
+@pytest.mark.parametrize(('choice', 'expected'), [
+    ({}, 'unresolved_read'),
+    ({'intent': 'single_read'}, 'descriptors'),
+])
+def test_only_a_confirmed_single_read_can_absorb_a_later_row_reference(choice, expected):
+    import asyncio
+    from src.web.result_readback import propose_read
+    query = ('What did it weigh? Use the first row.' if choice else
+             'Which one would tip the scales further? Apply the rule to the first row.')
+    model = ReadModel(saved('descriptors', 'values', [1], field='molecular_weight'), choice)
+    plan = asyncio.run(propose_read(model, 'native', query,
+        {'descriptors': {'fields': ['molecular_weight'], 'rows': ['CCN', 'CCO']}},
+        reserve_review=lambda: True, timeout_seconds=5, max_tokens=400, input_budget=None))
+    assert plan['source'] == expected
+    if choice:
+        assert plan['positions'] == [1] and not plan['remaining']
+
+
 def test_comparison_uses_only_the_selected_current_or_historical_table():
     import asyncio
     from src.web.result_readback import propose_read

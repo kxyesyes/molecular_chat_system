@@ -437,12 +437,12 @@ def test_numbered_rule_check_preserves_the_whole_table_answer_and_actual_input(a
                 frames = await socket.turn({'message': heading + missing})
                 result = result_of(frames)
                 assert result['status'] == 'partial' and all(
-                    s in result['final_answer'] for s in ('CCO', '46.07', 'CCN', '哪项规则')), result
+                    s in result['final_answer'] for s in ('第 2 项 CCO（46.069 Da）', 'CCN', '哪项规则')), result
                 assert not store.get_tool_executions(result['trace_id'])
                 frames = await socket.turn({'message': heading + named, 'enable_tools': True})
                 result = result_of(frames)
                 assert result['status'] == 'completed' and all(
-                    s in result['final_answer'] for s in ('CCO', '46.07', 'CCN')), result
+                    s in result['final_answer'] for s in ('第 2 项 CCO（46.069 Da）', 'CCN')), result
                 assert [f['tool'] for f in frames if f.get('phase') == 'running'] == ['drug_likeness_assessment']
                 receipt, = store.get_run(result['trace_id'])['metadata']['goal_receipts']
                 assert receipt['provenance']['input_digest'] == EvidenceLedger.output_digest(
