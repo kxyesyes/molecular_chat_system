@@ -24,6 +24,18 @@ def saved(table, operation, positions=(), **options):
             'scope': 'existing', 'remaining': '', **options}
 
 
+def test_rule_explanation_can_explicitly_request_an_assessment_of_the_published_table(tmp_path):
+    question = '根据刚才的结果，通过 Lipinski 规则能证明这些候选安全吗？'
+    decision = saved('descriptors', 'assess_outcome', judgment='证明这些候选安全', checks=['safety'])
+    model = ReadModel(decision, {'intent': 'read_existing'})
+    store = SQLiteAgentStateStore(tmp_path / 'rule-evidence.sqlite')
+    handler = make_web_handler([], store, model)
+    answer, frames = run_web_turn(handler, question, [descriptor_table()], 'owner')
+    assert answer['status'] == 'partial'
+    assert 'CCO' in answer['content'] and 'CCN' in answer['content']
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
 def test_home_assesses_a_quoted_outcome_from_the_current_descriptor_table(tmp_path):
     question = '如果做成片剂，这三行能看出哪一种在水里溶得更多吗？还需要什么证据？'
     outcome = '哪一种在水里溶得更多'

@@ -34,7 +34,12 @@ def test_unbound_concepts_are_interpreted_before_a_predictor_claim(actual_app, q
         async def respond(payload):
             prompt = '\n'.join(m['content'] for m in payload['messages'] if m['role'] == 'system')
             if 'Resolve a reference to a previously displayed result' in prompt:
+                if 'Lipinski' in query:
+                    return chat_decision(json.dumps(dict(source='descriptors', operation='assess_outcome',
+                        positions=[], judgment='通过 Lipinski 规则仍不能证明一种药物安全', basis=[], remaining='')))
                 return chat_decision('{"route":"new_work"}')
+            if 'review_display_intent' in prompt and 'standalone_explanation' in prompt:
+                return chat_decision('{"intent":"standalone_explanation"}')
             if 'Classify the entire unchanged current request' in prompt:
                 stages.append('intent')
                 assert payload['messages'][-1]['content'] == query

@@ -1788,6 +1788,7 @@ class WebDecisionRuntime:
             raise DecisionAdmissionError('consultation_requires_clarification')
         conditional_selection = False
         table_rules = None
+        independent_explanation = False
         used_displayed_row = False
         fresh_descriptor_row = False
         atom_input = None
@@ -2179,6 +2180,10 @@ class WebDecisionRuntime:
                     fresh_descriptor_row = bool(read and read['source'] == 'current_descriptor_work'
                                                 and not (card or historical or next_action or turn.tool_free_consultation)
                                                 and envelope.enable_tools)
+                    if read and read['source'] == 'standalone_explanation':
+                        independent_explanation = turn.tool_free_consultation = True
+                        projection._retain_acknowledged_results()
+                        read = {'source': 'new_work', 'remaining': ''}
                     new_work = bool(read and read['source'] in ('new_work', 'current_descriptor_work'))
                     if new_work:
                         read = None
@@ -2785,7 +2790,7 @@ class WebDecisionRuntime:
                 model = self.application.model
                 generation = turn.model_generation
                 projection = turn.scientific_projection
-                standalone_concept = False
+                standalone_concept = independent_explanation
                 if turn.tool_free_consultation:
                     await self._classify_tool_free_consultation(sender, turn, model, generation, handler._input_limit())
                 elif (self.full_web and turn.waiting is None and turn.scientific_plan is not None

@@ -328,7 +328,7 @@ def named_property_fields(question):
             for metric in explicit_descriptor_metrics(positive_intent_text(question))}
 
 
-async def review_display_intent(model, mode, question, catalog, **limits):
+async def review_display_intent(model, mode, question, catalog, *, assessment=False, **limits):
     """Classify the requested action independently of the first model proposal."""
     prompt = ('Classify only the current user intent: read an existing result, or produce a new one. '
               'The server resolves table rows and validates structures, parameters and permissions later. '
@@ -350,6 +350,17 @@ async def review_display_intent(model, mode, question, catalog, **limits):
     can_repeat = bool(card_fields) or bool(repeat_fields and focus and descriptors['rows'].count(focus) == 1
                       and set(catalog) <= {'descriptors', 'previous_tables'}
                       and not descriptor_positions(question, len(descriptors['rows'])))
+    if assessment:
+        prompt += (' For a proposed outcome assessment decide whether the actual question depends on the '
+                   'displayed molecules. Use read_existing only for an assessment of those records. Use '
+                   'standalone_explanation for a general principle that can be answered without any rows. '
+                   'A scientific term shared with the prior task does not establish a reference.')
+        payload['proposed_operation'] = 'assess_outcome'
+        choice = await _read_decision(model, mode, prompt, payload, review_tool='review_display_intent', **limits)
+        for intent in ('read_existing', 'standalone_explanation'):
+            if choice == {'intent': intent}:
+                return intent
+        return None
     if can_repeat:
         from .default_tool_selection import selection_subjects
         named_fields = named_property_fields(question)
@@ -942,6 +953,17 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                 existing_only=previous or bound_previous or qualifier or remaining or row_subjects is not None)
             if conflict:
                 return conflict
+        if (read['source'] == 'descriptors' and read['operation'] == 'assess_outcome'
+                and not (remaining or read['positions'] or read['basis'] or previous or bound_previous
+                         or focus_previous or qualifier or matches)):
+            from .default_tool_selection import batch_rule_request
+            if batch_rule_request(question):
+                intent = None
+                if reserve_review is not None and reserve_review():
+                    intent = await review_display_intent(model, mode, question, catalog, assessment=True,
+                        timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+                if intent != 'read_existing':
+                    return {'source': intent or 'unresolved_read', 'remaining': ''}
         if (read['source'] == 'descriptors' and read['operation'] == 'assess_outcome'
                 and not displayed_science.assessment_matches_question(read, read_part)):
             if (read['judgment'] in read_part and read['basis'] and reserve_review is not None
