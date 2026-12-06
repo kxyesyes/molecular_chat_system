@@ -113,7 +113,10 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
     scientific_concept_guidance = (
         'Potency depends on target and assay; in-vitro potency is not clinical efficacy. '
         'A missing model or failed prediction supplies no evidence for activity or inactivity. '
-        'A reported failure is a premise unless a matching observation verifies its cause. '
+        'Keep the method in the premise: a model run is a computation, even if it returns no value. '
+        'Do not relabel it as a failed assay or a negative measurement. Only an appropriate experiment '
+        'can establish biological activity or inactivity; another prediction cannot establish either. '
+        'Treat a reported cause conditionally unless a matching observation verifies it. '
         'Log transformation does not guarantee normality. Intestinal absorption differs from '
         'bioavailability: first-pass metabolism reduces the latter, not the absorbed fraction. '
         'LogP or LogD alone cannot determine permeability or absorption; ionization, solubility '

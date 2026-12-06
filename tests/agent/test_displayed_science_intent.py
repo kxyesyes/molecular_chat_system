@@ -412,13 +412,17 @@ def test_pi_inspects_the_selected_failed_activity_row_without_retry(tmp_path):
         classification_regression_consistent=None, status='failed', execution_status='failed',
         success=False, errors={'bundle': 'species_model_unavailable'}, provenance={})
     history = [{'activity_evidence': evidence, 'activity_display_order': ['CCN', 'CCO']}]
-    model = ReadModel(saved('activity', 'inspect', [2]))
+    model = ReadModel(saved('activity', 'inspect', [2]), saved('activity', 'inspect', [2]))
     store = SQLiteAgentStateStore(tmp_path / 'failed-row.sqlite')
     handler = make_web_handler([], store, model)
     reply, _ = run_web_turn(handler, '第二项空着，可以把它归为无效吗？', history, SESSION)
     assert reply['status'] == 'partial' and all(term in reply['content'] for term in ('CCO', '物种', '实验'))
     assert 'CCN' not in reply['content'] and '6.7' not in reply['content']
-    assert len(model.calls) == 1 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    changed, _ = run_web_turn(handler, '那第二项在 PDE5A 上也因为同样原因失败了吗？', history, SESSION)
+    assert changed['status'] == 'partial' and '靶点' in changed['content']
+    assert '未找到匹配请求物种' not in changed['content']
+    assert len(model.calls) == 2 and not store.get_tool_executions(handler.web_turns[-1].trace_id)
 
 
 def test_no_recalculation_reads_previous_activity_batch_in_its_display_order(tmp_path):

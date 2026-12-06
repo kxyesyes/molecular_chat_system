@@ -45,6 +45,7 @@ def test_unbound_concepts_are_interpreted_before_a_predictor_claim(actual_app, q
             assert 'Do not attach invented example measurements' in prompt
             if 'BuChE' in query:
                 assert 'failed prediction supplies no evidence for activity or inactivity' in prompt
+                assert 'Do not relabel it as a failed assay' in prompt
             requirements, _ = json.JSONDecoder().raw_decode(prompt.split(marker,1)[1])
             assert requirements['steps'] == []
             meta = requirements['request']['metadata']
@@ -96,6 +97,8 @@ def test_mixed_concept_with_a_complete_structure_stays_with_its_scientific_execu
     from src.agent.contracts.consultation_request import unbound_molecular_question
     assert not unbound_molecular_question('Ki 与 IC50 为什么不能互换？再算 CCO 的分子量。')
     assert not unbound_molecular_question('ADMET 分数怎么看？再把候选导出到文件。')
+    assert not unbound_molecular_question('模型没给出活性说明什么？接着请预测 CCO 对 BuChE 的活性。')
+    assert not unbound_molecular_question('预测分子对 BuChE 的活性。')
 
 ASSAY_QUESTION = ('组会要讨论两个化合物。假设同一靶点的 Vina 分数 A 为 −9.1、B 为 −7.4 kcal/mol，'
                   '同一生化实验的 IC50 则是 A 为 300 nM、B 为 30 nM。哪个在这个实验里更强？'
