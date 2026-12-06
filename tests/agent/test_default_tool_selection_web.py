@@ -317,16 +317,20 @@ def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_go
         followup = '只给较轻的那个查 Lipinski 规则。'
         rule_clause = '只给它查 Lipinski 规则。'
         compound = '表里哪个最轻？' + rule_clause
+        every = '两个都分别检查 Lipinski 规则。'
+        all_question = '表里哪个最轻？' + every
         async def respond(payload):
             prompt = json.loads(payload['messages'][-1]['content'])
-            if prompt.get('question') == compound:
-                if prompt.get('rules_clause') == rule_clause:
+            if prompt.get('question') in (compound, all_question):
+                tail = rule_clause if prompt['question'] == compound else every
+                if prompt.get('rules_clause') == tail:
                     return dict(version='1', action='tool', tool_name='select_rule_subject', purpose='解释指代',
-                                arguments={'scope': 'comparison', 'quote': '它'})
+                                arguments=({'scope': 'comparison', 'quote': '它'} if tail == rule_clause else
+                                           {'scope': 'all', 'quote': '两个都'}))
                 if 'descriptors' in prompt.get('catalog', {}):
                     return dict(version='1', action='tool', tool_name='read_displayed_result', purpose='比较原表',
                                 arguments=dict(source='descriptors', operation='lowest', field='molecular_weight',
-                                               positions=[], remaining=rule_clause))
+                                               positions=[], remaining=tail))
             if 'subjects' in prompt:
                 ids = list(prompt['subjects'])
                 if prompt['query'] == followup:
@@ -335,6 +339,14 @@ def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_go
                 return dict(version='1', action='tool', tool_name='property_calculator', purpose='比较质量',
                             arguments={'subject_ids': ids})
             observations = prompt.get('observations', [])
+            if prompt.get('referenced_smiles') and not prompt.get('rule_dependency') and every in str(prompt.get('goal', '')):
+                rules = [r for r in observations if r['tool_name'] == 'drug_likeness_assessment']
+                if rules:
+                    return dict(version='1', action='finish', response_kind='scientific', text='完成',
+                                evidence_ids=[r['id'] for r in rules])
+                return dict(version='1', action='tool', tool_name='plan_goal', purpose='检查所有指定行',
+                            arguments={'steps': [dict(tool_name='drug_likeness_assessment',
+                                arguments={'smiles': prompt['referenced_smiles']})]})
             if not observations:
                 return dict(version='1', action='clarify', question='请提供要比较的分子。', missing_fields=['smiles'])
             properties = next(r for r in observations if r['tool_name'] == 'property_calculator')
@@ -357,7 +369,7 @@ def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_go
             async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
                 await socket.ready()
                 for mode, batch, winner, question in [('chat', ['CCO', 'CCN'], 'CCN', compound),
-                        ('chat', ['CO', 'CCN'], 'CO', followup), ('goal_start', ['CO', 'CCC'], 'CO', followup)]:
+                        ('chat', ['CN', 'CCCl'], 'CN', followup), ('goal_start', ['CO', 'CCC'], 'CO', followup)]:
                     first = result_of(await socket.turn({'type': 'chat', 'enable_tools': True,
                         'message': f'比较 {batch[0]} 和 {batch[1]} 的分子量。'}))
                     assert first['status'] == 'completed', first['final_answer']
@@ -369,6 +381,16 @@ def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_go
                     receipt, = store.get_run(result['trace_id'])['metadata']['goal_receipts']
                     assert receipt['provenance']['input_digest'] == EvidenceLedger.output_digest(
                         ['drug_likeness_assessment', receipt['tool_version'], {'query': winner}])
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as both:
+                await both.ready()
+                await both.turn({'message': '比较 CCO 和 CCN 的分子量。'})
+                frames = await both.turn({'message': all_question, 'enable_tools': True})
+                result = result_of(frames)
+                assert result['status'] == 'completed' and 'CCN' in result['final_answer']
+                assert [f['tool'] for f in frames if f.get('phase') == 'running'] == ['drug_likeness_assessment']
+                receipt, = store.get_run(result['trace_id'])['metadata']['goal_receipts']
+                assert receipt['provenance']['input_digest'] == EvidenceLedger.output_digest(
+                    ['drug_likeness_assessment', receipt['tool_version'], {'query': 'CCO\nCCN'}])
             async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as fresh:
                 await fresh.ready()
                 frames = await fresh.turn({'type': 'goal_start', 'message': followup, 'enable_tools': True})

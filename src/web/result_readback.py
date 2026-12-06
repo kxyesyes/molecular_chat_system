@@ -395,7 +395,7 @@ async def resolve_comparison_rule(model, mode, question, read, table, reserve, *
 
     clause = read['remaining']
     if (read['field'] not in ('molecular_weight', 'logp') or has_row_reference(question)
-            or selection_subjects(question, for_read=True) or all_rule_subjects_requested(clause)
+            or selection_subjects(question, for_read=True)
             or not eligible_default_question(question) or not eligible_default_question(clause)
             or requested_goal_checks(clause) != {'drug_likeness_assessment': []}):
         return read
@@ -408,25 +408,32 @@ async def resolve_comparison_rule(model, mode, question, read, table, reserve, *
               'Choose select_rule_subject with arguments {scope, quote}. Scope is "all" for every row, '
               '"comparison" for only the one singled out by the previous comparison, "other" for a '
               'separately named subject, or "unclear". Copy exactly the words in the rules clause identifying '
-              'that object. Plural pronouns, distributive expressions and both mean all even if the earlier '
-              'clause asked about a single winner. Never return molecules, positions, values or tools to run.')
-    choice = await _read_decision(model, mode, prompt, {'question': question, 'rules_clause': clause},
+              'that object. The comparison clause asks for a single extreme. When the rules clause refers '
+              'back to that result with a singular pronoun, its scope is comparison even before the actual '
+              'winner is known. Plural or distributive references to the candidates instead mean all. '
+              'Never return molecules, positions, values or tools to run.')
+    choice = await _read_decision(model, mode, prompt,
+                                  {'question': question, 'comparison_clause': question[:-len(clause)], 'rules_clause': clause},
                                   review_tool='select_rule_subject', **limits)
     if not choice or set(choice) != {'scope', 'quote'} or not isinstance(choice['quote'], str):
         return unresolved
     quote = choice['quote']
     if not quote.strip() or quote not in clause:
         return unresolved
-    if choice['scope'] == 'all':
-        return read
-    if choice['scope'] != 'comparison':
+    if choice['scope'] not in ('all', 'comparison') or choice['scope'] == 'comparison' and all_rule_subjects_requested(clause):
         return unresolved
     order = 'min' if read['operation'] == 'lowest' else 'max'
     request = dict(field=read['field'], order=order, request_ref=question[:-len(clause)].strip())
     if not await verify_extrema(model, mode, question, [request], reserve=reserve, **limits):
         return unresolved
-    return dict(source='ranked_rule_check', remaining='',
-                dependency=dict(field=read['field'], order=order, smiles=table['rows']))
+    comparison = dict(read)
+    batch = comparison.pop('batch', None)
+    result = dict(source='table_rule_check', remaining='', comparison=comparison, smiles=table['rows'])
+    if choice['scope'] == 'comparison':
+        result['dependency'] = dict(field=read['field'], order=order, smiles=table['rows'])
+    if batch:
+        result['batch'] = batch
+    return result
 
 
 async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_tokens, input_budget, reserve_review=None):
@@ -714,7 +721,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                 return {'source': 'new_work', 'remaining': ''}
             if intent != 'read_existing':
                 return {'source': 'unresolved_read', 'remaining': ''}
-        if (remaining and set(catalog) == {'descriptors'} and not (previous or qualifier or bound_previous or focus_previous)
+        if (remaining and read['source'] == 'descriptors'
                 and read['operation'] in ('lowest', 'highest') and not read['positions'] and len(source['rows']) >= 2):
             return await resolve_comparison_rule(model, mode, question, read, source, reserve_review,
                                                  timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)

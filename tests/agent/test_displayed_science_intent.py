@@ -1109,10 +1109,10 @@ def test_composite_candidate_evidence_can_read_properties_without_acquiring_exec
 
 
 @pytest.mark.parametrize(('tail', 'scope', 'quote', 'expected'), [
-    ('只给它查 Lipinski 规则。', 'comparison', '它', 'ranked_rule_check'),
+    ('只给它查 Lipinski 规则。', 'comparison', '它', 'table_rule_check'),
     ('改给 CCO 查 Lipinski 规则。', 'comparison', 'CCO', 'descriptors'),
     ('给第一项查 Lipinski 规则。', 'comparison', '第一项', 'descriptors'),
-    ('两个都分别检查 Lipinski 规则。', 'all', '两个都分别', 'descriptors'),
+    ('两个都分别检查 Lipinski 规则。', 'all', '两个都分别', 'table_rule_check'),
     ('我想查 Lipinski 规则。', 'unclear', '', 'unresolved_read'),
     ('只给它查 Lipinski 规则。', 'comparison', '例子里的分子', 'unresolved_read'),
 ])
@@ -1125,10 +1125,68 @@ def test_comparison_plan_binds_the_rule_clause_to_existing_rows(tail, scope, quo
     read = asyncio.run(propose_read(model, 'native', '表里哪个最轻？' + tail, catalog,
         timeout_seconds=5, max_tokens=400, input_budget=None, reserve_review=lambda: True))
     assert read and read['source'] == expected
-    if expected == 'ranked_rule_check':
-        assert read['dependency'] == dict(field='molecular_weight', order='min', smiles=['CCO', 'CCN'])
+    if expected == 'table_rule_check':
+        assert read['smiles'] == ['CCO', 'CCN']
+        if scope == 'comparison':
+            assert read['dependency'] == dict(field='molecular_weight', order='min', smiles=read['smiles'])
+        else:
+            assert 'dependency' not in read
     elif expected == 'descriptors':
         assert read['remaining'] == tail
+
+
+def test_comparison_uses_only_the_selected_current_or_historical_table():
+    import asyncio
+    from src.web.result_readback import propose_read
+    previous = {'rows': ['CCCl', 'CN'], 'fields': ['molecular_weight']}
+    current = {'rows': ['CCO', 'CCN'], 'fields': ['molecular_weight']}
+    catalog = {'descriptors': current, 'previous_tables': {'descriptors': previous}}
+    tail = '只给它查 Lipinski 规则。'
+    for batch, heading in [('current', '现在这批'), ('previous', '上一批')]:
+        decision = saved('descriptors', 'lowest', field='molecular_weight',
+                         batch=batch, batch_ref=heading, remaining=tail)
+        model = ReadModel(decision, {'scope': 'comparison', 'quote': '它'})
+        read = asyncio.run(propose_read(model, 'native', heading + '谁最轻？' + tail, catalog,
+            timeout_seconds=5, max_tokens=400, input_budget=None, reserve_review=lambda: True))
+        if batch == 'current':
+            assert read['dependency']['smiles'] == current['rows']
+        else:
+            assert read['source'] == 'table_rule_check' and read['batch'] == 'previous'
+            assert read['dependency']['smiles'] == previous['rows']
+
+
+@pytest.mark.parametrize('tools_enabled', [False, True])
+def test_rule_handoff_without_a_usable_tool_receipt_still_displays_the_comparison(tmp_path, tools_enabled):
+    from src.agent.tools.property_calculator import PropertyCalculator
+    tail = '只给它查 Lipinski 规则。'
+    model = ReadModel(saved('descriptors', 'lowest', field='molecular_weight', remaining=tail),
+                      {'scope': 'comparison', 'quote': '它'})
+    store = SQLiteAgentStateStore(tmp_path / 'read-only.sqlite')
+    handler = make_web_handler([PropertyCalculator()], store, model)
+    record = descriptor_table()
+    record['batch_property_evidence']['tool_version'] = 'older-version'
+    view, _ = run_web_turn(handler, '这两行哪个最轻？' + tail, [record], 'owner', enable_tools=tools_enabled)
+    assert view['status'] == 'partial' and 'CCN' in view['content'] and '45.08' in view['content']
+    assert ('版本' if tools_enabled else '工具') in view['content']
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+def test_rule_request_about_a_previous_batch_reads_it_without_using_the_current_batch(tmp_path):
+    tail = '只给它查 Lipinski 规则。'
+    decision = saved('descriptors', 'lowest', field='molecular_weight', remaining=tail,
+                     batch='previous', batch_ref='上一批')
+    store = SQLiteAgentStateStore(tmp_path / 'previous-check.sqlite')
+    handler = make_web_handler([], store, ReadModel(decision, {'scope': 'comparison', 'quote': '它'}))
+    old = descriptor_table()
+    old['batch_property_evidence']['tool_version'] = 'saved'
+    current = deepcopy(old)
+    current['batch_property_evidence'].update(trace_id='current', evidence_id='p2', rows=[
+        {'smiles': 'CO', 'molecular_weight': 32.04}, {'smiles': 'CCCl', 'molecular_weight': 64.51}])
+    history = [old, current]
+    view, _ = run_web_turn(handler, '上一批谁最轻？' + tail, history, 'owner')
+    assert view['status'] == 'partial' and 'CCN' in view['content'] and '45.08' in view['content']
+    assert '当前表' in view['content'] and history[-1]['descriptor_carry']['batch_property_evidence']['trace_id'] == 'current'
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
 
 
 def test_verified_comparison_with_an_independent_structure_reaches_pi_intact(tmp_path):
@@ -1151,6 +1209,11 @@ def test_verified_comparison_with_an_independent_structure_reaches_pi_intact(tmp
                 self.read_questions.append(json.loads(messages[-1]['content'])['question'])
                 return await ReadModel(saved('descriptors', 'lowest', field='molecular_weight',
                                              remaining=tail)).decide(messages, **kwargs)
+            if '"review_descriptor_display"' in messages[0]['content']:
+                return await ReadModel({'extrema': [{'clause': 0, 'field': 'molecular_weight', 'order': 'min'}]}
+                                       ).decide(messages, **kwargs)
+            if 'Immutable result requirements' not in messages[0]['content']:
+                return await ReadModel({}).decide(messages, **kwargs)
             return await super().decide(messages, **kwargs)
 
     model = MixedModel()

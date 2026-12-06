@@ -2148,20 +2148,6 @@ class WebDecisionRuntime:
                     if read is None and followup is None:
                         read = await resolve_read(read_question, catalog,
                             needs_verified=protected_read or bool((named_activity or viewed_activity) and historical))
-                    if read and read['source'] == 'ranked_rule_check':
-                        from .goal_delivery import execute_goal, inherit_property_batch
-                        from .goal_planning import GoalState
-                        from .goal_tools import GoalTools
-                        state = GoalState(envelope.query)
-                        rule = state.rule_dependency = read['dependency']
-                        if envelope.enable_tools and not (card or historical or turn.tool_free_consultation):
-                            inherit_property_batch(state, projection.history, envelope.session_id, GoalTools(self.registry))
-                        if any(record['arguments']['smiles'] == rule['smiles'] for record in state.previous.values()):
-                            state.model_requests = turn.selection_model_requests
-                            turn.goal = state
-                            await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
-                            return
-                        read = {'source': 'unresolved_read', 'remaining': ''}
                     selected = None
                     if card_fields and read and read['source'] in ('selected_card', 'repeat_focused_properties'):
                         selected = await settle_owned_call(lambda: resolve_selection(envelope.query, conditional_goal=True),
@@ -2188,6 +2174,34 @@ class WebDecisionRuntime:
                     if read and read.pop('batch', None) == 'previous':
                         read_projection = prior_projection
                         historical = True
+                    if read and read['source'] == 'table_rule_check':
+                        from .goal_delivery import execute_goal, inherit_property_batch
+                        from .goal_planning import GoalState
+                        from .goal_tools import GoalTools
+                        if historical:
+                            projection._retain_acknowledged_results()
+                        comparison = read['comparison']
+                        view = await settle_owned_call(lambda: read_result(read_projection, comparison,
+                            enable_tools=False), worker_owner=turn.worker_owner)
+                        dependency = read.get('dependency')
+                        state = GoalState(envelope.query if dependency else comparison['remaining'])
+                        state.rule_dependency = dependency
+                        can_execute = envelope.enable_tools and not (card or historical or turn.tool_free_consultation)
+                        if can_execute:
+                            inherit_property_batch(state, projection.history, envelope.session_id, GoalTools(self.registry))
+                        if any(record['arguments']['smiles'] == read['smiles'] for record in state.previous.values()):
+                            if not dependency:
+                                state.referenced_smiles = tuple(read['smiles'])
+                                state.prior_read = (view['content'], view['status'] == 'completed', True)
+                            state.model_requests = turn.selection_model_requests
+                            turn.goal = state
+                            await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
+                            return
+                        reason = ('本次只查阅历史批次，请先选择用于规则检查的当前表。' if historical else
+                                  '请先启用工具，再检查所选分子。' if not can_execute else
+                                  '无法核对这批性质记录与当前工具版本，规则检查尚未执行。')
+                        followup = {**view, 'content': view['content'] + '\n\n' + reason, 'status': 'partial'}
+                        read = None
                     if not read or read['source'] != 'admet' or read['remaining']:
                         turn.reading_current_admet = False
                     if read:
