@@ -42,7 +42,8 @@ class PlannedWebModel:
         self.messages.append(deepcopy(messages))
         try:
             prompt = messages[0]['content']
-            if prompt.startswith('Resolve a reference to a previously displayed result.'):
+            if (prompt.startswith('Resolve a reference to a previously displayed result.')
+                    or 'tool_name "select_activity_batch"' in prompt):
                 # This fixture scripts compiled obligations. A structured read it did not
                 # select is an abstention, rather than a malformed scientific protocol.
                 decision = FinishDecision(version='1', action='finish', response_kind='chat',

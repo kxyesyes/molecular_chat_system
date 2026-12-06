@@ -938,7 +938,7 @@ def named_activity_options(question):
     if not parts:
         return {}
     return {text: entities for text in dict.fromkeys((parts[0], parts[-1]))
-            if (entities := activity_batch_entities(text))}
+            if (entities := activity_batch_entities(text)) and entities['anchors'] != [question.strip()]}
 
 
 def viewed_activity_entry(previous, history, session_id):

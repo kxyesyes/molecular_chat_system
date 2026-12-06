@@ -464,6 +464,7 @@ def test_explicit_reprediction_is_not_offered_as_a_historical_batch():
     from src.web.result_readback import named_activity_options
 
     assert not named_activity_options('重新预测 NCC 对 BuChE 的活性，然后显示第二项。')
+    assert not named_activity_options('CCN')
 
 
 def _activity_entry(trace, first, value, owner=None):
