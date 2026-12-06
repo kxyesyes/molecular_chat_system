@@ -322,6 +322,10 @@ def test_ranked_followup_uses_the_current_ordinary_property_table_in_chat_and_go
         every = '两个都分别检查 Lipinski 规则。'
         all_question = '表里哪个最轻？' + every
         async def respond(payload):
+            if any('Classify the entire unchanged current request' in m['content']
+                   for m in payload['messages'] if m['role'] == 'system'):
+                from tests.agent.ordinary_chat_fixtures import intent_http_response
+                return intent_http_response('scientific_execution')
             prompt = json.loads(payload['messages'][-1]['content'])
             if prompt.get('question') == qualified and 'action_clause' in prompt:
                 assert prompt['last_reply_has_active_table']

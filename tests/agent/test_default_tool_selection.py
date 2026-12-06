@@ -313,6 +313,18 @@ def test_batch_scope_needs_agreement_before_checking_every_input(scope, expected
         assert isinstance(result, ClarifyDecision)
 
 
+def test_rule_only_catalog_can_check_every_row_but_cannot_measure_a_winner():
+    catalog = {'drug_likeness_assessment': {'description': 'check rules'}}
+    _, all_rows = run_proposal(proposal('plan_goal', {'dependency': None}), catalog=catalog,
+        query='给 CCO 和 CCN 两者都做 Lipinski。', batch_rules=True, rule_scope=('all', '两者'))
+    assert all_rows.arguments == {'rule_batch': ['CCO', 'CCN']}
+    rank = {'field': 'logp', 'order': 'max', 'subject_ids': ['smiles:1', 'smiles:2']}
+    _, winner = run_proposal(proposal('plan_goal', {'dependency': rank}), catalog=catalog,
+        query='给 CCO 和 CCN 里偏向油相的那份做 Lipinski。', batch_rules=True,
+        rule_scope=('comparison', '偏向油相的那份'))
+    assert isinstance(winner, ClarifyDecision)
+
+
 def test_unrequested_ranking_cannot_add_a_lipinski_check_to_a_plain_table():
     catalog = {name: {'description': 'read only'} for name in ('property_calculator', 'drug_likeness_assessment')}
     rule = {'field': 'logp', 'order': 'max', 'subject_ids': ['smiles:1', 'smiles:2']}

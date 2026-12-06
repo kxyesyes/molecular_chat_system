@@ -1601,6 +1601,13 @@ class WebDecisionRuntime:
                 and (proposal.arguments.get('dependency') or proposal.arguments.get('rule_batch'))):
             raise DecisionAdmissionError('request_clarification_required')
         if proposal.tool_name == 'plan_goal':
+            batch = proposal.arguments.get('rule_batch')
+            plan = turn.scientific_plan
+            if (batch and plan is not None and plan.status == 'ready'
+                    and plan.required_tools == ('drug_likeness_assessment',)
+                    and plan.smiles and plan.smiles.splitlines() == batch):
+                await self._serve_compiled_turn(handler, sender, turn, destination, envelope)
+                return None
             from .goal_delivery import execute_chat_goal
             bound_row = ((card.canonical_smiles,) if card else
                          (row['smiles'],) if row and list(subjects.values()) == [row['smiles']] else ())
@@ -1780,6 +1787,7 @@ class WebDecisionRuntime:
         if self.full_web and turn.waiting is not None and tool_free_consultation_requested(turn.payload['message']):
             raise DecisionAdmissionError('consultation_requires_clarification')
         conditional_selection = False
+        table_rules = None
         used_displayed_row = False
         fresh_descriptor_row = False
         atom_input = None
@@ -2766,10 +2774,7 @@ class WebDecisionRuntime:
                     state = GoalState(envelope.query)
                     inherit_property_batch(state, projection.history, envelope.session_id, GoalTools(self.registry))
                     if state.rank_subjects:
-                        state.model_requests = turn.selection_model_requests
-                        turn.goal = state
-                        await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
-                        return
+                        table_rules = state
         await self.application._refresh_llm_config_from_env()
         self._credit(turn)
         async with self._model_request(turn):
@@ -2820,6 +2825,12 @@ class WebDecisionRuntime:
                             turn.tool_free_consultation = True
                             turn.scientific_plan = None
                             projection._retain_acknowledged_results()
+                if table_rules is not None and not turn.tool_free_consultation:
+                    turn.goal = table_rules
+                    turn.goal.model_requests = turn.selection_model_requests
+                    await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn),
+                                       model_held=True)
+                    return
                 if (self.full_web and turn.waiting is None and projection is not None
                         and not turn.tool_free_consultation
                         and projection.mixed_activity_discussion and projection.mixed_history_view is None):

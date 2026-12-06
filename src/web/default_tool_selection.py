@@ -354,7 +354,7 @@ async def propose_default_tool(model, *, mode, query, subjects, catalog, input_l
             return decision if available.keys() & GOAL_TOOL_NAMES else unavailable
         rule = decision.arguments.get("dependency")
         if (set(decision.arguments) != {"dependency"} or rule is None and not batch_rules
-                or not {"property_calculator", "drug_likeness_assessment"} <= available.keys()):
+                or "drug_likeness_assessment" not in available or rule is not None and "property_calculator" not in available):
             return unavailable
         try:
             from .result_readback import review_rule_dependency

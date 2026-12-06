@@ -476,6 +476,22 @@ def test_lipinski_request_runs_both_requested_assessments(tmp_path, query):
         handler.agent_system.tool_registry.close()
 
 
+class WholeBatchRuleModel(PlannedWebModel):
+    async def decide(self, messages, **kwargs):
+        from src.agent.decision_transport import DecisionResponse
+        body = messages[-1]['content']
+        if 'review_rule_scope' in body or '"rules_clause"' in body:
+            request = json.loads(body)
+            if request.get('required_decision') == 'review_rule_scope':
+                name, args = 'plan_goal', {'dependency': None}
+            else:
+                subject = request['rules_clause'].split(' ', 1)[1].split(' 是否符合', 1)[0]
+                name, args = 'select_rule_subject', {'scope': 'all', 'quote': subject}
+            return DecisionResponse(ToolDecision(version='1', action='tool', tool_name=name, arguments=args,
+                purpose='检查每个指定结构'), None, 'batch-scope', {})
+        return await super().decide(messages, **kwargs)
+
+
 @pytest.mark.parametrize('query', [
     '请分别判断 CCO 和 CCN 是否符合 Lipinski 五规则。',
     '请分别评估 SMILES: CC(=O)Oc1ccccc1C(=O)O 和 SMILES: CC(C)Cc1ccc(cc1)C(C)C(=O)O 是否符合 Lipinski 五规则。',
@@ -483,7 +499,7 @@ def test_lipinski_request_runs_both_requested_assessments(tmp_path, query):
 def test_explicit_batch_lipinski_runs_real_assessment(tmp_path, query):
     from src.agent.tools.drug_likeness_assessment import DrugLikenessAssessment
     handler = make_web_handler([DrugLikenessAssessment()],
-        SQLiteAgentStateStore(tmp_path / 'batch-lipinski.sqlite'), model=PlannedWebModel())
+        SQLiteAgentStateStore(tmp_path / 'batch-lipinski.sqlite'), model=WholeBatchRuleModel())
     try:
         _, frames = run_web_turn(handler, query)
         result = result_of(frames)
@@ -525,7 +541,7 @@ def test_batch_lipinski_does_not_accept_missing_result_row(tmp_path):
             result['data'] = result['data'][:1]
             return result
     handler = make_web_handler([IncompleteAssessment()],
-        SQLiteAgentStateStore(tmp_path / 'missing-batch-lipinski.sqlite'), model=PlannedWebModel())
+        SQLiteAgentStateStore(tmp_path / 'missing-batch-lipinski.sqlite'), model=WholeBatchRuleModel())
     try:
         _, frames = run_web_turn(handler, '请分别判断 CCO 和 CCN 是否符合 Lipinski 五规则。',
                                  result_format='summary_details_v1')
