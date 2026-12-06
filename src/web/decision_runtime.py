@@ -1784,6 +1784,7 @@ class WebDecisionRuntime:
         fresh_descriptor_row = False
         atom_input = None
         reviewed_subjects = None
+        reviewed_batch_rules = False
         quantity_prediction = None
         if self.full_web and turn.waiting is None:
             from .web_business import WebTurnProjection
@@ -2693,6 +2694,30 @@ class WebDecisionRuntime:
                     if await bind_candidate_workflow(self, handler, turn, envelope.query):
                         await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
                         return
+                if (compile_query == envelope.query and not (envelope.reference or envelope.selection)):
+                    from .compound_descriptor_goal import comparison_rule_inputs, review_comparison_steps
+                    rows = comparison_rule_inputs(compile_query, reviewed_subjects, turn.scientific_plan)
+                    if rows:
+                        if not self._reserve_display_review(turn):
+                            raise DecisionAdmissionError('request_clarification_required')
+                        await self.application._refresh_llm_config_from_env()
+                        workflow = await self._literature_model_request(handler, turn, review_comparison_steps,
+                            compile_query, atom_input or compile_query, rows, lambda: self._reserve_display_review(turn),
+                            timeout_seconds=30, max_tokens=500)
+                        if not workflow:
+                            if turn.scientific_plan.status == 'ready':
+                                raise DecisionAdmissionError('request_clarification_required')
+                        else:
+                            turn.scientific_plan, dependency = workflow
+                            if dependency:
+                                from .goal_delivery import execute_goal
+                                from .goal_planning import GoalState
+                                turn.goal = GoalState(compile_query)
+                                turn.goal.rule_dependency = dependency
+                                turn.goal.model_requests = turn.selection_model_requests
+                                await execute_goal(self, handler, sender, turn, allocation_sender or _TurnSender(sender, turn))
+                                return
+                            reviewed_batch_rules = True
                 if (turn.scientific_plan.missing_fields == ('smiles',) and envelope.reference is None
                         and envelope.selection is None):
                     from .property_comparison import descriptor_context, referenced_descriptor_row
@@ -2720,7 +2745,7 @@ class WebDecisionRuntime:
             from .default_tool_selection import eligible_default_question, requests_ranked_rule_check, selection_subjects
             if (not turn.tool_free_consultation and envelope.enable_tools and envelope.reference is None
                     and envelope.selection is None
-                    and requests_ranked_rule_check(envelope.query)
+                    and not reviewed_batch_rules and requests_ranked_rule_check(envelope.query)
                     and (turn.scientific_plan is None or turn.scientific_plan.missing_fields == ('smiles',)
                          or turn.scientific_plan.status == 'ready' and
                          set(turn.scientific_plan.required_tools) <= {'property_calculator', 'drug_likeness_assessment'})):

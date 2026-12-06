@@ -727,6 +727,9 @@ class _GoalRun:
                 if [value for step in rules for value in step.arguments['smiles']] != rows:
                     raise ValueError('请明确新目标要检查整批候选，还是按某个性质选择其中一项。')
             return steps
+        if any(s.tool_name not in ('property_calculator', 'drug_likeness_assessment')
+               and s.tool_name not in self.required_checks for s in steps):
+            raise ValueError('比较和规则检查之外的操作需要在本轮目标中明确指定。')
         properties = [s for s in steps if s.tool_name == 'property_calculator']
         if len(properties) != 1 or properties[0].arguments['smiles'] != dependency['smiles']:
             raise ValueError('需要先按原顺序比较整批分子。请核对要比较的候选。')

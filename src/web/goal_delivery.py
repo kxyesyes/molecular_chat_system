@@ -41,7 +41,7 @@ def inherit_property_batch(state, history, owner, tools):
         return
     facts = batch['rows']
     values = [row['smiles'] for row in facts]
-    explicit = list(selection_subjects(state.goal).values())
+    explicit = state.rule_dependency['smiles'] if state.rule_dependency else list(selection_subjects(state.goal).values())
     arguments = {'smiles': values}
     try:
         step = tools.bind('property_calculator', arguments, user_texts=values)

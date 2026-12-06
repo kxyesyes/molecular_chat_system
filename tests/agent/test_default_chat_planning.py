@@ -229,3 +229,87 @@ def test_comparing_weight_then_checking_both_runs_rules_on_both_in_order(actual_
                     ('drug_likeness_assessment', ['CCO', 'CCCO']),
                 ]
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(('question', 'rule_clause', 'object_text', 'scope', 'order', 'expected'), [
+    ('Compare the molecular weights of CCN and CCO and apply Lipinski to the lighter one.',
+     'apply Lipinski to the lighter one', 'the lighter one', 'comparison', 'min', ['CCN']),
+    ('Could I please compare the molecular weights of CCN and CCO and apply Lipinski to the heavier one?',
+     'apply Lipinski to the heavier one?', 'the heavier one', 'comparison', 'max', ['CCO']),
+    ('Compare the molecular weights of CCN and CCO and apply Lipinski to both.',
+     'apply Lipinski to both.', 'both', 'all', 'all', ['CCN', 'CCO']),
+    ('Compare logP for CCN and CCO; run Lipinski only on whoever has the higher logP.',
+     'run Lipinski only on whoever has the higher logP.', 'whoever has the higher logP', 'comparison', 'max', ['CCO']),
+])
+def test_fresh_comparison_binds_later_rules_to_the_requested_subject(actual_app, question, rule_clause, object_text, scope, order, expected):
+    table = ['CCN', 'CCO']
+    async def scenario():
+        async def decide(payload):
+            args = json.loads(payload['messages'][-1]['content'])
+            def tool(name, fields):
+                return dict(version='1', action='tool', tool_name=name, arguments=fields, purpose='Interpret the request.')
+            if 'candidate_words' in args:
+                return tool('review_subject_words', {'prose':['I']})
+            if 'comparison_fields' in args:
+                return tool('review_comparison_steps', {'rules_clause':rule_clause, 'order':order})
+            if 'rules_clause' in args:
+                return tool('select_rule_subject', {'scope':scope, 'quote':object_text})
+            if 'clauses' in args:
+                field = 'logp' if 'logP' in question else 'molecular_weight'
+                return tool('review_descriptor_display', {'extrema': [{'clause': 0, 'field': field, 'order': order}]})
+            observations = args['observations']
+            steps = [dict(tool_name='property_calculator', arguments={'smiles':table})]
+            if observations:
+                steps.append(dict(tool_name='drug_likeness_assessment', arguments={'smiles':expected}))
+            if len(observations) < len(steps):
+                return tool('plan_goal', {'steps':steps})
+            return dict(version='1',action='finish',response_kind='scientific',text='Done.',
+                        evidence_ids=[r['id'] for r in observations])
+        async with actual_app(ordinary_policy=None, respond=decide) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as ws:
+                await ws.ready()
+                result = result_of(await ws.turn(dict(message=question)))
+                assert result['status'] == 'completed', result['final_answer']
+                store = bundle.app.agent_state_store
+                if scope == 'all':
+                    assert [(s['tool_name'], [r['smiles'] for r in s['data']]) for s in result['tool_result_sequence']] == [
+                        ('property_calculator', table), ('drug_likeness_assessment', expected)]
+                else:
+                    receipts = store.get_run(result['trace_id'])['metadata']['goal_receipts']
+                    assert [r['tool_name'] for r in receipts] == ['property_calculator','drug_likeness_assessment']
+                    from src.agent.evidence.ledger import EvidenceLedger
+                    for receipt, molecules in zip(receipts, [table, expected]):
+                        assert receipt['provenance']['input_digest'] == EvidenceLedger.output_digest(
+                            [receipt['tool_name'], receipt['tool_version'], '\n'.join(molecules)])
+                    assert all((s + '：Lipinski' in result['final_answer']) == (s in expected) for s in table)
+    asyncio.run(scenario())
+
+
+def test_disagreement_about_rule_scope_stops_before_scientific_execution(actual_app):
+    async def scenario():
+        clause = 'run Lipinski only on whoever has the higher logP'
+        query = 'Compare logP for CCN and CCO; ' + clause
+        async def decide(payload):
+            request = json.loads(payload['messages'][-1]['content'])
+            if 'comparison_fields' in request:
+                name, arguments = 'review_comparison_steps', {'order': 'all', 'rules_clause': clause}
+            else:
+                assert 'rules_clause' in request
+                name, arguments = 'select_rule_subject', {'scope': 'comparison', 'quote': 'whoever has the higher logP'}
+            return dict(version='1', action='tool', tool_name=name, arguments=arguments, purpose='Review the scope.')
+        async with actual_app(ordinary_policy=None, respond=decide) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as ws:
+                await ws.ready()
+                result = result_of(await ws.turn(dict(message=query)))
+                assert result['status'] != 'completed'
+                assert not bundle.app.agent_state_store.get_tool_executions(result['trace_id'])
+    asyncio.run(scenario())
+
+
+def test_comparison_without_rule_request_keeps_the_property_only_plan():
+    from src.web.compound_descriptor_goal import comparison_rule_inputs
+    from src.web.scientific_obligations import ScientificObligationCompiler
+    query = 'Compare the molecular weights of CCN and CCO'
+    plan = ScientificObligationCompiler().compile(query)
+    assert plan.required_tools == ('property_calculator',)
+    assert comparison_rule_inputs(query, None, plan) is None

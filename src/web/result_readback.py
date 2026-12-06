@@ -520,8 +520,33 @@ async def numbered_comparison_plan(model, mode, question, read, table, reserve, 
     return dict(plan, action='check', selected_smiles=selected)
 
 
+async def review_rule_subject(model, mode, question, clause, **limits):
+    """Identify the scope without exposing candidate identities or computed values."""
+    from .default_tool_selection import all_rule_subjects_requested
+    prompt = ('Identify the grammatical object of the rules-check clause in the original request. '
+              'Choose select_rule_subject with arguments {scope, quote}. Scope is "all" for every row, '
+              '"comparison" for only the one singled out by the previous comparison, "other" for a '
+              'separately named subject, or "unclear". Copy exactly the words in the rules clause identifying '
+              'that object. Return unclear if the clause does not request the check now, adds another operation, '
+              'specifies a threshold or asks the user to choose later. When the rules clause refers '
+              'back to that result with a singular pronoun, its scope is comparison even before the actual '
+              'winner is known. Plural or distributive references to the candidates instead mean all. '
+              'Never return molecules, positions, values or tools to run.')
+    choice = await _read_decision(model, mode, prompt,
+                                  {'question': question, 'comparison_clause': question[:-len(clause)], 'rules_clause': clause},
+                                  review_tool='select_rule_subject', **limits)
+    if not choice or set(choice) != {'scope', 'quote'} or not isinstance(choice['quote'], str):
+        return None
+    quote = choice['quote']
+    if not quote.strip() or quote not in clause:
+        return None
+    if choice['scope'] not in ('all', 'comparison') or choice['scope'] == 'comparison' and all_rule_subjects_requested(clause):
+        return None
+    return choice
+
+
 async def resolve_comparison_rule(model, mode, question, read, table, reserve, **limits):
-    from .default_tool_selection import (all_rule_subjects_requested, eligible_default_question,
+    from .default_tool_selection import (eligible_default_question,
                                          requested_goal_checks, selection_subjects)
     from .descriptor_display_intent import verify_extrema
     from .molecular_row_readback import has_row_reference
@@ -535,25 +560,8 @@ async def resolve_comparison_rule(model, mode, question, read, table, reserve, *
     unresolved = {'source': 'unresolved_read', 'remaining': ''}
     if reserve is None or not reserve():
         return unresolved
-    # Interpret the subject separately from the operation. The table order and the winner
-    # are deliberately absent from this question; neither is for the model to calculate.
-    prompt = ('Identify the grammatical object of the rules-check clause in the original request. '
-              'Choose select_rule_subject with arguments {scope, quote}. Scope is "all" for every row, '
-              '"comparison" for only the one singled out by the previous comparison, "other" for a '
-              'separately named subject, or "unclear". Copy exactly the words in the rules clause identifying '
-              'that object. The comparison clause asks for a single extreme. When the rules clause refers '
-              'back to that result with a singular pronoun, its scope is comparison even before the actual '
-              'winner is known. Plural or distributive references to the candidates instead mean all. '
-              'Never return molecules, positions, values or tools to run.')
-    choice = await _read_decision(model, mode, prompt,
-                                  {'question': question, 'comparison_clause': question[:-len(clause)], 'rules_clause': clause},
-                                  review_tool='select_rule_subject', **limits)
-    if not choice or set(choice) != {'scope', 'quote'} or not isinstance(choice['quote'], str):
-        return unresolved
-    quote = choice['quote']
-    if not quote.strip() or quote not in clause:
-        return unresolved
-    if choice['scope'] not in ('all', 'comparison') or choice['scope'] == 'comparison' and all_rule_subjects_requested(clause):
+    choice = await review_rule_subject(model, mode, question, clause, **limits)
+    if choice is None:
         return unresolved
     order = 'min' if read['operation'] == 'lowest' else 'max'
     request = dict(field=read['field'], order=order, request_ref=question[:-len(clause)].strip())

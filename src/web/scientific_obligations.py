@@ -1421,6 +1421,11 @@ class ScientificObligationCompiler:
         metrics = tuple(metrics) or requested_descriptor_metrics(query) or _STANDARD_METRICS
         return self._ready_plan(query, '\n'.join(rows), canonical, metrics, (tool,), len(rows) > 1)
 
+    def with_batch_rule_check(self, query, table):
+        """Extend the validated measurement with a check on every row in the same order."""
+        return self._ready_plan(query, table.smiles, table.canonical_smiles, table.metrics,
+                                ('property_calculator', 'drug_likeness_assessment'), True)
+
     def _ready_plan(self, original_query, smiles, canonical_smiles, metrics, required_tools, batch):
         steps: list[WorkflowStep] = []
         if "property_calculator" in required_tools:

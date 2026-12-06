@@ -109,3 +109,81 @@ async def propose_descriptor_goal(model, mode, clauses, record, *, timeout_secon
         except (ValueError, DecisionProtocolError):
             pass
     raise DecisionAdmissionError('request_clarification_required')
+
+
+def comparison_rule_inputs(question, reviewed_subjects, plan):
+    from .default_tool_selection import all_rule_subjects_requested, eligible_default_question, requests_ranked_rule_check
+    if plan.missing_capabilities != ('metric:unreviewed',):
+        if (plan.required_tools != ('property_calculator', 'drug_likeness_assessment')
+                or plan.metrics not in (('mw',), ('logp',)) or not plan.smiles or '\n' not in plan.smiles
+                or requests_ranked_rule_check(question) or all_rule_subjects_requested(question)):
+            return None
+        clauses = request_clauses(question)
+        if not any('drug_likeness_assessment' in named_analysis_tools(c) for c in clauses[1:]):
+            return None
+    tools = set(named_analysis_tools(question))
+    if ('drug_likeness_assessment' not in tools or tools - {'property_calculator', 'drug_likeness_assessment'}
+            or not eligible_default_question(question) or positive_intent_text(question).strip() != question.strip()
+            or preview_requested(question) or threshold_request(question)):
+        return None
+    subjects = selection_subjects(question) if reviewed_subjects is None else reviewed_subjects
+    if len(subjects) >= 2 and all(key.startswith('smiles:') for key in subjects):
+        return list(subjects.values())
+    return None
+
+
+async def review_comparison_steps(model, mode, question, input_text, rows, reserve, **limits):
+    """Bind both steps to contiguous original clauses and the same validated molecule list."""
+    from .descriptor_display_intent import verify_extrema
+    from .molecular_row_readback import has_row_reference
+    from .result_readback import _read_decision, review_rule_subject
+    from .scientific_obligations import ScientificObligationCompiler, _unreviewed_metric_capabilities
+    prompt = ('Does the complete request ask for a comparison of one property across all supplied molecules, '
+              'followed by a molecular rule check now? If so return version 1, action tool, tool_name '
+              'review_comparison_steps, a short purpose and arguments with exactly '
+              '{rules_clause, order}. Copy the entire final action verbatim from its verb through the end, '
+              'including every modifier and punctuation, excluding the connecting conjunction. Use min/max '
+              'for a check only on the extreme of the measured property, or all for a check on every input. '
+              'Return {} for a different task, extra measurements, separate subjects, a preview, an unspecified '
+              'or conditional instruction, or a later choice. Do not supply molecules, values or a winner. '
+              'For example the complete decision is {"version":"1","action":"tool","tool_name":"review_comparison_steps",'
+              '"purpose":"Identify the dependent action","arguments":{"rules_clause":"<verbatim final action>","order":"min"}}.')
+    proposal = await _read_decision(model, mode, prompt,
+        {'question': question, 'comparison_fields': ['molecular_weight', 'logp']},
+        review_tool='review_comparison_steps', **limits)
+    if not proposal or set(proposal) != {'rules_clause', 'order'}:
+        return None
+    clause, order = proposal['rules_clause'], proposal['order']
+    punctuation = ' \t\r\n。.!！?？'
+    if not isinstance(clause, str) or order not in ('min', 'max', 'all'):
+        return None
+    suffix = clause.strip().rstrip(punctuation)
+    body = question.rstrip(punctuation)
+    inputs = input_text.rstrip(punctuation)
+    if not suffix or not body.endswith(suffix) or not inputs.endswith(suffix):
+        return None
+    prefix = body[:-len(suffix)]
+    if not prefix.strip() or (prefix[-1].isascii() and prefix[-1].isalnum()
+                              and suffix[0].isascii() and suffix[0].isalnum()):
+        return None
+    clause = question[len(prefix):]
+    if ('drug_likeness_assessment' not in named_analysis_tools(clause) or _unreviewed_metric_capabilities(clause)
+            or has_row_reference(clause) or selection_subjects(clause, for_read=True)):
+        return None
+    compiler = ScientificObligationCompiler()
+    table = compiler.compile(inputs[:-len(suffix)].strip())
+    if (table.status != 'ready' or table.required_tools != ('property_calculator',)
+            or table.smiles.splitlines() != rows or table.metrics not in (('mw',), ('logp',))):
+        return None
+    if not reserve():
+        return None
+    choice = await review_rule_subject(model, mode, question, clause, **limits)
+    if not choice or choice['scope'] != ('all' if order == 'all' else 'comparison'):
+        return None
+    if order == 'all':
+        return compiler.with_batch_rule_check(question, table), None
+    field = 'molecular_weight' if table.metrics == ('mw',) else 'logp'
+    criterion = {'field': field, 'order': order, 'request_ref': choice['quote']}
+    if not await verify_extrema(model, mode, question, [criterion], reserve=reserve, **limits):
+        return None
+    return table, dict(field=field, order=order, smiles=rows)
