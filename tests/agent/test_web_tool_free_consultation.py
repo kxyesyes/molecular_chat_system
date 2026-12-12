@@ -24,6 +24,8 @@ QUESTIONS = [QUESTION,
     ('为什么 Ki 和 IC50 不能当作同一个指标？', False),
     ('科研新人常把 ADMET 模型不可用理解成化合物安全，错在哪里？', False),
     ('如果软件提示活性模型不可用，这代表分子没有活性吗？', True),
+    ('没找到模型是否意味着这个分子对人 BuChE 没有抑制活性？', False),
+    ('人 BuChE 的活性一栏没有数值，这能当成分子无效的证据吗？', True),
     ('为什么通过 Lipinski 规则仍不能证明一种药物安全？', True),
 ])
 def test_unbound_concepts_are_interpreted_before_a_predictor_claim(actual_app, query, previous):
@@ -32,7 +34,12 @@ def test_unbound_concepts_are_interpreted_before_a_predictor_claim(actual_app, q
         async def respond(payload):
             prompt = '\n'.join(m['content'] for m in payload['messages'] if m['role'] == 'system')
             if 'Resolve a reference to a previously displayed result' in prompt:
+                if 'Lipinski' in query:
+                    return chat_decision(json.dumps(dict(source='descriptors', operation='assess_outcome',
+                        positions=[], judgment='通过 Lipinski 规则仍不能证明一种药物安全', basis=[], remaining='')))
                 return chat_decision('{"route":"new_work"}')
+            if 'review_display_intent' in prompt and 'standalone_explanation' in prompt:
+                return chat_decision('{"intent":"standalone_explanation"}')
             if 'Classify the entire unchanged current request' in prompt:
                 stages.append('intent')
                 assert payload['messages'][-1]['content'] == query
@@ -41,6 +48,9 @@ def test_unbound_concepts_are_interpreted_before_a_predictor_claim(actual_app, q
             assert marker in prompt
             assert 'state each unverified premise conditionally before the inference' in prompt
             assert 'Do not attach invented example measurements' in prompt
+            if 'BuChE' in query:
+                assert 'failed prediction supplies no evidence for activity or inactivity' in prompt
+                assert 'Do not relabel it as a failed assay' in prompt
             requirements, _ = json.JSONDecoder().raw_decode(prompt.split(marker,1)[1])
             assert requirements['steps'] == []
             meta = requirements['request']['metadata']
@@ -92,6 +102,8 @@ def test_mixed_concept_with_a_complete_structure_stays_with_its_scientific_execu
     from src.agent.contracts.consultation_request import unbound_molecular_question
     assert not unbound_molecular_question('Ki 与 IC50 为什么不能互换？再算 CCO 的分子量。')
     assert not unbound_molecular_question('ADMET 分数怎么看？再把候选导出到文件。')
+    assert not unbound_molecular_question('模型没给出活性说明什么？接着请预测 CCO 对 BuChE 的活性。')
+    assert not unbound_molecular_question('预测分子对 BuChE 的活性。')
 
 ASSAY_QUESTION = ('组会要讨论两个化合物。假设同一靶点的 Vina 分数 A 为 −9.1、B 为 −7.4 kcal/mol，'
                   '同一生化实验的 IC50 则是 A 为 300 nM、B 为 30 nM。哪个在这个实验里更强？'

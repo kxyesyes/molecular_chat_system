@@ -3,21 +3,27 @@ import json
 
 import pytest
 
-from src.agent.contracts.decision import FinishDecision
+from src.agent.contracts.decision import FinishDecision, ToolDecision
 from src.agent.decision_transport import DecisionResponse
 from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
 from tests.agent.pi_web_support import make_web_handler, run_web_turn
 
 
 class ReadModel:
-    def __init__(self, *proposals):
+    def __init__(self, *proposals, native_read=False):
         self.proposals = iter(proposals)
         self.calls = []
+        self.native_read = native_read
 
     async def decide(self, messages, **kwargs):
         self.calls.append(messages)
-        decision = FinishDecision(version='1', action='finish', response_kind='chat',
-            text=json.dumps(next(self.proposals), ensure_ascii=False), evidence_ids=[])
+        proposal = next(self.proposals)
+        if self.native_read:
+            decision = ToolDecision(version='1', action='tool', tool_name='read_displayed_result',
+                                    arguments=proposal, purpose='read the published result')
+        else:
+            decision = FinishDecision(version='1', action='finish', response_kind='chat',
+                text=json.dumps(proposal, ensure_ascii=False), evidence_ids=[])
         return DecisionResponse(decision, None, 'read-' + str(len(self.calls)), {})
 
 
@@ -31,7 +37,7 @@ def descriptor_history():
 
 
 def test_paraphrased_property_origin_reads_verified_values_without_execution(tmp_path):
-    model = ReadModel(read('properties', 'origin'))
+    model = ReadModel(*(read('properties', 'origin') for _ in range(3)))
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'read.sqlite'), model)
     history = descriptor_history()
     complete, frames = run_web_turn(handler, '上面那个 logP 是算的还是测的？', history, 'owner')
@@ -39,7 +45,43 @@ def test_paraphrased_property_origin_reads_verified_values_without_execution(tmp
     assert len(model.calls) == 1 and history[-1].get('property_evidence', {}).get('evidence_id') == 'mw-logp'
     assert not any(frame.get('tool_result_sequence') for frame in frames)
     again, _ = run_web_turn(handler, '刚才的 LogP 是实验测得的吗？这两个数值是怎么得到的？', history, 'owner')
-    assert again['status'] == 'completed' and len(model.calls) == 1
+    assert again['status'] == 'completed' and len(model.calls) == 2
+    last, frames = run_web_turn(handler, '这两个数是谁给的？', history, 'owner')
+    assert last['status'] == 'completed' and 'RDKit' in last['content'] and len(model.calls) == 3
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+@pytest.mark.parametrize('structure,fragment', [('C[NH3+].[Cl-]', '[Cl-]'), ('CC(=O)[O-].[Na+]', '[Na+]')])
+def test_input_structure_read_uses_the_saved_components(tmp_path, structure, fragment):
+    from src.agent.tools.property_calculator import PropertyCalculator
+    from tests.agent.pi_web_support import PlannedWebModel
+    store = SQLiteAgentStateStore(tmp_path / 'component.sqlite')
+    history = []
+    first = make_web_handler([PropertyCalculator()], store, PlannedWebModel())
+    run_web_turn(first, f'计算 SMILES: {structure} 的分子量和 LogP。', history, 'owner')
+    evidence = history[-1]['property_evidence']
+    model = ReadModel(read('properties', 'input_structure'), native_read=True)
+    handler = make_web_handler([], store, model)
+    answer, frames = run_web_turn(handler, '点号右边那部分当时也放进去了？', history, 'owner')
+    assert answer['status'] == 'completed' and fragment in answer['content']
+    assert f"{evidence['molecular_weight']:.2f}" in answer['content'] and len(model.calls) == 1
+    assert history[-1]['property_evidence']['evidence_id'] == evidence['evidence_id']
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+def test_legacy_origin_without_structure_stays_bound_to_its_session(tmp_path):
+    from src.web.result_readback import available_reads
+    from src.web.web_business import WebTurnProjection
+    history = descriptor_history()
+    history[0]['property_evidence'].pop('canonical_smiles')
+    question = '上面那两个数字的来历能说说吗？'
+    assert 'properties' not in available_reads(WebTurnProjection(question, 'foreign', history))
+    model = ReadModel(read('properties', 'origin'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'legacy-origin.sqlite'), model)
+    answer, frames = run_web_turn(handler, question, history, 'owner')
+    assert answer['status'] == 'completed' and '46.07' in answer['content'] and 'RDKit' in answer['content']
+    assert history[-1]['property_evidence'] == history[0]['property_evidence']
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
 def test_paraphrased_paper_reference_uses_display_order_without_search(tmp_path):
@@ -175,23 +217,65 @@ def test_mismatched_selection_or_omitted_action_is_never_bound_as_a_complete_rea
     assert decision is None
 
 
-def test_readback_refuses_another_explicit_molecule_instead_of_relabeling_the_source():
+@pytest.mark.parametrize('batch,action,expected', [
+    ('active', '偏向油相的那一份拿去做 Lipinski。', 'new_work'),
+    ('superseded', '偏向油相的那一份拿去做 Lipinski。', 'missing_batch'),
+    ('active', '拿去做 Lipinski。', 'unresolved_read'),
+])
+def test_qualified_rule_action_keeps_its_table_and_full_subject(batch, action, expected):
     import asyncio
     from src.web.result_readback import propose_read
-    question = 'CCN 的 logP 来源是实验还是计算？'
+    qualifier = '沿用上张性质表'
+    question = qualifier + '，偏向油相的那一份拿去做 Lipinski。'
+    model = ReadModel(dict(intent='apply_rules', table=batch, table_ref=qualifier, action=action))
+    catalog = {'descriptors': {'fields': ['logp'], 'rows': ['CCN', 'CCO']}}
+    result = asyncio.run(propose_read(model, 'native', question, catalog, timeout_seconds=5,
+                                     max_tokens=400, input_budget=None, reserve_review=lambda: True))
+    assert result == {'source': expected, 'remaining': ''}
+
+
+@pytest.mark.parametrize('question,accepted', [
+    ('CCN 的 logP 来源是实验还是计算？', False),
+    ('OCC 的 logP 来源是实验还是计算？', True),
+    ('请重新计算 CCO 的 logP。', False),
+])
+def test_property_read_requires_the_stored_structure_and_a_read_request(question, accepted):
+    import asyncio
+    from src.web.result_readback import propose_read
     catalog = {'properties': {'field': 'origin', 'positions': 1, 'smiles': 'CCO'}}
     proposal = asyncio.run(propose_read(ReadModel(read('properties', 'origin')), 'native', question,
         catalog, timeout_seconds=5, max_tokens=400, input_budget=None))
-    assert proposal is None
+    assert proposal == (read('properties', 'origin') if accepted else None)
 
 
-def test_explicit_current_card_cannot_read_logp_origin_of_another_card():
+@pytest.mark.parametrize('field', ['origin', 'input_structure'])
+def test_explicit_current_card_cannot_read_logp_origin_of_another_card(field):
     from types import SimpleNamespace
+    from src.web.result_readback import read_result
     from src.web.web_business import WebTurnProjection
     projection = WebTurnProjection('刚才的 LogP 是实验测得的吗？这两个数值是怎么得到的？',
                                    'owner', descriptor_history())
-    answer = projection.followup(enable_tools=True, resolve_selection=lambda q: SimpleNamespace(canonical_smiles='CCN'))
+    answer = read_result(projection, read('properties', field), enable_tools=True,
+                         resolve_selection=lambda q: SimpleNamespace(canonical_smiles='CCN'))
     assert answer['status'] == 'partial' and '46.07' not in answer['content']
+
+
+@pytest.mark.parametrize('ordinal,accepted', [('一', False), ('二', True)])
+def test_selected_property_record_binds_ordinals_to_the_original_batch(ordinal, accepted):
+    import asyncio
+    from src.web.result_readback import available_reads, propose_read
+    from src.web.web_business import WebTurnProjection
+    history = descriptor_history()
+    history[0]['property_evidence'].update(canonical_smiles='CCN', molecular_weight=45.085, logp=-0.0348)
+    history[0]['batch_property_evidence'] = {
+        'trace_id': 'batch', 'evidence_id': 'properties', 'session_id': 'owner',
+        'rows': [{'smiles': 'CCO', 'logp': -0.0014}, {'smiles': 'CCN', 'logp': -0.0348}]}
+    query = f'第{ordinal}个的数是算出来的吗？'
+    catalog = available_reads(WebTurnProjection(query, 'owner', history))
+    proposed = read('properties', 'origin')
+    result = asyncio.run(propose_read(ReadModel(proposed), 'native', query,
+                                      catalog, timeout_seconds=5, max_tokens=400, input_budget=None))
+    assert result == (proposed if accepted else None)
 
 
 @pytest.mark.parametrize('reply,model_calls', [('预检那份', 0), ('I meant the list that was screened before docking.', 1)])
@@ -224,7 +308,7 @@ def test_previous_descriptor_read_leaves_new_batch_active(tmp_path):
     current['property_evidence'].update(trace_id='new', evidence_id='other', canonical_smiles='CO',
                                         molecular_weight=32.042, logp=-.3915)
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'previous.sqlite'),
-        ReadModel(read('properties', 'origin')))
+        ReadModel(read('properties', 'origin'), read('properties', 'origin')))
     history = [original, current]
     older, _ = run_web_turn(handler, '想问上一批的 logP，当时是实测的吗？', history, 'owner')
     assert '46.07' in older['content'] and '32.04' not in older['content']

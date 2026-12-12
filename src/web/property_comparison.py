@@ -9,7 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 
 from src.agent.planning.request_parsing import positive_intent_text, restricted_properties
-from src.agent.property_constraints import LIPINSKI_LIMITS, finite_number, lipinski_checks
+from src.agent.property_constraints import LIPINSKI_LIMITS, finite_number, lipinski_checks, recorded_descriptor_cells
 from src.agent.utils.validators import InputValidator
 from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, displayed_row_position
 
@@ -89,6 +89,33 @@ def descriptor_context(history, session_id):
                 context.get('agent_used') is True or context.get('batch_property_evidence_reused') is True):
             records['batch_property_evidence_reused'] = True
     return records
+
+
+def descriptor_origin(row, *, input_structure=False):
+    """Describe only recorded cells and the structure used to calculate them."""
+    if not row or not all(finite_number(row.get(key)) for key in ('molecular_weight', 'logp')):
+        return {'content': '无法核对上一轮的性质计算记录，请重新计算后查看来源。', 'status': 'partial'}
+    mass, logp = row['molecular_weight'], row['logp']
+    smiles = row.get('canonical_smiles') or row.get('smiles')
+    if not input_structure and not (isinstance(smiles, str) and '.' in smiles):
+        return {'content': (f'分子量 {mass:.2f} Da 和 logP {logp:.3f} 均由 RDKit 根据输入结构计算。'
+                            'logP 是结构估算值，不是实验测得的分配系数。'), 'status': 'completed'}
+    from rdkit import Chem
+    molecule = Chem.MolFromSmiles(smiles) if isinstance(smiles, str) and smiles else None
+    fragments = Chem.GetMolFrags(molecule, asMols=True) if molecule is not None else ()
+    parts = [Chem.MolToSmiles(fragment) for fragment in fragments]
+    if not parts:
+        return {'content': '性质记录缺少可核对的输入结构。', 'status': 'partial'}
+    components = '、'.join(f"`{part}`" for part in parts)
+    if len(parts) == 1:
+        included = '只有一个片段，没有独立的对离子'
+    elif '[Cl-]' in parts:
+        included = '包含输入结构中的氯离子'
+    else:
+        included = '包含所有输入片段'
+    return {'content': (f'RDKit 按完整输入结构（{components}）计算，{included}。分子量为 {mass:.2f} Da。'
+                        f'logP {logp:.3f} 是结构估算值，不能直接作为游离形式（如游离碱）的实验分配系数。'),
+            'status': 'completed'}
 
 
 def referenced_descriptor_row(query, context):
@@ -410,8 +437,11 @@ def accepted_property_evidence(result, query, session_id):
                   else row.get("assessment", {}).get("molecular_properties"))
     if type(properties) is not dict:
         return None
-    values = {key: properties.get(key) for key in ("molecular_weight", "logp")}
-    if any(type(value) not in (int, float) or not math.isfinite(value) for value in values.values()):
+    if item['tool_name'] == 'property_calculator':
+        values = recorded_descriptor_cells(row)
+    else:
+        values = {key: properties[key] for key in ('molecular_weight', 'logp') if finite_number(properties.get(key))}
+    if not {'molecular_weight', 'logp'} <= values.keys():
         return None
     from src.system.molecular_input_parser import parse_molecular_inputs
     from src.agent.tools.base_tool import BaseMolecularTool
@@ -474,14 +504,10 @@ def accepted_batch_property_evidence(result, query, session_id):
         properties = row.get('properties')
         if canonical not in expected or canonical in rows or not isinstance(properties, dict):
             return None
-        values = {key: properties.get(key) for key in ('molecular_weight', 'logp', 'hba', 'hbd')}
-        raw = row.get('raw_properties')
-        if any(type(value) not in (int, float) or not math.isfinite(value) for value in values.values()):
+        values = recorded_descriptor_cells(row)
+        if not {'molecular_weight', 'logp', 'hba', 'hbd'} <= values.keys():
             return None
         rows[canonical] = values
-        if isinstance(raw, dict):
-            rows[canonical]['raw_properties'] = {key: raw[key] for key in ('molecular_weight', 'logp')
-                                                if finite_number(raw.get(key))}
     labels = {m['smiles']: m['label'] for m in _NAMED_COMPARISON_MEMBER.finditer(query)}
     for identity in identities:
         if identity.smiles in labels:
@@ -509,9 +535,9 @@ def accepted_batch_property_evidence(result, query, session_id):
     return batch
 
 
-def batch_property_followup(query, history, session_id) -> tuple[dict, dict] | None:
+def batch_property_followup(query, history, session_id, *, references=None) -> tuple[dict, dict] | None:
     """Return the visible answer and the evidence to save in this turn's history."""
-    reply = batch_lipinski_followup(query, history, session_id)
+    reply = batch_lipinski_followup(query, history, session_id, references=references)
     history_update = {}
     if reply is None:
         reply = batch_logp_followup(query, history, session_id)
@@ -520,6 +546,10 @@ def batch_property_followup(query, history, session_id) -> tuple[dict, dict] | N
     if reply is None:
         return None
 
+    return record_property_reply(reply, history_update)
+
+
+def record_property_reply(reply, history_update):
     if 'pending' in reply:
         history_update['batch_lipinski_pending'] = deepcopy(reply['pending'])
     if 'reused_evidence' in reply:
@@ -528,50 +558,98 @@ def batch_property_followup(query, history, session_id) -> tuple[dict, dict] | N
     return {'content': reply['content'], 'status': reply['status']}, history_update
 
 
-def batch_lipinski_followup(query, history, session_id):
+_FIRST_PAIR = frozenset(('前两个', '前两种', '前两行'))
+_SMILES_TOKEN = re.compile(r'[A-Za-z0-9@+\-\[\]()\\/=#$%.*:]+')
+
+
+def _short_pair_reply(query):
+    """Compatibility with bare replies when no Pi selection is available."""
+    text = query.strip().rstrip('。.!！?？').strip().removeprefix('请').removeprefix('选择').strip()
+    if text in _FIRST_PAIR:
+        return [text]
+    refs = [re.sub(r'^SMILES\s*[:：=]\s*', '', part.strip(), flags=re.I)
+            for part in re.split('[和与、]', text)]
+    if len(refs) == 2 and all(_SMILES_TOKEN.fullmatch(ref) or displayed_row_position(ref, count=1) is not None
+                              for ref in refs):
+        return refs
+    return None
+
+
+def _lipinski_row_positions(query, references, rows):
+    """Bind quoted operands in order without treating SMILES fragments as rows."""
+    from .displayed_science import descriptor_matches
+    if not references or not all(isinstance(ref, str) and ref for ref in references):
+        return []
+    text = positive_intent_text(query).rstrip().rstrip('。.!！?？')
+    if len(references) == 1 and references[0] in _FIRST_PAIR and references[0] in text:
+        return [1, 2]
+    order = [row['smiles'] for row in rows]
+    structures = None
+    positions = []
+    offset = 0
+    for ref in references:
+        start = text.find(ref, offset)
+        if start < 0:
+            return []
+        offset = start + len(ref)
+        if ref.isdecimal() and ((start and text[start - 1].isdigit()) or text[offset:offset + 1].isdigit()):
+            return []
+        try:
+            indices = descriptor_positions(ref, len(rows))
+        except ValueError:
+            return []
+        index = displayed_row_position(ref, count=len(rows))
+        if indices or index is not None:
+            positions.extend(indices or [index])
+            continue
+        if structures is None:
+            from .default_tool_selection import selection_subjects
+            structures = {value for key, value in selection_subjects(text, for_read=True).items()
+                          if key.startswith('smiles:')}
+        matches = descriptor_matches(ref, order) if ref in structures else []
+        if len(matches) != 1:
+            return []
+        positions.extend(matches)
+    return positions
+
+
+def batch_lipinski_followup(query, history, session_id, *, references=None):
     """Evaluate the four Ro5 thresholds using the immediately prior batch."""
+    from .property_rows import table_identity
     previous = history[-1] if history else {}
     pending = previous.get('batch_lipinski_pending')
-    selection = re.fullmatch(
-        rf'\s*(?:请)?(?:前(?P<first>两个|两种|两行)|(?P<a>(?:第{ORDINAL}|最后一)(?:行|个))'
-        rf'\s*(?:和|与|、)\s*(?P<b>(?:第{ORDINAL}|最后一)(?:行|个)))[。.!！?？]?\s*',
-        query)
-    structure_selection = re.fullmatch(
-        r'\s*(?:请)?(?:选择\s*)?(?:SMILES\s*[:：=]\s*)?(?P<one>[A-Za-z0-9@+\-\[\]()\\/=#$%.*:]+?)'
-        r'\s*(?:和|与|、)\s*(?:SMILES\s*[:：=]\s*)?(?P<two>[A-Za-z0-9@+\-\[\]()\\/=#$%.*:]+?)'
-        r'[。.!！?？]?\s*', query, re.I)
-    if (selection or structure_selection) and isinstance(pending, dict):
-        from .property_rows import table_identity
-        if (pending.get('session_id') != session_id or not pending.get('trace_id')
+    if isinstance(pending, dict) and references is None:
+        references = _short_pair_reply(query)
+    if references is not None and isinstance(pending, dict):
+        if (not session_id or pending.get('session_id') != session_id or not pending.get('trace_id')
                 or not table_identity(pending) or not pending.get('rows')):
             return {'content': '无法核对待选择的分子记录，请重新提交。', 'status': 'not_calculated'}
-        if structure_selection:
-            from src.agent.candidate_evidence_followup import _canonical
-            selected = [_canonical(structure_selection.group(name)) for name in ('one', 'two')]
-            available = [row['smiles'] for row in pending['rows']]
-            indices = tuple(available.index(value) + 1 if value in available else 0 for value in selected)
-        else:
-            indices = ((1, 2) if selection.group('first') else tuple(
-                displayed_row_position(selection[name], count=len(pending['rows'])) for name in ('a', 'b')))
-        if len(set(indices)) != 2 or any(index < 1 or index > len(pending['rows']) for index in indices):
-            return {'content': f"请从上一轮的 {len(pending['rows'])} 个结构中指定两个不同的结构或序号。",
+        rows = pending['rows']
+        indices = _lipinski_row_positions(query, references, rows)
+        if len(set(indices)) != 2 or len(indices) != 2 or not all(i and 1 <= i <= len(rows) for i in indices):
+            return {'content': f'请从上一轮的 {len(rows)} 个结构中指定两个不同的结构或序号。',
                     'status': 'not_calculated', 'pending': pending}
-        evidence = {**pending, 'rows': [pending['rows'][index - 1] for index in indices]}
-        if pending.get('row_sources'):
-            evidence['row_sources'] = [pending['row_sources'][index - 1] for index in indices]
-        previous = {'agent_used': True, 'batch_property_evidence': evidence}
-        query = '根据刚才的结果，分别判断这两个分子是否符合 Lipinski 五规则。'
+        return recorded_lipinski_check(pending, indices, pair=True)
     match = re.fullmatch(
         r'\s*(?:(?:根据|基于)(?:刚才|上一轮)的结果[，,]\s*)?(?:请)?分别判断'
         r'(?P<subject>这两个|这两种|这些)分子是否符合\s*Lipinski\s*(?:五规则|规则)[。.!！?？]?\s*',
         query, re.I)
     if not match:
         return None
-    context = descriptor_context([previous], session_id)
+    context = descriptor_context(history, session_id)
     evidence = context.get('batch_property_evidence')
     if not context.get('batch_property_evidence_reused') or not evidence.get('rows'):
         return {'content': '无法核对上一轮完整的分子性质记录，请先比较这些分子的性质。', 'status': 'not_calculated'}
-    if match.group('subject') != '这些' and len(evidence['rows']) != 2:
+    return recorded_lipinski_check(evidence, [], pair=match.group('subject') != '这些')
+
+
+def recorded_lipinski_check(evidence, indices, *, pair):
+    if indices:
+        rows = evidence['rows']
+        evidence = {**evidence, 'rows': [rows[i - 1] for i in indices]}
+        if evidence.get('row_sources'):
+            evidence['row_sources'] = [evidence['row_sources'][i - 1] for i in indices]
+    if pair and len(evidence['rows']) != 2:
         return {'content': f"上一轮包含 {len(evidence['rows'])} 个分子，请按表格顺序选择（例如“前两个”），或给出两个 SMILES。",
                 'status': 'not_calculated', 'pending': evidence}
     lines = ['| SMILES | MW (Da) | logP | HBA | HBD | 阈值检查 |', '|---|---:|---:|---:|---:|---|']
@@ -648,66 +726,47 @@ def descriptor_extrema(rows, requests):
 
 def batch_logp_followup(query, history, session_id):
     """Compare stored logP values in the original display order."""
-    ordinal = rf'第\s*{ORDINAL}\s*(?:项|个|行)(?:分子)?'
-    pair_question = re.fullmatch(
-        rf'\s*(?:沿用上面的数值[，,]\s*)?(?:(?:上面|刚才)?{ordinal}\s*(?:和|与|跟)\s*{ordinal}'
-        r'|(?P<both>(?:这|那)两[个种](?:分子|结构)?|两者))\s*的?\s*log\s*p\s*'
-        r'(?:相?差多少|差值(?:是|为)?多少)[？?。]?\s*', query, re.I)
     match = re.fullmatch(
         r'\s*(?P<prior>(?:(?:刚才|之前|上一轮)(?:比较的)?)?'
         r'(?:(?:这|那)?(?P<pair>两个|两种)|这批|那批|整批)(?:分子)?[，,]?\s*)?'
         r'哪(?:一)?个(?:分子)?的?\s*log\s*p\s*(?:更|较|最)(?P<direction>高|低)'
         r'(?:[？?，,]\s*(?P<delta>差(?:值)?(?:是)?多少))?[？?。.!！]?'
         r'(?:\s*仅根据(?:刚才|之前|上一轮)的计算回答[。.!！]?)?\s*', query, re.I)
-    compare_all = re.fullmatch(r'\s*(?:请)?比较(?:一下)?(?:这批|那批|整批)(?:分子)?的?\s*log\s*p[？?。.!！]?\s*',
-                               query, re.I)
-    if not match and not compare_all and not pair_question:
+    if not match:
         return None
     context = descriptor_context(history, session_id)
     evidence = context.get('batch_property_evidence')
-    if not evidence and match and not match['prior']:
+    if not evidence and not match['prior']:
         return None  # Other workflows may own an implicit candidate comparison.
     rows = evidence.get('rows', []) if evidence else []
-    if pair_question and not evidence:
-        return None
     if (not context.get('batch_property_evidence_reused') or not isinstance(rows, list) or len(rows) < 2
-            or (match and match['pair'] and len(rows) != 2)):
+            or (match['pair'] and len(rows) != 2)):
         return {'content': '无法核对要比较的分子性质记录，请提供要比较的 SMILES。',
                 'status': 'not_calculated'}
-    if pair_question:
-        positions = ([1, 2] if len(rows) == 2 else []) if pair_question['both'] else descriptor_positions(query, len(rows))
-        if len(set(positions)) != 2 or 0 in positions:
-            return {'content': f'请从本批 {len(rows)} 个分子中选择两个不同的序号。',
-                    'status': 'not_calculated', 'reused_evidence': evidence}
-        answer, complete = descriptor_difference(evidence, dict(field='logp', rows=positions), query)
-        return {'content': answer, 'status': 'completed' if complete else 'partial', 'reused_evidence': evidence}
     values = [row.get('logp') for row in rows]
     if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
         return {'content': '上一轮缺少可比较的 LogP 数据，请重新计算。', 'status': 'not_calculated'}
     listings = '；'.join(f"`{row['smiles']}`：{row['logp']:.3f}" for row in rows)
     raw = raw_descriptor_values(rows, 'logp')
-    if not raw and match and match['delta']:
+    if not raw and match['delta']:
         return {'content': f'{listings}。缺少计算差值所需的原始 logP。', 'status': 'partial',
                 'reused_evidence': evidence}
     ordering = raw or values
     difference = max(ordering) - min(ordering)
     delta = f'{difference:.6g}（按原始值）' if raw else f'{difference:.3f}（按显示值）'
     status = 'completed'
-    if compare_all:
-        conclusion = f'最高与最低的 LogP 差值为 {delta}。'
+    direction = match['direction']
+    extreme = max(ordering) if direction == '高' else min(ordering)
+    contenders = [row['smiles'] for row, value in zip(rows, ordering)
+                  if value == extreme or (not raw and abs(value - extreme) < 0.001)]
+    if len(contenders) > 1:
+        conclusion = '、'.join(contenders) + (' 的计算值并列。' if raw else ' 的显示值相近，无法根据当前精度确定高低。')
+        if not raw:
+            status = 'partial'
+    elif len(rows) == 2:
+        conclusion = f"`{contenders[0]}` 的 LogP 更{direction}，差值为 {delta}。"
     else:
-        direction = match['direction']
-        extreme = max(ordering) if direction == '高' else min(ordering)
-        contenders = [row['smiles'] for row, value in zip(rows, ordering)
-                      if value == extreme or (not raw and abs(value - extreme) < 0.001)]
-        if len(contenders) > 1:
-            conclusion = '、'.join(contenders) + (' 的计算值并列。' if raw else ' 的显示值相近，无法根据当前精度确定高低。')
-            if not raw:
-                status = 'partial'
-        elif len(rows) == 2:
-            conclusion = f"`{contenders[0]}` 的 LogP 更{direction}，差值为 {delta}。"
-        else:
-            conclusion = f"`{contenders[0]}` 的 LogP 最{direction}，最高与最低的差值为 {delta}。"
+        conclusion = f"`{contenders[0]}` 的 LogP 最{direction}，最高与最低的差值为 {delta}。"
     return {'content': f"{listings}。\n\n{conclusion}",
             'status': status, 'reused_evidence': evidence}
 

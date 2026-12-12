@@ -9,6 +9,7 @@ from collections import deque
 from contextlib import suppress
 from threading import Lock
 
+from src.agent.activity_evidence_inspection import model_species_summary
 from src.agent.contracts import AgentResult, AgentExecutionError, AgentErrorCode, RunOutcome, ToolResult, ToolProvenance
 from src.agent.scientific_session.decision_bounds import validate_json
 from src.agent.persistence.redaction import redact_sensitive, sanitize_bounded
@@ -411,12 +412,7 @@ def _activity_display_answer(data, *, concise=False):
         target = row.get('requested_target') or row.get('target')
         if target is not None:
             lines.append(f"靶点：{_display_cell(target)}")
-        provenance = row.get('provenance')
-        scope = provenance.get('scope') if isinstance(provenance, dict) else None
-        species = scope.get('species') if isinstance(scope, dict) else None
-        species_name = {'mixed': '混合物种', 'human': '人源', 'mouse': '小鼠',
-                        'rat': '大鼠', 'dog': '犬', 'pig': '猪'}.get(species, '未标明') if isinstance(species, str) else '未标明'
-        lines.append(f'模型物种范围：{species_name}' + ('；不能视为人源特异预测。' if species == 'mixed' else '。'))
+        lines.append(model_species_summary(row))
         if row.get('predicted_pIC50') is not None:
             lines.append(f"预测 pIC50：{_display_prediction_value(row.get('predicted_pIC50'))}")
         elif row.get('family_id') and row.get('execution_status') == 'partial':

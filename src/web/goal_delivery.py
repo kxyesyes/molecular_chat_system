@@ -26,7 +26,7 @@ def valid_goal_text(value, limit):
 
 def inherit_property_batch(state, history, owner, tools):
     """Hand the last delivered descriptor table to Pi under its producing version."""
-    from .default_tool_selection import requests_ranked_rule_check, selection_subjects
+    from .default_tool_selection import batch_rule_request, selection_subjects
     from .decision_chat import property_table
     from .property_comparison import descriptor_context
     if state.revision != 1 or state.previous or state.pending_candidate:
@@ -41,7 +41,8 @@ def inherit_property_batch(state, history, owner, tools):
         return
     facts = batch['rows']
     values = [row['smiles'] for row in facts]
-    explicit = list(selection_subjects(state.goal).values())
+    explicit = (state.rule_dependency['smiles'] if state.rule_dependency else
+                list(state.rule_batch) or list(selection_subjects(state.goal).values()))
     arguments = {'smiles': values}
     try:
         step = tools.bind('property_calculator', arguments, user_texts=values)
@@ -64,15 +65,17 @@ def inherit_property_batch(state, history, owner, tools):
     state.previous = {step.key: record}
     if state.filter_reply in ('preview', 'defer') and not explicit:
         state.referenced_smiles = tuple(values)
-    if not state.rule_dependency and requests_ranked_rule_check(state.goal):
+    if len(values) >= 2 and not (state.rule_dependency or state.rule_batch) and batch_rule_request(state.goal):
         state.rank_subjects = {f'smiles:{i}': value for i, value in enumerate(values, 1)}
 
 
-async def execute_chat_goal(runtime, handler, sender, turn, destination, *, referenced_smiles=(), dependency=None):
+async def execute_chat_goal(runtime, handler, sender, turn, destination, *, referenced_smiles=(), dependency=None, rule_batch=()):
     """Continue a normal chat under the model lease that selected the planner."""
     from .goal_planning import GoalState
     turn.goal = GoalState(turn.payload['message'], referenced_smiles=referenced_smiles)
     turn.goal.rule_dependency = dependency
+    turn.goal.rule_batch = tuple(rule_batch)
+    turn.goal.model_requests = turn.selection_model_requests
     await execute_goal(runtime, handler, sender, turn, destination, model_held=True)
 
 
@@ -199,7 +202,7 @@ async def execute_goal(runtime, handler, sender, turn, destination, *, model_hel
                 answer = await run_goal(state, model=runtime.application.model, mode=runtime.wire_mode,
                     tools=tools, progress=progress, cancelled=turn.cancel_event.is_set,
                     input_limit=handler._input_limit(),
-                    max_model_requests=runtime.max_model_requests - int(model_held or bool(prior_read)),
+                    max_model_requests=runtime.max_model_requests - int(bool(prior_read)),
                     max_tool_attempts=12, worker_owner=turn.worker_owner, deadline=deadline)
             # Seal the revision before releasing the lease or queueing delivery.
             if turn.cancel_event.is_set():

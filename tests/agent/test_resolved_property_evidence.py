@@ -120,6 +120,71 @@ def test_selected_card_takes_precedence_over_conversational_descriptor(tmp_path)
     assert properties.calls == ["CCO", "CCN"]
 
 
+def test_card_read_prefers_its_current_receipt_and_keeps_both_fields():
+    from src.web.displayed_science import read_card_fields
+    from src.web.web_business import WebTurnProjection
+    batch = {'session_id': 'owner', 'evidence_id': 'batch', 'trace_id': 'first', 'superseded_by_single': True,
+             'rows': [{'smiles': 'CCN', 'logp': -0.035, 'molecular_weight': 45.08}]}
+    single = {'session_id': 'owner', 'evidence_id': 'single', 'trace_id': 'fresh', 'canonical_smiles': 'CCN',
+              'logp': -0.0348, 'molecular_weight': 45.085, 'requested_metrics': ['mw', 'logp']}
+    entry = dict(agent_used=True, property_evidence=single, batch_property_evidence=batch)
+    view = WebTurnProjection('只读当前卡片的两个已算数值。', 'owner', [entry])
+    result = read_card_fields(view, 'CCN', ['molecular_weight', 'logp'])
+    assert result['status'] == 'completed'
+    assert all(value in result['content'] for value in ('CCN', '-0.0348', '45.085'))
+    assert '第 1 项' not in result['content']  # The property table cannot number a card.
+    assert view.entry['descriptor_carry']['property_evidence'] == single
+    assert view.entry['descriptor_carry']['batch_property_evidence'] == batch
+
+
+def test_card_switch_reuses_fields_but_never_another_cards_values(tmp_path):
+    import json
+    from src.agent.contracts.decision import FinishDecision
+    from src.agent.decision_transport import DecisionResponse
+    from tests.agent.pi_web_support import PlannedWebModel
+
+    inspect = '把眼前这张卡上那个项目已有的数值抄给我。'
+    repeat = '这张卡也按之前相同的项目独立做一份。'
+    proposed_questions = []
+    class CardModel(PlannedWebModel):
+        async def decide(self, messages, **kwargs):
+            payload = json.loads(messages[-1]['content']) if messages[-1]['content'].startswith('{') else {}
+            question = payload.get('question')
+            if 'selected_card' in payload.get('catalog', {}):
+                proposed_questions.append(question)
+                assert payload['catalog']['selected_card'] == {'fields': ['molecular_weight']}
+                decision = {inspect: {'source': 'selected_card', 'fields': ['molecular_weight']},
+                            repeat: {'route': 'new_work', 'request_ref': repeat}}.get(question, {'route': 'clarify'})
+            elif 'focused_property_fields' in payload and question in (inspect, repeat):
+                decision = ({'intent': 'read_existing'} if question == inspect else
+                            {'intent': 'new_work', 'reuse': 'focused_properties', 'input': 'selected_card'})
+            else:
+                return await super().decide(messages, **kwargs)
+            return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                text=json.dumps(decision, ensure_ascii=False), evidence_ids=[]), None, 'card', {})
+
+    store, _, pointer = confirmed(tmp_path)
+    properties = RecordingProperties()
+    chat = make_web_handler([properties], store, model=CardModel())
+    history = []
+    def select(ordinal, question):
+        return turn(chat, question, history, reference=pointer, selection={'ordinal': ordinal})
+    assert '46.07' in select(1, '它的分子量是多少？')['content']
+    missing = select(2, inspect)
+    assert missing['status'] == 'not_calculated' and '46.07' not in missing['content']
+    assert properties.calls == ['CCO']
+    fresh = select(2, repeat)
+    assert fresh['status'] == 'completed' and '45.08' in fresh['content'], fresh
+    assert history[-1]['property_evidence']['requested_metrics'] == ['mw']
+    assert properties.calls == ['CCO', 'CCN']
+    reread = select(2, inspect)
+    assert reread['status'] == 'completed' and '45.08' in reread['content']
+    assert select(1, '重新算一次')['status'] == 'partial'
+    select(1, '谢谢')
+    assert proposed_questions == [inspect, repeat, inspect, '重新算一次']
+    assert properties.calls == ['CCO', 'CCN']
+
+
 def test_repeat_direct_two_metric_card_request(tmp_path):
     store, references, pointer = confirmed(tmp_path)
     chat, properties = handler(store, references)

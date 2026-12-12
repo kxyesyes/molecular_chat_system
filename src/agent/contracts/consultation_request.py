@@ -12,7 +12,8 @@ def unbound_molecular_question(query):
     families = set(named_analysis_tools(query))
     return (bool(families) and families <= {'activity_predictor', 'admet_predictor', 'property_calculator',
                                             'drug_likeness_assessment'}
-            and not has_explicit_molecule(query) and not target_mentions(query)
+            and not has_explicit_molecule(query)
+            and (families == {'activity_predictor'} or not target_mentions(query))
             and not (external_operation_requested(query) or requests_activity_training(query)
                      or is_bare_generic_activity_request(query)))
 
@@ -47,19 +48,6 @@ _NO_TOOLS = re.compile(
     r'(?:请)?(?:不要|不|禁止|无需)(?:运行|使用|执行|调用)(?:任何|所有)?(?:科学|科研)?工具|'
     r'(?:please\s+)?(?:do\s+not|don[’\x27]t|never)\s+(?:run|use|execute|call)\s+'
     r'(?:any\s+)?(?:scientific\s+)?tools', re.I)
-
-
-def selected_activity_values_requested(query):
-    """Match a complete request for the selected row's two prediction values."""
-    clauses = [part.strip() for part in re.split(r'[。！？!?；;，,\n]', query)]
-    request = '，'.join(part for part in clauses if part and not _NO_TOOLS.fullmatch(part))
-    return re.fullmatch(
-        r'(?:请问|请)?(?:复述|列出|给出|显示|查看)?\s*(?:刚才|当前)?(?:选中|所选)(?:的)?'
-        r'(?:那|这)?(?:一?个)?(?:候选分子|分子|候选|行)的\s*(?:SMILES\s*[、，和与及]\s*)?'
-        r'(?:活性概率\s*(?:、|，|和|与|及)\s*(?:预测\s*)?pIC50|'
-        r'(?:预测\s*)?pIC50\s*(?:、|，|和|与|及)\s*活性概率)'
-        r'\s*(?:(?:各|分别)?是多少)?(?:，(?:两项|两个)?(?:数值)?(?:都|均)?保留(?:四|4)位有效数字)?',
-        request, re.I) is not None
 
 
 def tool_free_consultation_requested(query):

@@ -424,9 +424,10 @@ _NAMED_MOLECULE_HINT = re.compile(
     r"\b(?:of|for)\s+[A-Za-z][A-Za-z0-9 -]{1,40}(?=$|[,.!?;，。；])",
     re.I,
 )
+LOGD_METRIC = re.compile(r'(?<![A-Za-z0-9_])log\s*d(?![A-Za-z0-9_])|分布系数', re.I)
 _UNREVIEWED_METRICS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("ionization_fraction", re.compile(r"电离(?:比例|分数|百分比|率)|离子化(?:比例|分数|百分比|率)|\bioniz(?:ed|ation)\s+(?:fraction|percentage)\b", re.I)),
-    ("logd", re.compile(r"(?<![A-Za-z0-9_])log\s*d(?![A-Za-z0-9_])", re.I)),
+    ("logd", LOGD_METRIC),
     ("pic50", re.compile(r"(?<![A-Za-z0-9_])p\s*ic50(?![A-Za-z0-9_])", re.I)),
     ("pki", re.compile(r"(?<![A-Za-z0-9_])p\s*ki(?![A-Za-z0-9_])", re.I)),
     ("pkd", re.compile(r"(?<![A-Za-z0-9_])p\s*kd(?![A-Za-z0-9_])", re.I)),
@@ -627,12 +628,16 @@ _UNSUPPORTED_CAPABILITIES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def requested_descriptor_metrics(query: str) -> tuple[Metric, ...]:
-    requested = tuple(
+def explicit_descriptor_metrics(query: str) -> tuple[Metric, ...]:
+    return tuple(
         metric
         for metric, patterns in _METRIC_PATTERNS
         if any(pattern.search(query) for pattern in patterns)
     )
+
+
+def requested_descriptor_metrics(query: str) -> tuple[Metric, ...]:
+    requested = explicit_descriptor_metrics(query)
     if requested:
         return requested
     if _metric_list_is_explicit(query):
@@ -1415,6 +1420,11 @@ class ScientificObligationCompiler:
         canonical = '\n'.join(ScientificPlan._canonicalize_direct_smiles(row) for row in rows)
         metrics = tuple(metrics) or requested_descriptor_metrics(query) or _STANDARD_METRICS
         return self._ready_plan(query, '\n'.join(rows), canonical, metrics, (tool,), len(rows) > 1)
+
+    def with_batch_rule_check(self, query, table):
+        """Extend the validated measurement with a check on every row in the same order."""
+        return self._ready_plan(query, table.smiles, table.canonical_smiles, table.metrics,
+                                ('property_calculator', 'drug_likeness_assessment'), True)
 
     def _ready_plan(self, original_query, smiles, canonical_smiles, metrics, required_tools, batch):
         steps: list[WorkflowStep] = []

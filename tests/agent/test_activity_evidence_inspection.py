@@ -158,10 +158,10 @@ def test_activity_domain_followup_uses_same_session_evidence_without_guessing():
     query = '预测 CCO 对 BuChE 的活性。'
     evidence = accepted_activity_evidence(accepted_result([prediction('CCO', 4.3)]), query, SESSION)
     question = '刚才这个分子是否在 BuChE 模型的适用域内？依据是什么？'
-    answer = followup_answer(question, [{'activity_evidence': evidence}], SESSION)
+    answer = read_activity_scope(question, [{'activity_evidence': evidence}], SESSION, detail='applicability')
     assert answer['status'] == 'partial'
-    assert all(term in answer['final_answer'] for term in ('CCO', 'BuChE', '未', '适用域', '无法判断'))
-    assert 'CCO' not in followup_answer(question, [{'activity_evidence': evidence}], 'foreign')['final_answer']
+    assert all(term in answer['content'] for term in ('CCO', 'BuChE', '未', '适用域', '无法判断'))
+    assert 'CCO' not in read_activity_scope(question, [{'activity_evidence': evidence}], 'foreign', detail='applicability')['content']
     assert followup_answer(question + '再预测 CCN 的活性。', [{'activity_evidence': evidence}], SESSION) is None
 
 
@@ -308,7 +308,13 @@ def test_brief_activity_clarification_survives_row_corrections_and_bounds(tmp_pa
     def ask(question):
         return turn(handler, question, history, SESSION)[0]
 
-    assert '序号或 SMILES' in ask(brief)['content']
+    from tests.agent.test_result_readback import ReadModel
+    from tests.agent.test_displayed_science_intent import saved
+    original = handler.decision_runtime.application.model
+    reader = ReadModel(saved('activity', 'inspect'))
+    handler.decision_runtime.application.model = reader
+    assert '序号或 SMILES' in ask(brief)['content'] and len(reader.calls) == 1
+    handler.decision_runtime.application.model = original
     assert '缺少所选分子' in ask('CCC')['content']
     for question, selected, result in (
         ('帮我看一下第二行。', 'CCN', '标签不一致'),
@@ -327,23 +333,40 @@ def test_brief_activity_clarification_survives_row_corrections_and_bounds(tmp_pa
     assert len(tool.calls) == 1
 
 
-@pytest.mark.parametrize('query', ['能把刚才那个微摩尔数值帮我换算成 nM 吗？', '那用纳摩尔呢？', '改用 nM'])
-def test_change_only_the_unit_of_the_selected_row(query):
+@pytest.mark.parametrize('query', ['能把刚才那个微摩尔数值帮我换算成 nM 吗？', '那用纳摩尔呢？', '改用 nM',
+                                  '这个 pIC50 换算成多少 nM？'])
+def test_change_only_the_unit_of_the_selected_row(tmp_path, query):
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.pi_web_support import make_web_handler
+    from tests.agent.test_displayed_science_intent import saved
+    from tests.agent.test_result_readback import ReadModel
     selection = {'activity_evidence': accepted_snapshot(), 'activity_display_order': ['CCN', 'CCO'],
-                 'activity_position': 1, 'activity_conversion': {'unit': 'μM', 'explain': False}}
-    changed = followup_answer(query, [selection], SESSION)
-    assert changed and '199.5 nM' in changed['final_answer'] and 'CCO' not in changed['final_answer']
-    assert '需复核' in changed['final_answer']
-    following = followup_answer('那第二个呢？', [{**selection, **changed}], SESSION)
-    assert '5.012e+04 nM' in following['final_answer'] and 'CCO' in following['final_answer']
-    back = followup_answer('剩下那个呢？', [{**selection, **following}], SESSION)
-    assert '199.5 nM' in back['final_answer'] and '需复核' in back['final_answer']
-    assert 'CCN' in back['final_answer'] and 'CCO' not in back['final_answer']
-    assert followup_answer(query, [selection], 'other') is None
+                 'activity_position': 1, 'activity_conversion': {'unit': 'μM', 'explain': True}}
+    selection['activity_evidence']['observations'][0]['provenance']['output_digest'] = 'synthetic-output'
+    history = [selection]
+    convert = saved('activity', 'conversion', unit='nM')
+    model = ReadModel(convert, saved('activity', 'conversion', [2], unit='nM'),
+                      saved('activity', 'conversion', [1], unit='nM'))
+    store = SQLiteAgentStateStore(tmp_path / 'unit.sqlite')
+    handler = make_web_handler([], store, model)
+    for question, smiles, value in [(query, 'CCN', '199.5 nM'), ('那第二个呢？', 'CCO', '5.012e+04 nM'),
+                                     ('剩下那个呢？', 'CCN', '199.5 nM')]:
+        answer, _ = turn(handler, question, history, SESSION)
+        assert smiles in answer['content'] and value in answer['content'], answer
+        assert ('需复核' in answer['content']) == (smiles == 'CCN')
+        assert ('CCO' if smiles == 'CCN' else 'CCN') not in answer['content']
+        assert history[-1]['activity_conversion'] == {'unit': 'nM', 'explain': True}
+        assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    assert len(model.calls) == 3 and query in model.calls[0][-1]['content']
+    foreign = read_displayed(WebTurnProjection(query, 'other', [selection]), convert)
+    assert 'CCN' not in foreign['content'] and '199.5' not in foreign['content']
     assert followup_answer(query + ' 再预测 CCC。', [selection], SESSION) is None
-    waiting = followup_answer(query, [{**selection, 'activity_position': None}], SESSION)
-    assert waiting['status'] == 'not_calculated' and '序号或 SMILES' in waiting['final_answer']
-    assert waiting['activity_conversion']['unit'] == 'nM'
+    missing = WebTurnProjection(query, SESSION, [{**selection, 'activity_position': None}])
+    waiting = read_displayed(missing, convert)
+    assert waiting['status'] == 'partial' and '序号或 SMILES' in waiting['content']
+    assert missing.entry['activity_conversion'] == {'unit': 'nM', 'explain': True}
 
 
 @pytest.mark.parametrize('query', [
@@ -362,17 +385,25 @@ def test_colloquial_two_weights_are_calculated_and_compared(tmp_path, query):
     assert not activity.calls and not admet.calls
 
 
+def inspect_activity_row(query, history):
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_displayed_science_intent import saved
+    projection = WebTurnProjection(query, SESSION, history)
+    return read_displayed(projection, saved('activity', 'inspect')), projection.entry
+
+
 @pytest.mark.parametrize('position,smiles,score,conclusion', [(1, 'CCN', '6.7', '不一致'), (2, 'CCO', '4.3', '一致')])
 def test_one_sentence_checks_current_row_before_accepting_the_question(position, smiles, score, conclusion):
     selection = {'activity_evidence': accepted_snapshot(), 'activity_display_order': ['CCN', 'CCO'],
                  'activity_position': position, 'activity_conversion': {'unit': 'nM', 'explain': False}}
     question = '这两种估计怎么对不上，你能用一句话说说是怎么回事吗？'
-    view = followup_answer(question, [selection], SESSION)
-    assert view and smiles in view['final_answer'] and score in view['final_answer']
-    assert conclusion in view['final_answer']
-    assert ('需复核' in view['final_answer']) == (position == 1)
-    assert view['activity_conversion'] == selection['activity_conversion']
-    assert view['activity_position'] == position
+    view, retained = inspect_activity_row(question, [selection])
+    assert view and smiles in view['content'] and score in view['content']
+    assert conclusion in view['content']
+    assert ('需复核' in view['content']) == (position == 1)
+    assert retained['activity_conversion'] == selection['activity_conversion']
+    assert retained['activity_position'] == position
 
 
 @pytest.mark.parametrize('probability', [0.13, 0.0])
@@ -382,10 +413,28 @@ def test_brief_partial_row_keeps_the_successful_stage(probability):
     row.update(status='partial', success=False, execution_status='partial', activity_probability=probability,
                predicted_pIC50=None, errors={'regression': 'unavailable'}, classification_regression_consistent=None)
     history = [{'activity_evidence': evidence, 'activity_display_order': ['CCN', 'CCO'], 'activity_position': 2}]
-    view = followup_answer('这两项结果为什么不一致，请一句话解释原因。', history, SESSION)
+    view, _ = inspect_activity_row('这两项结果为什么不一致，请一句话解释原因。', history)
     assert view['status'] == 'partial'
-    assert f'活性概率 {probability:.4g}' in view['final_answer'] and '回归预测 pIC50 缺失' in view['final_answer']
-    assert '无法判断' in view['final_answer'] and '6.7' not in view['final_answer']
+    assert f'活性概率 {probability:.4g}' in view['content'] and '回归预测 pIC50 缺失' in view['content']
+    assert '无法判断' in view['content'] and '6.7' not in view['content']
+
+
+@pytest.mark.parametrize(('error', 'detail'), [
+    ({'bundle': 'species_model_unavailable'}, '物种'),
+    ({'bundle': 'family_model_bundle_unavailable_or_invalid'}, '模型包'),
+    ({'classification': 'classification_failed_or_invalid_output'}, '分类阶段'),
+])
+def test_failed_activity_read_reports_the_recorded_reason_without_assigning_inactivity(error, detail):
+    from src.agent.activity_evidence_inspection import inspection_answer
+    evidence = accepted_snapshot()
+    row = evidence['observations'][0]['data'][0]
+    row.update(activity_class=None, activity_probability=None, predicted_pIC50=None,
+               classification_regression_consistent=None, status='failed', execution_status='failed',
+               success=False, errors=error)
+    view = inspection_answer(evidence, {'selectors': [row['smiles']], 'all': False, 'brief': True})
+    assert view['status'] == 'partial' and all(word in view['final_answer'] for word in (
+        row['smiles'], row['requested_target'], detail, '实验', '无法判断'))
+    assert '6.7' not in view['final_answer']
 
 
 def test_one_sentence_preserves_failed_row_without_borrowing_a_sibling_prediction():
@@ -395,9 +444,9 @@ def test_one_sentence_preserves_failed_row_without_borrowing_a_sibling_predictio
         classification_regression_consistent=None, status='failed', execution_status='failed',
         success=False, errors={'classification': 'unavailable', 'regression': 'unavailable'})
     history = [{'activity_evidence': evidence, 'activity_display_order': ['CCN', 'CCO'], 'activity_position': 2}]
-    answer = followup_answer('这两项结果为什么不一致，请一句话解释原因。', history, SESSION)
-    assert answer['status'] == 'partial' and '无法判断' in answer['final_answer']
-    assert 'CCO' in answer['final_answer'] and '6.7' not in answer['final_answer']
+    answer, _ = inspect_activity_row('这两项结果为什么不一致，请一句话解释原因。', history)
+    assert answer['status'] == 'partial' and '无法判断' in answer['content']
+    assert 'CCO' in answer['content'] and '6.7' not in answer['content']
 
 
 def test_explicit_batch_reference_restores_the_original_display_order_and_unit(tmp_path):
@@ -544,9 +593,11 @@ def test_conversion_question_reuses_evidence_after_safety_followup():
     from src.web.web_business import WebTurnProjection
     evidence = accepted_activity_evidence(accepted_result([prediction('CCO', 4.3)]),
         '预测 CCO 对 BuChE 的活性', SESSION)
-    previous = followup_answer('这是否证明 CCO 对 BuChE 没有活性？',
-        [{'activity_evidence': evidence}], SESSION)
-    history = [{'activity_evidence': previous['activity_evidence']}]
+    from src.web.displayed_science import read_displayed
+    from tests.agent.test_displayed_science_intent import saved
+    projection = WebTurnProjection('这是否证明 CCO 对 BuChE 没有活性？', SESSION, [{'activity_evidence': evidence}])
+    read_displayed(projection, saved('activity', 'evidence_scope', [1], target_ref='BuChE'))
+    history = [projection.entry]
     query = '把刚才预测的 pIC50 换算成 IC50（nM）是多少？'
     answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
     assert answer['status'] == 'completed'
@@ -646,18 +697,29 @@ def test_natural_pic50_conversion_requires_unique_same_session_evidence():
     assert followup_answer(question + '再预测 CCN 的活性。', [{'activity_evidence': evidence}], SESSION) is None
 
 
+def read_activity_scope(query, history, owner=SESSION, positions=(), target='BuChE', **options):
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_displayed_science_intent import saved
+    return read_displayed(WebTurnProjection(query, owner, history),
+                          saved('activity', 'evidence_scope', positions, target_ref=target, **options))
+
+
 def test_proof_question_reuses_exact_activity_evidence_without_experimental_claim():
     evidence = accepted_snapshot()
-    answer = followup_answer('这是否证明 CCO 对 BuChE 没有活性？', [{'activity_evidence': evidence}], SESSION)
+    answer = read_activity_scope('这是否证明 CCO 对 BuChE 没有活性？', [{'activity_evidence': evidence}], positions=[1])
     assert answer['status'] == 'completed'
-    assert '不能证明' in answer['final_answer'] and '实验' in answer['final_answer']
-    assert 'CCO' in answer['final_answer'] and 'BuChE' in answer['final_answer']
+    assert '不能证明' in answer['content'] and '实验' in answer['content']
+    assert 'CCO' in answer['content'] and 'BuChE' in answer['content']
 
 
 def test_inactive_class_followup_reuses_single_verified_activity_result(tmp_path):
     handler, activity, _ = handler_for(tmp_path, [prediction('CCO', 4.3)])
     history = []
     turn(handler, '请预测 SMILES: CCO 对 BuChE 的抑制活性。', history, SESSION)
+    from tests.agent.test_result_readback import ReadModel
+    from tests.agent.test_displayed_science_intent import saved
+    handler.decision_runtime.application.model = ReadModel(saved('activity', 'evidence_scope', [1], target_ref='BuChE'))
     complete, _ = turn(handler, '预测分类为无活性，是否意味着这个分子一定没有 BuChE 抑制作用？',
                        history, SESSION)
     assert complete['status'] == 'completed'
@@ -677,10 +739,11 @@ def test_inactive_class_followup_does_not_guess_evidence(mode):
     query = '预测分类为无活性，是否意味着这个分子一定没有 BuChE 抑制作用？'
     if mode == 'other_target':
         query = query.replace('BuChE', 'PDE5A')
-    answer = followup_answer(query, [] if mode == 'absent' else [{'activity_evidence': evidence}],
-                             'foreign' if mode == 'foreign' else SESSION)
-    assert answer['status'] == 'not_calculated'
-    assert '未重新计算' in answer['final_answer']
+    answer = read_activity_scope(query, [] if mode == 'absent' else [{'activity_evidence': evidence}],
+                                 'foreign' if mode == 'foreign' else SESSION,
+                                 target='PDE5A' if mode == 'other_target' else 'BuChE')
+    assert answer['status'] != 'completed'
+    assert '4.3' not in answer['content']
 
 
 def test_species_activity_question_uses_previous_prediction_without_conflating_scope():
@@ -689,13 +752,14 @@ def test_species_activity_question_uses_previous_prediction_without_conflating_s
     raw['tool_result_sequence'][0]['data'][0]['provenance']['scope'] = {'species': 'mixed'}
     evidence = accepted_activity_evidence(raw, '预测 CCN 对 BuChE 的活性', SESSION)
     question = '这个结果能说明 CCN 对人源 BuChE 有活性吗？请说明依据和限制。'
-    answer = followup_answer(question, [{'activity_evidence': evidence}], SESSION)
+    answer = read_activity_scope(question, [{'activity_evidence': evidence}], positions=[1], detail='species')
     assert answer['status'] == 'partial'
-    assert all(part in answer['final_answer'] for part in ('CCN', 'BuChE', '混合物种', '不能', '实验', '不一致'))
+    assert all(part in answer['content'] for part in ('CCN', 'BuChE', '混合物种', '不能', '实验', '不一致'))
     assert followup_answer(question + '再预测 CCO 的活性。', [{'activity_evidence': evidence}], SESSION) is None
     for altered in (question.replace('CCN', 'CCC'), question.replace('BuChE', 'PDE5A')):
-        assert followup_answer(altered, [{'activity_evidence': evidence}], SESSION)['status'] == 'not_calculated'
-    assert followup_answer(question, [{'activity_evidence': evidence}], 'other-session')['status'] == 'not_calculated'
+        view = read_activity_scope(altered, [{'activity_evidence': evidence}], positions=[1], detail='species')
+        assert '6.7' not in view['content']
+    assert 'CCN' not in read_activity_scope(question, [{'activity_evidence': evidence}], 'other-session', detail='species')['content']
 
 
 def test_web_species_question_about_previous_value_reuses_unique_prediction(tmp_path):
@@ -704,6 +768,10 @@ def test_web_species_question_about_previous_value_reuses_unique_prediction(tmp_
     handler, activity, _ = handler_for(tmp_path, [row])
     history = []
     turn(handler, '预测 CCO 对 BuChE 的活性', history, SESSION)
+    from tests.agent.test_result_readback import ReadModel
+    from tests.agent.test_displayed_science_intent import saved
+    handler.decision_runtime.application.model = ReadModel(saved('activity', 'evidence_scope', [1],
+                                                                 target_ref='BuChE', detail='species'))
     result, _ = turn(handler, '这个预测值能否说明该分子对人源 BuChE 有活性？', history, SESSION)
     assert all(word in result['content'] for word in ('CCO', 'BuChE', '混合物种', '不能', '实验'))
     assert len(activity.calls) == 1
@@ -711,24 +779,24 @@ def test_web_species_question_about_previous_value_reuses_unique_prediction(tmp_
 
 def test_species_question_about_previous_value_requires_unique_result():
     question = '这个预测值能否说明该分子对人源 BuChE 有活性？'
-    answer = followup_answer(question, [{'activity_evidence': accepted_snapshot()}], SESSION)
-    assert answer['status'] == 'not_calculated'
+    answer = read_activity_scope(question, [{'activity_evidence': accepted_snapshot()}], SESSION, detail='species')
+    assert answer['status'] == 'partial' and '序号' in answer['content']
 
 
 @pytest.mark.parametrize(('scope', 'expected'), [
-    ('human', '模型范围标注为人源'),
-    (None, '物种范围未明确为人源'),
+    ('human', '模型物种范围：人源'),
+    (None, '模型物种范围：未标明'),
 ])
 def test_species_activity_question_reports_only_declared_scope(scope, expected):
     raw = accepted_result([prediction('CCN', 4.3)])
     if scope:
         raw['tool_result_sequence'][0]['data'][0]['provenance']['scope'] = {'species': scope}
     evidence = accepted_activity_evidence(raw, '预测 CCN 对 BuChE 的活性', SESSION)
-    answer = followup_answer('这个结果能说明 CCN 对人源 BuChE 有活性吗？',
-                             [{'activity_evidence': evidence}], SESSION)
-    assert expected in answer['final_answer']
-    assert '不能' in answer['final_answer'] and '实验' in answer['final_answer']
-    assert '混合物种' not in answer['final_answer']
+    answer = read_activity_scope('这个结果能说明 CCN 对人源 BuChE 有活性吗？',
+                             [{'activity_evidence': evidence}], SESSION, positions=[1], detail='species')
+    assert expected in answer['content']
+    assert '不能' in answer['content'] and '实验' in answer['content']
+    assert '混合物种' not in answer['content']
 
 
 @pytest.mark.parametrize('query', [
@@ -736,13 +804,14 @@ def test_species_activity_question_reports_only_declared_scope(scope, expected):
     '这是否证明 CCO 对 PDE5A 没有活性？',
 ])
 def test_proof_question_does_not_reuse_other_molecule_or_target(query):
-    answer = followup_answer(query, [{'activity_evidence': accepted_snapshot()}], SESSION)
-    assert answer['status'] == 'not_calculated'
+    answer = read_activity_scope(query, [{'activity_evidence': accepted_snapshot()}], positions=[1],
+                                 target='PDE5A' if 'PDE5A' in query else 'BuChE')
+    assert answer['status'] == 'partial' and '4.3' not in answer['content']
 
 
 def test_proof_question_without_history_does_not_guess():
-    answer = followup_answer('这是否证明 CCO 对 BuChE 没有活性？', [], SESSION)
-    assert answer['status'] == 'not_calculated'
+    answer = read_activity_scope('这是否证明 CCO 对 BuChE 没有活性？', [], positions=[1])
+    assert answer['status'] == 'partial' and 'CCO' not in answer['content']
 
 
 def assert_conflict_report(text):

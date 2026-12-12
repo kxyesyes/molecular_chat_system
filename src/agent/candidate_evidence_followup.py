@@ -14,6 +14,7 @@ from collections import OrderedDict
 from rdkit import Chem
 
 from src.agent.persistence.redaction import contains_secret_material
+from src.agent.property_constraints import recorded_descriptor_cells
 from src.agent.planning.request_parsing import positive_intent_text
 
 
@@ -231,25 +232,15 @@ def accepted_candidate_evidence(result, query, session_id):
                     properties = value.get("properties")
                     if not isinstance(properties, dict):
                         continue
-                    mw, logp = (_safe_number(properties.get(key)) for key in ("molecular_weight", "logp"))
-                    if mw is None or logp is None:
+                    cells = recorded_descriptor_cells(value)
+                    if not {'molecular_weight', 'logp'} <= cells.keys():
                         continue
-                    row["properties"] = {"molecular_weight": mw, "logp": logp}
-                    raw = value.get("raw_properties")
-                    if isinstance(raw, dict):
-                        row["raw_properties"] = {key: raw[key] for key in ("molecular_weight", "logp")
-                                                 if _safe_number(raw.get(key)) is not None}
-                    tpsa = _safe_number(properties.get('tpsa'))
-                    if tpsa is not None and isinstance(query, str) and re.search(r'(?<![A-Za-z0-9_])TPSA(?![A-Za-z0-9_])', query, re.I):
-                        row['properties']['tpsa'] = tpsa
-                    for key, pattern in (
-                        ('hbd', r'(?<![A-Za-z0-9_])HBD(?![A-Za-z0-9_])|氢键(?:供体|供受体)'),
-                        ('hba', r'(?<![A-Za-z0-9_])HBA(?![A-Za-z0-9_])|氢键(?:受体|供受体|供体(?:数|数量)?(?:和|与|、)受体)'),
-                    ):
-                        count = _safe_number(properties.get(key))
-                        if (isinstance(query, str) and re.search(pattern, query, re.I)
-                                and count is not None and count >= 0 and count == int(count)):
-                            row['properties'][key] = int(count)
+                    raw = cells.pop('raw_properties', None)
+                    if raw is None:
+                        row.pop('raw_properties', None)
+                    else:
+                        row['raw_properties'] = raw
+                    row['properties'] = cells
                 else:
                     admet = value.get("admet")
                     if not isinstance(admet, dict):
@@ -504,61 +495,6 @@ def endpoint_explanation_followup(query, history, session_id):
 
 def followup_answer(query, history, session_id):
     """Explain/reuse candidate evidence without running generation or predictors."""
-    oral = re.fullmatch(
-        r'\s*(?:根据|基于)(?:刚才|上一轮|之前)的(?:计算|结果|性质)[，,]\s*'
-        r'(?:这两者|这两个(?:分子|候选)?|它们)(?:中)?(?:哪一个|哪个)更适合'
-        r'(?:作为)?口服(?:药物)?先导物[？?。.!！]'
-        r'(?:\s*(?:请)?(?:解释|说明)(?:依据|原因)(?:[，,]\s*(?:并)?说明(?:还)?缺少哪些(?:关键)?数据)?)?'
-        r'[？?。.!！]?\s*', query)
-    if not oral:
-        oral = re.fullmatch(
-            r'\s*(?:结合|根据|基于)(?:这些|上述|刚才的|上一轮的)(?:性质|结果|计算)[，,]\s*'
-            r'(?:你|请)?\s*(?:推荐|选择|建议)\s*(?:哪一个|哪个|哪种)(?:优先)?'
-            r'(?:作为|做)?口服(?:药物)?先导(?:物)?[？?。.!！]'
-            r'(?:\s*(?:为什么|请解释(?:原因|依据)?)[？?。.!！]?)?\s*', query)
-    if not oral:
-        from src.agent.utils.validators import InputValidator
-        positive = positive_intent_text(query)
-        oral = (re.search(r'口服(?:药物)?先导(?:物)?', positive)
-                and _REUSE_REQUEST.search(positive)
-                and re.search(r'更适合|推荐|选择|认定|断定', positive)
-                and not InputValidator().contains_calculation_request(positive)
-                and not re.search(r'生成|设计|优化|对接|检索|搜索|查询|测定|测量', positive))
-    if oral:
-        evidence = history[-1].get('candidate_evidence') if history else None
-        rows = evidence.get('candidates') if isinstance(evidence, dict) else None
-        if isinstance(rows, list) and len(rows) == 2:
-            requested = [row.get('canonical_smiles') for row in rows]
-            solubility = solubility_prediction_comparison(evidence, session_id, requested)
-            if solubility:
-                return {'content': ('不能仅据水溶解度预测认定哪个分子更适合作为口服先导物。\n\n'
-                    + solubility + '\n\n还需结合目标靶点的活性和选择性、相关 pH 下的实测溶解度与溶出、'
-                    '渗透性、代谢稳定性、体内暴露和安全性证据综合判断。'
-                    '这些验证证据尚未在本轮结果中建立；本次仅复用已有预测，未重新计算。'),
-                    'status': 'partial', 'reused_evidence': evidence}
-        if (not session_id or not isinstance(evidence, dict) or evidence.get('session_id') != session_id
-                or not isinstance(rows, list) or len(rows) != 2
-                or any(not isinstance(row, dict) or not isinstance(row.get('properties'), dict)
-                       or not any(source.get('tool_name') == 'property_calculator' and source.get('evidence_id')
-                                  for source in row.get('sources', []) if isinstance(source, dict))
-                       for row in rows)):
-            return {'content': '缺少当前会话中两者可核对的性质结果，无法比较口服先导物；请重新计算。',
-                    'status': 'partial'}
-        lines = ['根据上一轮已验证的计算结果：']
-        for row in rows:
-            props = row['properties']
-            parts = [f"分子量 {props['molecular_weight']:.2f} Da", f"logP {props['logp']:.3f}"]
-            if 'tpsa' in props:
-                parts.append(f"TPSA {props['tpsa']:.2f} Å²")
-            for key in ('hbd', 'hba'):
-                if key in props:
-                    parts.append(f'{key.upper()} {props[key]}')
-            lines.append(f"- `{row['canonical_smiles']}`：" + '；'.join(parts) + '。')
-        lines.append('这些结构计算的描述符可用于初筛，'
-                     '但不足以确定哪个更适合作为口服先导物。'
-                     '还需结合目标及生化活性、选择性、溶解度、渗透性、代谢稳定性、暴露和安全性数据综合判断；'
-                     '本次未重新计算或预测。')
-        return {'content': '\n'.join(lines), 'status': 'partial', 'reused_evidence': evidence}
     if not ranking_followup_requested(query):
         return None
     rows = _merge(history, session_id)

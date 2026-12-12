@@ -34,7 +34,8 @@ def test_model_can_bind_a_rule_to_an_ordered_table_before_a_winner_exists(initia
             return plan(measurement, check)
         return finish(*(row['id'] for row in observations))
 
-    result = asyncio.run(run(GoalState(query), Model(decide), tools))
+    result = asyncio.run(run(GoalState(query), Model(decide,
+        rule_scope=('comparison', '排头的那一行', 'molecular_weight', 'min')), tools, calls=9))
     assert tools.calls == [measurement, check]
     assert result['status'] == 'completed'
     assert result['text'].index('| 2 | `CCN`') < result['text'].index('| 1 | `CCO`')
@@ -146,12 +147,23 @@ def finish(*ids):
 
 
 class Model:
-    def __init__(self, decide):
+    def __init__(self, decide, *, rule_scope=None):
+        self.rule_scope = rule_scope
         self.decisions = decide
         self.inputs = []
 
     async def decide(self, messages, **kwargs):
         current = json.loads(messages[-1]["content"])
+        if self.rule_scope and ('rules_clause' in current or 'clauses' in current):
+            scope, quote, field, order = self.rule_scope
+            if 'rules_clause' in current:
+                assert quote in current['rules_clause']
+                name, arguments = 'select_rule_subject', {'scope': scope, 'quote': quote}
+            else:
+                assert current['clauses'] == [quote]
+                name, arguments = 'review_descriptor_display', {'extrema': [{'field': field, 'order': order, 'clause': 0}]}
+            return DecisionResponse(ToolDecision(version='1', action='tool', tool_name=name,
+                                    arguments=arguments, purpose='Interpret the requested rule object'), None, 'review', {})
         self.inputs.append(current)
         decision = await self.decisions(current, len(self.inputs))
         return DecisionResponse(decision, None, "c1", {})
@@ -1007,6 +1019,18 @@ def test_goal_logp_difference_uses_verified_unrounded_pair(legacy, wrong_metric)
         assert '0.0336' in answer['text']
 
 
+def test_whole_batch_goal_rejects_a_single_rule_step_before_dispatch():
+    smiles = ['CCO', 'CCN']
+    state = GoalState('先比较 CCO 和 CCN 的分子量，再对两者分别做 Lipinski 规则检查。')
+    tools = Tools()
+    measurement = ('property_calculator', {'smiles': smiles})
+    async def decide(payload, n):
+        return plan(measurement, ('drug_likeness_assessment', {'smiles': ['CCO']}))
+    answer = asyncio.run(run(state, Model(decide), tools, calls=4))
+    assert answer['status'] != 'completed'
+    assert all(name != 'drug_likeness_assessment' for name, _ in tools.calls)
+
+
 @pytest.mark.parametrize("choice,legacy", [(0, False), (1, False), (1, True)])
 def test_ranked_lipinski_uses_raw_logp_when_display_values_tie(choice, legacy):
     from rdkit import Chem
@@ -1067,11 +1091,13 @@ def test_logp_selectors_must_resolve_to_two_different_rows():
 
 @pytest.mark.parametrize('field,order', [('molecular_weight', 'max'), ('logp', 'min')])
 def test_ranked_logp_request_rejects_a_different_model_condition(field, order):
-    from src.web.default_tool_selection import bind_rule_dependency
+    from src.web.result_readback import review_rule_dependency
     subjects = {'smiles:1': 'CCO', 'smiles:2': 'CCN'}
+    model = Model(None, rule_scope=('comparison', 'logP 较高的候选', 'logp', 'max'))
     with pytest.raises(ValueError):
-        bind_rule_dependency(dict(field=field, order=order, subject_ids=list(subjects)),
-                             subjects, '比较 CCO、CCN，只对 logP 较高的候选检查 Lipinski')
+        asyncio.run(review_rule_dependency(model, 'native', '比较 CCO、CCN，只对 logP 较高的候选检查 Lipinski',
+            dict(field=field, order=order, subject_ids=list(subjects)), subjects, reserve=None,
+            timeout_seconds=5, max_tokens=400, input_budget={'max_chars': 16000, 'history': [], 'history_max_chars': 0}))
 
 
 def test_goal_requires_original_batch_and_the_requested_difference():
@@ -1102,7 +1128,7 @@ def test_goal_shows_the_requested_metrics_and_comparison_first(verb):
     tools.execute_hook = actual
     async def decide(payload, n):
         return plan((PROPERTY[0], batch), (RULES[0], batch)) if n < 3 else finish('r1', 'r2')
-    answer = asyncio.run(run(state, Model(decide), tools))
+    answer = asyncio.run(run(state, Model(decide, rule_scope=('all', '这两个分子', None, None)), tools))
     assert answer['status'] == 'completed' and len(tools.calls) == 2
     assert all(s in answer['text'] for s in ('CCO', 'CCN', '46.07', '45.08', 'Lipinski'))
     assert 'QED' not in answer['text'] and 'Veber' not in answer['text']
@@ -1216,13 +1242,15 @@ def test_goal_verifies_the_rule_subjects_from_the_request_and_observed_batch(sco
             return plan(only_ccn)
         return finish("r1", "r2")
 
-    answer = asyncio.run(run(state, Model(decide), tools, calls=4))
+    answer = asyncio.run(run(state, Model(decide, rule_scope=(
+        ('all', '两个分子都', None, None) if scope == 'all' else ('comparison', '实算较轻的那个', 'molecular_weight', 'min')
+    )), tools, calls=8))
     if scope == "ranked":
         assert (answer["status"], tools.calls) == ("completed", [batch, only_ccn])
     elif scope == "wrong_order":
         assert answer["status"] != "completed" and not tools.calls
     else:
-        assert answer["status"] == "partial" and tools.calls == [batch, only_ccn]
+        assert answer["status"] == "partial" and tools.calls == [batch]
 
 
 @pytest.mark.parametrize('revision', ['direct', 'echo_difference', 'early_finish', 'wrong_order', 'wrong_winner'])
@@ -1259,7 +1287,8 @@ def test_native_rank_goal_can_measure_before_binding_the_followup(revision):
             'subject_ids': ['smiles:1', 'smiles:2']}
         return proposal
 
-    answer = asyncio.run(run(state, Model(decide), tools, calls=4))
+    answer = asyncio.run(run(state, Model(decide,
+        rule_scope=('comparison', '实算较轻的那个', 'molecular_weight', 'min')), tools, calls=8))
     assert (answer['status'], tools.calls) == ('completed', [batch, rules]), answer
     assert [r['id'] for r in state.completed_observations.values()] == ['r1', 'r2']
     assert '0.984 Da' in answer['text']
@@ -1307,7 +1336,10 @@ def test_single_rule_proposal_can_bind_directly_to_the_published_rank_operand(ca
     proposed = (RULES[0], {'smiles': ['CCO' if case in ('heavier', 'wrong_row') else 'CCN']})
     async def decide(payload, n):
         return plan(proposed) if n == 1 else finish('p1', 'r1')
-    answer = asyncio.run(run(state, Model(decide), tools, calls=2))
+    answer = asyncio.run(run(state, Model(decide, rule_scope=(
+        ('unclear', '较高的那个', None, None) if case == 'ambiguous' else
+        ('comparison', '较重的那个', 'molecular_weight', 'max') if case == 'heavier' else
+        ('comparison', '较轻的那个', 'molecular_weight', 'min'))), tools, calls=4))
     valid = case in ('lighter', 'heavier')
     assert (answer['status'] == 'completed') is valid
     assert tools.calls == ([proposed] if valid else [])
@@ -1404,8 +1436,41 @@ def test_automatic_goal_binds_conditional_rules_to_verified_property_batch(fault
     assert state.rule_dependency == {"field": "molecular_weight", "order": "min", "smiles": ["CCCO", "CCO"]}
 
 
+@pytest.mark.parametrize(('include_ties', 'requested', 'raw', 'allowed'), [
+    (True, ['CCCC', 'CC(C)C'], True, True),
+    (True, ['CC(C)C', 'CCCC'], True, False),
+    (True, ['CCCC'], True, False),
+    (True, ['CCCC', 'CC(C)C'], False, False),
+    (False, ['CCCC', 'CC(C)C'], True, False),
+])
+def test_rule_plan_dispatches_verified_tied_rows_in_input_order(include_ties, requested, raw, allowed):
+    smiles = ['CCCC', 'CCC', 'CC(C)C']
+    state = GoalState('比较这些分子的分子量，检查入选的分子。', referenced_smiles=tuple(smiles))
+    state.rule_dependency = dict(field='molecular_weight', order='max', smiles=smiles, include_ties=include_ties)
+    measurement = ('property_calculator', {'smiles': smiles})
+    check = ('drug_likeness_assessment', {'smiles': requested})
+    tools = Tools()
+    rows = [dict(smiles=s, molecular_weight=value) for s, value in zip(smiles, [58.12, 44.10, 58.12])]
+    if raw:
+        for row in rows:
+            row['raw_properties'] = {'molecular_weight': row['molecular_weight']}
+    tools.execute_hook = lambda step: dict(ok=True, message='verified', facts=rows if step.tool_name == measurement[0] else [])
+    async def decide(payload, n):
+        if n == 1:
+            first = plan(measurement)
+            first.arguments['dependency'] = dict(field='molecular_weight', order='max', subject_ids=smiles,
+                                                 include_ties=include_ties)
+            return first
+        if len(payload['observations']) == 1:
+            return plan(measurement, check)
+        return finish(*(r['id'] for r in payload['observations']))
+    answer = asyncio.run(run(state, Model(decide), tools, calls=6))
+    assert tools.calls == ([measurement, check] if allowed else [measurement])
+    assert (answer['status'] == 'completed') == allowed
+
+
 @pytest.mark.parametrize('change', ['repeat', 'new_order', 'missing_order', 'wrong_order',
-                                    'unrelated', 'all_properties', 'all_rules', 'end_ranking', 'guessed_subset'])
+                                    'unrelated', 'all_properties', 'all_rules', 'end_ranking', 'guessed_subset', 'implicit_rank', 'overbroad', 'cancel_during_review'])
 def test_ranked_rule_scope_follows_the_revised_goal(change):
     original = '比较 CCCO、CCO，只看较轻那个的类药性。'
     batch = ('property_calculator', {'smiles': ['CCCO', 'CCO']})
@@ -1414,7 +1479,9 @@ def test_ranked_rule_scope_follows_the_revised_goal(change):
     revised = {'repeat': original, 'unrelated': '改为查 UniProt P06276。',
                'all_properties': '不再比较，只给全批性质。', 'all_rules': '不再比较，给全批做类药规则检查。',
                'end_ranking': '不要只看较轻的那个了，给全批做类药规则检查。',
-               'guessed_subset': '不再比较，给全批做类药规则检查。'}.get(change, '改为只看较重那个的类药性。')
+               'guessed_subset': '不再比较，给全批做类药规则检查。',
+               'implicit_rank': '天平读数往上走的那一项送去过 Lipinski。',
+               'overbroad': '天平读数往上走的那一项送去过 Lipinski。'}.get(change, '改为只看较重那个的类药性。')
     state = GoalState(original)
     state.rule_dependency = {'field': 'molecular_weight', 'order': 'min', 'smiles': batch[1]['smiles']}
     tools = Tools()
@@ -1429,6 +1496,26 @@ def test_ranked_rule_scope_follows_the_revised_goal(change):
             state.revise(revised)
 
     async def decide(request, n):
+        if 'rules_clause' in request:
+            if change == 'cancel_during_review':
+                state.revise('取消规则检查，只保留已算出的全批性质。')
+            if change in ('all_rules', 'end_ranking', 'guessed_subset'):
+                scope, quote = 'all', '全批'
+            else:
+                scope = 'comparison'
+                quote = '天平读数往上走的那一项' if change in ('implicit_rank', 'overbroad') else '较重那个'
+            return ToolDecision(version='1', action='tool', tool_name='select_rule_subject',
+                                arguments={'scope': scope, 'quote': quote}, purpose='核对当前目标')
+        if 'clauses' in request:
+            assert request['previous_goal'] == original
+            return ToolDecision(version='1', action='tool', tool_name='review_descriptor_display', purpose='核对方向',
+                                arguments={'extrema': [{'clause': 0, 'field': 'molecular_weight', 'order': 'max'}]})
+        if request.get('revision') == 3:
+            if 'review_rule_subjects' in request:
+                revised_plan = plan(batch)
+                revised_plan.arguments['dependency'] = None
+                return revised_plan
+            return finish(*(r['id'] for r in request['observations'] if r['tool_name'] == batch[0]))
         if n == 1:
             return plan(batch)
         if n == 2:
@@ -1437,10 +1524,12 @@ def test_ranked_rule_scope_follows_the_revised_goal(change):
             if change == 'missing_order':
                 return plan(heavy)
             step = {'all_properties': batch, 'all_rules': full_rules, 'end_ranking': full_rules,
-                    'unrelated': TARGET}.get(change, heavy)
-            proposal = plan(batch, step) if change in ('new_order', 'wrong_order') else plan(step)
-            rule = {'field': 'molecular_weight', 'order': 'max' if change == 'new_order' else 'min',
-                    'subject_ids': ['smiles:1', 'smiles:2']} if change in ('new_order', 'wrong_order') else None
+                    'unrelated': TARGET, 'overbroad': full_rules}.get(change, heavy)
+            proposal = plan(batch, step) if change in ('new_order', 'wrong_order', 'implicit_rank') else plan(step)
+            rule = {'field': 'molecular_weight', 'order': 'max' if change in ('new_order', 'implicit_rank') else 'min',
+                    'subject_ids': ['smiles:1', 'smiles:2']} if change in ('new_order', 'wrong_order', 'implicit_rank') else None
+            if change == 'implicit_rank':
+                rule['subject_ids'] = batch[1]['smiles']
             proposal.arguments['dependency'] = rule
             return proposal
         current_names = {'unrelated': [TARGET[0]], 'all_properties': [batch[0]],
@@ -1448,12 +1537,12 @@ def test_ranked_rule_scope_follows_the_revised_goal(change):
         return finish(*(r['id'] for r in request['observations']
                         if r['tool_name'] in current_names.get(change, [batch[0], heavy[0]])))
 
-    result = asyncio.run(run(state, Model(decide), tools, progress, calls=5))
-    if change in ('repeat', 'missing_order', 'wrong_order', 'guessed_subset'):
+    result = asyncio.run(run(state, Model(decide), tools, progress, calls=8))
+    if change in ('repeat', 'missing_order', 'wrong_order', 'guessed_subset', 'overbroad'):
         assert result['status'] != 'completed' and tools.calls == [batch]
     else:
         assert result['status'] == 'completed'
-        expected = {'new_order': [heavy], 'all_rules': [full_rules], 'end_ranking': [full_rules],
+        expected = {'cancel_during_review': [], 'new_order': [heavy], 'implicit_rank': [heavy], 'all_rules': [full_rules], 'end_ranking': [full_rules],
                     'all_properties': [], 'unrelated': [TARGET]}
         assert tools.calls == [batch, *expected[change]]
         if change in ('new_order', 'all_properties'):

@@ -112,6 +112,11 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
     query = request.get('query', '').casefold()
     scientific_concept_guidance = (
         'Potency depends on target and assay; in-vitro potency is not clinical efficacy. '
+        'A missing model or failed prediction supplies no evidence for activity or inactivity. '
+        'Keep the method in the premise: a model run is a computation, even if it returns no value. '
+        'Do not relabel it as a failed assay or a negative measurement. Only an appropriate experiment '
+        'can establish biological activity or inactivity; another prediction cannot establish either. '
+        'Treat a reported cause conditionally unless a matching observation verifies it. '
         'Log transformation does not guarantee normality. Intestinal absorption differs from '
         'bioavailability: first-pass metabolism reduces the latter, not the absorbed fraction. '
         'LogP or LogD alone cannot determine permeability or absorption; ionization, solubility '
@@ -256,6 +261,9 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
         'predicted under that condition. Discuss how conditions could affect a result only as '
         'general background, without assigning a condition or a molecule-specific magnitude '
         'or direction of change to this record. '
+        'A calculation can have recorded more descriptors than the table originally showed. For a recap '
+        'use displayed_descriptor_fields when provided. Answer a narrower or different question with just '
+        'the requested recorded fields. An omitted measurement is unknown; do not recalculate or infer it. '
         'For calculated properties molecular_weight is in Da, logp is dimensionless, tpsa is in square '
         'angstroms, hbd and hba are counts. Use natural endpoint names and omit internal metadata keys, '
         'tool identifiers and audit codes unless the user explicitly requests those identifiers. '

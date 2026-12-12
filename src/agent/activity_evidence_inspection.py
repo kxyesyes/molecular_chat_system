@@ -34,9 +34,6 @@ _ORDINAL_CONSISTENCY = re.compile(
     rf'(?:请\s*)?(?:(?:解释|说明|查看)\s*)?{_PRIOR_ZH}第\s*'
     rf'(?P<position>{ORDINAL})\s*个\s*(?:分子|候选(?:分子)?)的'
     r'分类(?:和|与)回归(?:预测|结果)?(?:是否一致|一致吗|为什么不一致)')
-_BRIEF_CONSISTENCY = re.compile(
-    r'(?:这|那)两(?:种|项|个)(?:估计|预测|结果)(?:怎么|为什么|为啥)(?:对不上|不一致|有分歧)'
-    r'[，,？?]\s*(?:你能|请)?(?:用)?一句话(?:说说|说明|解释)(?:是怎么回事|一下|原因)?(?:吗)?[？?。]?\s*')
 _EXPLAIN = re.compile(
     r'(?:请\s*)?(?:并\s*)?解释(?:分类(?:与|和)回归不一致(?:意味着什么|的含义|的原因)?|'
     r'(?:上一轮|上次|刚才|上述)(?:的)?活性(?:结果|预测))|'
@@ -87,8 +84,6 @@ def inspection_request(query, *, batch=None):
         return None
     if batch:
         current = batch.get('activity_position')
-        if _BRIEF_CONSISTENCY.fullmatch(query.strip()):
-            return {'selectors': (), 'all': False, 'positions': (current,) if current else (), 'brief': True}
         brief = batch.get('activity_brief', False)
         choices = batch.get('activity_display_order', ()) if current is not None or brief else ()
         position = batch_reply_position(query, current, choices=choices)
@@ -175,6 +170,15 @@ def valid_inspection_evidence(evidence):
     return True
 
 
+def model_species_summary(row):
+    provenance = row.get('provenance')
+    scope = provenance.get('scope') if isinstance(provenance, dict) else None
+    species = scope.get('species') if isinstance(scope, dict) else None
+    names = {'mixed': '混合物种', 'human': '人源', 'mouse': '小鼠', 'rat': '大鼠', 'dog': '犬', 'pig': '猪'}
+    name = names.get(species, '未标明') if isinstance(species, str) else '未标明'
+    return f'模型物种范围：{name}' + ('；不能视为人源特异预测。' if species == 'mixed' else '。')
+
+
 def inspection_answer(evidence, selection):
     """Render immutable original rows, including excluded/partial predictions."""
     from .evidence_followup import _canonical, _cell, _exclusion
@@ -211,6 +215,8 @@ def inspection_answer(evidence, selection):
                            "回归预测 pIC50 缺失，无法判断两者是否一致")
         else:
             explanation = '分类和回归都缺少可核对的预测值，无法判断两者是否一致'
+            if reason:
+                explanation = f'{reason}，{explanation}；判断该分子是否有活性仍需实验验证'
         if complete and reason and consistent is not False:
             explanation += '，' + reason
         partial = not complete or reason is not None
@@ -245,12 +251,7 @@ def inspection_answer(evidence, selection):
                 displayed = {'passed': '已完成', 'partial': '部分完成', 'failed': '失败',
                              'unavailable': '不可用'}.get(value, '未确定')
             summary_lines.append(f"| {label} | {_cell(displayed) if displayed is not None else '不可用'} |")
-        scope = (row.get('provenance') or {}).get('scope')
-        species = scope.get('species') if isinstance(scope, dict) else None
-        species_name = {'mixed': '混合物种', 'human': '人源', 'mouse': '小鼠',
-                        'rat': '大鼠', 'dog': '犬', 'pig': '猪'}.get(species, '未标明') if isinstance(species, str) else '未标明'
-        summary_lines.append(f'模型物种范围：{species_name}'
-                             + ('；不能视为人源特异预测。' if species == 'mixed' else '。'))
+        summary_lines.append(model_species_summary(row))
         lines.append('排除原因：' + reason + '。原始预测保留。' if reason else
                      '该候选未因一致性检查被排除；本次仅查看结果，不重新排序。')
         summary_lines.append(lines[-1])

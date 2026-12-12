@@ -14,6 +14,7 @@ from src.agent.persistence.redaction import contains_secret_material
 from src.agent.utils.validators import InputValidator
 
 
+ACTIVITY_SELECTION = ('activity_display_order', 'activity_position', 'activity_conversion', 'activity_brief')
 MAX_CANDIDATES = 16
 MAX_EVIDENCE_BYTES = 262144
 _FOLLOWUP = re.compile(
@@ -37,11 +38,6 @@ _NAMED_ACTIVITY_BATCH = re.compile(
     r'(?:含\s*(?P<anchor>[A-Za-z0-9@+\-\[\]().=#\\/:%*]+)\s*的\s*)?'
     r'(?P<target>[A-Za-z][A-Za-z0-9_-]*)\s*(?:的)?活性预测(?:结果)?\s*[，,:：]\s*'
     r'(?P<question>.+?)(?:\s*(?:只|仅)使用已有结果[。.!！]?)?\s*', re.I | re.S)
-_CHANGE_CONCENTRATION_UNIT = re.compile(
-    r'\s*(?:能否?|可以|请|那)?(?:把|将)?(?:刚才)?(?:那个|这个)?'
-    r'(?:(?:微摩尔|纳摩尔|[μµun]M)?(?:数值|结果))?(?:帮我)?'
-    r'(?:换算[成为]|换[成为]|改用|换用|用)\s*(?P<unit>微摩尔|纳摩尔|[μµun]M)'
-    r'\s*(?:表示)?(?:吗|呢)?[？?。！!]?\s*', re.I)
 
 
 def comparison_tools(query):
@@ -201,6 +197,17 @@ def _exclusion(row):
     from src.activity.prediction_service import summarize_predictions
     if row.get("classification_regression_consistent") is False:
         return "分类与回归不一致，需复核"
+    if row.get("status") == "failed":
+        errors = row.get("errors") or {}
+        if isinstance(errors, dict):
+            if errors.get("bundle") == "species_model_unavailable":
+                return "未找到匹配请求物种的活性模型"
+            if errors.get("bundle") == "family_model_bundle_unavailable_or_invalid":
+                return "该家族的模型包不可用或未通过校验"
+            stages = [label for key, label in (("classification", "分类阶段"), ("regression", "回归阶段"))
+                      if key in errors]
+            if stages:
+                return "、".join(stages) + "未返回可用预测"
     if row.get("status") != "passed" or row.get("success") is not True:
         return "预测未通过检查或阶段失败"
     try:
@@ -350,8 +357,14 @@ def _converted_activity(row, unit, explain):
                    if probability is not None else ' 原始活性概率不可用。')
         if (row.get('label_threshold') == LABEL_THRESHOLD
                 and row.get('probability_threshold') == PROBABILITY_THRESHOLD):
-            answer += (f' 分类概率阈值为 {PROBABILITY_THRESHOLD}，回归 pIC50 的活性标签阈值为 {LABEL_THRESHOLD}。'
-                       '分类与回归分别预测；不一致表示两者给出的活性标签不同，具体原因无法由这些结果确定，需复核并以实验验证。')
+            answer += f' 分类概率阈值为 {PROBABILITY_THRESHOLD}，回归 pIC50 的活性标签阈值为 {LABEL_THRESHOLD}。'
+            consistency = row.get('classification_regression_consistent')
+            if consistency is True:
+                answer += '分类和回归按各自阈值得到相同的活性标签。'
+            elif consistency is False:
+                answer += '分类和回归给出的活性标签不一致，具体原因无法由这些结果确定，需复核并以实验验证。'
+            else:
+                answer += '本行缺少可核对的一致性结论。'
         else:
             answer += ' 未提供可验证的阈值信息，无法进一步解释一致性。'
     return {'final_answer': answer, 'status': 'partial' if review else 'completed',
@@ -369,36 +382,56 @@ def named_activity_request(query):
         return name
 
 
-def named_activity_readback(query, history, session_id):
-    """Resolve a named batch within this socket, then use ordinary read-only evidence handling."""
-    name = named_activity_request(query)
-    if not name or history is None:
-        return None
-    question = name['question']
-    batches = {}
-    target = name['target'].casefold()
-    for entry in reversed(history):
+def locate_activity_batch(history, session_id, *, target=None, anchors=(), absent_anchors=(), absent_target=False,
+                          latest=False):
+    """Bind an explicit batch identity to one published trace owned by this session."""
+    from src.target_identifiers import canonical_target_identifier
+
+    target_id = canonical_target_identifier(target) or (target.casefold() if target else None)
+    anchor_ids = {_canonical(value) for value in anchors}
+    excluded_ids = {_canonical(value) for value in absent_anchors}
+    matches = {}
+    for entry in reversed(history or ()):
         record = entry.get('activity_evidence')
         order = entry.get('activity_display_order')
-        if not (isinstance(record, dict) and order and session_id and record.get('session_id') == session_id
-                and record.get('trace_id') and (not name['anchor'] or name['anchor'] in order)):
+        if not (session_id and isinstance(record, dict) and record.get('session_id') == session_id
+                and record.get('trace_id') and isinstance(order, (list, tuple)) and order):
             continue
+        if anchor_ids or excluded_ids:
+            identities = {_canonical(value) for value in order}
+            if None in identities or not anchor_ids.issubset(identities) or excluded_ids.intersection(identities):
+                continue
         observations = record.get('observations')
         if not isinstance(observations, list) or len(observations) != 1 or not isinstance(observations[0], dict):
             continue
         rows = observations[0].get('data')
-        if isinstance(rows, list) and rows and all(
-                isinstance(row, dict) and str(row.get('requested_target')).casefold() == target for row in rows):
-            batches.setdefault(record['trace_id'], entry)
-            if name['latest']:
-                break
-    if len(batches) != 1:
-        content = (f"找不到本会话近期展示的匹配 {name['target']} 活性批次。"
-                   if not batches else
-                   f"近期有多个 {name['target']} 活性批次。请指定其中一批独有的 SMILES，或说“回到最近展示的 {name['target']} 活性预测”并附上问题。")
-        return {'final_answer': content, 'status': 'not_calculated', 'success': False}
-    source, = batches.values()
-    view = followup_answer(question, [source], session_id)
+        if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+            continue
+        if target_id:
+            row_targets = {canonical_target_identifier(row.get('requested_target'))
+                           or str(row.get('requested_target') or '').casefold() for row in rows}
+            if '' in row_targets or (target_id in row_targets if absent_target else row_targets != {target_id}):
+                continue
+        matches.setdefault(record['trace_id'], entry)
+        if latest:
+            break
+    if len(matches) == 1:
+        return next(iter(matches.values())), ''
+    if matches:
+        return None, '本会话有多个匹配的活性批次，请指定其中一批独有的 SMILES。'
+    return None, '找不到本会话中与指定靶点或结构匹配的活性批次。'
+
+
+def named_activity_readback(query, history, session_id):
+    """Restore a named batch using the original explicit read-only command."""
+    name = named_activity_request(query)
+    if not name or history is None:
+        return None
+    source, message = locate_activity_batch(history, session_id, target=name['target'],
+        anchors=[name['anchor']] if name['anchor'] else (), latest=name['latest'])
+    if source is None:
+        return {'final_answer': message, 'status': 'not_calculated', 'success': False}
+    view = followup_answer(name['question'], [source], session_id)
     if view and view.get('activity_evidence') is not None:
         view['activity_display_order'] = source['activity_display_order']
     return view
@@ -408,56 +441,6 @@ def followup_answer(query, history, session_id):
     """Return None outside the deliberately closed follow-up grammar."""
     from .activity_evidence_inspection import inspection_request, inspection_answer, valid_inspection_evidence
     from .contracts.concept_request import is_concept_explanation
-    domain_question = re.fullmatch(
-        r'\s*(?:刚才|上一轮)(?:这个|该)分子是否在\s*(?P<target>[A-Za-z][A-Za-z0-9_-]*)'
-        r'\s*模型的适用域内[？?]\s*依据是什么[？?。]?\s*', query, re.I)
-    if domain_question:
-        previous = history[-1].get('activity_evidence') if history else None
-        evidence = None
-        if isinstance(previous, dict) and session_id and previous.get('session_id') == session_id:
-            evidence = accepted_activity_evidence(
-                {'trace_id': previous.get('trace_id'), 'tool_result_sequence': previous.get('observations')},
-                previous.get('query', ''), session_id)
-        rows = evidence['observations'][0]['data'] if evidence and valid_inspection_evidence(evidence) else []
-        from src.activity.family_contract import resolve_activity_family
-        try:
-            family = resolve_activity_family(domain_question.group('target'))
-            matched = [row for row in rows if resolve_activity_family(row['requested_target']) == family]
-        except (ValueError, TypeError, KeyError):
-            matched = []
-        if len(rows) != 1 or len(matched) != 1:
-            return {'final_answer': '无法核对上一轮唯一分子和靶点的活性预测记录；请先完成对应预测。未重新计算。',
-                    'status': 'not_calculated', 'success': False}
-        row = matched[0]
-        return {'final_answer': (f"上一轮 `{_cell(row['smiles'])}` 对 {_cell(row['requested_target'])} 的预测记录中，"
-                '未提供经过验证的该结构适用域评估，因此无法判断它是否处于模型适用域内。'
-                '需要模型定义的适用域方法、训练数据及相应阈值，不能仅凭已有预测分数判断；未重新计算。'),
-                'status': 'partial', 'success': False, 'activity_evidence': evidence}
-    inactive_question = re.fullmatch(
-        r'\s*预测分类为无活性[，,]\s*是否意味着(?:这个|该)分子(?:一定|必然)没有\s*'
-        r'(?P<target>[A-Za-z][A-Za-z0-9_-]*)\s*(?:的)?抑制作用[？?。]?\s*', query, re.I)
-    if inactive_question:
-        previous = history[-1].get('activity_evidence') if history else None
-        evidence = None
-        if isinstance(previous, dict) and session_id and previous.get('session_id') == session_id:
-            evidence = accepted_activity_evidence(
-                {'trace_id': previous.get('trace_id'), 'tool_result_sequence': previous.get('observations')},
-                previous.get('query', ''), session_id)
-        rows = evidence['observations'][0]['data'] if evidence and valid_inspection_evidence(evidence) else []
-        from src.activity.family_contract import resolve_activity_family
-        try:
-            family = resolve_activity_family(inactive_question.group('target'))
-            matched = [row for row in rows if resolve_activity_family(row['requested_target']) == family]
-        except (ValueError, TypeError, KeyError):
-            matched = []
-        if len(rows) != 1 or len(matched) != 1 or matched[0].get('activity_class') != '无活性':
-            return {'final_answer': '无法核对上一轮唯一分子、靶点及无活性分类；请先完成对应预测。未重新计算。',
-                    'status': 'not_calculated', 'success': False}
-        row = matched[0]
-        answer = (f"不能。`{_cell(row['smiles'])}` 对 {_cell(row['requested_target'])} 的“无活性”"
-                  '是模型根据分类阈值得出的预测，并不证明没有抑制作用或实验活性。'
-                  '需要核查模型适用域、预测误差和实验条件，并通过合适的实验验证。')
-        return {'final_answer': answer, 'status': 'completed', 'success': True, 'activity_evidence': evidence}
     last = history[-1] if history else {}
     previous = last.get('activity_evidence')
     owned = isinstance(previous, dict) and session_id and previous.get('session_id') == session_id
@@ -475,12 +458,7 @@ def followup_answer(query, history, session_id):
             position = batch_reply_position(conversion['position'], current)
     elif owned and last.get('activity_conversion'):
         from .activity_evidence_inspection import batch_reply_position
-        unit_change = _CHANGE_CONCENTRATION_UNIT.fullmatch(query)
-        if unit_change:
-            unit = unit_change['unit']
-            request = {**last['activity_conversion'],
-                       'unit': 'nM' if unit.casefold() in ('nm', '纳摩尔') else 'μM'}
-        elif (position := batch_reply_position(query, current, choices=order)) is not None:
+        if (position := batch_reply_position(query, current, choices=order)) is not None:
             request = last['activity_conversion']
         elif current is None and re.fullmatch(r'[A-Za-z0-9@+\-\[\]().=#\\/:%*]+', query.strip()):
             if _canonical(query.strip()) is not None:
@@ -512,63 +490,6 @@ def followup_answer(query, history, session_id):
         if row['smiles'] in order:
             retained['activity_position'] = order.index(row['smiles']) + 1
         return {**retained, **_converted_activity(row, **request)}
-    species_question = re.fullmatch(
-        r'(?:这个|刚才的|上一轮的)(?:(?:预测)?结果|预测值)能(?:否|不能|不可以|不能否|)说明\s*'
-        r'(?P<smiles>该分子|这个分子|[A-Za-z0-9@+\-\[\]().=#\\/:%*]+)\s*对\s*人源\s*'
-        r'(?P<target>[A-Za-z0-9-]+)\s*有活性(?:吗)?[？?]'
-        r'(?:\s*请说明依据和限制[。.!！]?)?\s*', query, re.I)
-    if species_question:
-        previous = history[-1].get('activity_evidence') if history else None
-        evidence = None
-        if isinstance(previous, dict) and previous.get('session_id') == session_id and session_id:
-            evidence = accepted_activity_evidence(
-                {'trace_id': previous.get('trace_id'), 'tool_result_sequence': previous.get('observations')},
-                previous.get('query', ''), session_id)
-        rows = evidence['observations'][0]['data'] if evidence and valid_inspection_evidence(evidence) else []
-        selector = species_question.group('smiles')
-        canonical = _canonical(selector) if selector not in {'该分子', '这个分子'} else None
-        target = species_question.group('target').casefold()
-        matched = [row for row in rows if ((canonical is not None and _canonical(row['smiles']) == canonical)
-                   or (selector in {'该分子', '这个分子'} and len(rows) == 1))
-                   and str(row.get('requested_target', '')).casefold() == target]
-        if len(matched) != 1 or matched[0].get('predicted_pIC50') is None:
-            return {'final_answer': '缺少该分子和靶点对应的已验证活性预测；未重新计算。',
-                    'status': 'not_calculated', 'success': False}
-        row = matched[0]
-        scope = (row.get('provenance') or {}).get('scope') or {}
-        species = scope.get('species') if isinstance(scope, dict) else None
-        scope_text = {'mixed': '模型范围为混合物种，不能将其视为人源特异预测。',
-                      'human': '模型范围标注为人源，但预测不能证明实验活性。'}.get(
-                          species, '模型的物种范围未明确为人源，不能将其视为人源特异预测。')
-        disagreement = ('分类与回归预测不一致，需要复核。'
-                        if row.get('classification_regression_consistent') is False else '')
-        answer = (f"不能根据该结果确认 `{_cell(row['smiles'])}` 对 {_cell(row['requested_target'])} "
-                  f"具有人源实验活性。预测 pIC50 为 {_cell(row['predicted_pIC50'])}；"
-                  f"活性概率为 {_cell(row.get('activity_probability'))}。{scope_text}{disagreement}"
-                  '该结果未证明模型适用域覆盖此结构；需要结合适用域评估及人源实验验证。')
-        return {'final_answer': answer, 'status': 'partial', 'success': False, 'activity_evidence': evidence}
-    proof = re.fullmatch(r'这是否证明\s+([^\s]+)\s+对\s+([^\s]+)\s+没有活性[？?。]?', query.strip())
-    if proof:
-        previous = history[-1].get('activity_evidence') if history else None
-        evidence = None
-        if isinstance(previous, dict) and previous.get('session_id') == session_id and session_id:
-            result = {'trace_id': previous.get('trace_id'), 'tool_result_sequence': previous.get('observations')}
-            evidence = accepted_activity_evidence(result, previous.get('query', ''), session_id)
-        from src.activity.family_contract import resolve_activity_family
-        try:
-            canonical = _canonical(proof.group(1))
-            family = resolve_activity_family(proof.group(2))
-            rows = evidence['observations'][0]['data'] if evidence and valid_inspection_evidence(evidence) else []
-            matched = [row for row in rows if _canonical(row['smiles']) == canonical
-                       and resolve_activity_family(row['requested_target']) == family]
-        except (ValueError, TypeError, KeyError):
-            matched = []
-        if len(matched) != 1:
-            return {'final_answer': '缺少该分子和靶点对应的已验证活性记录；未重新计算。',
-                    'status': 'not_calculated', 'success': False}
-        return {'final_answer': f'对 `{proof.group(1)}` 和 `{proof.group(2)}` 的模型预测不能证明该分子没有实验活性；'
-                '需要结合模型适用范围并通过实验验证。', 'status': 'completed', 'success': True,
-                'activity_evidence': evidence}
     inspection = inspection_request(query, batch=last if order else None)
     concept = is_concept_explanation(query)
     if inspection is False and not concept:
