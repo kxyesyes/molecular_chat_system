@@ -559,7 +559,7 @@ def test_logp_difference_reuses_unrounded_measurements(actual_app, question):
             prompt = json.loads(payload['messages'][-1]['content'])
             if 'displayed_row_count' in prompt:
                 return dict(version='1', action='tool', tool_name='bind_comparison_rows', purpose='核对所指的两行',
-                            arguments={'reference': '这两种结构', 'field': 'logp'})
+                            arguments={'reference': '这两种结构', 'field': 'logp', 'named_subjects': []})
             if 'descriptors' in prompt.get('catalog', {}):
                 return dict(version='1', action='tool', tool_name='read_displayed_result', purpose='比较记录',
                             arguments={'source': 'descriptors', 'operation': 'difference', 'field': 'logp',

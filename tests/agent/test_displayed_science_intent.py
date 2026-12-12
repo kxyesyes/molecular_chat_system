@@ -309,7 +309,7 @@ def test_descriptor_gap_and_signed_subtraction_read_raw_rows(tmp_path, query, op
     record = descriptor_table()
     record['batch_property_evidence']['tool_version'] = '1'
     proposal = saved('descriptors', operation, [1, 2], field='logp', **roles)
-    reviews = [{'reference': '这两项', 'field': 'logp'}] if query.startswith('这两项') else []
+    reviews = [{'reference': '这两项', 'field': 'logp', 'named_subjects': []}] if query.startswith('这两项') else []
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'delta.sqlite'), ReadModel(proposal, *reviews))
     answer, frames = run_web_turn(handler, query, [record], 'owner')
     if expected is None:
@@ -328,7 +328,7 @@ def test_rank_and_span_of_three_displayed_rows_use_verified_values(tmp_path, has
     if not has_raw:
         del table['rows'][1]['raw_properties']
     model = ReadModel(saved('descriptors', 'highest', field='logp', detail='range'),
-                      {'field': 'logp', 'reference': '这批'})
+                      {'field': 'logp', 'reference': '这批', 'named_subjects': []})
     store = SQLiteAgentStateStore(tmp_path / 'range.sqlite')
     handler = make_web_handler([], store, model)
     answer, frames = run_web_turn(handler, '谁的 logP 最高？把这批两端之间的跨度也报一下。', [record], 'owner')
@@ -347,7 +347,7 @@ def test_whole_table_span_uses_all_original_rows_without_selecting_a_winner(tmp_
     record['batch_property_evidence']['rows'].insert(0, dict(smiles='CO', logp=0.001,
         raw_properties={'logp': 0.00127}))
     ref = '这批分子' if '这批分子' in query else '亲油性这列'
-    model = ReadModel(saved('descriptors', 'range', field='logp'), {'field': 'logp', 'reference': ref})
+    model = ReadModel(saved('descriptors', 'range', field='logp'), {'field': 'logp', 'reference': ref, 'named_subjects': []})
     store = SQLiteAgentStateStore(tmp_path / 'spread.sqlite')
     handler = make_web_handler([], store, model)
     answer, frames = run_web_turn(handler, query, [record], 'owner')
@@ -361,23 +361,25 @@ def test_whole_table_span_uses_all_original_rows_without_selecting_a_winner(tmp_
 def test_unverified_collective_reference_never_uses_the_pair(tmp_path, reference):
     record = descriptor_table()
     record['batch_property_evidence']['tool_version'] = '1'
-    model = ReadModel(saved('descriptors', 'difference', [1, 2], field='logp'), {'reference': reference, 'field': 'logp'})
+    model = ReadModel(saved('descriptors', 'difference', [1, 2], field='logp'), {'reference': reference, 'field': 'logp', 'named_subjects': []})
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'unbound-pair.sqlite'), model)
     answer, frames = run_web_turn(handler, '眼前这对的 logP 差多少？', [record], 'owner')
     assert answer['status'] == 'partial' and '0.0334' not in answer['content']
     assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
-@pytest.mark.parametrize(('query', 'field'), [
-    ('阿司匹林和布洛芬的 logP 跨度是多少？', 'logp'),
-    ('这一批的 logP 跨度是多少？', 'molecular_weight'),
+@pytest.mark.parametrize(('query', 'field', 'review'), [
+    ('阿司匹林和布洛芬的 logP 跨度是多少？', 'logp', {'field': 'logp', 'reference': '阿司匹林和布洛芬'}),
+    ('只用现有表，阿司匹林和布洛芬的 logP 跨度是多少？', 'logp',
+     {'field': 'logp', 'reference': '现有表', 'named_subjects': ['阿司匹林', '布洛芬']}),
+    ('这一批的 logP 跨度是多少？', 'molecular_weight',
+     {'field': 'molecular_weight', 'reference': '这一批', 'named_subjects': []}),
 ])
-def test_batch_span_rejects_a_substituted_table_or_descriptor(tmp_path, query, field):
+def test_batch_span_rejects_a_substituted_table_or_descriptor(tmp_path, query, field, review):
     record = descriptor_table()
     for row, value in zip(record['batch_property_evidence']['rows'], [46.069, 45.085]):
         row['raw_properties']['molecular_weight'] = value
     read = saved('descriptors', 'range', field=field)
-    review = {'field': field, 'reference': '这一批'} if field == 'molecular_weight' else {}
     model = ReadModel(read, review)
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'range-scope.sqlite'), model)
     result, frames = run_web_turn(handler, query, [record], 'owner')

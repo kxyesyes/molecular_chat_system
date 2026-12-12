@@ -963,21 +963,22 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                     if reserve_review is None or not reserve_review():
                         return {'source': 'unresolved_read', 'remaining': ''}
                     binding = await _read_decision(model, mode,
-                        'Independently identify the descriptor and the rows of this comparison. If the user '
-                        'means all rows of the available table together, return a bind_comparison_rows '
-                        'tool decision with field from fields and reference quoting the words referring to '
-                        'the displayed group, column or table. For a column spread, its two extremes refer to the entire '
-                        'column. Use this protocol: {"version":"1","action":"tool","tool_name":"bind_comparison_rows",'
-                        '"arguments":{"field":"<available field ID>","reference":"<verbatim words>"},'
-                        '"purpose":"identify referenced rows"}. A request for a pair can cover the table only '
-                        'if its row count is two. For individual named compounds, an unspecified subset, '
-                        'a different table, another measurement or an ambiguous referent, return {}. Do not '
-                        'infer compound identities or supply numbers.',
+                        'Extract the user-supplied names of individual compounds first, even if the user says '
+                        'to use the existing table. Return them verbatim in named_subjects. This table has no '
+                        'verified compound-name aliases. Never assume that two names denote the two rows. '
+                        'When the question refers only to the displayed group or column, named_subjects is empty. '
+                        'Choose field from fields. In reference quote the words denoting the complete displayed '
+                        'group or column, or use null for an unspecified subset, individual names or another table. '
+                        'The two endpoints of a column spread refer to the whole column. For a pair, the whole '
+                        'table must contain exactly two rows. Return a version "1" tool decision with action '
+                        '"tool", tool_name "bind_comparison_rows", a short purpose and arguments containing '
+                        'named_subjects (array), field and reference. Do not supply scientific values.',
                         dict(question=read_part, displayed_row_count=len(source['rows']), fields=source['fields'],
                              previous_field=source.get('previous_field')),
                         review_tool='bind_comparison_rows', timeout_seconds=timeout_seconds,
                         max_tokens=max_tokens, input_budget=input_budget)
-                    if (not isinstance(binding, dict) or set(binding) != {'reference', 'field'}
+                    if (not isinstance(binding, dict) or set(binding) != {'named_subjects', 'reference', 'field'}
+                            or binding['named_subjects'] != []
                             or binding['field'] != read['field'] or not isinstance(binding['reference'], str)
                             or not binding['reference'].strip() or binding['reference'] not in positive_intent_text(read_part)):
                         return {'source': 'unresolved_read', 'remaining': ''}
