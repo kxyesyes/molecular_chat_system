@@ -2045,9 +2045,8 @@ class WebDecisionRuntime:
                             and (focused_receipt.get('tool_version') or focused_receipt.get('row_sources'))
                             and not selection_subjects(envelope.query, for_read=True)):
                         card_fields = offered_fields
-                    catalog = ({'properties': {'field': 'origin', 'positions': 1,
-                                                'smiles': focused_receipt.get('canonical_smiles')}}
-                               if focused_receipt and catalog.get('descriptors', {}).get('origin') else {})
+                    record = catalog.get('descriptors', {}).get('selected_property_record')
+                    catalog = {'properties': record} if record else {}
                     if card_fields:
                         catalog['selected_card'] = {'fields': card_fields}
                 elif previous_tables and not historical:

@@ -1853,7 +1853,7 @@ class WebTurnProjection:
                 self.entry['needs_target_list'] = self.session_id
         return batch_reply
 
-    def property_origin(self, resolve_selection=None, *, detail=None):
+    def property_origin(self, resolve_selection=None, *, input_structure=False):
         context = property_comparison.descriptor_context(self.history, self.session_id)
         evidence = context.get('property_evidence')
         if resolve_selection:
@@ -1862,7 +1862,7 @@ class WebTurnProjection:
                 return {'content': '无法核对当前卡片对应的性质计算记录。', 'status': 'partial'}
         if evidence:
             self.entry.update(context)
-        return property_comparison.descriptor_origin(evidence, detail)
+        return property_comparison.descriptor_origin(evidence, input_structure=input_structure)
 
     def literature_search_offer(self, enable_tools, positive):
         # This advertises an available capability. Only Pi's validated search proposal starts retrieval.

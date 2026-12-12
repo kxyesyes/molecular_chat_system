@@ -249,10 +249,12 @@ def test_salt_followup_requires_same_session_and_actual_chloride():
     evidence = {'session_id': SESSION, 'trace_id': 't', 'evidence_id': 'e',
                 'canonical_smiles': 'C[NH3+].[Cl-]', 'molecular_weight': 67.52, 'logp': -4.138}
     history = [{'agent_used': True, 'property_evidence': evidence}]
-    assert '包含' in WebTurnProjection(question, SESSION, history).property_origin(detail='chloride')['content']
-    assert WebTurnProjection(question, 'foreign', history).property_origin(detail='chloride')['status'] == 'partial'
-    other = [{**history[0], 'property_evidence': {**evidence, 'canonical_smiles': 'CCO'}}]
-    assert WebTurnProjection(question, SESSION, other).property_origin(detail='chloride')['status'] == 'partial'
+    assert '氯离子' in WebTurnProjection(question, SESSION, history).property_origin(input_structure=True)['content']
+    assert WebTurnProjection(question, 'foreign', history).property_origin(input_structure=True)['status'] == 'partial'
+    other = [{**history[0], 'property_evidence': {**evidence, 'canonical_smiles': 'CCO',
+                                                'molecular_weight': 46.069, 'logp': -0.0014}}]
+    single = WebTurnProjection(question, SESSION, other).property_origin(input_structure=True)
+    assert single['status'] == 'completed' and 'CCO' in single['content'] and '氯离子' not in single['content']
     assert WebTurnProjection(question + '再预测 CCO 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 

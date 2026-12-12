@@ -952,7 +952,7 @@ def test_salt_property_origin_and_followup_use_whole_input(web_handler, monkeypa
     assert '完整' in first['content'] and '游离碱' in first['content']
     from tests.agent.test_result_readback import ReadModel
     from tests.agent.test_displayed_science_intent import saved
-    reader = ReadModel(saved('descriptors', 'origin', detail='chloride'))
+    reader = ReadModel(saved('descriptors', 'input_structure'))
     monkeypatch.setattr(web_handler.model, 'decide', reader.decide)
     followup, frames = run_web_turn(web_handler,
         '刚才的分子量包含氯离子吗？这个 LogP 能否直接作为游离碱的实验分配系数？',

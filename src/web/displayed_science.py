@@ -26,6 +26,7 @@ def read_prompt(catalog, *, repair=False):
         shape('descriptors', 'identity', [1])
         if catalog['descriptors'].get('origin'):
             shape('descriptors', 'origin')
+            shape('descriptors', 'input_structure')
         if catalog['descriptors'].get('lipinski_thresholds'):
             shape('descriptors', 'lipinski_thresholds', subject='<verbatim row or group reference>')
         if 'related_quantity' in catalog['descriptors']:
@@ -107,9 +108,9 @@ def read_prompt(catalog, *, repair=False):
                'records only. Use [] for the batch and clarify an unbound singular subject. A request for a new '
                'computation goes to the planner.' if 'related_quantity' in catalog.get('descriptors', {}) else '')
             + (' For the origin of recorded molecular weight and logP, including how both were obtained '
-               'or whether they are experimental, use operation origin. Use detail "chloride" to check '
-               'whether the original structure included a chloride counterion, or "fragments" for the '
-               'whole salt versus a free form. These views also explain whether the recorded logP is '
+               'or whether they are experimental, use operation origin. For the actual components of '
+               'the input structure, including salts and counterions, use input_structure. Both operations '
+               'also explain whether the recorded logP is '
                'experimental. Treat both parts as one read, with remaining empty. Use positions [] for '
                'the current molecule or [n] for an explicitly requested row.'
                if catalog.get('descriptors', {}).get('origin') else '')
@@ -367,11 +368,7 @@ def valid(read, offered):
                 and set(read) == keys | {'target_ref'} and isinstance(read['target_ref'], str)
                 and len(read['target_ref']) <= 64)
     if source == 'descriptors':
-        if op == 'origin':
-            if 'detail' in read:
-                if read['detail'] not in ('fragments', 'chloride'):
-                    return False
-                keys.add('detail')
+        if op in ('origin', 'input_structure'):
             return bool(offered.get('origin')) and len(positions) <= 1 and set(read) == keys
         if op == 'lipinski_thresholds':
             return (offered.get('lipinski_thresholds') and set(read) == keys | {'subject'}
@@ -600,7 +597,7 @@ def read_displayed(projection, read, *, subjects=None, pair_rows=None, rule_coun
             result = _converted_activity(row, **conversion)
         return {'status': result['status'], 'content': result['final_answer']}
     context, rows = descriptor_rows(projection)
-    if op == 'origin':
+    if op in ('origin', 'input_structure'):
         from .property_comparison import descriptor_origin
         projection.entry.update(context)
         if not positions and len(rows) > 1:
@@ -608,7 +605,7 @@ def read_displayed(projection, read, *, subjects=None, pair_rows=None, rule_coun
             if order.count(focus) != 1:
                 return {'status': 'partial', 'content': '请指定要核对来源的分子或原表编号。'}
             positions = [order.index(focus) + 1]
-        return descriptor_origin(rows[positions[0] - 1] if positions else rows[0], read.get('detail'))
+        return descriptor_origin(rows[positions[0] - 1] if positions else rows[0], input_structure=op == 'input_structure')
     if op == 'inspect_quantity':
         from src.agent.planning.request_parsing import positive_intent_text
         if read['quantity'] not in positive_intent_text(query):

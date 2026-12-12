@@ -91,28 +91,30 @@ def descriptor_context(history, session_id):
     return records
 
 
-def descriptor_origin(row, detail=None):
+def descriptor_origin(row, *, input_structure=False):
     """Describe only recorded cells and the structure used to calculate them."""
     if not row or not all(finite_number(row.get(key)) for key in ('molecular_weight', 'logp')):
         return {'content': '无法核对上一轮的性质计算记录，请重新计算后查看来源。', 'status': 'partial'}
     mass, logp = row['molecular_weight'], row['logp']
     smiles = row.get('canonical_smiles') or row.get('smiles')
-    if not detail and not (isinstance(smiles, str) and '.' in smiles):
+    if not input_structure and not (isinstance(smiles, str) and '.' in smiles):
         return {'content': (f'分子量 {mass:.2f} Da 和 logP {logp:.3f} 均由 RDKit 根据输入结构计算。'
                             'logP 是结构估算值，不是实验测得的分配系数。'), 'status': 'completed'}
     from rdkit import Chem
     molecule = Chem.MolFromSmiles(smiles) if isinstance(smiles, str) and smiles else None
     fragments = Chem.GetMolFrags(molecule, asMols=True) if molecule is not None else ()
     parts = [Chem.MolToSmiles(fragment) for fragment in fragments]
-    chloride = any(fragment.GetNumAtoms() == 1
-                   and fragment.GetAtomWithIdx(0).GetAtomicNum() == 17
-                   and fragment.GetAtomWithIdx(0).GetFormalCharge() == -1 for fragment in fragments)
-    if len(parts) < 2 or detail == 'chloride' and not chloride:
-        return {'content': '无法从本次记录核对所问的独立离子或盐型。', 'status': 'partial'}
+    if not parts:
+        return {'content': '性质记录缺少可核对的输入结构。', 'status': 'partial'}
     components = '、'.join(f"`{part}`" for part in parts)
-    included = '包含输入结构中的氯离子' if chloride else '包含所有输入片段'
-    return {'content': (f'RDKit 按完整输入结构（{components}）计算。分子量 {mass:.2f} Da {included}。'
-                        f'logP {logp:.3f} 是完整结构的计算值，不能直接作为游离碱的实验分配系数。'),
+    if len(parts) == 1:
+        included = '只有一个片段，没有独立的对离子'
+    elif '[Cl-]' in parts:
+        included = '包含输入结构中的氯离子'
+    else:
+        included = '包含所有输入片段'
+    return {'content': (f'RDKit 按完整输入结构（{components}）计算，{included}。分子量为 {mass:.2f} Da。'
+                        f'logP {logp:.3f} 是结构估算值，不能直接作为游离形式（如游离碱）的实验分配系数。'),
             'status': 'completed'}
 
 

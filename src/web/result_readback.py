@@ -105,11 +105,6 @@ def available_reads(projection, *, separate_action=False):
         # Reading an old row would retain the wrong molecule for the next turn.
         return {}
     catalog = displayed_science.catalog(projection)
-    if 'descriptors' not in catalog:
-        # Older sessions recorded the two calculated values without a structure.
-        record = descriptor_context(projection.history, projection.session_id).get('property_evidence')
-        if record and not record.get('canonical_smiles'):
-            catalog['properties'] = {'field': 'origin', 'positions': 1, 'smiles': None}
     from src.agent.admet_readback import READ_FIELDS, admet_read_catalog
     candidate = previous.get('candidate_evidence')
     admet = admet_read_catalog(candidate, projection.session_id)
@@ -137,6 +132,17 @@ def available_reads(projection, *, separate_action=False):
         if (not previous_context or needs_table
                 or has_detail_table and not table_action_requested(action_text)):
             catalog['admet'] = {**admet, 'fields': list(READ_FIELDS)}
+    descriptor = descriptor_context(projection.history, projection.session_id).get('property_evidence')
+    if descriptor:
+        record = {'fields': ['origin', 'input_structure'], 'positions': 1, 'smiles': descriptor.get('canonical_smiles')}
+        if 'descriptors' in catalog:
+            rows = catalog['descriptors']['rows']
+            if len(rows) > 1:
+                record['table_size'] = len(rows)
+                record['table_positions'] = displayed_science.descriptor_matches(record['smiles'], rows)
+            catalog['descriptors']['selected_property_record'] = record
+        else:
+            catalog['properties'] = record
     papers = displayed_papers(previous, projection.session_id)
     if papers and isinstance(papers.get('candidates'), list) and papers['candidates']:
         catalog['papers'] = {'field': 'abstract', 'positions': len(papers['candidates']),
@@ -169,7 +175,6 @@ _PROMPT = (
     'Interpret a reply naming a table as selection of that table and its pending_position. '
     'Return {} for a topic change, another task, or an ambiguous table. '
     'positions is the number of selectable rows in displayed order; position is the requested 1-based row. '
-    'properties.origin means calculated vs experimentally measured descriptors of the catalog molecule. '
     'papers describes the published paper list, in order; it is already available without asking the user '
     'to paste it. Select papers.abstract for a requested row of this list. ranked_targets.structures is a read of '
     'structure metadata for the top ranked target in its original species. No new molecule or species. '
@@ -206,7 +211,7 @@ async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_t
     if local_view and isinstance(decision, ToolDecision) and decision.tool_name == 'read_displayed_result':
         source = decision.arguments.get('source')
         if set(decision.arguments) != {'route'} and (not isinstance(source, str)
-                or source not in displayed_science.SOURCES | {'selected_card'}):
+                or source not in displayed_science.SOURCES | {'selected_card', 'properties'}):
             return None
         content = json.dumps(decision.arguments, ensure_ascii=False)
     elif isinstance(decision, FinishDecision) and decision.response_kind == 'chat' and not decision.evidence_ids:
@@ -694,6 +699,12 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     science = displayed_science.SOURCES.intersection(catalog)
     only_science = science and catalog.keys() <= displayed_science.SOURCES | {'previous_tables'}
     prompt = displayed_science.read_prompt(catalog, repair=repair) if only_science else _PROMPT
+    if 'properties' in catalog:
+        prompt += (' For provenance of the selected property record use '
+                   '{"source":"properties","field":"origin","position":1,"scope":"current","remaining":""}. '
+                   'Choose field origin for how its values were obtained, or input_structure for which physical '
+                   'form or disconnected components the calculation included. Use scope current and remaining "" '
+                   'for a standalone read. Never use this read for a new calculation or another molecule.')
     if any(key.startswith('list_') for key in catalog):
         prompt += (' A list_ source has original displayed row identities in its named table. '
                    'Select field identity and the requested original number from its ordinals.')
@@ -782,7 +793,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         from src.agent.admet_readback import READ_INSTRUCTION
         prompt += ' ' + READ_INSTRUCTION + ' For broader consultations return {}.'
     read = await _read_decision(model, mode, prompt, payload,
-        timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget, local_view=bool(science or card_fields))
+        timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget, local_view=bool(science or card_fields or 'properties' in catalog))
     if set(catalog) == {'admet'}:
         from src.agent.admet_readback import whole_table_sort
         sort = whole_table_sort(question, catalog['admet'])
@@ -799,13 +810,6 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                             scope='existing', remaining='')
     if read is None:
         return None
-    # Older providers describe the single recorded molecule as properties.origin.
-    if (read.get('source') == 'properties' and 'properties' not in catalog
-            and catalog.get('descriptors', {}).get('origin')
-            and read.get('field') == 'origin' and type(read.get('position')) is int and read['position'] == 1):
-        read.pop('field')
-        read.pop('position')
-        read.update(source='descriptors', operation='origin', positions=[])
     if read.get('source') == 'selected_card':
         fields = read.get('fields')
         named = named_property_fields(question)
@@ -891,6 +895,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if isinstance(read, dict) and read.get('source') == 'previous_tables':
         return None
     source = catalog.get(read['source']) if isinstance(read.get('source'), str) else None
+    if read.get('source') == 'properties' and not source:
+        source = catalog.get('descriptors', {}).get('selected_property_record')
     if source and read['source'] in displayed_science.SOURCES:
         # These sources support only local reads. Both names denote the same published values.
         if read.get('scope') in (None, 'current'):
@@ -938,7 +944,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                 or not 1 <= read['count'] <= source['max_rows'] or type(read['include_sources']) is not bool
                 or read['scope'] != 'existing'):
             return None
-    elif (set(read) != {'source', 'field', 'position', 'scope', 'remaining'} or read['field'] != source['field']
+    elif (set(read) != {'source', 'field', 'position', 'scope', 'remaining'}
+            or read['field'] not in source.get('fields', (source.get('field'),))
             or type(read['position']) is not int or read['position'] < 1
             or read['scope'] not in ('current', 'existing', 'refresh')):
         return None
@@ -985,7 +992,7 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         if read['source'] == 'descriptors':
             conflict = descriptor_subject_conflict(read_part, source['rows'], subjects=subjects,
                 existing_only=previous or bound_previous or qualifier or remaining or row_subjects is not None
-                              or read['operation'] == 'origin')
+                              or read['operation'] in ('origin', 'input_structure'))
             if conflict:
                 return conflict
             if read['operation'] == 'lipinski_thresholds':
@@ -1090,17 +1097,20 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
     if ordinals is not None and read['position'] not in ordinals:
         return None
     positions = []
+    table_size = source.get('table_size', source['positions'])
     for ordinal in re.finditer(r'(?P<back>倒数)?第\s*(?P<n>' + ORDINAL + r')', read_part):
         position = ordinal_number(ordinal['n'])
         if ordinal['back']:
             position = (ordinals[-position] if ordinals is not None and 0 < position <= len(ordinals)
-                        else source['positions'] + 1 - position)
+                        else table_size + 1 - position)
         positions.append(position)
     try:
-        positions.extend(descriptor_positions(read_part, source['positions'], ordinals=ordinals))
+        positions.extend(descriptor_positions(read_part, table_size, ordinals=ordinals))
     except ValueError:
         return None
-    if positions and set(positions) != {read['position']}:
+    # A selected record has one readable item. User ordinals still refer to the original table.
+    expected_positions = source.get('table_positions', [read['position']])
+    if positions and (len(expected_positions) != 1 or set(positions) != set(expected_positions)):
         return None
     if _EXISTING.search(read_part):
         read['scope'] = 'existing'
@@ -1112,9 +1122,13 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
         if ids and (read['position'] > len(pmids) or set(ids) != {pmids[read['position'] - 1]}):
             return None
     if read['source'] == 'properties':
+        from src.agent.planning.request_parsing import positive_intent_text
         from .default_tool_selection import selection_subjects
-        named = selection_subjects(read_part)
-        if named and list(named.values()) != [source.get('smiles')]:
+        if read['scope'] == 'refresh' or displayed_science.FRESH.search(positive_intent_text(read_part)):
+            return None
+        named = selection_subjects(read_part, for_read=True)
+        if any(not key.startswith('smiles:') or not displayed_science.descriptor_matches(value, [source.get('smiles')])
+               for key, value in named.items()):
             return None
     return read
 
@@ -1201,7 +1215,7 @@ def read_result(projection, read, *, enable_tools, resolve_selection=None):
     if position != 1:
         return {'content': '当前记录没有该序号，请核对原列表。', 'status': 'partial'}
     if source == 'properties':
-        return projection.property_origin(resolve_selection)
+        return projection.property_origin(resolve_selection, input_structure=read['field'] == 'input_structure')
     from src.target_search.remote_clients import _is_uniprot_accession
     from src.agent.contracts.target_request import UNSUPPORTED_TARGET_SPECIES
     query, _ = independent_read_clause(projection.query)

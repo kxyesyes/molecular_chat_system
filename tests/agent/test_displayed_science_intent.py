@@ -1936,22 +1936,20 @@ def test_activity_read_rejects_an_unbound_unit_without_changing_focus(question, 
     assert view.entry['activity_conversion'] == prior['activity_conversion'] and view.entry['activity_position'] == 1
 
 
-@pytest.mark.parametrize(('question', 'detail', 'smiles', 'expected'), [
+@pytest.mark.parametrize(('question', 'operation', 'smiles', 'expected'), [
     ('先前的数把对离子也算在内了吗？', None, 'C[NH3+].[Cl-]', '氯离子'),
     ('上面那对数字的来历能说说吗？', None, 'CCO', 'RDKit'),
     ('分子量里连氯离子也一起称进去了？亲油性可以当成游离碱的实测值吗？',
-     'chloride', 'C[NH3+].[Cl-]', '氯离子'),
-    ('这份结构里有单独的氯离子吗？', 'chloride', 'CCCl', None),
-    ('那个 Cl 是对离子吗？', 'chloride', 'CCCl', None),
-    ('用来算这两个数的是整份盐还是去掉对离子的结构？', 'fragments', 'C[NH3+].[Br-]', '[Br-]'),
+     'input_structure', 'C[NH3+].[Cl-]', '氯离子'),
+    ('这份结构里有单独的氯离子吗？', 'input_structure', 'CCCl', 'CCCl'),
+    ('那个 Cl 是对离子吗？', 'input_structure', 'CCCl', None),
+    ('用来算这两个数的是整份盐还是去掉对离子的结构？', 'input_structure', 'C[NH3+].[Br-]', '[Br-]'),
 ])
-def test_origin_read_is_bound_to_the_recorded_structure(tmp_path, question, detail, smiles, expected):
+def test_origin_read_is_bound_to_the_recorded_structure(tmp_path, question, operation, smiles, expected):
     from tests.agent.test_result_readback import descriptor_history
     history = descriptor_history()
     history[0]['property_evidence'].update(canonical_smiles=smiles, tool_version='1')
-    proposal = saved('descriptors', 'origin')
-    if detail:
-        proposal['detail'] = detail
+    proposal = saved('descriptors', operation or 'origin')
     model = ReadModel(proposal)
     store = SQLiteAgentStateStore(tmp_path / 'read-origin.sqlite')
     handler = make_web_handler([], store, model)
@@ -1959,10 +1957,13 @@ def test_origin_read_is_bound_to_the_recorded_structure(tmp_path, question, deta
     assert len(model.calls) == 1
     assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
     if expected is None:
-        assert answer['status'] == 'partial' and '包含输入结构中的氯离子' not in answer['content']
-    else:
-        assert answer['status'] == 'completed' and expected in answer['content'], answer
-        assert history[-1]['property_evidence']['canonical_smiles'] == smiles
+        # A separate valid SMILES cannot silently stand for part of the recorded molecule.
+        assert answer['status'] == 'partial' and '氯离子' not in answer['content']
+        return
+    assert answer['status'] == 'completed' and expected in answer['content'], answer
+    if smiles == 'CCCl':
+        assert '氯离子' not in answer['content'] and '独立' in answer['content']
+    assert history[-1]['property_evidence']['canonical_smiles'] == smiles
 
 
 def test_origin_uses_requested_batch_row_without_changing_the_table(tmp_path):
