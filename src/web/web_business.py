@@ -748,7 +748,8 @@ class WebTurnProjection:
             self.property_calculation_query = f"计算 {evidence['canonical_smiles']} 的{labels}。"
         return True
 
-    def followup(self, *, enable_tools, enable_rag=False, resolve_selection=None, activity_history=None):
+    def followup(self, *, enable_tools, enable_rag=False, resolve_selection=None, activity_history=None,
+                 allow_local_rank=True):
         if self.mixed_activity_discussion:
             return None
         from src.literature.model_sources import model_source_followup
@@ -1124,7 +1125,8 @@ class WebTurnProjection:
             if endpoint_view.get('reused_evidence') is not None:
                 self.entry['candidate_evidence'] = deepcopy(endpoint_view.pop('reused_evidence'))
             return endpoint_view
-        batch_followup = property_comparison.batch_property_followup(self.query, self.history, self.session_id)
+        batch_followup = property_comparison.batch_property_followup(self.query, self.history, self.session_id,
+            allow_local_rank=allow_local_rank)
         if batch_followup is not None:
             answer, history_update = batch_followup
             self.entry.update(history_update)

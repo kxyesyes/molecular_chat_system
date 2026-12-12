@@ -1983,10 +1983,12 @@ class WebDecisionRuntime:
                         and len(initial_catalog['descriptors']['rows']) == 1
                         and DescriptorQuestion.parse(envelope.query)):
                     model_first = False
+            legacy_descriptor_table = (set(initial_catalog) == {'descriptors'} and not current_receipt
+                                       and len(initial_catalog['descriptors']['rows']) > 1)
             if followup is None and not model_first and not turn.tool_free_consultation:
                 followup = await settle_owned_call(
                     lambda: projection.followup(enable_tools=envelope.enable_tools, enable_rag=envelope.enable_rag,
-                        activity_history=activity_history,
+                        activity_history=activity_history, allow_local_rank=not legacy_descriptor_table,
                         resolve_selection=resolve_selection if envelope.selection is not None else None),
                     worker_owner=turn.worker_owner)
             if followup and followup.get('research_question') and 'papers' in initial_catalog:
@@ -2314,7 +2316,7 @@ class WebDecisionRuntime:
                         followup = clarify_paper_reference(read_question, catalog)
                         if followup:
                             projection._retain_acknowledged_results()
-                        elif model_first and not (competing or historical or turn.tool_free_consultation):
+                        elif (model_first or legacy_descriptor_table) and not (competing or historical or turn.tool_free_consultation):
                             # A provider may not implement this read proposal. Only a single table's
                             # verified, local display is eligible here. No lookup or new calculation.
                             followup = await settle_owned_call(

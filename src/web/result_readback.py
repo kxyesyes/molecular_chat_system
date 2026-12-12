@@ -3,7 +3,7 @@ import json
 import re
 
 from src.agent.contracts.decision import DecisionProtocolError, FinishDecision, ToolDecision, decode_protocol_json
-from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, ordinal_number
+from src.agent.contracts.displayed_row import ORDINAL, descriptor_positions, has_prediction_row, ordinal_number
 from src.agent.pi_runtime.provider import ModelProviderAdapter
 from src.agent.routing.reverse_request import _fresh_molecule_reverse_request
 from src.system.redaction import contains_secret_material
@@ -953,6 +953,36 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                 existing_only=previous or bound_previous or qualifier or remaining or row_subjects is not None)
             if conflict:
                 return conflict
+            span = read['operation'] == 'range' or read.get('detail') == 'range'
+            pair = read['operation'] == 'difference' and len(source['rows']) == 2 and set(read['positions']) == {1, 2}
+            if span or pair:
+                fields = named_property_fields(read_part)
+                if fields and read['field'] not in fields:
+                    return {'source': 'unresolved_read', 'remaining': ''}
+                if not subjects and not has_prediction_row(read_part):
+                    if reserve_review is None or not reserve_review():
+                        return {'source': 'unresolved_read', 'remaining': ''}
+                    binding = await _read_decision(model, mode,
+                        'Independently identify the descriptor and the rows of this comparison. If the user '
+                        'means all rows of the available table together, return a bind_comparison_rows '
+                        'tool decision with field from fields and reference quoting the words referring to '
+                        'the displayed group, column or table. For a column spread, its two extremes refer to the entire '
+                        'column. Use this protocol: {"version":"1","action":"tool","tool_name":"bind_comparison_rows",'
+                        '"arguments":{"field":"<available field ID>","reference":"<verbatim words>"},'
+                        '"purpose":"identify referenced rows"}. A request for a pair can cover the table only '
+                        'if its row count is two. For individual named compounds, an unspecified subset, '
+                        'a different table, another measurement or an ambiguous referent, return {}. Do not '
+                        'infer compound identities or supply numbers.',
+                        dict(question=read_part, displayed_row_count=len(source['rows']), fields=source['fields'],
+                             previous_field=source.get('previous_field')),
+                        review_tool='bind_comparison_rows', timeout_seconds=timeout_seconds,
+                        max_tokens=max_tokens, input_budget=input_budget)
+                    if (not isinstance(binding, dict) or set(binding) != {'reference', 'field'}
+                            or binding['field'] != read['field'] or not isinstance(binding['reference'], str)
+                            or not binding['reference'].strip() or binding['reference'] not in positive_intent_text(read_part)):
+                        return {'source': 'unresolved_read', 'remaining': ''}
+                    if pair:
+                        read['bound_pair_rows'] = tuple(source['rows'])
         if (read['source'] == 'descriptors' and read['operation'] == 'assess_outcome'
                 and not (remaining or read['positions'] or read['basis'] or previous or bound_previous
                          or focus_previous or qualifier or matches)):
@@ -1089,12 +1119,10 @@ def read_result(projection, read, *, enable_tools, resolve_selection=None):
         projection.resume_activity_requested = True
         return {'status': 'completed', 'content': ''}
     if source in displayed_science.SOURCES:
-        if 'bound_row_subjects' in read:
-            read = dict(read)
-            subjects = read.pop('bound_row_subjects')
-            result = displayed_science.read_displayed(projection, read, subjects=subjects)
-        else:
-            result = displayed_science.read_displayed(projection, read)
+        read = dict(read)
+        subjects = read.pop('bound_row_subjects', None)
+        pair_rows = read.pop('bound_pair_rows', None)
+        result = displayed_science.read_displayed(projection, read, subjects=subjects, pair_rows=pair_rows)
         if resume and getattr(projection, 'read_activity_trace', None):
             projection.resume_activity_requested = True
         return result

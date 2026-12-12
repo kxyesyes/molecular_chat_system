@@ -33,6 +33,7 @@ def read_prompt(catalog, *, repair=False):
             shape('descriptors', 'selection_basis', [2])
         for operation in ('lowest', 'highest'):
             shape('descriptors', operation, field=field)
+        shape('descriptors', 'range', field=field)
         shape('descriptors', 'difference', [1, 2], field=field)
         shape('descriptors', 'subtract', [1, 2], field=field, minuend=2, subtrahend=1)
         if catalog['descriptors'].get('last_comparison'):
@@ -87,7 +88,12 @@ def read_prompt(catalog, *, repair=False):
                + CHECK_INSTRUCTION
                if 'descriptors' in catalog else '')
             + ('. More lipophilic means higher logP. On highest/lowest add detail:"values" for the supporting '
-              'numbers. Use detail:"limits" when asked whether the ranking proves another outcome. For that '
+              'numbers. For both an extremum and the distance between the ends of the comparison, use '
+              'detail:"range". This reports the maximum minus the minimum across the selected rows. '
+              'Use operation range with no positions to compare the spread across the whole batch when no '
+              'particular winner or direction was requested. '
+              'For the gap between two named rows alone use difference. Use detail:"limits" when asked whether '
+              'the ranking proves another outcome. For that '
               'question about a previous ranking, choose comparison_scope when offered. On either read, '
               'choose detail:"oral_absorption" specifically for interpreting oral absorption. A request to '
               'retrieve or calculate another endpoint is a different operation.' if 'descriptors' in catalog else '')
@@ -358,7 +364,7 @@ def valid(read, offered):
                 keys.add('detail')
             return bool(offered.get('last_comparison')) and not positions and set(read) == keys
         if op in ('highest', 'lowest') and 'detail' in read:
-            if read['detail'] not in ('values', 'limits', 'oral_absorption'):
+            if read['detail'] not in ('values', 'limits', 'oral_absorption', 'range'):
                 return False
             keys.add('detail')
         if op == 'selection_basis':
@@ -369,7 +375,7 @@ def valid(read, offered):
             return (set(read) == keys | {'field', 'minuend', 'subtrahend'} and read['field'] in offered['fields']
                     and len(positions) == 2 and all(type(read[k]) is int for k in ('minuend', 'subtrahend'))
                     and {read['minuend'], read['subtrahend']} == set(positions))
-        return (set(read) == keys | {'field'} and op in ('values', 'lowest', 'highest', 'difference')
+        return (set(read) == keys | {'field'} and op in ('values', 'lowest', 'highest', 'difference', 'range')
                 and read['field'] in offered['fields'] and (op != 'difference' or len(positions) == 2))
     if source == 'activity':
         if op == 'conversion' and 'explain' in read:
@@ -407,7 +413,7 @@ def assessment_matches_question(read, question):
     return True
 
 
-def read_displayed(projection, read, *, subjects=None):
+def read_displayed(projection, read, *, subjects=None, pair_rows=None):
     source = read['source']
     offered = catalog(projection).get(source) if projection.history else None
     query = projection.query.removesuffix(read['remaining']) if read['remaining'] else projection.query
@@ -472,11 +478,7 @@ def read_displayed(projection, read, *, subjects=None):
         if resolved is not None:
             named = [resolved]
         elif (source == 'descriptors' and read['operation'] == 'difference'
-              and len(order) == 2 and set(positions) == {1, 2}
-              and re.match(r'\s*(?:请\s*)?(?:(?:比较|计算|对比|看看)\s*)?'
-                           r'(?:(?:这|那)(?:两|2)(?:项|行|个(?:分子|候选)?)|两者|它们)(?=的|\s|相差|之间)'
-                           r'|\s*(?:compare\s+)?(?:these|those|both)\s+(?:two\s+)?(?:rows|molecules|candidates)\b',
-                           query, re.I)):
+              and pair_rows == tuple(order) and len(order) == 2 and set(positions) == {1, 2}):
             named = [1, 2]
         elif read.get('row_ref') and read['row_ref'] in query:
             ref = read['row_ref'].strip().casefold()
@@ -641,17 +643,37 @@ def read_displayed(projection, read, *, subjects=None):
     selected = [rows[i - 1] for i in row_numbers]
     raw = raw_descriptor_values(selected, field)
     numeric = raw
+    wants_range = op == 'range' or read.get('detail') == 'range'
+    if wants_range and len(selected) < 2:
+        return {'status': 'partial', 'content': '需要至少两行数据才能计算跨度。'}
     if numeric is None:
         numeric = [row.get(field) for row in selected]
         if any(not finite_number(value) for value in numeric):
             return {'status': 'partial', 'content': '这批记录缺少该比较所需的原始数值。'}
-        if op in ('highest', 'lowest') and read.get('detail'):
+        if not wants_range and op in ('highest', 'lowest') and read.get('detail'):
             extreme = (max if op == 'highest' else min)(numeric)
             if numeric.count(extreme) > 1 and field not in ('hba', 'hbd', 'rotatable_bonds'):
                 return {'status': 'partial', 'content': f'极值候选显示的计算{FIELDS[field][0]}相同，舍入精度不足以判断差异。'}
-        elif op != 'values' and field == 'logp':
+        elif op != 'values' and not wants_range and field == 'logp':
             return {'status': 'partial', 'content': '这批记录缺少该比较所需的原始数值。'}
     label, unit = FIELDS[field]
+    if wants_range or (op in ('highest', 'lowest') and read.get('detail')):
+        entries = []
+        for i, row, value in zip(row_numbers, selected, numeric):
+            shown = row.get(field)
+            number = f'{value:.12g}{unit}'
+            if raw is not None and finite_number(shown) and field in ('logp', 'molecular_weight'):
+                precision = 3 if field == 'logp' else 2
+                number = f'{shown:.{precision}f}{unit}，原始值 {number}'
+            entries.append(f"第 {i} 项 `{row['smiles']}`（{number}）")
+        values = '、'.join(entries)
+    if wants_range:
+        if raw is None:
+            return {'status': 'partial', 'content': f'{label}：{values}。缺少原始数值，无法核对准确跨度。'}
+        span = Decimal(str(max(raw))) - Decimal(str(min(raw)))
+        extent = f'最高与最低相差 {span:.6g}{unit}。'
+        if op == 'range':
+            return {'status': 'completed', 'content': f'{label}：{values}。{extent}'}
     if op in ('difference', 'subtract'):
         roles = (read['minuend'], read['subtrahend']) if op == 'subtract' else None
         try:
@@ -671,20 +693,13 @@ def read_displayed(projection, read, *, subjects=None):
             'table': comparison_table_ref(projection, context, order),
             'read': dict(operation=op, field=field, positions=positions)}
         if read.get('detail'):
-            entries = []
-            for i, row, value in zip(row_numbers, selected, numeric):
-                shown = row.get(field)
-                number = f'{value:.12g}{unit}'
-                if raw is not None and finite_number(shown) and field in ('logp', 'molecular_weight'):
-                    precision = 3 if field == 'logp' else 2
-                    number = f'{shown:.{precision}f}{unit}，原始值 {number}'
-                entries.append(f"第 {i} 项 `{row['smiles']}`（{number}）")
-            values = '、'.join(entries)
             basis = '按原始值比较，' if raw is not None else '按显示值比较，'
             winners = '、'.join(f"`{order[i - 1]}`" for i, _ in cells)
             tie = '并列' if len(cells) > 1 else ''
             content = f'{label}：{values}。{basis}{winners} 的计算{label}{tie}{title}。'
-            if read['detail'] == 'oral_absorption':
+            if read['detail'] == 'range':
+                content += extent
+            elif read['detail'] == 'oral_absorption':
                 content += '仅凭该描述符不能确定哪个分子的口服吸收更好，还需溶解度、渗透性等证据。'
             elif read['detail'] == 'limits':
                 if field == 'logp':

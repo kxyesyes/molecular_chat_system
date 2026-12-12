@@ -309,13 +309,90 @@ def test_descriptor_gap_and_signed_subtraction_read_raw_rows(tmp_path, query, op
     record = descriptor_table()
     record['batch_property_evidence']['tool_version'] = '1'
     proposal = saved('descriptors', operation, [1, 2], field='logp', **roles)
-    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'delta.sqlite'), ReadModel(proposal))
+    reviews = [{'reference': '这两项', 'field': 'logp'}] if query.startswith('这两项') else []
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'delta.sqlite'), ReadModel(proposal, *reviews))
     answer, frames = run_web_turn(handler, query, [record], 'owner')
     if expected is None:
         assert answer['status'] == 'partial' and '0.0334' not in answer['content'], answer
     else:
         assert answer['status'] == 'completed' and expected in answer['content'], answer
     assert not any(f.get('tool_result_sequence') for f in frames)
+
+
+@pytest.mark.parametrize('has_raw', [True, False])
+def test_rank_and_span_of_three_displayed_rows_use_verified_values(tmp_path, has_raw):
+    record = descriptor_table()
+    table = record['batch_property_evidence']
+    table['tool_version'] = '1'
+    table['rows'].append(dict(smiles='CO', logp=0.001, raw_properties={'logp': 0.00127}))
+    if not has_raw:
+        del table['rows'][1]['raw_properties']
+    model = ReadModel(saved('descriptors', 'highest', field='logp', detail='range'),
+                      {'field': 'logp', 'reference': '这批'})
+    store = SQLiteAgentStateStore(tmp_path / 'range.sqlite')
+    handler = make_web_handler([], store, model)
+    answer, frames = run_web_turn(handler, '谁的 logP 最高？把这批两端之间的跨度也报一下。', [record], 'owner')
+    if has_raw:
+        assert answer['status'] == 'completed' and '0.03607' in answer['content'], answer
+        assert '`CO` 的计算logP最高' in answer['content']
+        assert answer['content'].index('CCO') < answer['content'].index('CCN') < answer['content'].index('`CO`')
+    else:
+        assert answer['status'] == 'partial' and '原始' in answer['content'], answer
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+@pytest.mark.parametrize('query', ['请比较这批分子的 logP。', '亲油性这列的两端隔了多少？'])
+def test_whole_table_span_uses_all_original_rows_without_selecting_a_winner(tmp_path, query):
+    record = descriptor_table()
+    record['batch_property_evidence']['rows'].insert(0, dict(smiles='CO', logp=0.001,
+        raw_properties={'logp': 0.00127}))
+    ref = '这批分子' if '这批分子' in query else '亲油性这列'
+    model = ReadModel(saved('descriptors', 'range', field='logp'), {'field': 'logp', 'reference': ref})
+    store = SQLiteAgentStateStore(tmp_path / 'spread.sqlite')
+    handler = make_web_handler([], store, model)
+    answer, frames = run_web_turn(handler, query, [record], 'owner')
+    assert len(model.calls) == 2
+    assert answer['status'] == 'completed' and '0.03607' in answer['content'], answer
+    assert answer['content'].index('`CO`') < answer['content'].index('`CCO`') < answer['content'].index('`CCN`')
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+@pytest.mark.parametrize('reference', ['另外两行', ''])
+def test_unverified_collective_reference_never_uses_the_pair(tmp_path, reference):
+    record = descriptor_table()
+    record['batch_property_evidence']['tool_version'] = '1'
+    model = ReadModel(saved('descriptors', 'difference', [1, 2], field='logp'), {'reference': reference, 'field': 'logp'})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'unbound-pair.sqlite'), model)
+    answer, frames = run_web_turn(handler, '眼前这对的 logP 差多少？', [record], 'owner')
+    assert answer['status'] == 'partial' and '0.0334' not in answer['content']
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+@pytest.mark.parametrize(('query', 'field'), [
+    ('阿司匹林和布洛芬的 logP 跨度是多少？', 'logp'),
+    ('这一批的 logP 跨度是多少？', 'molecular_weight'),
+])
+def test_batch_span_rejects_a_substituted_table_or_descriptor(tmp_path, query, field):
+    record = descriptor_table()
+    for row, value in zip(record['batch_property_evidence']['rows'], [46.069, 45.085]):
+        row['raw_properties']['molecular_weight'] = value
+    read = saved('descriptors', 'range', field=field)
+    review = {'field': field, 'reference': '这一批'} if field == 'molecular_weight' else {}
+    model = ReadModel(read, review)
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'range-scope.sqlite'), model)
+    result, frames = run_web_turn(handler, query, [record], 'owner')
+    assert result['status'] != 'completed' and '最高与最低相差' not in result['content']
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
+
+
+def test_unversioned_batch_lets_pi_interpret_the_rank_before_local_compatibility(tmp_path):
+    question = '这批分子，哪个 logP 最低？'
+    model = ReadModel(saved('descriptors', 'lowest', field='logp', detail='values'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'legacy-rank.sqlite'), model)
+    answer, frames = run_web_turn(handler, question, [descriptor_table()], 'owner')
+    assert len(model.calls) == 1
+    assert answer['status'] == 'completed' and '`CCN` 的计算logP最低' in answer['content'], answer
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
 def test_legacy_descriptor_comparison_preserves_subtraction_roles():

@@ -557,9 +557,13 @@ def test_logp_difference_reuses_unrounded_measurements(actual_app, question):
     async def run():
         async def respond(payload):
             prompt = json.loads(payload['messages'][-1]['content'])
-            if 'descriptor_table' in prompt:
-                return dict(version='1', action='tool', tool_name='compare_recorded_values', purpose='比较记录',
-                            arguments={'field': 'logp', 'rows': [2, 1], 'unit': 'logP'})
+            if 'displayed_row_count' in prompt:
+                return dict(version='1', action='tool', tool_name='bind_comparison_rows', purpose='核对所指的两行',
+                            arguments={'reference': '这两种结构', 'field': 'logp'})
+            if 'descriptors' in prompt.get('catalog', {}):
+                return dict(version='1', action='tool', tool_name='read_displayed_result', purpose='比较记录',
+                            arguments={'source': 'descriptors', 'operation': 'difference', 'field': 'logp',
+                                       'positions': [2, 1], 'remaining': ''})
             return dict(version='1', action='tool', tool_name='property_calculator', purpose='计算性质',
                         arguments={'subject_ids': ['smiles:1', 'smiles:2']})
         async with actual_app(ordinary_policy=None, respond=respond) as bundle:

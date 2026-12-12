@@ -508,11 +508,11 @@ def accepted_batch_property_evidence(result, query, session_id):
     return batch
 
 
-def batch_property_followup(query, history, session_id) -> tuple[dict, dict] | None:
+def batch_property_followup(query, history, session_id, *, allow_local_rank=True) -> tuple[dict, dict] | None:
     """Return the visible answer and the evidence to save in this turn's history."""
     reply = batch_lipinski_followup(query, history, session_id)
     history_update = {}
-    if reply is None:
+    if reply is None and allow_local_rank:
         reply = batch_logp_followup(query, history, session_id)
         if reply and 'reused_evidence' in reply:
             history_update = descriptor_context(history, session_id)
@@ -647,66 +647,47 @@ def descriptor_extrema(rows, requests):
 
 def batch_logp_followup(query, history, session_id):
     """Compare stored logP values in the original display order."""
-    ordinal = rf'第\s*{ORDINAL}\s*(?:项|个|行)(?:分子)?'
-    pair_question = re.fullmatch(
-        rf'\s*(?:沿用上面的数值[，,]\s*)?(?:(?:上面|刚才)?{ordinal}\s*(?:和|与|跟)\s*{ordinal}'
-        r'|(?P<both>(?:这|那)两[个种](?:分子|结构)?|两者))\s*的?\s*log\s*p\s*'
-        r'(?:相?差多少|差值(?:是|为)?多少)[？?。]?\s*', query, re.I)
     match = re.fullmatch(
         r'\s*(?P<prior>(?:(?:刚才|之前|上一轮)(?:比较的)?)?'
         r'(?:(?:这|那)?(?P<pair>两个|两种)|这批|那批|整批)(?:分子)?[，,]?\s*)?'
         r'哪(?:一)?个(?:分子)?的?\s*log\s*p\s*(?:更|较|最)(?P<direction>高|低)'
         r'(?:[？?，,]\s*(?P<delta>差(?:值)?(?:是)?多少))?[？?。.!！]?'
         r'(?:\s*仅根据(?:刚才|之前|上一轮)的计算回答[。.!！]?)?\s*', query, re.I)
-    compare_all = re.fullmatch(r'\s*(?:请)?比较(?:一下)?(?:这批|那批|整批)(?:分子)?的?\s*log\s*p[？?。.!！]?\s*',
-                               query, re.I)
-    if not match and not compare_all and not pair_question:
+    if not match:
         return None
     context = descriptor_context(history, session_id)
     evidence = context.get('batch_property_evidence')
-    if not evidence and match and not match['prior']:
+    if not evidence and not match['prior']:
         return None  # Other workflows may own an implicit candidate comparison.
     rows = evidence.get('rows', []) if evidence else []
-    if pair_question and not evidence:
-        return None
     if (not context.get('batch_property_evidence_reused') or not isinstance(rows, list) or len(rows) < 2
-            or (match and match['pair'] and len(rows) != 2)):
+            or (match['pair'] and len(rows) != 2)):
         return {'content': '无法核对要比较的分子性质记录，请提供要比较的 SMILES。',
                 'status': 'not_calculated'}
-    if pair_question:
-        positions = ([1, 2] if len(rows) == 2 else []) if pair_question['both'] else descriptor_positions(query, len(rows))
-        if len(set(positions)) != 2 or 0 in positions:
-            return {'content': f'请从本批 {len(rows)} 个分子中选择两个不同的序号。',
-                    'status': 'not_calculated', 'reused_evidence': evidence}
-        answer, complete = descriptor_difference(evidence, dict(field='logp', rows=positions), query)
-        return {'content': answer, 'status': 'completed' if complete else 'partial', 'reused_evidence': evidence}
     values = [row.get('logp') for row in rows]
     if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
         return {'content': '上一轮缺少可比较的 LogP 数据，请重新计算。', 'status': 'not_calculated'}
     listings = '；'.join(f"`{row['smiles']}`：{row['logp']:.3f}" for row in rows)
     raw = raw_descriptor_values(rows, 'logp')
-    if not raw and match and match['delta']:
+    if not raw and match['delta']:
         return {'content': f'{listings}。缺少计算差值所需的原始 logP。', 'status': 'partial',
                 'reused_evidence': evidence}
     ordering = raw or values
     difference = max(ordering) - min(ordering)
     delta = f'{difference:.6g}（按原始值）' if raw else f'{difference:.3f}（按显示值）'
     status = 'completed'
-    if compare_all:
-        conclusion = f'最高与最低的 LogP 差值为 {delta}。'
+    direction = match['direction']
+    extreme = max(ordering) if direction == '高' else min(ordering)
+    contenders = [row['smiles'] for row, value in zip(rows, ordering)
+                  if value == extreme or (not raw and abs(value - extreme) < 0.001)]
+    if len(contenders) > 1:
+        conclusion = '、'.join(contenders) + (' 的计算值并列。' if raw else ' 的显示值相近，无法根据当前精度确定高低。')
+        if not raw:
+            status = 'partial'
+    elif len(rows) == 2:
+        conclusion = f"`{contenders[0]}` 的 LogP 更{direction}，差值为 {delta}。"
     else:
-        direction = match['direction']
-        extreme = max(ordering) if direction == '高' else min(ordering)
-        contenders = [row['smiles'] for row, value in zip(rows, ordering)
-                      if value == extreme or (not raw and abs(value - extreme) < 0.001)]
-        if len(contenders) > 1:
-            conclusion = '、'.join(contenders) + (' 的计算值并列。' if raw else ' 的显示值相近，无法根据当前精度确定高低。')
-            if not raw:
-                status = 'partial'
-        elif len(rows) == 2:
-            conclusion = f"`{contenders[0]}` 的 LogP 更{direction}，差值为 {delta}。"
-        else:
-            conclusion = f"`{contenders[0]}` 的 LogP 最{direction}，最高与最低的差值为 {delta}。"
+        conclusion = f"`{contenders[0]}` 的 LogP 最{direction}，最高与最低的差值为 {delta}。"
     return {'content': f"{listings}。\n\n{conclusion}",
             'status': status, 'reused_evidence': evidence}
 

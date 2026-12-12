@@ -69,7 +69,10 @@ async def read_extrema(model, mode, question, clauses, *, reserve, timeout_secon
               'criterion for selecting a row: include it when the question asks which candidate meets that '
               'criterion, including selection for a subsequent check. A hypothetical statement about a candidate does not itself ask for a winner. '
               'For calculated logP, more hydrophobic means higher logP and less hydrophobic means lower logP. '
-              'For a list, difference, illustration, or an excluded or ambiguous ranking return an empty array.')
+              'Only count requests for the identity of an extreme. Endpoints mentioned as operands of a numeric '
+              'spread do not request their identities. If the user requests a winner and separately asks for '
+              'the spread, return just the winner direction. For a list, difference, illustration, or an '
+              'excluded or ambiguous ranking return an empty array.')
     payload = {'question': question, 'clauses': clauses}
     if previous_goal is not None:
         payload['previous_goal'] = previous_goal
