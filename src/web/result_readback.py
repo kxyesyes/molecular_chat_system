@@ -105,6 +105,11 @@ def available_reads(projection, *, separate_action=False):
         # Reading an old row would retain the wrong molecule for the next turn.
         return {}
     catalog = displayed_science.catalog(projection)
+    if 'descriptors' not in catalog:
+        # Older sessions recorded the two calculated values without a structure.
+        record = descriptor_context(projection.history, projection.session_id).get('property_evidence')
+        if record and not record.get('canonical_smiles'):
+            catalog['properties'] = {'field': 'origin', 'positions': 1, 'smiles': None}
     from src.agent.admet_readback import READ_FIELDS, admet_read_catalog
     candidate = previous.get('candidate_evidence')
     admet = admet_read_catalog(candidate, projection.session_id)
@@ -132,11 +137,6 @@ def available_reads(projection, *, separate_action=False):
         if (not previous_context or needs_table
                 or has_detail_table and not table_action_requested(action_text)):
             catalog['admet'] = {**admet, 'fields': list(READ_FIELDS)}
-    # These are domains with live evidence, not complete question templates.
-    descriptor = descriptor_context(projection.history, projection.session_id).get('property_evidence')
-    if descriptor and re.search(r'测|来源|出处|实验|怎么算|怎么得|origin|measur|experiment|derived', question, re.I):
-        catalog['properties'] = {'field': 'origin', 'positions': 1,
-                                 'smiles': descriptor.get('canonical_smiles')}
     papers = displayed_papers(previous, projection.session_id)
     if papers and isinstance(papers.get('candidates'), list) and papers['candidates']:
         catalog['papers'] = {'field': 'abstract', 'positions': len(papers['candidates']),
@@ -799,6 +799,13 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                             scope='existing', remaining='')
     if read is None:
         return None
+    # Older providers describe the single recorded molecule as properties.origin.
+    if (read.get('source') == 'properties' and 'properties' not in catalog
+            and catalog.get('descriptors', {}).get('origin')
+            and read.get('field') == 'origin' and type(read.get('position')) is int and read['position'] == 1):
+        read.pop('field')
+        read.pop('position')
+        read.update(source='descriptors', operation='origin', positions=[])
     if read.get('source') == 'selected_card':
         fields = read.get('fields')
         named = named_property_fields(question)
@@ -977,7 +984,8 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                 row_subjects = subjects
         if read['source'] == 'descriptors':
             conflict = descriptor_subject_conflict(read_part, source['rows'], subjects=subjects,
-                existing_only=previous or bound_previous or qualifier or remaining or row_subjects is not None)
+                existing_only=previous or bound_previous or qualifier or remaining or row_subjects is not None
+                              or read['operation'] == 'origin')
             if conflict:
                 return conflict
             if read['operation'] == 'lipinski_thresholds':

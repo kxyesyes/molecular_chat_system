@@ -24,6 +24,8 @@ def read_prompt(catalog, *, repair=False):
         field = next(iter(catalog['descriptors']['fields']), 'molecular_weight')
         shape('descriptors', 'values', [1], field=field)
         shape('descriptors', 'identity', [1])
+        if catalog['descriptors'].get('origin'):
+            shape('descriptors', 'origin')
         if catalog['descriptors'].get('lipinski_thresholds'):
             shape('descriptors', 'lipinski_thresholds', subject='<verbatim row or group reference>')
         if 'related_quantity' in catalog['descriptors']:
@@ -104,6 +106,13 @@ def read_prompt(catalog, *, repair=False):
                'logD or can stand in for it; use "value" when asked for the logD reading itself. Verify existing '
                'records only. Use [] for the batch and clarify an unbound singular subject. A request for a new '
                'computation goes to the planner.' if 'related_quantity' in catalog.get('descriptors', {}) else '')
+            + (' For the origin of recorded molecular weight and logP, including how both were obtained '
+               'or whether they are experimental, use operation origin. Use detail "chloride" to check '
+               'whether the original structure included a chloride counterion, or "fragments" for the '
+               'whole salt versus a free form. These views also explain whether the recorded logP is '
+               'experimental. Treat both parts as one read, with remaining empty. Use positions [] for '
+               'the current molecule or [n] for an explicitly requested row.'
+               if catalog.get('descriptors', {}).get('origin') else '')
             + (' Use lipinski_thresholds to apply the four Lipinski limits to existing measurements. '
                'Quote the requested '
                'group in subject. Use empty positions for an implicit pair, even in a longer table: the '
@@ -152,7 +161,7 @@ def descriptor_rows(projection):
     batch, single = context.get('batch_property_evidence'), context.get('property_evidence')
     if batch:
         return context, batch['rows']
-    if single:
+    if single and single.get('canonical_smiles'):
         row = single.get('descriptor_row') or single
         return context, [{**row, 'smiles': single['canonical_smiles']}]
     # A mixed scientific workflow can publish descriptor cells inside its candidate table.
@@ -272,6 +281,9 @@ def catalog(projection):
         if (batch and context.get('batch_property_evidence_reused') and
                 all(all(finite_number(row.get(k)) for k in LIPINSKI_LIMITS) for row in rows)):
             result['descriptors']['lipinski_thresholds'] = True
+        if ((batch or context.get('property_evidence')) and
+                any(all(finite_number(row.get(key)) for key in ('molecular_weight', 'logp')) for row in rows)):
+            result['descriptors']['origin'] = True
         condition = saved.get('condition')
         from .property_rows import table_identity
         if (condition and batch and saved.get('session_id') == projection.session_id
@@ -355,6 +367,12 @@ def valid(read, offered):
                 and set(read) == keys | {'target_ref'} and isinstance(read['target_ref'], str)
                 and len(read['target_ref']) <= 64)
     if source == 'descriptors':
+        if op == 'origin':
+            if 'detail' in read:
+                if read['detail'] not in ('fragments', 'chloride'):
+                    return False
+                keys.add('detail')
+            return bool(offered.get('origin')) and len(positions) <= 1 and set(read) == keys
         if op == 'lipinski_thresholds':
             return (offered.get('lipinski_thresholds') and set(read) == keys | {'subject'}
                     and isinstance(read['subject'], str) and 0 < len(read['subject'].strip()) <= 100
@@ -582,6 +600,15 @@ def read_displayed(projection, read, *, subjects=None, pair_rows=None, rule_coun
             result = _converted_activity(row, **conversion)
         return {'status': result['status'], 'content': result['final_answer']}
     context, rows = descriptor_rows(projection)
+    if op == 'origin':
+        from .property_comparison import descriptor_origin
+        projection.entry.update(context)
+        if not positions and len(rows) > 1:
+            focus = offered.get('selected')
+            if order.count(focus) != 1:
+                return {'status': 'partial', 'content': '请指定要核对来源的分子或原表编号。'}
+            positions = [order.index(focus) + 1]
+        return descriptor_origin(rows[positions[0] - 1] if positions else rows[0], read.get('detail'))
     if op == 'inspect_quantity':
         from src.agent.planning.request_parsing import positive_intent_text
         if read['quantity'] not in positive_intent_text(query):

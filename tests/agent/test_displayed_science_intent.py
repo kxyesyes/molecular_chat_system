@@ -1934,3 +1934,56 @@ def test_activity_read_rejects_an_unbound_unit_without_changing_focus(question, 
     assert result['status'] == 'partial' and '单位' in result['content']
     assert '199.5' not in result['content'] and '50.12' not in result['content']
     assert view.entry['activity_conversion'] == prior['activity_conversion'] and view.entry['activity_position'] == 1
+
+
+@pytest.mark.parametrize(('question', 'detail', 'smiles', 'expected'), [
+    ('先前的数把对离子也算在内了吗？', None, 'C[NH3+].[Cl-]', '氯离子'),
+    ('上面那对数字的来历能说说吗？', None, 'CCO', 'RDKit'),
+    ('分子量里连氯离子也一起称进去了？亲油性可以当成游离碱的实测值吗？',
+     'chloride', 'C[NH3+].[Cl-]', '氯离子'),
+    ('这份结构里有单独的氯离子吗？', 'chloride', 'CCCl', None),
+    ('那个 Cl 是对离子吗？', 'chloride', 'CCCl', None),
+    ('用来算这两个数的是整份盐还是去掉对离子的结构？', 'fragments', 'C[NH3+].[Br-]', '[Br-]'),
+])
+def test_origin_read_is_bound_to_the_recorded_structure(tmp_path, question, detail, smiles, expected):
+    from tests.agent.test_result_readback import descriptor_history
+    history = descriptor_history()
+    history[0]['property_evidence'].update(canonical_smiles=smiles, tool_version='1')
+    proposal = saved('descriptors', 'origin')
+    if detail:
+        proposal['detail'] = detail
+    model = ReadModel(proposal)
+    store = SQLiteAgentStateStore(tmp_path / 'read-origin.sqlite')
+    handler = make_web_handler([], store, model)
+    answer, _ = run_web_turn(handler, question, history, 'owner')
+    assert len(model.calls) == 1
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    if expected is None:
+        assert answer['status'] == 'partial' and '包含输入结构中的氯离子' not in answer['content']
+    else:
+        assert answer['status'] == 'completed' and expected in answer['content'], answer
+        assert history[-1]['property_evidence']['canonical_smiles'] == smiles
+
+
+def test_origin_uses_requested_batch_row_without_changing_the_table(tmp_path):
+    history = [descriptor_table()]
+    model = ReadModel(saved('descriptors', 'origin', [2]))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'row-origin.sqlite'), model)
+    answer, _ = run_web_turn(handler, '第二行的数是哪儿来的？', history, 'owner')
+    assert answer['status'] == 'completed' and '45.08' in answer['content'] and '46.07' not in answer['content']
+    assert history[-1]['batch_property_evidence'] == history[0]['batch_property_evidence']
+
+
+@pytest.mark.parametrize(('question', 'proposal'), [
+    ('第二行这两个数怎么来的？', [1]),
+    ('它的数值是哪儿来的？', []),
+    ('CCC 的数值是测出来的吗？', [1]),
+])
+def test_origin_does_not_guess_or_substitute_a_row(tmp_path, question, proposal):
+    history = [descriptor_table()]
+    model = ReadModel(saved('descriptors', 'origin', proposal))
+    store = SQLiteAgentStateStore(tmp_path / 'bound-origin.sqlite')
+    handler = make_web_handler([], store, model)
+    answer, _ = run_web_turn(handler, question, history, 'owner')
+    assert answer['status'] == 'partial' and '45.08' not in answer['content'] and '46.07' not in answer['content']
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)

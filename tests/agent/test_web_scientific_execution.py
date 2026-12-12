@@ -925,20 +925,24 @@ def test_property_comparison_identifies_computed_values(web_handler):
     assert '计算' in complete['content'] and '非实测' in complete['content']
 
 
-def test_property_experiment_origin_and_followup_reuse_actual_evidence(web_handler):
+def test_property_experiment_origin_and_followup_reuse_actual_evidence(web_handler, monkeypatch):
     history = []
     session = 'property-origin-followup'
     first, _ = run_web_turn(web_handler,
         '请计算 SMILES: CC(=O)Oc1ccccc1C(=O)O 的分子量和 LogP，并说明这些数值是否来自实验测量。',
         history=history, session=session)
     assert '计算' in first['content'] and '非实测' in first['content']
+    from tests.agent.test_result_readback import ReadModel
+    from tests.agent.test_displayed_science_intent import saved
+    reader = ReadModel(saved('descriptors', 'origin'))
+    monkeypatch.setattr(web_handler.model, 'decide', reader.decide)
     followup, frames = run_web_turn(web_handler,
         '刚才的 LogP 是实验测得的吗？这两个数值是怎么得到的？', history=history, session=session)
     assert all(term in followup['content'] for term in ('1.31', '180.16', 'RDKit', '实验'))
     assert not result_of(frames)['tool_result_sequence']
 
 
-def test_salt_property_origin_and_followup_use_whole_input(web_handler):
+def test_salt_property_origin_and_followup_use_whole_input(web_handler, monkeypatch):
     history = []
     session = 'salt-structure-evidence'
     first, _ = run_web_turn(web_handler,
@@ -946,6 +950,10 @@ def test_salt_property_origin_and_followup_use_whole_input(web_handler):
         history=history, session=session)
     assert '67.52' in first['content'] and '-4.138' in first['content']
     assert '完整' in first['content'] and '游离碱' in first['content']
+    from tests.agent.test_result_readback import ReadModel
+    from tests.agent.test_displayed_science_intent import saved
+    reader = ReadModel(saved('descriptors', 'origin', detail='chloride'))
+    monkeypatch.setattr(web_handler.model, 'decide', reader.decide)
     followup, frames = run_web_turn(web_handler,
         '刚才的分子量包含氯离子吗？这个 LogP 能否直接作为游离碱的实验分配系数？',
         history=history, session=session)

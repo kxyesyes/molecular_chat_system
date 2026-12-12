@@ -821,36 +821,6 @@ class WebTurnProjection:
                 return descriptor
         if enable_tools and resolve_selection is None and self.prepare_property_repeat(legacy_command=True):
             return None
-        salt_question = re.fullmatch(
-            r'\s*(?:刚才|上一轮)的分子量包含氯离子吗[？?]\s*'
-            r'这个\s*log\s*p\s*能否直接作为游离碱的实验分配系数[？?。]?\s*', self.query, re.I)
-        if salt_question:
-            previous = self.history[-1] if self.history else {}
-            evidence = previous.get('property_evidence')
-            if (previous.get('agent_used') is not True or not isinstance(evidence, dict)
-                    or not self.session_id or evidence.get('session_id') != self.session_id
-                    or not evidence.get('trace_id') or not evidence.get('evidence_id')):
-                return {'content': '无法核对上一轮的结构与性质记录，请重新计算后再确认。', 'status': 'partial'}
-            from rdkit import Chem
-            molecule = Chem.MolFromSmiles(evidence.get('canonical_smiles', ''))
-            fragments = Chem.GetMolFrags(molecule, asMols=True) if molecule is not None else ()
-            chloride = any(fragment.GetNumAtoms() == 1
-                           and fragment.GetAtomWithIdx(0).GetAtomicNum() == 17
-                           and fragment.GetAtomWithIdx(0).GetFormalCharge() == -1
-                           for fragment in fragments)
-            if (not chloride or len(fragments) < 2 or any(
-                    type(evidence.get(key)) not in (int, float) or not math.isfinite(evidence[key])
-                    for key in ('molecular_weight', 'logp'))):
-                return {'content': '无法确认上一轮记录包含氯离子及对应的完整性质结果。', 'status': 'partial'}
-            self.entry['property_evidence'] = deepcopy(evidence)
-            return {'content': (f"上一轮分子量 {evidence['molecular_weight']:.2f} Da 包含输入结构中的氯离子；"
-                    f"logP {evidence['logp']:.3f} 是对完整输入结构的计算值，"
-                    '不能直接作为游离碱的实验分配系数。本轮未重新计算。'), 'status': 'completed'}
-        origin_question = re.fullmatch(
-            r'\s*(?:刚才|上一轮)的\s*log\s*p\s*是实验测得的吗[？?]\s*'
-            r'这两个数值是怎么得到的[？?。]?\s*', self.query, re.I)
-        if origin_question:
-            return self.property_origin(resolve_selection)
         from src.agent.pdb_origin import answer_pdb_origin
         pdb_origin = answer_pdb_origin(self.query, enable_tools=enable_tools,
                                        history=self.history, session_id=self.session_id)
@@ -1883,19 +1853,16 @@ class WebTurnProjection:
                 self.entry['needs_target_list'] = self.session_id
         return batch_reply
 
-    def property_origin(self, resolve_selection=None):
-        evidence = property_comparison.descriptor_context(self.history, self.session_id).get('property_evidence')
-        selected = resolve_selection('只计算所选分子的 LogP。') if resolve_selection else None
-        if (not evidence or (resolve_selection and
-                             (not selected or selected.canonical_smiles != evidence.get('canonical_smiles')))
-                or any(type(evidence.get(key)) not in (int, float)
-                       or not math.isfinite(evidence[key]) for key in ('molecular_weight', 'logp'))):
-            return {'content': '无法核对上一轮的性质计算记录，请重新计算后查看来源。', 'status': 'partial'}
-        self.entry.update(property_comparison.descriptor_context(self.history, self.session_id))
-        return {'content': (f"上一轮分子量为 {evidence['molecular_weight']:.2f} Da，"
-                f"logP 为 {evidence['logp']:.2f}。两者由 RDKit 根据输入结构计算；"
-                'logP 是结构估算值，不是实验测得的分配系数。本轮未重新计算。'),
-                'status': 'completed'}
+    def property_origin(self, resolve_selection=None, *, detail=None):
+        context = property_comparison.descriptor_context(self.history, self.session_id)
+        evidence = context.get('property_evidence')
+        if resolve_selection:
+            selected = resolve_selection(self.query)
+            if not selected or not evidence or selected.canonical_smiles != evidence.get('canonical_smiles'):
+                return {'content': '无法核对当前卡片对应的性质计算记录。', 'status': 'partial'}
+        if evidence:
+            self.entry.update(context)
+        return property_comparison.descriptor_origin(evidence, detail)
 
     def literature_search_offer(self, enable_tools, positive):
         # This advertises an available capability. Only Pi's validated search proposal starts retrieval.

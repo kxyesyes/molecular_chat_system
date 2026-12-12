@@ -237,9 +237,9 @@ def test_property_origin_followup_requires_same_session_evidence():
     evidence = {'session_id': SESSION, 'trace_id': 't', 'evidence_id': 'e',
                 'molecular_weight': 180.16, 'logp': 1.31}
     history = [{'agent_used': True, 'property_evidence': evidence}]
-    assert '1.31' in WebTurnProjection(question, SESSION, history).followup(enable_tools=True)['content']
-    assert '1.31' not in WebTurnProjection(question, 'foreign', history).followup(enable_tools=True)['content']
-    assert '1.31' not in WebTurnProjection(question, SESSION, []).followup(enable_tools=True)['content']
+    assert '1.31' in WebTurnProjection(question, SESSION, history).property_origin()['content']
+    assert '1.31' not in WebTurnProjection(question, 'foreign', history).property_origin()['content']
+    assert '1.31' not in WebTurnProjection(question, SESSION, []).property_origin()['content']
     assert WebTurnProjection(question + '再预测 CCO 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 
@@ -249,10 +249,10 @@ def test_salt_followup_requires_same_session_and_actual_chloride():
     evidence = {'session_id': SESSION, 'trace_id': 't', 'evidence_id': 'e',
                 'canonical_smiles': 'C[NH3+].[Cl-]', 'molecular_weight': 67.52, 'logp': -4.138}
     history = [{'agent_used': True, 'property_evidence': evidence}]
-    assert '包含' in WebTurnProjection(question, SESSION, history).followup(enable_tools=True)['content']
-    assert WebTurnProjection(question, 'foreign', history).followup(enable_tools=True)['status'] == 'partial'
+    assert '包含' in WebTurnProjection(question, SESSION, history).property_origin(detail='chloride')['content']
+    assert WebTurnProjection(question, 'foreign', history).property_origin(detail='chloride')['status'] == 'partial'
     other = [{**history[0], 'property_evidence': {**evidence, 'canonical_smiles': 'CCO'}}]
-    assert WebTurnProjection(question, SESSION, other).followup(enable_tools=True)['status'] == 'partial'
+    assert WebTurnProjection(question, SESSION, other).property_origin(detail='chloride')['status'] == 'partial'
     assert WebTurnProjection(question + '再预测 CCO 的 ADMET。', SESSION, history).followup(enable_tools=True) is None
 
 

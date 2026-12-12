@@ -31,7 +31,7 @@ def descriptor_history():
 
 
 def test_paraphrased_property_origin_reads_verified_values_without_execution(tmp_path):
-    model = ReadModel(read('properties', 'origin'))
+    model = ReadModel(read('properties', 'origin'), read('properties', 'origin'))
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'read.sqlite'), model)
     history = descriptor_history()
     complete, frames = run_web_turn(handler, '上面那个 logP 是算的还是测的？', history, 'owner')
@@ -39,7 +39,22 @@ def test_paraphrased_property_origin_reads_verified_values_without_execution(tmp
     assert len(model.calls) == 1 and history[-1].get('property_evidence', {}).get('evidence_id') == 'mw-logp'
     assert not any(frame.get('tool_result_sequence') for frame in frames)
     again, _ = run_web_turn(handler, '刚才的 LogP 是实验测得的吗？这两个数值是怎么得到的？', history, 'owner')
-    assert again['status'] == 'completed' and len(model.calls) == 1
+    assert again['status'] == 'completed' and 'RDKit' in again['content'] and len(model.calls) == 2
+
+
+def test_legacy_origin_without_structure_stays_bound_to_its_session(tmp_path):
+    from src.web.result_readback import available_reads
+    from src.web.web_business import WebTurnProjection
+    history = descriptor_history()
+    history[0]['property_evidence'].pop('canonical_smiles')
+    question = '上面那两个数字的来历能说说吗？'
+    assert 'properties' not in available_reads(WebTurnProjection(question, 'foreign', history))
+    model = ReadModel(read('properties', 'origin'))
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'legacy-origin.sqlite'), model)
+    answer, frames = run_web_turn(handler, question, history, 'owner')
+    assert answer['status'] == 'completed' and '46.07' in answer['content'] and 'RDKit' in answer['content']
+    assert history[-1]['property_evidence'] == history[0]['property_evidence']
+    assert not any(frame.get('tool_result_sequence') for frame in frames)
 
 
 def test_paraphrased_paper_reference_uses_display_order_without_search(tmp_path):
@@ -207,7 +222,7 @@ def test_explicit_current_card_cannot_read_logp_origin_of_another_card():
     from src.web.web_business import WebTurnProjection
     projection = WebTurnProjection('刚才的 LogP 是实验测得的吗？这两个数值是怎么得到的？',
                                    'owner', descriptor_history())
-    answer = projection.followup(enable_tools=True, resolve_selection=lambda q: SimpleNamespace(canonical_smiles='CCN'))
+    answer = projection.property_origin(resolve_selection=lambda q: SimpleNamespace(canonical_smiles='CCN'))
     assert answer['status'] == 'partial' and '46.07' not in answer['content']
 
 
@@ -241,7 +256,7 @@ def test_previous_descriptor_read_leaves_new_batch_active(tmp_path):
     current['property_evidence'].update(trace_id='new', evidence_id='other', canonical_smiles='CO',
                                         molecular_weight=32.042, logp=-.3915)
     handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'previous.sqlite'),
-        ReadModel(read('properties', 'origin')))
+        ReadModel(read('properties', 'origin'), read('properties', 'origin')))
     history = [original, current]
     older, _ = run_web_turn(handler, '想问上一批的 logP，当时是实测的吗？', history, 'owner')
     assert '46.07' in older['content'] and '32.04' not in older['content']

@@ -7,6 +7,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from functools import partial
 import html
 import json
 import logging
@@ -2044,7 +2045,9 @@ class WebDecisionRuntime:
                             and (focused_receipt.get('tool_version') or focused_receipt.get('row_sources'))
                             and not selection_subjects(envelope.query, for_read=True)):
                         card_fields = offered_fields
-                    catalog = {key: record for key, record in catalog.items() if key == 'properties'}
+                    catalog = ({'properties': {'field': 'origin', 'positions': 1,
+                                                'smiles': focused_receipt.get('canonical_smiles')}}
+                               if focused_receipt and catalog.get('descriptors', {}).get('origin') else {})
                     if card_fields:
                         catalog['selected_card'] = {'fields': card_fields}
                 elif previous_tables and not historical:
@@ -2085,7 +2088,6 @@ class WebDecisionRuntime:
                     repaired_read = False
                     async def resolve_read(question, available, *, needs_verified):
                         nonlocal repaired_read
-                        from functools import partial
                         previous = projection.history[-1] if projection.history else {}
                         published = previous.get('batch_property_evidence') or {}
                         propose = partial(propose_read, reserve_review=lambda: self._reserve_display_review(turn),
@@ -2281,7 +2283,7 @@ class WebDecisionRuntime:
                                 worker_owner=turn.worker_owner)
                         else:
                             followup = await settle_owned_call(lambda: read_result(read_projection, read,
-                                resolve_selection=resolve_selection if card else None,
+                                resolve_selection=partial(resolve_selection, conditional_goal=True) if card else None,
                                 enable_tools=envelope.enable_tools and not historical and not turn.tool_free_consultation),
                                 worker_owner=turn.worker_owner)
                         # A remaining clause can be another read from the same displayed data.
