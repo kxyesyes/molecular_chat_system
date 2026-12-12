@@ -80,6 +80,21 @@ def test_pi_can_apply_recorded_thresholds_or_keep_the_pair_question(tmp_path, su
         assert all(row['smiles'] in answer['content'] for row in table['rows'])
 
 
+def test_cancel_pending_lipinski_acknowledges_the_existing_task_and_keeps_the_table(tmp_path):
+    table = descriptor_table()['batch_property_evidence']
+    for row in table['rows']:
+        row.update(hba=1, hbd=1)
+    history = [{'batch_lipinski_pending': table}]
+    model = ReadModel({'cancel_ref': '这次检查就算了'})
+    store = SQLiteAgentStateStore(tmp_path / 'cancel.sqlite')
+    handler = make_web_handler([], store, model)
+    answer, _ = run_web_turn(handler, '这次检查就算了。', history, 'owner')
+    assert answer['status'] == 'completed' and '已取消' in answer['content']
+    assert history[-1]['batch_property_evidence'] == table
+    assert 'batch_lipinski_pending' not in history[-1] and len(model.calls) == 1
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
 def test_unversioned_lipinski_table_uses_the_same_pi_reader(tmp_path):
     table = descriptor_table()['batch_property_evidence']
     for row in table['rows']:

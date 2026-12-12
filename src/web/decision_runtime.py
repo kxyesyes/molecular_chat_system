@@ -1935,19 +1935,25 @@ class WebDecisionRuntime:
                         if (choice and choice['position'] == table_question['position'] and not choice['remaining']
                                 and choice['scope'] == 'current'):
                             followup = await settle_owned_call(lambda: read_table(choice['source']), worker_owner=turn.worker_owner)
+            from .property_rows import table_identity
             pending_rules = projection.history[-1].get('batch_lipinski_pending') if projection.history else None
             if (followup is None and not (envelope.selection or envelope.reference or table_question)
                     and isinstance(pending_rules, dict) and pending_rules.get('session_id') == envelope.session_id
-                    and pending_rules.get('rows') and self._reserve_display_review(turn)):
-                from .property_comparison import batch_property_followup
+                    and pending_rules.get('rows') and pending_rules.get('trace_id') and table_identity(pending_rules)
+                    and self._reserve_display_review(turn)):
+                from .property_comparison import batch_property_followup, record_property_reply
                 from .result_readback import select_lipinski_rows
                 await self.application._refresh_llm_config_from_env()
-                refs = await self._literature_model_request(handler, turn, select_lipinski_rows,
+                choice = await self._literature_model_request(handler, turn, select_lipinski_rows,
                     envelope.query, len(pending_rules['rows']), timeout_seconds=25, max_tokens=220)
-                if refs is not None:
-                    followup, update = await settle_owned_call(lambda: batch_property_followup(
-                        envelope.query, projection.history, envelope.session_id, references=refs),
-                        worker_owner=turn.worker_owner)
+                if choice is not None:
+                    if 'cancel_ref' in choice:
+                        followup, update = record_property_reply({'content': '已取消这次 Lipinski 检查。',
+                            'status': 'completed', 'reused_evidence': pending_rules}, {})
+                    else:
+                        followup, update = await settle_owned_call(lambda: batch_property_followup(
+                            envelope.query, projection.history, envelope.session_id, references=choice['references']),
+                            worker_owner=turn.worker_owner)
                     projection.entry.update(update)
             from .result_readback import (available_reads, independent_read_clause, previous_batch_requested,
                                           prior_catalog_projection, table_qualifier)

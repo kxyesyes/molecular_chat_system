@@ -233,14 +233,20 @@ async def select_lipinski_rows(model, mode, question, count, **limits):
               'embedded in prose. A reminder to continue the pending check and the order in which to '
               'read the rows are part of the selection. The server resolves references and checks bounds. '
               'When two distinct labels are supplied, quote both even when one looks out of bounds. '
-              'Return an empty array only for an unspecified pair. For cancellation, a new task or a '
-              'selection with an additional task return {"other":true}.')
+              'Return an empty array only for an unspecified pair. For a request to cancel this pending '
+              'check return {"cancel_ref":"<exact cancellation words>"}. For a different task or a selection '
+              'with another instruction return {"other":true}.')
     result = await _read_decision(model, mode, prompt, {'reply': question, 'displayed_positions': list(range(1, count + 1))},
                                   review_tool='select_lipinski_rows', **limits)
-    if not isinstance(result, dict) or set(result) != {'references'}:
+    if not isinstance(result, dict):
         return None
-    refs = result['references']
-    return refs if isinstance(refs, list) and len(refs) <= 2 else []
+    if set(result) == {'cancel_ref'}:
+        quote = result['cancel_ref']
+        return result if isinstance(quote, str) and quote.strip() and quote in question else None
+    if set(result) == {'references'}:
+        refs = result['references']
+        return {'references': refs if isinstance(refs, list) and len(refs) <= 2 else []}
+    return None
 
 
 def unbound_admet_fields(question, read, catalog):
