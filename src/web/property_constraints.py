@@ -157,3 +157,39 @@ def generation_constraint_report(result, query):
     else:
         lines.append("独立性质证据缺失或身份/来源检查未通过；未宣称约束已满足。")
     return "\n".join(lines)
+
+
+def candidate_screen_options(evidence, question):
+    """Only the server can supply cutoffs, from this request or the owned candidate record."""
+    def complete(bounds):
+        return {bound['metric'] for bound in bounds} == {'molecular_weight', 'logp'}
+
+    current, unknown = requested_property_bounds(question)
+    if current or unknown:
+        return {'current': current} if not unknown and complete(current) else {}
+    options = {}
+    original, unknown = requested_property_bounds(evidence.get('query'))
+    if not unknown and complete(original):
+        options['original'] = original
+    if evidence.get('screen_bounds'):
+        options['last'] = evidence['screen_bounds']
+    return options
+
+
+def candidate_screen_report(bounds, rows):
+    """Keep original candidate numbers and the precision of the producer's records."""
+    labels = [f"{DESCRIPTOR_LABELS[b['metric']]} {b['operator']} {b['threshold']}"
+              + (' Da' if b['metric'] == 'molecular_weight' else '') for b in bounds]
+    lines = ['筛选条件为' + '、'.join(labels) + '。']
+    incomplete = matched = False
+    for number, row in enumerate(rows, 1):
+        states = [item['satisfied'] for item in check_reported_property_bounds(bounds, row)]
+        status = '不满足' if False in states else '未验证' if None in states else '满足'
+        incomplete |= status == '未验证'
+        matched |= status == '满足'
+        values = row['properties']
+        lines.append(f"第 {number} 项 `{row['canonical_smiles']}` 的分子量为 "
+                     f"{values.get('molecular_weight', '未返回')} Da，logP 为 {values.get('logp', '未返回')}，{status}。")
+    if not matched and not incomplete:
+        lines.append('没有候选同时满足这些条件。')
+    return {'content': '\n'.join(lines), 'status': 'partial' if incomplete else 'completed'}

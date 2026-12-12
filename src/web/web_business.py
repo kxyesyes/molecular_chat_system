@@ -1307,51 +1307,6 @@ class WebTurnProjection:
                     '请明确靶点、作用机制和项目目标；再结合靶点活性与选择性、溶解度、'
                     '渗透性、代谢稳定性和安全性的实验数据，按项目需求权衡。'),
                     'status': 'partial'}
-        filter_pattern = (r'只保留满足(?:我)?(?:刚才|上一轮|之前)(?:的)?分子量(?:和|与|及)\s*log\s*p\s*'
-                          r'(?:条件|要求|约束)的候选[，,]\s*(?:并)?列出筛选结果[。.!！?？]?')
-        filter_request = re.fullmatch(filter_pattern, self.query.strip(), re.I)
-        explicit_filter = re.fullmatch(
-            r'这两个候选(?:分子)?(?:里|中)[，,]\s*哪些分子量\s*'
-            r'(?:小于|低于|不超过|不大于|大于|高于|不低于|不小于|<=|>=|<|>|≤|≥)\s*'
-            r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:\s*Da)?\s*(?:且|并且|并)\s*log\s*p\s*'
-            r'(?:小于|低于|不超过|不大于|大于|高于|不低于|不小于|<=|>=|<|>|≤|≥)\s*'
-            r'[+-]?(?:\d+(?:\.\d+)?|\.\d+)[？?]\s*(?:请)?列出各自数值和判断[。.!！?？]?',
-            self.query.strip(), re.I)
-        filter_followup = re.fullmatch(r'筛选结果中满足条件的是哪(?:一)?个候选[？?。]?', self.query.strip())
-        if filter_followup and (not self.history or not re.fullmatch(
-                filter_pattern, self.history[-1].get('user', '').strip(), re.I)):
-            return {'content': '无法确认上一轮筛选结果，请先按明确条件筛选候选。', 'status': 'not_calculated'}
-        if filter_request or filter_followup or explicit_filter:
-            from src.agent.property_constraints import requested_property_bounds, check_reported_property_bounds
-            evidence, rows = self._prior_candidate_rows()
-            bounds, unknown = requested_property_bounds(
-                self.query if explicit_filter else evidence.get('query', ''))
-            bounds = [bound for bound in bounds if bound['metric'] in {'molecular_weight', 'logp'}]
-            if (evidence.get('generation_scope_verified') is not True
-                    or not rows or (explicit_filter and len(rows) != 2) or unknown
-                    or {bound['metric'] for bound in bounds} != {'molecular_weight', 'logp'}
-                    or any(not isinstance(row, dict) or not isinstance(row.get('canonical_smiles'), str)
-                           or not any(source.get('tool_name') == 'property_calculator' and source.get('evidence_id')
-                                      for source in row.get('sources', [])) for row in rows)):
-                return {'content': '无法核对上一轮完整候选集合、原始条件及性质证据，请重新生成并计算。',
-                        'status': 'not_calculated'}
-            lines = [('按本次分子量和 logP 条件筛选（使用上一轮已计算的描述符）：'
-                      if explicit_filter else '按原始分子量和 logP 条件筛选（使用已计算的描述符）：')]
-            incomplete = False
-            matched = 0
-            for row in rows:
-                checks = check_reported_property_bounds(bounds, row)
-                states = [check['satisfied'] for check in checks]
-                status = '不满足' if False in states else '未验证' if None in states else '满足'
-                incomplete |= status == '未验证'
-                matched += status == '满足'
-                properties = row.get('properties', {})
-                lines.append(f"`{row['canonical_smiles']}`：分子量 {properties.get('molecular_weight', '未返回')} Da，"
-                             f"logP {properties.get('logp', '未返回')}；{status}。")
-            if explicit_filter and not matched and not incomplete:
-                lines.append('没有候选同时满足这两个条件。')
-            self.entry['candidate_evidence'] = deepcopy(evidence)
-            return {'content': '\n'.join(lines), 'status': 'partial' if incomplete else 'completed'}
         selectivity_question = re.fullmatch(
             r'(?:请)?预测\s*\S+\s*对\s*(?:BuChE\s*(?:和|与)\s*AChE|AChE\s*(?:和|与)\s*BuChE)'
             r'\s*的(?:抑制)?活性\s*[，,]\s*(?:并)?比较(?:两者|其)的选择性[。.!！?？]?',
@@ -1960,7 +1915,7 @@ class WebTurnProjection:
             ('generated_candidate_evidence', ('session_id', 'trace_id', 'smiles', 'target')),
             ('activity_evidence', ('session_id', 'trace_id', 'query', 'smiles', 'observations')),
             ('candidate_evidence', ('session_id', 'trace_id', 'query', 'candidates', 'generated_order',
-                                    'read_focus', 'displayed_descriptor_fields')),
+                                    'read_focus', 'displayed_descriptor_fields', 'generation_scope_verified', 'screen_bounds')),
         ):
             record = previous.get(key)
             if isinstance(record, dict) and record.get('session_id') == session_id:

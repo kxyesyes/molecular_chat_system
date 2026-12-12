@@ -846,6 +846,12 @@ def test_candidate_lipophilicity_and_absorption_question_preserves_both_obligati
     assert WebTurnProjection(query + '再预测 CCO 的活性。', SESSION, history).followup(enable_tools=True) is None
 
 
+def screen(projection, criteria):
+    from src.web.displayed_science import read_displayed
+    return read_displayed(projection, dict(source='descriptors', operation='screen', positions=[],
+                                           scope='existing', remaining='', criteria=criteria))
+
+
 def test_filter_result_followup_keeps_same_session_evidence():
     from src.web.web_business import WebTurnProjection
     original = '生成 2 个候选小分子，要求分子量小于 300 Da、logP 小于 3。'
@@ -857,12 +863,14 @@ def test_filter_result_followup_keeps_same_session_evidence():
     evidence = accepted_candidate_evidence(result, original, SESSION)
     evidence['generation_scope_verified'] = True
     previous = '只保留满足我刚才分子量和 logP 条件的候选，并列出筛选结果。'
-    history = [{'user': previous, 'candidate_evidence': evidence}]
+    first = WebTurnProjection(previous, SESSION, [{'candidate_evidence': evidence}])
+    assert screen(first, 'original')['status'] == 'completed'
+    history = [first.entry]
     query = '筛选结果中满足条件的是哪个候选？'
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    answer = screen(WebTurnProjection(query, SESSION, history), 'last')
     assert answer['status'] == 'completed' and 'CCO' in answer['content']
     assert 'CCN' in answer['content'] and '不满足' in answer['content']
-    assert WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)['status'] == 'not_calculated'
+    assert screen(WebTurnProjection(query, 'foreign', history), 'last')['status'] == 'partial'
     assert WebTurnProjection(query + '再预测 CCO 的活性。', SESSION, history).followup(enable_tools=True) is None
 
 
@@ -893,13 +901,13 @@ def test_prior_candidate_filter_uses_original_bounds_and_validated_properties():
     evidence['generation_scope_verified'] = True
     query = '只保留满足我刚才分子量和 logP 条件的候选，并列出筛选结果。'
     history = [{'candidate_evidence': evidence}]
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    answer = screen(WebTurnProjection(query, SESSION, history), 'original')
     assert answer['status'] == 'completed'
     assert all(value in answer['content'] for value in ('CCO', 'CCN', '1.699', '3.021', '满足', '不满足'))
-    assert WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)['status'] == 'not_calculated'
+    assert screen(WebTurnProjection(query, 'foreign', history), 'original')['status'] == 'partial'
     near = deepcopy(evidence)
     near['candidates'][1]['properties']['logp'] = 3.0
-    uncertain = WebTurnProjection(query, SESSION, [{'candidate_evidence': near}]).followup(enable_tools=True)
+    uncertain = screen(WebTurnProjection(query, SESSION, [{'candidate_evidence': near}]), 'original')
     assert uncertain['status'] == 'partial' and '未验证' in uncertain['content']
     assert WebTurnProjection(query + '再预测 CCO 的活性。', SESSION, history).followup(enable_tools=True) is None
 
@@ -915,15 +923,15 @@ def test_new_threshold_filter_reuses_complete_candidate_evidence():
     evidence['generation_scope_verified'] = True
     history = [{'candidate_evidence': evidence}]
     query = '这两个候选里，哪些分子量低于 250 Da 且 LogP 低于 2.5？请列出各自数值和判断。'
-    answer = WebTurnProjection(query, SESSION, history).followup(enable_tools=True)
+    answer = screen(WebTurnProjection(query, SESSION, history), 'current')
     assert answer['status'] == 'completed'
     assert all(value in answer['content'] for value in ('CCO', 'CCN', '282.37', '222.14', '1.297', '2.631', '没有候选'))
     assert answer['content'].count('不满足') == 2
-    assert WebTurnProjection(query, 'foreign', history).followup(enable_tools=True)['status'] == 'not_calculated'
+    assert screen(WebTurnProjection(query, 'foreign', history), 'current')['status'] == 'partial'
     near = deepcopy(evidence)
     near['candidates'][0]['properties']['molecular_weight'] = 250.0
     near['candidates'][0]['properties']['logp'] = 2.0
-    result = WebTurnProjection(query, SESSION, [{'candidate_evidence': near}]).followup(enable_tools=True)
+    result = screen(WebTurnProjection(query, SESSION, [{'candidate_evidence': near}]), 'current')
     assert result['status'] == 'partial' and '未验证' in result['content'] and '没有候选' not in result['content']
     assert WebTurnProjection(query + '再预测 CCO 活性。', SESSION, history).followup(enable_tools=True) is None
 

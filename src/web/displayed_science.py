@@ -34,6 +34,8 @@ def read_prompt(catalog, *, repair=False):
         shape('descriptors', 'assess_outcome', judgment='<verbatim outcome>', basis=[], checks=[])
         shape('descriptors', 'assess_outcome', judgment='<verbatim outcome>',
               basis=[{'field': field, 'quote': '<verbatim criterion>'}], checks=[])
+        if catalog['descriptors'].get('screen_criteria'):
+            shape('descriptors', 'screen', criteria=catalog['descriptors']['screen_criteria'][0])
         if 'filter' in catalog['descriptors']:
             shape('descriptors', 'selection_basis', [2])
         for operation in ('lowest', 'highest'):
@@ -120,6 +122,11 @@ def read_prompt(catalog, *, repair=False):
                'server then asks for the missing selection. Never choose two arbitrary rows. A general '
                'rule explanation, another named compound, a new calculation or a different outcome is a '
                'different intent.' if catalog.get('descriptors', {}).get('lipinski_thresholds') else '')
+            + (' For filtering the generated candidates by recorded mass and logP, use screen with '
+               'empty positions. Choose criteria from screen_criteria: current when the user gives both '
+               'bounds now, original for the design requirements, last to recall the most recent screening. '
+               'Do not supply numbers. For a change without clear bounds or a different test, do not reuse a screen.'
+               if catalog.get('descriptors', {}).get('screen_criteria') else '')
             + ('. selection_basis explains why rows qualified or failed the displayed filter, including why '
                'selection changed. Use this when asked for a reason with supporting measurements. Those measurements '
                'are part of the same explanation; use an empty remaining. Use [] to explain the whole batch.'
@@ -264,6 +271,12 @@ def catalog(projection):
             'rows': [row['smiles'] for row in rows], 'fields': [k for k in FIELDS if any(k in row for row in rows)],
             'selected': context.get('property_evidence', {}).get('canonical_smiles'),
             'previous_field': context.get('descriptor_metric')}
+        record = descriptor_record(projection, context)
+        if record is previous.get('candidate_evidence') and record.get('generation_scope_verified') is True:
+            from .property_constraints import candidate_screen_options
+            options = candidate_screen_options(record, projection.query)
+            if options:
+                result['descriptors']['screen_criteria'] = list(options)
         from .scientific_obligations import LOGD_METRIC
         quantity = LOGD_METRIC.search(projection.query)
         if quantity and 'logp' in result['descriptors']['fields']:
@@ -271,7 +284,7 @@ def catalog(projection):
         repeat_fields = focused_property_fields(context)
         if repeat_fields:
             result['descriptors']['repeat_fields'] = repeat_fields
-        displayed = descriptor_record(projection, context).get('displayed_descriptor_fields')
+        displayed = record.get('displayed_descriptor_fields')
         if isinstance(displayed, list):
             result['descriptors']['displayed_fields'] = [field for field in displayed if field in result['descriptors']['fields']]
         comparison = previous.get('descriptor_comparison')
@@ -368,6 +381,9 @@ def valid(read, offered):
                 and set(read) == keys | {'target_ref'} and isinstance(read['target_ref'], str)
                 and len(read['target_ref']) <= 64)
     if source == 'descriptors':
+        if op == 'screen':
+            return (not positions and set(read) == keys | {'criteria'}
+                    and read['criteria'] in offered.get('screen_criteria', ()))
         if op in ('origin', 'input_structure'):
             return bool(offered.get('origin')) and len(positions) <= 1 and set(read) == keys
         if op == 'lipinski_thresholds':
@@ -650,6 +666,15 @@ def read_displayed(projection, read, *, subjects=None, pair_rows=None, rule_coun
         prior = offered['last_comparison']
         op, positions = prior['operation'], prior['positions']
         read = {**read, 'field': prior['field'], 'detail': read.get('detail', 'limits')}
+    if op == 'screen':
+        from .property_constraints import candidate_screen_options, candidate_screen_report
+        candidates = previous['candidate_evidence']
+        bounds = candidate_screen_options(candidates, query).get(read['criteria'])
+        if not bounds:
+            return {'status': 'partial', 'content': '请确认本次筛选的分子量和 logP 条件。'}
+        by_smiles = {row['canonical_smiles']: row for row in candidates['candidates']}
+        projection.entry['candidate_evidence']['screen_bounds'] = bounds
+        return candidate_screen_report(bounds, [by_smiles[smiles] for smiles in order])
     if op == 'selection_basis':
         saved = previous['conditional_goal']
         condition = saved['condition']

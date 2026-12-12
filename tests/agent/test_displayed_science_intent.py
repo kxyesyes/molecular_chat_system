@@ -1988,3 +1988,66 @@ def test_origin_does_not_guess_or_substitute_a_row(tmp_path, question, proposal)
     answer, _ = run_web_turn(handler, question, history, 'owner')
     assert answer['status'] == 'partial' and '45.08' not in answer['content'] and '46.07' not in answer['content']
     assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+
+
+def generated_properties():
+    from src.agent.candidate_evidence_followup import accepted_candidate_evidence
+    from tests.agent.test_candidate_evidence_followup import observation
+    result = {'trace_id': 'generated', 'tool_result_sequence': [observation('property_calculator', [
+        {'smiles': 'CCO', 'properties': {'molecular_weight': 46.07, 'logp': -0.001}},
+        {'smiles': 'CCN', 'properties': {'molecular_weight': 45.08, 'logp': -0.035}},
+    ], 'generated-results')]}
+    evidence = accepted_candidate_evidence(result, '生成两个候选，分子量小于 60 Da 且 logP 小于 1。', 'owner')
+    return {'candidate_evidence': dict(evidence, generation_scope_verified=True, generated_order=['CCN', 'CCO'])}
+
+
+def test_generated_filter_reads_verified_cutoffs_after_an_edit(tmp_path):
+    history = [generated_properties()]
+    model = ReadModel(*(saved('descriptors', 'screen', criteria=c) for c in ('original', 'current', 'last', 'original')))
+    store = SQLiteAgentStateStore(tmp_path / 'screen.sqlite')
+    handler = make_web_handler([], store, model)
+    for query, failed in [
+        ('按我设计时定的那两条，留下来的有谁？', False),
+        ('这次按分子量小于 46 Da 且 logP 小于 1，重新过一下这批。', True),
+        ('照上一轮筛完还剩谁？', True),
+        ('退回一开始设计时的要求，谁合格？', False),
+    ]:
+        answer, _ = run_web_turn(handler, query, history, 'owner')
+        assert answer['status'] == 'completed', answer
+        text = answer['content']
+        assert text.index('CCN') < text.index('CCO')
+        assert ('不满足' in text.split('CCO')[-1]) == failed
+        assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    assert len(model.calls) == 4
+
+
+def test_screen_requires_current_owned_evidence_and_bound_conditions():
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    prior = generated_properties()
+    read = saved('descriptors', 'screen', criteria='last')
+    for owner, query, source in [('owner', '还有谁？', 'last'), ('foreign', '原条件呢？', 'original'),
+                                 ('owner', '改成分子量小于 35 Da。', 'original')]:
+        view = WebTurnProjection(query, owner, [prior])
+        answer = read_displayed(view, dict(read, criteria=source))
+        assert answer['status'] == 'partial' and 'CCO' not in answer['content']
+    view = WebTurnProjection('最初的要求能满足吗？', 'owner', [prior])
+    assert read_displayed(view, dict(read, criteria='original', threshold=41))['status'] == 'partial'
+    prior['candidate_evidence']['generation_scope_verified'] = False
+    view = WebTurnProjection('最初的要求能满足吗？', 'owner', [prior])
+    assert read_displayed(view, dict(read, criteria='original'))['status'] == 'partial'
+
+
+def test_new_descriptor_batch_with_identical_rows_cannot_inherit_generated_filter():
+    from src.web.displayed_science import catalog, read_displayed
+    from src.web.web_business import WebTurnProjection
+    old = generated_properties()
+    first = WebTurnProjection('按原定要求筛一遍。', 'owner', [old])
+    assert read_displayed(first, saved('descriptors', 'screen', criteria='original'))['status'] == 'completed'
+    assert 'screen_bounds' not in old['candidate_evidence']
+    new = descriptor_table()
+    new['batch_property_evidence']['rows'].reverse()
+    new['candidate_evidence'] = first.entry['candidate_evidence']
+    next_view = WebTurnProjection('谁过了筛选？', 'owner', [new])
+    assert 'screen_criteria' not in catalog(next_view)['descriptors']
+    assert read_displayed(next_view, saved('descriptors', 'screen', criteria='last'))['status'] == 'partial'
