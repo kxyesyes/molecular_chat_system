@@ -508,17 +508,21 @@ def accepted_batch_property_evidence(result, query, session_id):
     return batch
 
 
-def batch_property_followup(query, history, session_id, *, allow_local_rank=True) -> tuple[dict, dict] | None:
+def batch_property_followup(query, history, session_id, *, references=None) -> tuple[dict, dict] | None:
     """Return the visible answer and the evidence to save in this turn's history."""
-    reply = batch_lipinski_followup(query, history, session_id)
+    reply = batch_lipinski_followup(query, history, session_id, references=references)
     history_update = {}
-    if reply is None and allow_local_rank:
+    if reply is None:
         reply = batch_logp_followup(query, history, session_id)
         if reply and 'reused_evidence' in reply:
             history_update = descriptor_context(history, session_id)
     if reply is None:
         return None
 
+    return record_property_reply(reply, history_update)
+
+
+def record_property_reply(reply, history_update):
     if 'pending' in reply:
         history_update['batch_lipinski_pending'] = deepcopy(reply['pending'])
     if 'reused_evidence' in reply:
@@ -527,50 +531,98 @@ def batch_property_followup(query, history, session_id, *, allow_local_rank=True
     return {'content': reply['content'], 'status': reply['status']}, history_update
 
 
-def batch_lipinski_followup(query, history, session_id):
+_FIRST_PAIR = frozenset(('前两个', '前两种', '前两行'))
+_SMILES_TOKEN = re.compile(r'[A-Za-z0-9@+\-\[\]()\\/=#$%.*:]+')
+
+
+def _short_pair_reply(query):
+    """Compatibility with bare replies when no Pi selection is available."""
+    text = query.strip().rstrip('。.!！?？').strip().removeprefix('请').removeprefix('选择').strip()
+    if text in _FIRST_PAIR:
+        return [text]
+    refs = [re.sub(r'^SMILES\s*[:：=]\s*', '', part.strip(), flags=re.I)
+            for part in re.split('[和与、]', text)]
+    if len(refs) == 2 and all(_SMILES_TOKEN.fullmatch(ref) or displayed_row_position(ref, count=1) is not None
+                              for ref in refs):
+        return refs
+    return None
+
+
+def _lipinski_row_positions(query, references, rows):
+    """Bind quoted operands in order without treating SMILES fragments as rows."""
+    from .displayed_science import descriptor_matches
+    if not references or not all(isinstance(ref, str) and ref for ref in references):
+        return []
+    text = positive_intent_text(query).rstrip().rstrip('。.!！?？')
+    if len(references) == 1 and references[0] in _FIRST_PAIR and references[0] in text:
+        return [1, 2]
+    order = [row['smiles'] for row in rows]
+    structures = None
+    positions = []
+    offset = 0
+    for ref in references:
+        start = text.find(ref, offset)
+        if start < 0:
+            return []
+        offset = start + len(ref)
+        if ref.isdecimal() and ((start and text[start - 1].isdigit()) or text[offset:offset + 1].isdigit()):
+            return []
+        try:
+            indices = descriptor_positions(ref, len(rows))
+        except ValueError:
+            return []
+        index = displayed_row_position(ref, count=len(rows))
+        if indices or index is not None:
+            positions.extend(indices or [index])
+            continue
+        if structures is None:
+            from .default_tool_selection import selection_subjects
+            structures = {value for key, value in selection_subjects(text, for_read=True).items()
+                          if key.startswith('smiles:')}
+        matches = descriptor_matches(ref, order) if ref in structures else []
+        if len(matches) != 1:
+            return []
+        positions.extend(matches)
+    return positions
+
+
+def batch_lipinski_followup(query, history, session_id, *, references=None):
     """Evaluate the four Ro5 thresholds using the immediately prior batch."""
+    from .property_rows import table_identity
     previous = history[-1] if history else {}
     pending = previous.get('batch_lipinski_pending')
-    selection = re.fullmatch(
-        rf'\s*(?:请)?(?:前(?P<first>两个|两种|两行)|(?P<a>(?:第{ORDINAL}|最后一)(?:行|个))'
-        rf'\s*(?:和|与|、)\s*(?P<b>(?:第{ORDINAL}|最后一)(?:行|个)))[。.!！?？]?\s*',
-        query)
-    structure_selection = re.fullmatch(
-        r'\s*(?:请)?(?:选择\s*)?(?:SMILES\s*[:：=]\s*)?(?P<one>[A-Za-z0-9@+\-\[\]()\\/=#$%.*:]+?)'
-        r'\s*(?:和|与|、)\s*(?:SMILES\s*[:：=]\s*)?(?P<two>[A-Za-z0-9@+\-\[\]()\\/=#$%.*:]+?)'
-        r'[。.!！?？]?\s*', query, re.I)
-    if (selection or structure_selection) and isinstance(pending, dict):
-        from .property_rows import table_identity
-        if (pending.get('session_id') != session_id or not pending.get('trace_id')
+    if isinstance(pending, dict) and references is None:
+        references = _short_pair_reply(query)
+    if references is not None and isinstance(pending, dict):
+        if (not session_id or pending.get('session_id') != session_id or not pending.get('trace_id')
                 or not table_identity(pending) or not pending.get('rows')):
             return {'content': '无法核对待选择的分子记录，请重新提交。', 'status': 'not_calculated'}
-        if structure_selection:
-            from src.agent.candidate_evidence_followup import _canonical
-            selected = [_canonical(structure_selection.group(name)) for name in ('one', 'two')]
-            available = [row['smiles'] for row in pending['rows']]
-            indices = tuple(available.index(value) + 1 if value in available else 0 for value in selected)
-        else:
-            indices = ((1, 2) if selection.group('first') else tuple(
-                displayed_row_position(selection[name], count=len(pending['rows'])) for name in ('a', 'b')))
-        if len(set(indices)) != 2 or any(index < 1 or index > len(pending['rows']) for index in indices):
-            return {'content': f"请从上一轮的 {len(pending['rows'])} 个结构中指定两个不同的结构或序号。",
+        rows = pending['rows']
+        indices = _lipinski_row_positions(query, references, rows)
+        if len(set(indices)) != 2 or len(indices) != 2 or not all(i and 1 <= i <= len(rows) for i in indices):
+            return {'content': f'请从上一轮的 {len(rows)} 个结构中指定两个不同的结构或序号。',
                     'status': 'not_calculated', 'pending': pending}
-        evidence = {**pending, 'rows': [pending['rows'][index - 1] for index in indices]}
-        if pending.get('row_sources'):
-            evidence['row_sources'] = [pending['row_sources'][index - 1] for index in indices]
-        previous = {'agent_used': True, 'batch_property_evidence': evidence}
-        query = '根据刚才的结果，分别判断这两个分子是否符合 Lipinski 五规则。'
+        return recorded_lipinski_check(pending, indices, pair=True)
     match = re.fullmatch(
         r'\s*(?:(?:根据|基于)(?:刚才|上一轮)的结果[，,]\s*)?(?:请)?分别判断'
         r'(?P<subject>这两个|这两种|这些)分子是否符合\s*Lipinski\s*(?:五规则|规则)[。.!！?？]?\s*',
         query, re.I)
     if not match:
         return None
-    context = descriptor_context([previous], session_id)
+    context = descriptor_context(history, session_id)
     evidence = context.get('batch_property_evidence')
     if not context.get('batch_property_evidence_reused') or not evidence.get('rows'):
         return {'content': '无法核对上一轮完整的分子性质记录，请先比较这些分子的性质。', 'status': 'not_calculated'}
-    if match.group('subject') != '这些' and len(evidence['rows']) != 2:
+    return recorded_lipinski_check(evidence, [], pair=match.group('subject') != '这些')
+
+
+def recorded_lipinski_check(evidence, indices, *, pair):
+    if indices:
+        rows = evidence['rows']
+        evidence = {**evidence, 'rows': [rows[i - 1] for i in indices]}
+        if evidence.get('row_sources'):
+            evidence['row_sources'] = [evidence['row_sources'][i - 1] for i in indices]
+    if pair and len(evidence['rows']) != 2:
         return {'content': f"上一轮包含 {len(evidence['rows'])} 个分子，请按表格顺序选择（例如“前两个”），或给出两个 SMILES。",
                 'status': 'not_calculated', 'pending': evidence}
     lines = ['| SMILES | MW (Da) | logP | HBA | HBD | 阈值检查 |', '|---|---:|---:|---:|---:|---|']

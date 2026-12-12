@@ -1201,14 +1201,20 @@ def test_property_recall_does_not_hide_new_computation():
     ('CCO 和 CCC。', ('CCO', 'CCC'), 'CCN'),
     ('OCC 和 CCC。', ('CCO', 'CCC'), 'CCN'),
 ])
-def test_batch_lipinski_clarification_continues_with_selected_rows(web_handler, selection, included, excluded):
+def test_batch_lipinski_clarification_continues_with_selected_rows(web_handler, monkeypatch, selection, included, excluded):
     history = []
     session = 'lipinski-clarification'
     _, first = run_web_turn(web_handler, '请比较 CCO、CCN 和 CCC 的分子量、logP、HBA 和 HBD。', history=history, session=session)
     assert result_of(first)['status'] == 'completed'
     _, clarification = run_web_turn(web_handler, '根据刚才的结果，分别判断这两个分子是否符合 Lipinski 五规则。', history=history, session=session)
     assert result_of(clarification)['status'] == 'not_calculated'
-    _, frames = run_web_turn(web_handler, selection, history=history, session=session)
+    from tests.agent.test_result_readback import ReadModel
+    references = [part.strip() for part in selection.removesuffix('。').split('和')]
+    reader = ReadModel({'references': references})
+    with monkeypatch.context() as patch:
+        patch.setattr(web_handler.model, 'decide', reader.decide)
+        _, frames = run_web_turn(web_handler, selection, history=history, session=session)
+    assert len(reader.calls) == 1 and not result_of(frames)['tool_result_sequence']
     complete = next(frame for frame in frames if frame['type'] == 'complete')
     assert complete['status'] == 'completed'
     assert all(value in complete['content'] for value in included)

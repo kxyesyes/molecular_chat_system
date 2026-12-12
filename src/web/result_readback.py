@@ -222,6 +222,27 @@ async def _read_decision(model, mode, prompt, payload, *, timeout_seconds, max_t
     return read
 
 
+async def select_lipinski_rows(model, mode, question, count, **limits):
+    if contains_secret_material(question):
+        return None
+    prompt = ('The previous turn asked the user to choose two displayed rows for a Lipinski threshold '
+              'check using existing results. Decide if the whole reply supplies that selection. Return '
+              'a version "1" tool decision, action "tool", tool_name "select_lipinski_rows", a short '
+              'purpose, and arguments {"references":[...]} quoting original row labels or SMILES in the '
+              'requested order. Extract ordinal expressions in their original language, including those '
+              'embedded in prose. A reminder to continue the pending check and the order in which to '
+              'read the rows are part of the selection. The server resolves references and checks bounds. '
+              'When two distinct labels are supplied, quote both even when one looks out of bounds. '
+              'Return an empty array only for an unspecified pair. For cancellation, a new task or a '
+              'selection with an additional task return {"other":true}.')
+    result = await _read_decision(model, mode, prompt, {'reply': question, 'displayed_positions': list(range(1, count + 1))},
+                                  review_tool='select_lipinski_rows', **limits)
+    if not isinstance(result, dict) or set(result) != {'references'}:
+        return None
+    refs = result['references']
+    return refs if isinstance(refs, list) and len(refs) <= 2 else []
+
+
 def unbound_admet_fields(question, read, catalog):
     from src.agent.admet_readback import ENDPOINT_ALIASES, bind_admet_endpoints, valid_admet_read
     from src.agent.planning.request_parsing import positive_intent_text
@@ -953,6 +974,23 @@ async def propose_read(model, mode, question, catalog, *, timeout_seconds, max_t
                 existing_only=previous or bound_previous or qualifier or remaining or row_subjects is not None)
             if conflict:
                 return conflict
+            if read['operation'] == 'lipinski_thresholds':
+                if (read['subject'] not in positive_intent_text(read_part) or reserve_review is None
+                        or not reserve_review()):
+                    return {'source': 'unresolved_read', 'remaining': ''}
+                scope = await _read_decision(model, mode,
+                    'Identify how many previously displayed candidates the user asks to check against '
+                    'Lipinski limits from their existing measurements. Return a version "1" tool decision '
+                    'with action "tool", tool_name "count_requested_rows", a short purpose and arguments '
+                    '{"count":2} for two, {"count":"all"} for every row. Count the requested candidates '
+                    'independently of the size of any table. Do not replace a pair with the whole group. '
+                    'Return {} for named compounds without an explicit row or SMILES, an unclear count, '
+                    'a general rule explanation, another endpoint, or a request for a new computation.',
+                    {'question': read_part, 'subject': read['subject']}, review_tool='count_requested_rows',
+                    timeout_seconds=timeout_seconds, max_tokens=max_tokens, input_budget=input_budget)
+                if scope not in ({'count': 2}, {'count': 'all'}) or read['positions'] and scope != {'count': 2}:
+                    return {'source': 'unresolved_read', 'remaining': ''}
+                read['bound_rule_count'] = scope['count']
             span = read['operation'] == 'range' or read.get('detail') == 'range'
             pair = read['operation'] == 'difference' and len(source['rows']) == 2 and set(read['positions']) == {1, 2}
             if span or pair:
@@ -1123,7 +1161,9 @@ def read_result(projection, read, *, enable_tools, resolve_selection=None):
         read = dict(read)
         subjects = read.pop('bound_row_subjects', None)
         pair_rows = read.pop('bound_pair_rows', None)
-        result = displayed_science.read_displayed(projection, read, subjects=subjects, pair_rows=pair_rows)
+        rule_count = read.pop('bound_rule_count', None)
+        result = displayed_science.read_displayed(projection, read, subjects=subjects, pair_rows=pair_rows,
+                                                 rule_count=rule_count)
         if resume and getattr(projection, 'read_activity_trace', None):
             projection.resume_activity_requested = True
         return result

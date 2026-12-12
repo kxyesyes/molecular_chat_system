@@ -1935,6 +1935,20 @@ class WebDecisionRuntime:
                         if (choice and choice['position'] == table_question['position'] and not choice['remaining']
                                 and choice['scope'] == 'current'):
                             followup = await settle_owned_call(lambda: read_table(choice['source']), worker_owner=turn.worker_owner)
+            pending_rules = projection.history[-1].get('batch_lipinski_pending') if projection.history else None
+            if (followup is None and not (envelope.selection or envelope.reference or table_question)
+                    and isinstance(pending_rules, dict) and pending_rules.get('session_id') == envelope.session_id
+                    and pending_rules.get('rows') and self._reserve_display_review(turn)):
+                from .property_comparison import batch_property_followup
+                from .result_readback import select_lipinski_rows
+                await self.application._refresh_llm_config_from_env()
+                refs = await self._literature_model_request(handler, turn, select_lipinski_rows,
+                    envelope.query, len(pending_rules['rows']), timeout_seconds=25, max_tokens=220)
+                if refs is not None:
+                    followup, update = await settle_owned_call(lambda: batch_property_followup(
+                        envelope.query, projection.history, envelope.session_id, references=refs),
+                        worker_owner=turn.worker_owner)
+                    projection.entry.update(update)
             from .result_readback import (available_reads, independent_read_clause, previous_batch_requested,
                                           prior_catalog_projection, table_qualifier)
             initial_catalog = available_reads(projection) if followup is None and not (
@@ -1988,7 +2002,7 @@ class WebDecisionRuntime:
             if followup is None and not model_first and not turn.tool_free_consultation:
                 followup = await settle_owned_call(
                     lambda: projection.followup(enable_tools=envelope.enable_tools, enable_rag=envelope.enable_rag,
-                        activity_history=activity_history, allow_local_rank=not legacy_descriptor_table,
+                        activity_history=activity_history, allow_local_batch=not legacy_descriptor_table,
                         resolve_selection=resolve_selection if envelope.selection is not None else None),
                     worker_owner=turn.worker_owner)
             if followup and followup.get('research_question') and 'papers' in initial_catalog:

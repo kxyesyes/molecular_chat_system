@@ -17,11 +17,78 @@ def descriptor_table():
                   'raw_properties': {'logp': -0.0348}}]}}
 
 
+@pytest.mark.parametrize(('question', 'references', 'expected'), [
+    ('照刚才的检查，麻烦先看第三项，然后回头看第一项。', ['第三项', '第一项'], ['CO', 'CCO']),
+    ('按这个顺序来，先 OCC，再 CO。', ['OCC', 'CO'], ['CCO', 'CO']),
+    ('先看前两个。', ['前两个'], ['CCO', 'CCN']),
+    ('照旧，就用 CCO~C 和 CCN。', ['CCO', 'CCN'], []),
+    ('选 31 和 2。', ['1', '2'], []),
+    ('照旧，就用 CCO.C 和 CCN。', ['CCO', 'CCN'], []),
+    ('先第三项，随后第一项。', ['第一项', '第三项'], []),
+    ('这轮就第三项和第九项吧。', ['第三项', '第九项'], []),
+    ('这轮就第三项和第一项吧。', ['第二项', '第一项'], []),
+])
+def test_pending_lipinski_binds_pi_selection_to_original_rows(tmp_path, question, references, expected):
+    table = descriptor_table()['batch_property_evidence']
+    table['rows'].append({'smiles': 'CO', 'logp': -0.392, 'molecular_weight': 32.04})
+    for row in table['rows']:
+        row.update(hba=1, hbd=1)
+    model = ReadModel({'references': references})
+    store = SQLiteAgentStateStore(tmp_path / 'pending.sqlite')
+    handler = make_web_handler([], store, model)
+    history = [{'batch_lipinski_pending': table}]
+    answer, _ = run_web_turn(handler, question, history, 'owner')
+    assert len(model.calls) == 1
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    if expected:
+        assert answer['status'] == 'completed' and '阈值' in answer['content'], answer
+        record = history[-1]['batch_property_evidence']
+        assert [row['smiles'] for row in record['rows']] == expected
+        assert 'batch_lipinski_pending' not in history[-1]
+    else:
+        assert answer['status'] != 'completed' and '阈值' not in answer['content']
+        assert history[-1]['batch_lipinski_pending'] == table
+
+
 def saved(table, operation, positions=(), **options):
     if table == 'descriptors' and operation == 'assess_outcome':
         options.setdefault('basis', [])
     return {'source': table, 'operation': operation, 'positions': list(positions),
             'scope': 'existing', 'remaining': '', **options}
+
+
+@pytest.mark.parametrize(('subject', 'extent', 'expected_pending'), [
+    ('这俩', 'pair', True), ('整张表', 'batch', False),
+])
+def test_pi_can_apply_recorded_thresholds_or_keep_the_pair_question(tmp_path, subject, extent, expected_pending):
+    table = descriptor_table()['batch_property_evidence']
+    table['tool_version'] = '1'
+    table['rows'].append({'smiles': 'CO', 'molecular_weight': 32.04, 'logp': -0.392})
+    for row in table['rows']:
+        row.update(hba=1, hbd=1)
+    history = [{'agent_used': True, 'batch_property_evidence': table}]
+    model = ReadModel(saved('descriptors', 'lipinski_thresholds', subject=subject),
+                      {'count': 2 if extent == 'pair' else 'all'})
+    store = SQLiteAgentStateStore(tmp_path / 'rule-read.sqlite')
+    handler = make_web_handler([], store, model)
+    answer, _ = run_web_turn(handler, f'只看现成的数值，{subject}放到五规则的阈值里过得去吗？', history, 'owner')
+    assert not store.get_tool_executions(handler.web_turns[-1].trace_id)
+    if expected_pending:
+        assert history[-1].get('batch_lipinski_pending') == table, answer
+    else:
+        assert answer['status'] == 'completed' and '四项均未超过阈值' in answer['content']
+        assert all(row['smiles'] in answer['content'] for row in table['rows'])
+
+
+def test_unversioned_lipinski_table_uses_the_same_pi_reader(tmp_path):
+    table = descriptor_table()['batch_property_evidence']
+    for row in table['rows']:
+        row.update(hba=1, hbd=1)
+    model = ReadModel(saved('descriptors', 'lipinski_thresholds', subject='这两个分子'), {'count': 2})
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'older.sqlite'), model)
+    answer, _ = run_web_turn(handler, '分别判断这两个分子是否符合 Lipinski 五规则。',
+                             [{'agent_used': True, 'batch_property_evidence': table}], 'owner')
+    assert answer['status'] == 'completed' and len(model.calls) == 2
 
 
 def test_rule_explanation_can_explicitly_request_an_assessment_of_the_published_table(tmp_path):

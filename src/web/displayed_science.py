@@ -3,7 +3,7 @@ import re
 from decimal import Decimal
 
 from src.agent.contracts.displayed_row import descriptor_positions, displayed_row_position
-from src.agent.property_constraints import finite_number
+from src.agent.property_constraints import LIPINSKI_LIMITS, finite_number
 from src.agent.contracts.outcome_evidence import CHECK_INSTRUCTION, suggested_checks, valid_checks
 from .property_comparison import descriptor_context, raw_descriptor_values, signed_descriptor_difference, subtraction_rows
 
@@ -24,6 +24,8 @@ def read_prompt(catalog, *, repair=False):
         field = next(iter(catalog['descriptors']['fields']), 'molecular_weight')
         shape('descriptors', 'values', [1], field=field)
         shape('descriptors', 'identity', [1])
+        if catalog['descriptors'].get('lipinski_thresholds'):
+            shape('descriptors', 'lipinski_thresholds', subject='<verbatim row or group reference>')
         if 'related_quantity' in catalog['descriptors']:
             shape('descriptors', 'inspect_quantity', quantity=catalog['descriptors']['related_quantity'], view='inference')
         shape('descriptors', 'assess_outcome', judgment='<verbatim outcome>', basis=[], checks=[])
@@ -102,6 +104,12 @@ def read_prompt(catalog, *, repair=False):
                'logD or can stand in for it; use "value" when asked for the logD reading itself. Verify existing '
                'records only. Use [] for the batch and clarify an unbound singular subject. A request for a new '
                'computation goes to the planner.' if 'related_quantity' in catalog.get('descriptors', {}) else '')
+            + (' Use lipinski_thresholds to apply the four Lipinski limits to existing measurements. '
+               'Quote the requested '
+               'group in subject. Use empty positions for an implicit pair, even in a longer table: the '
+               'server then asks for the missing selection. Never choose two arbitrary rows. A general '
+               'rule explanation, another named compound, a new calculation or a different outcome is a '
+               'different intent.' if catalog.get('descriptors', {}).get('lipinski_thresholds') else '')
             + ('. selection_basis explains why rows qualified or failed the displayed filter, including why '
                'selection changed. Use this when asked for a reason with supporting measurements. Those measurements '
                'are part of the same explanation; use an empty remaining. Use [] to explain the whole batch.'
@@ -261,6 +269,9 @@ def catalog(projection):
             result['descriptors']['last_comparison'] = comparison['read']
         saved = previous.get('conditional_goal', {})
         batch = context.get('batch_property_evidence')
+        if (batch and context.get('batch_property_evidence_reused') and
+                all(all(finite_number(row.get(k)) for k in LIPINSKI_LIMITS) for row in rows)):
+            result['descriptors']['lipinski_thresholds'] = True
         condition = saved.get('condition')
         from .property_rows import table_identity
         if (condition and batch and saved.get('session_id') == projection.session_id
@@ -344,6 +355,10 @@ def valid(read, offered):
                 and set(read) == keys | {'target_ref'} and isinstance(read['target_ref'], str)
                 and len(read['target_ref']) <= 64)
     if source == 'descriptors':
+        if op == 'lipinski_thresholds':
+            return (offered.get('lipinski_thresholds') and set(read) == keys | {'subject'}
+                    and isinstance(read['subject'], str) and 0 < len(read['subject'].strip()) <= 100
+                    and len(positions) in (0, 2))
         if op == 'inspect_quantity':
             return (set(read) == keys | {'quantity', 'view'} and isinstance(read['quantity'], str)
                     and read['quantity'] == offered.get('related_quantity') and read['view'] in ('inference', 'value'))
@@ -413,7 +428,7 @@ def assessment_matches_question(read, question):
     return True
 
 
-def read_displayed(projection, read, *, subjects=None, pair_rows=None):
+def read_displayed(projection, read, *, subjects=None, pair_rows=None, rule_count=None):
     source = read['source']
     offered = catalog(projection).get(source) if projection.history else None
     query = projection.query.removesuffix(read['remaining']) if read['remaining'] else projection.query
@@ -578,6 +593,15 @@ def read_displayed(projection, read, *, subjects=None, pair_rows=None):
         return {'status': 'completed' if read['view'] == 'inference' else 'not_calculated',
                 'content': f'已有计算记录：{source_values}。本次未计算指定 pH 下的 logD。'
                            'logP 描述中性形式的分配，不能直接给出 logD，后者还取决于该 pH 下的离子化状态及各形式的分配。'}
+    if op == 'lipinski_thresholds':
+        from src.agent.planning.request_parsing import positive_intent_text
+        from .property_comparison import recorded_lipinski_check, record_property_reply
+        if rule_count not in (2, 'all') or read['subject'] not in positive_intent_text(query):
+            return {'status': 'partial', 'content': '请核对本次规则检查所指的候选。'}
+        reply = recorded_lipinski_check(context['batch_property_evidence'], positions, pair=rule_count == 2)
+        answer, update = record_property_reply(reply, {})
+        projection.entry.update(update)
+        return answer
     if op == 'assess_outcome':
         if not assessment_matches_question(read, query):
             return {'status': 'partial', 'content': '请核对希望判断的结局及其描述符依据。'}
