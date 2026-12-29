@@ -12,9 +12,6 @@ from src.web.routes.system_routes import setup_system_routes
 
 
 class FakeSupervisor:
-    def plan(self, **_kwargs):
-        return {"steps": [{"tool": "property_calculator"}] * 3}
-
     def run(self, **kwargs):
         return {
             "status": "succeeded",
@@ -38,7 +35,17 @@ def test_phase2_phase3_routes_are_available(tmp_path, monkeypatch):
     setup_agent_sessions(app)
     setup_task_routes(app)
     setup_system_routes(app)
-    setup_agent_workflow_routes(app, supervisor_factory=FakeSupervisor)
+    from src.agent.supervisor import SupervisorAgent
+    from tests.agent.test_supervisor_delegation import build_registry
+    from tests.agent.workflow_review_fixture import workflow_host
+
+    registry, tools = build_registry()
+    compiler = SupervisorAgent(tools=tools, tool_registry=registry)
+    host = workflow_host(
+        monkeypatch, lambda: compiler, "target_driven_design",
+        ["target_database_search", "llm_molecular_generator", "property_calculator",
+         "admet_predictor", "activity_predictor", "candidate_ranker"], endpoints=("plan", "run"))
+    setup_agent_workflow_routes(app, supervisor_factory=FakeSupervisor, application=host)
     client = TestClient(app, base_url="http://localhost")
     plan_response = client.post(
         "/api/agent/workflows/plan",
@@ -87,7 +94,7 @@ def test_phase2_phase3_routes_are_available(tmp_path, monkeypatch):
     workflow_response = client.post(
         "/api/agent/workflows/run",
         json={
-            "query": "credential-marker",
+            "query": "Design PDE5 drug-like molecules for credential-marker",
             "metadata": {"model_path": "C:/private/model.bin"},
         },
     )

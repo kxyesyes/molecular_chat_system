@@ -34,11 +34,12 @@ def test_http_workflow_captures_server_owner_outside_user_payload(tmp_path, monk
     monkeypatch.setattr(agent_workflow_routes, "get_task_manager", lambda: Manager())
     app = FastAPI()
     app.add_middleware(AgentSessionMiddleware, store=AgentSessionStore(tmp_path / "sessions.sqlite"))
-    agent_workflow_routes.setup_agent_workflow_routes(app, Supervisor)
+    from tests.agent.workflow_review_fixture import property_host
+    agent_workflow_routes.setup_agent_workflow_routes(app, Supervisor, application=property_host(monkeypatch))
     for _ in range(2):
         with TestClient(app, base_url="http://localhost") as client:
             response = client.post("/api/agent/workflows/run", json={
-                "query": "CCO", "metadata": {"session_id": "forged", "user_id": "forged"}})
+                "query": "Measure CCO", "metadata": {"session_id": "forged", "user_id": "forged"}})
             assert response.status_code == 200
     owners = [item.get("session_id") for item in received]
     assert all(owners) and owners[0] != owners[1]

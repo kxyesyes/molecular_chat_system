@@ -118,7 +118,9 @@ def test_default_app_factory_rag_workflow_api(tmp_path, monkeypatch, ready, lega
     api = FastAPI()
     from src.web.agent_session_config import setup_agent_sessions
     setup_agent_sessions(api)
-    setup_agent_workflow_routes(api, app._create_supervisor_agent)
+    from tests.agent.workflow_review_fixture import workflow_host
+    host = workflow_host(monkeypatch, app._create_supervisor_agent, "rag_search", ["rag_search"])
+    setup_agent_workflow_routes(api, application=host)
     try:
         with TestClient(api, base_url="http://localhost") as client:
             response = client.post("/api/agent/workflows/run", json={

@@ -488,12 +488,14 @@ async def test_background_workflow_retains_models_until_worker_finishes(tmp_path
     app = FastAPI()
     sessions = AgentSessionStore(tmp_path / 'sessions.sqlite')
     app.add_middleware(AgentSessionMiddleware, store=sessions)
-    agent_workflow_routes.setup_agent_workflow_routes(app, supervisor_factory=Supervisor, model_request_gate=gate)
+    from tests.agent.workflow_review_fixture import property_host
+    agent_workflow_routes.setup_agent_workflow_routes(
+        app, supervisor_factory=Supervisor, model_request_gate=gate, application=property_host(monkeypatch, gate))
     shutdown = None
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost') as client:
             response = await client.post('/api/agent/workflows/run', json={
-                'query': 'generate molecule', 'session_id': 'forged', 'user_id': 'forged',
+                'query': 'Measure CCO', 'session_id': 'forged', 'user_id': 'forged',
                 'owner_session_id': 'forged', 'metadata': {
                     'session_id': 'forged', 'user_id': 'forged', 'owner_session_id': 'forged',
                     'safe': 'kept',
@@ -511,7 +513,7 @@ async def test_background_workflow_retains_models_until_worker_finishes(tmp_path
             assert manager.store.finish(first_id, TaskStatus.CANCELED)
             assert manager.get(first_id).status is TaskStatus.CANCELED
             assert not manager._futures[first_id].done()
-            response = await client.post('/api/agent/workflows/run', json={'query': 'second molecule'})
+            response = await client.post('/api/agent/workflows/run', json={'query': 'Measure CCO again'})
             assert response.status_code == 200
             assert manager.store.get_agent_owner(response.json()['data']['task_id']) == owner
             if cancel_queued:

@@ -171,7 +171,10 @@ def test_workflow_http_envelope_does_not_promote_scientific_partial(tmp_path, mo
     app = FastAPI()
     from src.web.agent_session_config import setup_agent_sessions
     setup_agent_sessions(app)
-    agent_workflow_routes.setup_agent_workflow_routes(app, lambda: supervisor)
+    from tests.agent.workflow_review_fixture import workflow_host
+    host = workflow_host(monkeypatch, lambda: supervisor, "comprehensive_evaluation",
+                         ["property_calculator"], smiles=["CCO"])
+    agent_workflow_routes.setup_agent_workflow_routes(app, application=host)
     with TestClient(app, base_url="http://localhost") as client:
         response = client.post("/api/agent/workflows/run", json={
             "query": "evaluate CCO", "skill_name": "comprehensive_evaluation"})

@@ -690,12 +690,18 @@ def test_sync_tool_and_async_search_use_service_endpoint_and_close_client(retrie
 @pytest.mark.parametrize("use_agent", [False, True])
 def test_chat_rag_info_preserves_structured_provenance(retrieval_service, use_agent, tmp_path):
     from src.agent.persistence import SQLiteAgentStateStore
-    from tests.agent.pi_web_support import make_web_handler, run_web_turn
-    handler = make_web_handler([RAGSearchTool(retrieval_service)],
-                              SQLiteAgentStateStore(tmp_path / 'web.sqlite'))
-    complete, frames = run_web_turn(handler, "检索数据库中类似分子", [], 'owner',
+    from tests.agent.pi_web_support import KnowledgeReviewModel, make_web_handler, run_web_turn
+
+    query = "检索数据库中类似分子"
+    model = KnowledgeReviewModel({'route': 'local_lookup'})
+    store = SQLiteAgentStateStore(tmp_path / 'web.sqlite')
+    handler = make_web_handler([RAGSearchTool(retrieval_service)], store, model)
+    complete, frames = run_web_turn(handler, query, [], 'owner',
                                     enable_rag=True, enable_tools=use_agent, rag_count=2)
+    assert model.reviews == [dict(knowledge_request=query)] and not model.errors
     assert complete['status'] == 'completed', frames
+    calls = store.get_tool_executions(complete['trace_id'])
+    assert [call['tool_name'] for call in calls] == ['rag_search']
     info = next(message for message in frames if message["type"] == "rag_info")
     molecule = info["molecules"][0]
     assert molecule["smiles"] == "CCC"
@@ -779,7 +785,9 @@ def test_integrated_rag_workflow_preserves_registration_and_session_owner(
     monkeypatch.setattr(agent_workflow_routes, "get_task_manager", lambda: Manager())
     api = FastAPI()
     setup_agent_sessions(api)
-    agent_workflow_routes.setup_agent_workflow_routes(api, app._create_supervisor_agent)
+    from tests.agent.workflow_review_fixture import workflow_host
+    host = workflow_host(monkeypatch, app._create_supervisor_agent, "rag_search", ["rag_search"])
+    agent_workflow_routes.setup_agent_workflow_routes(api, application=host)
     try:
         with TestClient(api, base_url="http://localhost") as client:
             response = client.post("/api/agent/workflows/run", json={

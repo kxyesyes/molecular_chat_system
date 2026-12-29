@@ -439,13 +439,26 @@ def test_actual_app_static_plan_run_contracts_are_unchanged(actual_app, monkeypa
     async def run():
         manager = TaskManager(tmp_path / 'static-workflow.sqlite', max_workers=1)
         monkeypatch.setattr(agent_workflow_routes, 'get_task_manager', lambda: manager)
+        reviews = []
+
+        async def respond(body):
+            messages = body['messages']
+            assert 'Task: review_workflow_scope.' in str(messages[:-1])
+            user = json.loads(messages[-1]['content'])
+            assert user['original_message'] == payload['query']
+            assert user['skill_name'] == payload['skill_name']
+            reviews.append((user['endpoint'], user['verify']))
+            return chat_decision(json.dumps(dict(intent='execute', workflow='admet_assessment',
+                tools=['property_calculator', 'drug_likeness_assessment'], held=[], smiles=['CCO'])))
+
         try:
-            async with actual_app(mode=mode) as b:
+            async with actual_app(mode=mode, respond=respond) as b:
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=b.app.app),
                                              base_url='http://127.0.0.1') as client:
                     for route in ('plan', 'run'):
                         bad = await client.post('/api/agent/workflows/' + route, json={})
                         assert bad.status_code == 422 and bad.json()['code'] == 'QUERY_REQUIRED'
+                    assert not b.calls and not b.admission_calls
                     payload = {'query': '计算性质和类药性；SMILES: CCO', 'skill_name': 'admet_assessment'}
                     planned = await client.post('/api/agent/workflows/plan', json=payload)
                     assert planned.status_code == 200
@@ -464,7 +477,10 @@ def test_actual_app_static_plan_run_contracts_are_unchanged(actual_app, monkeypa
                     # the raw Supervisor result envelope.
                     assert record.status.value == 'succeeded'
                     assert b.app.model_request_gate._readers == 0
-                    assert not b.calls and not b.admission_calls
+                    # Only the two independent permissions per HTTP endpoint.
+                    # The compiled worker never opens a WebSocket or calls the model.
+                    assert reviews == [('plan', False), ('plan', True), ('run', False), ('run', True)]
+                    assert len(b.calls) == len(reviews) and not b.admission_calls and not b.protocol_errors
                     assert '/api/chat' not in {r.path for r in b.app.app.routes}
                     assert b.app.decision_runtime is not None
         finally:

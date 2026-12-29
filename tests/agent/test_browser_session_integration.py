@@ -22,6 +22,7 @@ import pytest
 
 from src.system.model_lifecycle import ModelRequestGate
 from src.task_runtime.models import TaskStatus
+from tests.agent.workflow_review_fixture import workflow_host
 
 
 @pytest.fixture
@@ -29,24 +30,35 @@ def anyio_backend():
     return "asyncio"
 
 
-def workflow_app(tmp_path, monkeypatch, *, gate=None, planner=None, factory_hook=None):
+def workflow_app(tmp_path, monkeypatch, *, gate=None, planner=None, factory_hook=None,
+                 report_tool="property_calculator"):
     registry, tools = build_registry()
     store = SQLiteAgentStateStore(tmp_path / "runs.sqlite")
     manager = TaskManager(tmp_path / "tasks.sqlite", max_workers=1)
     monkeypatch.setattr(agent_workflow_routes, "get_task_manager", lambda: manager)
     monkeypatch.setattr(task_routes, "get_task_manager", lambda: manager)
 
-    def supervisor():
-        if factory_hook:
-            factory_hook()
+    def compiler():
         return SupervisorAgent(
             tools=tools, planner=planner, state_store=store,
             tool_registry=registry, specialists=build_default_specialists(),
         )
 
+    def supervisor():
+        if factory_hook:
+            factory_hook()
+        return compiler()
+
+    if planner is None:
+        host = workflow_host(monkeypatch, compiler, "target_driven_design", [
+            "target_database_search", "llm_molecular_generator", "property_calculator",
+            "admet_predictor", "activity_predictor", "candidate_ranker"], gate=gate)
+    else:
+        host = workflow_host(monkeypatch, compiler, "comprehensive_evaluation",
+                             [report_tool], smiles=["CCO"], gate=gate)
     app = FastAPI()
     setup_agent_sessions(app)
-    agent_workflow_routes.setup_agent_workflow_routes(app, supervisor, gate)
+    agent_workflow_routes.setup_agent_workflow_routes(app, supervisor, gate, application=host)
     task_routes.setup_task_routes(app)
     return app, manager, registry, tools, store
 
@@ -116,7 +128,8 @@ async def test_http_adapter_timeout_retains_gate_until_physical_worker_exit(tmp_
 
     gate = ModelRequestGate()
     started, release = threading.Event(), threading.Event()
-    app, manager, registry, tools, _ = workflow_app(tmp_path, monkeypatch, gate=gate, planner=Planner())
+    app, manager, registry, tools, _ = workflow_app(
+        tmp_path, monkeypatch, gate=gate, planner=Planner(), report_tool=name)
     tool = tools[name]
     invoke = tool.execute
 
@@ -297,7 +310,9 @@ def test_browser_owner_reaches_task_and_run_with_scoped_replay(tmp_path, monkeyp
 
     app = FastAPI()
     setup_agent_sessions(app)
-    agent_workflow_routes.setup_agent_workflow_routes(app, supervisor)
+    host = workflow_host(monkeypatch, supervisor, "comprehensive_evaluation",
+                         ["property_calculator"], smiles=["CCO"])
+    agent_workflow_routes.setup_agent_workflow_routes(app, supervisor, application=host)
     task_routes.setup_task_routes(app)
     payload = {
         "query": "CCO", "skill_name": "comprehensive_evaluation",
@@ -365,9 +380,21 @@ async def test_http_routing_timeout_retains_model_until_provider_exits(tmp_path,
     gate = ModelRequestGate()
     app = FastAPI()
     setup_agent_sessions(app)
-    agent_workflow_routes.setup_agent_workflow_routes(
-        app, lambda: SupervisorAgent(tools={}, llm=model), gate,
-    )
+    registry, tools = build_registry()
+
+    def compiler():
+        return SupervisorAgent(tools=tools, tool_registry=registry)
+
+    def initialize_worker():
+        # An embedded worker can still use a synchronous model during allocation.
+        # Keep the real legacy router and its bounded worker under the task lease.
+        worker = SupervisorAgent(tools={}, llm=model)
+        worker.skill_router.route("Evaluate CCO pIC50 and ADMET", llm=model)
+        return worker
+
+    host = workflow_host(monkeypatch, compiler, "comprehensive_evaluation",
+                         ["activity_predictor", "admet_predictor"], smiles=["CCO"], gate=gate)
+    agent_workflow_routes.setup_agent_workflow_routes(app, initialize_worker, gate, application=host)
     application = MolecularChatApp.__new__(MolecularChatApp)
     application.model_request_gate = gate
     application._llm_watch_task = None
@@ -402,3 +429,4 @@ async def test_http_routing_timeout_retains_model_until_provider_exits(tmp_path,
         if closing:
             await asyncio.wait_for(closing, 3)
         await asyncio.to_thread(manager.executor.shutdown, wait=True)
+        registry.close()
