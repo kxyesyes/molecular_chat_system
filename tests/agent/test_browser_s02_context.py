@@ -140,10 +140,10 @@ def test_invalid_smiles_correction_recovers_only_immediate_property_task(tmp_pat
 
 
 def test_correction_with_new_instruction_never_overrides_it_with_old_task(tmp_path):
-    from src.web.property_comparison import corrected_property_query
-    history = [{"user": "计算 SMILES C1CC 的性质", "agent_used": False}]
+    from src.web.property_comparison import property_correction
+    previous = dict(agent_used=False, rejected_property=dict(operation="计算 SMILES C1CC 的性质"))
     query = "更正为 CCO，不要计算性质，只解释结构。"
-    assert corrected_property_query(query, history) == query
+    assert property_correction(query, previous) is None
 
 
 def test_named_comparison_does_not_relabel_an_unrelated_previous_molecule(tmp_path):
@@ -250,9 +250,10 @@ def test_review_negated_name_case_through_native_chat_turns(tmp_path):
     "Explain molecular properties of SMILES C1CC without calculating them.",
 ])
 def test_correction_does_not_recover_mixed_unsupported_or_negated_operation(prior):
-    from src.web.property_comparison import corrected_property_query
+    from src.web.property_comparison import property_correction
     query = f"更正为 {ASPIRIN}，请继续。"
-    assert corrected_property_query(query, [{"user": prior, "agent_used": False}]) == query
+    previous = dict(agent_used=False, rejected_property=dict(operation=prior))
+    assert property_correction(query, previous) is None
 
 
 @pytest.mark.parametrize("prior", [
@@ -262,6 +263,8 @@ def test_correction_does_not_recover_mixed_unsupported_or_negated_operation(prio
     "Calculate molecular weight and logP for SMILES C1CC.",
 ])
 def test_correction_recovers_positive_pure_property_intent(prior):
-    from src.web.property_comparison import corrected_property_query
+    from src.web.property_comparison import property_correction
     query = f"更正为 {ASPIRIN}，请继续。"
-    assert corrected_property_query(query, [{"user": prior, "agent_used": False}]) == prior.replace("C1CC", ASPIRIN)
+    previous = dict(agent_used=False, rejected_property=dict(operation=prior))
+    # A sentence-final period after an English SMILES label is not a disconnected component.
+    assert property_correction(query, previous).plan.original_query == prior.removesuffix(".").replace("C1CC", ASPIRIN)

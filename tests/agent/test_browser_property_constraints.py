@@ -11,16 +11,16 @@ from tests.agent.test_lead_optimization_verifier import _payload
     '不要计算这个分子的分子量是多少？',
 ])
 def test_contextual_property_request_does_not_discard_other_intent(query):
-    from src.web.property_comparison import contextual_property_query
+    from src.web.web_business import WebTurnProjection
     evidence = {'session_id': 's', 'trace_id': 't', 'evidence_id': 'e', 'canonical_smiles': 'CCO'}
-    assert contextual_property_query(query, [{'agent_used': True, 'property_evidence': evidence}], 's') == query
+    assert WebTurnProjection(query, 's', [{'agent_used': True, 'property_evidence': evidence}]).execution_query() == query
 
 
 def test_contextual_property_request_rejects_foreign_session():
-    from src.web.property_comparison import contextual_property_query
+    from src.web.web_business import WebTurnProjection
     query = '这个分子的分子量是多少？'
     evidence = {'session_id': 'other', 'trace_id': 't', 'evidence_id': 'e', 'canonical_smiles': 'CCO'}
-    assert contextual_property_query(query, [{'agent_used': True, 'property_evidence': evidence}], 's') == query
+    assert WebTurnProjection(query, 's', [{'agent_used': True, 'property_evidence': evidence}]).execution_query() == query
 
 
 @pytest.mark.parametrize('smiles', ['CCO', 'CC(=O)Oc1ccccc1C(=O)O'])
@@ -30,18 +30,12 @@ def test_contextual_property_request_rejects_foreign_session():
     '它是否满足 Lipinski 规则？',
     '请判断该分子是否符合 Lipinski 五规则。',
 ])
-def test_contextual_lipinski_followup_uses_verified_prior_molecule(smiles, query):
-    from src.web.property_comparison import contextual_property_query
-    from src.web.scientific_obligations import ScientificObligationCompiler
-    evidence = {'session_id': 's', 'trace_id': 't', 'evidence_id': 'e', 'canonical_smiles': smiles}
-    history = [{'agent_used': True, 'property_evidence': evidence}]
-    resolved = contextual_property_query(query, history, 's')
-    plan = ScientificObligationCompiler().compile(resolved)
-    assert plan.status == 'ready'
-    assert plan.smiles == smiles
-    assert 'drug_likeness_assessment' in plan.required_tools
-    assert contextual_property_query(query, history, 'other') == query
-    assert contextual_property_query(query + '另外预测活性。', history, 's') == query + '另外预测活性。'
+def test_contextual_lipinski_is_not_authorized_by_phrasing_alone(smiles, query):
+    from src.web.web_business import WebTurnProjection
+    history = [_single(smiles)]
+    assert WebTurnProjection(query, 's', history).execution_query() == query
+    assert WebTurnProjection(query, 'other', history).execution_query() == query
+    assert WebTurnProjection(query + '另外预测活性。', 's', history).execution_query() == query + '另外预测活性。'
 
 
 def test_drug_likeness_result_preserves_only_verified_single_molecule():
@@ -66,9 +60,7 @@ def test_drug_likeness_result_preserves_only_verified_single_molecule():
 
 
 def test_batch_lipinski_followup_uses_verified_previous_result():
-    from src.web.property_comparison import (
-        accepted_batch_property_evidence, batch_lipinski_followup, recorded_descriptor,
-    )
+    from src.web.property_comparison import accepted_batch_property_evidence
     query = '比较 CCO 和 CCN 的分子量、LogP、HBA 和 HBD。'
     result = _generation_result()
     result['tool_result_sequence'] = [result['tool_result_sequence'][1]]
@@ -78,25 +70,26 @@ def test_batch_lipinski_followup_uses_verified_previous_result():
     evidence = accepted_batch_property_evidence(result, query, 's')
     history = [{'agent_used': True, 'batch_property_evidence': evidence}]
     followup = '根据刚才的结果，分别判断这两个分子是否符合 Lipinski 五规则。'
-    view = batch_lipinski_followup(followup, history, 's')
+    view, _ = _batch_view(followup, history, 's')
     assert view['status'] == 'completed'
     assert 'CCO' in view['content'] and 'CCN' in view['content']
     assert '未超过' in view['content'] and '生物利用度' in view['content']
-    assert batch_lipinski_followup(followup, history, 'other')['status'] == 'not_calculated'
-    assert batch_lipinski_followup(followup + '另外预测活性。', history, 's') is None
+    foreign, entry = _batch_view(followup, history, 'other')
+    assert foreign['status'] == 'partial' and 'CCO' not in foreign['content'] and 'descriptor_carry' not in entry
     evidence['rows'].append(dict(evidence['rows'][0], smiles='CCC'))
-    mismatch = batch_lipinski_followup(followup, history, 's')
-    assert mismatch['status'] == 'not_calculated' and 'SMILES' in mismatch['content']
-    assert mismatch['pending'] == evidence
-    selected = recorded_descriptor('第二个的 logP 多少？', history, 's')['history_update']
-    assert batch_lipinski_followup(followup, [selected], 's')['pending'] == evidence
-    assert 'pending' not in batch_lipinski_followup(followup, [selected], 'foreign')
+    mismatch, entry = _batch_view(followup, history, 's', row_scope='pair')
+    assert mismatch['status'] == 'partial' and 'SMILES' in mismatch['content']
+    assert entry['descriptor_carry']['batch_property_evidence'] == evidence
+    reply, selected = _batch_view('第二个的 logP 多少？', history, 's', 'values', positions=[2], fields=['logp'])
+    assert reply['status'] == 'completed'
+    assert 'pending_descriptor_read' in _batch_view(followup, [selected], 's', row_scope='pair')[1]
+    assert 'pending_descriptor_read' not in _batch_view(followup, [selected], 'foreign', row_scope='pair')[1]
 
 
 def test_descriptor_reference_matches_the_rendered_table_when_tool_rows_are_reordered():
     from types import SimpleNamespace
     from src.web.decision_chat import scientific_display_answer
-    from src.web.property_comparison import accepted_batch_property_evidence, recorded_descriptor
+    from src.web.property_comparison import accepted_batch_property_evidence
 
     result = _generation_result()
     observation = result['tool_result_sequence'][1]
@@ -108,9 +101,9 @@ def test_descriptor_reference_matches_the_rendered_table_when_tool_rows_are_reor
         status=SimpleNamespace(value='succeeded'), data=rows)], concise=True, metrics=['mw'])
     assert rendered.index('CCN') < rendered.index('CCO')
     record = accepted_batch_property_evidence(result, '比较 CCO 和 CCN 的分子量。', 's')
-    selected = recorded_descriptor('帮我看一下第一行。', [{'batch_property_evidence': record,
-                                   'descriptor_metric': 'molecular_weight'}], 's')
-    assert selected['history_update']['property_evidence']['canonical_smiles'] == 'CCN'
+    reply, selected = _batch_view('帮我看一下第一行。', [{'batch_property_evidence': record,
+        'descriptor_metric': 'molecular_weight'}], 's', 'values', positions=[1], fields=['molecular_weight'])
+    assert reply['status'] == 'completed' and selected['property_evidence']['canonical_smiles'] == 'CCN'
 
 
 @pytest.mark.parametrize('has_raw', [True, False])
@@ -142,65 +135,72 @@ def test_batch_property_followup_reuses_evidence_after_lipinski(has_raw):
 
 
 def test_compare_entire_batch_after_courtesy_without_changing_row_order():
-    from src.web.property_comparison import batch_property_followup
     rows = [{'smiles': s, 'logp': p} for s, p in [('CCC', 1.4163), ('CCN', -0.03499), ('CCO', -0.0014)]]
     batch = {'session_id': 'owner', 'trace_id': 'batch', 'evidence_id': 'e', 'rows': rows}
     previous = [{'descriptor_carry': {'batch_property_evidence': batch, 'batch_property_evidence_reused': True}}]
     query = '这批分子，哪个 logP 最低？'
-    answer, update = batch_property_followup(query, previous, 'owner')
-    assert answer['status'] == 'completed' and '`CCN` 的 LogP 最低' in answer['content']
+    proposed = dict(field='logp', row_scope='all', include_values=True)
+    unverified, _ = _batch_view(query, previous, 'owner', 'lowest', **proposed)
+    assert unverified['status'] == 'partial' and unverified['awaiting_read_clarification']
+    answer, update = _batch_view(query, previous, 'owner', 'lowest', **proposed,
+                                 reviewed_column=('lowest', 'logp'))
+    assert answer['status'] == 'completed' and '最低（按显示值）：第 2 项 CCN' in answer['content']
     assert answer['content'].index('CCC') < answer['content'].index('CCN') < answer['content'].index('CCO')
-    assert update['batch_property_evidence'] == batch
-    foreign, _ = batch_property_followup(query, previous, 'other')
+    assert update['descriptor_carry']['batch_property_evidence'] == batch
+    assert 'batch_property_evidence_reused' not in update['descriptor_carry']
+    assert previous[0]['descriptor_carry']['batch_property_evidence_reused'] is True
+    foreign, _ = _batch_view(query, previous, 'other', 'lowest', **proposed,
+                             reviewed_column=('lowest', 'logp'))
     assert foreign['status'] == 'not_calculated' and 'CCN' not in foreign['content']
 
 
 def test_batch_ordinals_cover_all_supported_rows_and_reject_missing_row():
-    from src.web.property_comparison import recorded_descriptor
     rows = [{'smiles': 'C' * i, 'logp': i / 10} for i in range(1, 17)]
     batch = {'session_id': 's', 'trace_id': 't', 'evidence_id': 'e', 'rows': rows}
     history = [{'agent_used': True, 'batch_property_evidence': batch, 'descriptor_metric': 'logp'}]
-    chosen = recorded_descriptor('那第十六个呢？', history, 's')
-    assert chosen['history_update']['property_evidence']['canonical_smiles'] == rows[-1]['smiles']
-    corrected = recorded_descriptor('不好意思，其实我想看的是第一行。', [chosen['history_update']], 's')
-    assert corrected['history_update']['property_evidence']['canonical_smiles'] == rows[0]['smiles']
+    _, chosen = _key_reply('那第十六个呢？', history)
+    assert chosen['property_evidence']['canonical_smiles'] == rows[-1]['smiles']
+    _, corrected = _key_reply('不好意思，其实我想看的是第一行。', [chosen])
+    assert corrected['property_evidence']['canonical_smiles'] == rows[0]['smiles']
     for reply, pos in [('下一行', 2), ('最后一行', 16), ('上一行', 15), ('看第8行', 8)]:
-        corrected = recorded_descriptor(reply, [corrected['history_update']], 's')
-        assert corrected['history_update']['property_evidence']['canonical_smiles'] == rows[pos - 1]['smiles']
-    assert recorded_descriptor('看第8行，再算 CCC', history, 's') is None
-    invalid = recorded_descriptor('那第17个呢？', [chosen['history_update']], 's')
+        _, corrected = _key_reply(reply, [corrected])
+        assert corrected['property_evidence']['canonical_smiles'] == rows[pos - 1]['smiles']
+    assert _key_reply('看第8行，再算 CCC', history)[0] is None
+    invalid, entry = _key_reply('那第17个呢？', [chosen])
     assert invalid['status'] == 'not_calculated'
-    assert invalid['history_update']['property_evidence'] == chosen['history_update']['property_evidence']
+    assert entry['descriptor_carry']['property_evidence'] == chosen['property_evidence']
 
 
-def test_other_descriptor_row_requires_a_unique_alternative_in_this_session():
-    from src.web.property_comparison import recorded_descriptor
-
+def test_other_descriptor_row_requires_a_unique_alternative_in_this_session(tmp_path):
     rows = [{'smiles': 'CCO', 'logp': -0.001}, {'smiles': 'CCC', 'logp': 1.416}]
     batch = {'session_id': 's', 'trace_id': 't', 'evidence_id': 'e', 'rows': rows}
     history = [{'batch_property_evidence': batch, 'descriptor_metric': 'logp'}]
     query = '那另一个呢？'
-    assert recorded_descriptor(query, history, 's')['status'] == 'not_calculated'
-    selected = recorded_descriptor('第二行', history, 's')['history_update']
-    for phrase in (query, '刚才那两个里，另一个呢？', '另一个的情况呢？', '剩下那个呢？',
-                   '另一个分子的 logP 多少？'):
-        answer = recorded_descriptor(phrase, [selected], 's')
+    assert _key_reply(query, history)[0]['status'] == 'not_calculated'
+    _, selected = _key_reply('第二行', history)
+    for phrase in (query, '刚才那两个里，另一个呢？', '另一个的情况呢？', '剩下那个呢？'):
+        answer, _ = _key_reply(phrase, [selected])
         assert answer['status'] == 'completed' and 'CCO' in answer['content']
         assert 'CCC' not in answer['content']
-    assert recorded_descriptor(query, [selected], 'foreign') is None
-    assert recorded_descriptor('另一个呢？另外预测活性。', [selected], 's') is None
+    read = dict(source='descriptors', operation='values', fields=['logp'], positions=[1], remaining='', row_ref='另一个')
+    review = dict(intent='read', position=1, row_ref='另一个', remaining='')
+    answer, calls, _ = _run_read(tmp_path, [selected], '另一个分子的 logP 多少？', read, review)
+    assert answer['status'] == 'completed' and 'CCO' in answer['content'] and 'CCC' not in answer['content']
+    assert not calls
+    assert _key_reply(query, [selected], 'foreign')[0] is None
+    assert _key_reply('另一个呢？另外预测活性。', [selected])[0] is None
     for size in (1, 3):
         available = (rows + [{'smiles': 'CCN', 'logp': -0.035}])[:size]
         history = [{'batch_property_evidence': {**batch, 'rows': available}, 'descriptor_metric': 'logp'}]
-        selected = recorded_descriptor('第一行', history, 's')['history_update']
-        unclear = recorded_descriptor(query, [selected], 's')
+        _, selected = _key_reply('第一行', history)
+        unclear, entry = _key_reply(query, [selected])
         assert unclear['status'] == 'not_calculated' and '序号' in unclear['content']
-        assert unclear['history_update']['property_evidence'] == selected['property_evidence']
+        assert entry['descriptor_carry']['property_evidence'] == selected['property_evidence']
 
 
 def test_batch_lipinski_does_not_trust_incomplete_or_rounded_evidence():
     from copy import deepcopy
-    from src.web.property_comparison import accepted_batch_property_evidence, batch_lipinski_followup
+    from src.web.property_comparison import accepted_batch_property_evidence
     query = '比较 CCO 和 CCN 的分子量、LogP、HBA 和 HBD。'
     result = _generation_result()
     result['tool_result_sequence'] = [result['tool_result_sequence'][1]]
@@ -208,7 +208,7 @@ def test_batch_lipinski_does_not_trust_incomplete_or_rounded_evidence():
     rows[0]['properties'].update(molecular_weight=500.0, hba=1, hbd=1)
     rows[1]['properties'].update(hba=1, hbd=1)
     evidence = accepted_batch_property_evidence(result, query, 's')
-    view = batch_lipinski_followup('根据刚才的结果，分别判断这两个分子是否符合 Lipinski 五规则。',
+    view, _ = _batch_view('根据刚才的结果，分别判断这两个分子是否符合 Lipinski 五规则。',
                                    [{'agent_used': True, 'batch_property_evidence': evidence}], 's')
     assert view['status'] == 'partial' and '舍入' in view['content']
     bad = deepcopy(result)
@@ -220,22 +220,23 @@ def test_batch_lipinski_does_not_trust_incomplete_or_rounded_evidence():
 
 
 def test_lipinski_clarification_does_not_use_foreign_or_out_of_range_selection():
-    from src.web.property_comparison import batch_lipinski_followup
+    from src.web.displayed_science import resume_descriptor_read
+    from src.web.web_business import WebTurnProjection
     pending = {'session_id': 's', 'trace_id': 't', 'evidence_id': 'e',
                'rows': [{'smiles': value, 'molecular_weight': 46.0, 'logp': 1.0, 'hba': 1, 'hbd': 1}
                         for value in ('CCO', 'CCN', 'CCC')]}
-    history = [{'batch_lipinski_pending': pending}]
-    assert batch_lipinski_followup('前两个。', history, 'other')['status'] == 'not_calculated'
-    invalid = batch_lipinski_followup('第一个和第四个。', history, 's')
-    assert invalid['status'] == 'not_calculated' and invalid['pending'] == pending
-    assert batch_lipinski_followup('前两个，另外预测活性。', history, 's') is None
-    unknown = batch_lipinski_followup('CCO 和 CCF。', history, 's')
-    assert unknown['status'] == 'not_calculated' and unknown['pending'] == pending
-    assert batch_lipinski_followup('CCO 和 CCC，另外预测活性。', history, 's') is None
+    history = _pending_pair(pending)
+    assert resume_descriptor_read(WebTurnProjection('前两个。', 'other', history)) is None
+    for reply in ('第一个和第四个。', '第 1、1 项。', '第 1、3、1 项。', '第 3、4 项。', 'CCO 和 CCF。'):
+        view = WebTurnProjection(reply, 's', history)
+        assert resume_descriptor_read(view)['status'] == 'partial'
+        assert view.entry['pending_descriptor_read'] == history[0]['pending_descriptor_read']
+    for reply in ('除了第2项', '前两个，另外预测活性。', 'CCO 和 CCC，另外预测活性。'):
+        assert resume_descriptor_read(WebTurnProjection(reply, 's', history)) is None
 
 
 def test_batch_lipinski_raw_precision_is_checked_per_descriptor():
-    from src.web.property_comparison import accepted_batch_property_evidence, batch_lipinski_followup
+    from src.web.property_comparison import accepted_batch_property_evidence
     from src.agent.tools.drug_likeness_assessment import DrugLikenessAssessment
 
     result = _generation_result()
@@ -248,7 +249,7 @@ def test_batch_lipinski_raw_precision_is_checked_per_descriptor():
             row['raw_properties']['logp'] = 5.0001
     evidence = accepted_batch_property_evidence(result, '比较 CCO 和 CCN 的性质。', 's')
     followup = '分别判断这两个分子是否符合 Lipinski 五规则。'
-    readback = batch_lipinski_followup(followup, [dict(agent_used=True, batch_property_evidence=evidence)], 's')
+    readback, _ = _batch_view(followup, [dict(agent_used=True, batch_property_evidence=evidence)], 's')
     assert readback['status'] == 'partial'
     assert '舍入' in next(line for line in readback['content'].splitlines() if 'CCO' in line)
     assert '超过 1 项阈值' in next(line for line in readback['content'].splitlines() if 'CCN' in line)
@@ -416,3 +417,82 @@ def test_failed_baseline_does_not_support_relative_improvement(failure):
     payload["outputs"]["baseline"][0].update(failure)
     result = LeadOptimizationVerifier().execute(payload)
     assert result["data"]["status"] == "unverified"
+
+
+def _single(smiles='CCO', owner='s'):
+    from src.agent.tools.property_calculator import PropertyCalculator
+    values = PropertyCalculator().calculate_properties(smiles)
+    return {'agent_used': True, 'property_evidence': {
+        'session_id': owner, 'trace_id': 't', 'evidence_id': 'e', 'canonical_smiles': smiles,
+        'molecular_weight': values['molecular_weight'], 'logp': values['logp']}}
+
+
+def _run_read(tmp_path, history, question, *reads, owner='s', enabled=True):
+    from tests.agent.test_result_readback import ReadModel
+    from tests.agent.pi_web_support import make_web_handler, run_web_turn
+    from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
+    from src.agent.tools.drug_likeness_assessment import DrugLikenessAssessment
+    from tests.agent.test_browser_s02_context import RecordingProperties
+
+    model = ReadModel(*reads)
+    props = RecordingProperties()
+    handler = make_web_handler([props, DrugLikenessAssessment()], SQLiteAgentStateStore(tmp_path / 'rule.sqlite'), model)
+    result, frames = run_web_turn(handler, question, history, owner, enable_tools=enabled)
+    calls = [item for frame in frames for item in frame.get('tool_result_sequence', [])]
+    assert props.calls == [item['data'][0]['smiles'] for item in calls if item['tool_name'] == 'property_calculator']
+    return result, calls, model
+
+
+def _batch_view(query, history, owner, operation='lipinski', **options):
+    from src.web.displayed_science import read_displayed
+    from src.web.web_business import WebTurnProjection
+    view = WebTurnProjection(query, owner, history)
+    read = dict(source='descriptors', scope='existing', operation=operation, positions=options.pop('positions', []), remaining='', **options)
+    return read_displayed(view, read), view.entry
+
+
+def _pending_pair(batch):
+    reply, entry = _batch_view('请用表里的数据判断这两个分子的五规则。',
+                               [dict(agent_used=True, batch_property_evidence=batch)], 's', row_scope='pair')
+    assert reply['status'] == 'partial' and 'pending_descriptor_read' in entry
+    return [entry]
+
+
+def _key_reply(query, history, owner='s'):
+    from src.web.displayed_science import resume_descriptor_read
+    from src.web.web_business import WebTurnProjection
+    view = WebTurnProjection(query, owner, history)
+    return resume_descriptor_read(view, allow_previous_field=True), view.entry
+
+
+def _rule_read(question=None, position=1):
+    read = dict(source='descriptors', operation='lipinski', positions=[position], remaining='')
+    if question:
+        read['fill_ref'] = question
+    return read
+
+
+@pytest.mark.parametrize('question', [
+    '根据刚才的结果，这个分子是否符合 Lipinski 五规则？如果还缺少指标，请先计算再判断。',
+    '漏的那几栏请补齐，再看它过不过五规则。',
+    'Would this one break the rule of five? Fill in the gaps as needed.',
+    '你能给它过一遍口服药那四关吗？缺项就补算。',
+])
+def test_pi_completes_missing_lipinski_once_and_reuses_the_verified_values(tmp_path, question):
+    import json
+    history = [_single()]
+    result, calls, model = _run_read(tmp_path, history, question, _rule_read(question),
+                                      dict(scope='fill', operation='lipinski'))
+    assert result['status'] == 'completed', result['content']
+    assert len(model.calls) == 2
+    options = json.loads(model.calls[0][-1]['content'])['complete_descriptor']
+    assert options.pop('position') == 1
+    assert 'lipinski' in options.get('operations', [options.get('operation')])
+    assert json.loads(model.calls[1][-1]['content']) == {
+        'review_missing_descriptors': question, 'available_completion': options,
+        'work_clauses': json.loads(model.calls[0][-1]['content'])['work_clauses']}
+    assert [item['tool_name'] for item in calls] == ['drug_likeness_assessment']
+    assert calls[0]['data'][0]['smiles'] == 'CCO'
+    again, calls, _ = _run_read(tmp_path, history, question, _rule_read(question))
+    assert not calls and again['status'] == 'completed', (again, history)
+    assert '四项均未超过阈值' in again['content'] and 'CCO' in again['content']

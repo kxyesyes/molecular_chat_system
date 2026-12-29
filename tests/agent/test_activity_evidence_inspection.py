@@ -453,11 +453,12 @@ def test_named_batch_anchor_can_select_older_result_without_reprediction(tmp_pat
 
 
 def test_named_readback_leaves_new_work_and_implicit_references_to_the_current_turn():
-    from src.agent.evidence_followup import named_activity_readback
+    from src.web.result_readback import named_activity_table
 
-    for query in ('那它呢？', NAMED_BATCH + '再预测 CCC 对 BuChE 的活性。',
-                  '回到刚才那批 BuChE 活性预测，重新预测所有分子。'):
-        assert named_activity_readback(query, [], SESSION) is None
+    history = [dict(activity_evidence=accepted_snapshot(), activity_display_order=['CCN', 'CCO'])]
+    for query in ('那它呢？', NAMED_BATCH + '再预测 CCC 对 BuChE 的活性。'):
+        table, error = named_activity_table(query, UNIQUE_BATCH, history, SESSION)
+        assert table is None and error
 
 
 CONVERT = '把刚才预测的 pIC50 换算为 IC50（nM），并说明结果代表什么。'
@@ -1080,3 +1081,6 @@ def read_inspection(query, history, **options):
     projection = WebTurnProjection(query, SESSION, history)
     view = read_displayed(projection, inspection(**options))
     return {**projection.entry, **view}
+
+
+UNIQUE_BATCH = dict(scope='unique', reference='回到刚才那批 BuChE 活性预测')

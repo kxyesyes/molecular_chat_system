@@ -164,13 +164,21 @@ def test_excluded_candidate_is_never_sent_to_prediction(query):
 
 
 def test_lipinski_followup_counts_backwards_from_the_current_display():
-    from src.web.property_comparison import referenced_descriptor_row
+    from src.web.property_rows import descriptor_completion_subject
+    from src.web.result_readback import descriptor_work_offer
     from src.web.scientific_obligations import ScientificObligationCompiler
 
-    rows = [{'smiles': s} for s in ('CCO', 'CCN', 'CCC', 'CCCC')]
+    order = ['CCO', 'CCN', 'CCC', 'CCCC']
+    context = {'batch_property_evidence': {'session_id': 'owner', 'evidence_id': 'batch',
+                                           'rows': [{'smiles': s} for s in order]}}
     query = '检查倒数第二个分子的 Lipinski 规则。'
-    row = referenced_descriptor_row(query, {'batch_property_evidence': {'rows': rows}})
-    plan = ScientificObligationCompiler().compile(f"{query}\nSMILES: {row['smiles']}")
+    offer = descriptor_work_offer(query, {'rows': order}, context, card=False)
+    assert offer['complete_descriptor']['operations'] == ['values', 'lipinski']
+    assert offer['complete_descriptor']['position'] == 3
+    position = offer['complete_descriptor']['position']
+    assert descriptor_completion_subject(context, position, 'other') is None
+    smiles = descriptor_completion_subject(context, position, 'owner')
+    plan = ScientificObligationCompiler().compile_bound_descriptors(query, 'drug_likeness_assessment', [smiles])
     assert plan.status == 'ready' and plan.smiles == 'CCC'
 
 

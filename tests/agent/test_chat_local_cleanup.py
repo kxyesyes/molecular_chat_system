@@ -186,13 +186,18 @@ def test_read_back_a_named_molecules_descriptor_without_recalculation(tmp_path):
 
 
 def test_descriptor_readback_does_not_cross_sessions_or_consume_a_new_operation():
-    from src.web.property_comparison import recorded_descriptor
+    from src.web.web_business import WebTurnProjection
+    from src.web.displayed_science import read_displayed, resume_descriptor_read
     history = [{'property_evidence': {'session_id': 'owner', 'trace_id': 'trace', 'evidence_id': 'record',
                 'canonical_smiles': 'CCO', 'logp': 0.0}}]
     question = '它的 logP 是多少？'
-    assert recorded_descriptor(question, history, 'other')['status'] == 'not_calculated'
-    assert recorded_descriptor(question + '再预测 ADMET。', history, 'owner') is None
-    assert '0.000' in recorded_descriptor(question, history, 'owner')['content']
+    read = dict(source='descriptors', operation='values', fields=['logp'], decimal_places=3,
+                positions=[1], scope='existing', remaining='')
+    other = read_displayed(WebTurnProjection(question, 'other', history), read)
+    assert other['status'] != 'completed' and 'CCO' not in other['content']
+    mixed = WebTurnProjection(question + '再预测 ADMET。', 'owner', history)
+    assert resume_descriptor_read(mixed, allow_previous_field=True) is None
+    assert '0.000' in read_displayed(WebTurnProjection(question, 'owner', history), read)['content']
 
 
 def test_repeat_previous_descriptor_calculation_without_intermediate_readback(tmp_path):

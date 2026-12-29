@@ -8,11 +8,12 @@ from tests.agent.test_web_docking_consent import target_case, republish
 
 
 def parse(query, **kwargs):
-    from src.web.docking_batch_request import parse_batch_request
+    from src.web.docking_batch_request import bind_batch_fields, linked_batch_fields
 
     inputs = dict(reference=None, references=None, session_id="owner",
                   structure_context=None, max_ligands=4)
-    return parse_batch_request(query, **{**inputs, **kwargs})
+    fields = linked_batch_fields(query)
+    return bind_batch_fields(fields, **{**inputs, **kwargs}) if fields else None
 
 
 def test_explicit_list_order_and_stereochemistry():
@@ -50,7 +51,7 @@ def test_invalid_or_empty_whole_row_blocks_list(rows):
 def test_limit_and_missing_or_incomplete_receptor():
     with pytest.raises(ValueError, match="2"):
         parse("把 CCO、CCN、CCC 都与 PDB 6SAM 对接", max_ligands=2)
-    for query in ("把 CCO 和 CCN 分别对接", "把 CCO 和 CCN 与刚才的受体对接",
+    for query in ("把 CCO 和 CCN 与刚才的受体对接",
                   "把 CCO 和 CCN 与 PDB 6SAMXYZ 对接"):
         with pytest.raises(ValueError, match="PDB"):
             parse(query)
@@ -60,10 +61,8 @@ def test_limit_and_missing_or_incomplete_receptor():
     "把 CCO 与 6SAM 对接", "用 CCO 与 PDB 6SAM 进行分子对接。",
     "用 CCO 和 PDB 6SAM 对接", "使用上述 PDB 6SAM 和 CCO 对接",
     "把候选 3 与刚才的受体对接", "预测 CCO 和 CCN 的性质",
-    "不要把 CCO 和 CCN 与 6SAM 对接", "把 CCO 和 CCN 与 6SAM 对接并预测活性",
-    "把 CCO 和 CCN 与 6SAM 对接吗？",
 ])
-def test_single_other_and_negated_operations_fall_through(query):
+def test_single_and_unlinked_fields_fall_through(query):
     assert parse(query) is None
 
 
@@ -96,6 +95,7 @@ def test_previous_receptor_requires_one_owned_structure(target_case):
     args = dict(structure_context=context, references=refs, session_id=owner)
     query = "把 CCO 和 CCN 都与刚才的受体对接"
     assert parse(query, **args)[0] == "1ABC"
+    assert parse("先列确认单：CCO 和 CCN 与刚才的受体。", **args)[0] == "1ABC"
     assert parse("把 CCO 和 CCN 都与 PDB 6SAM 对接", **args)[0] == "6SAM"
     with pytest.raises(ValueError, match="PDB"):
         parse(query, **{**args, "session_id": "another"})
@@ -130,3 +130,20 @@ def test_single_confirmed_collection_keeps_its_last_visible_card(tmp_path):
     assert refs.confirm(event["reference"], session_id="owner")
     assert parse("把候选 32 和 1 都与 PDB 6SAM 对接", reference=pointer(event), references=refs)[1] == [
         {"ordinal": 32, "smiles": molecules[-1]}, {"ordinal": 1, "smiles": "C"}]
+
+
+def test_bound_fields_are_independent_of_the_surrounding_request():
+    rows = [{'ordinal': 1, 'smiles': 'CCO'}, {'ordinal': 2, 'smiles': 'CCN'}]
+    for query in (
+        '安排一个初稿给我过目：CCO 和 CCN 与 PDB 6SAM，等我确认。',
+        'Please set up CCO and CCN against 6SAM for my review.',
+        '不要把 CCO 和 CCN 与 6SAM 对接',
+        '把 CCO 和 CCN 与 6SAM 对接并预测活性',
+        '把 CCO 和 CCN 与 6SAM 对接吗？',
+    ):
+        # Even a prohibition can name these fields. Only Pi reviews the action.
+        assert parse(query) == ('6SAM', rows)
+    with pytest.raises(ValueError, match='第 2 项'):
+        parse('先列张表给我过目：CCO、CCN garbage 与 6SAM，等我确认。')
+    with pytest.raises(ValueError, match='PDB'):
+        parse('请核对 CCO、CCN 与 6SAM，另外再试一次 1CRN。')

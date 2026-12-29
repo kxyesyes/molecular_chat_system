@@ -8,6 +8,7 @@ from src.system.model_lifecycle import ModelRequestGate
 from tests.agent.test_docking_chat_controller import controller, frames, settle
 from tests.agent.test_docking_control_feedback import runtime_sender
 from tests.agent.test_docking_view_delivery import socket_for
+from tests.agent.test_result_readback import ReadModel
 from tests.agent.test_web_docking_coordinator import Rig
 
 
@@ -594,4 +595,81 @@ def test_preflight_followups_reuse_actual_rows_and_only_offer_requested_subset(t
             assert not rig.calls and not c.coordinator._roots
             await c.disconnect(sender)
             assert not await c.handle(sender, {"message": "第二个卡在哪里？"})
+    asyncio.run(run())
+
+
+
+
+@pytest.mark.parametrize('question, decision, expected, review', [
+    ('这两个先列张确认单给我过目，CCO 和 CCN 与 PDB 6SAM。', {'policy':'require_all'}, 'form', 'require_all'),
+    ('Please set up CCO and CCN against 6SAM for my review.', {'policy':'require_all'}, 'form', 'require_all'),
+    ('6SAM 这个口袋，CCO、CCN 都安排一下，确认单先给我看看。', {'policy':'require_all'}, 'form', 'require_all'),
+    ('CCO 和 CCN 与 6SAM 分别对接', {'policy':'require_all'}, 'form', 'require_all'),
+    ('CCO 和 CCN 与 6SAM 先别对接', {'policy':'require_all'}, 'stop', 'hold'),
+    ('CCO 和 CCN 与 6SAM 不对接', {'policy':'require_all'}, 'stop', 'hold'),
+    ('CCO 和 CCN 与 6SAM，跳过没通过的继续。', {'policy':'use_passed'}, 'form', 'use_passed'),
+    ('CCO 和 CCN 与 6SAM，跳过没通过的，但先别对接。', {'policy':'use_passed'}, 'stop', 'hold'),
+    ('把 CCO 和 CCN 分别对接', {'policy':'require_all'}, 'PDB', 'require_all'),
+    ('把 CCO、CCN 与 6SAM 对接，同时加上 C。', {'policy':'require_all'}, 'stop', None),
+    ('把 CCO 和 CCN 与 6SAM 对接吗？', {'policy':'other'}, 'other', None),
+    ('把 CCO 和 CCN 与 6SAM 对接并预测活性', {'policy':'other'}, 'other', None),
+    ('不要把 CCO 和 CCN 与 6SAM 对接', {'policy':'require_all'}, 'stop', 'hold'),
+    ('把 CCO 和 CCN 与 6SAM 对接并预测活性', {'policy':'require_all'}, 'stop', 'hold'),
+    ('把 CCO 和 CCN 与 6SAM 对接', {'policy':'require_all', 'ligands':['C']}, 'stop', None),
+    ('把 CCO 和 CCN 与 6SAM 对接', {'policy':'require_all', 'pdb':'1CRN'}, 'stop', None),
+    ('把 CCO 和 CCN garbage 与 6SAM 对接', {'policy':'require_all'}, '第 2 项', None),
+    ('把 CCO 和 bad_smiles 和 CCN 与 6SAM 对接', {'policy':'require_all'}, '第 2 项', None),
+    ('把 CCO 和 CCN 与 6SAM 对接，再与 1CRN 对接', {'policy':'require_all'}, 'stop', None),
+    ('把 CCO 和 CCN 与 6SAM 对接，先预检，暂时别开始', {'policy':'inspect'}, 'inspect', None),
+])
+def test_pi_owns_batch_intent_but_never_the_operands(tmp_path, monkeypatch, question, decision, expected, review):
+    from src.web import docking_preflight
+
+    async def run():
+        rig = Rig(tmp_path)
+        runtime, sender = runtime_sender(socket_for())
+        runtime.full_web = True
+        confirmations = [] if review is None else [
+            {} if review == 'hold' else dict(form=review, source='supplied')]
+        if expected == 'inspect':
+            confirmations.append(dict(inspect='supplied', positions=[1, 2]))
+        model = runtime.application.model = ReadModel(decision, *confirmations)
+        runtime.application.model_request_gate = ModelRequestGate()
+        forms, checks = [], []
+
+        async def check(batch, live):
+            assert live()
+            checks.append(batch.inputs)
+            batch.rows = [(i, raw, {'ok': True, 'canonical_smiles': raw})
+                          for i, raw in enumerate(batch.inputs, 1)]
+
+        async def capture(*args, **kwargs):
+            forms.append(kwargs['batch'])
+
+        monkeypatch.setattr(docking_preflight, 'check_ligands', check)
+        async with rig.client() as client:
+            c = controller(runtime, rig.coordinator(client), enabled=True)
+            monkeypatch.setattr(c, '_begin', capture)
+            assert await c.handle(sender, {'message': question}) is (expected != 'other')
+            await settle(runtime)
+            assert len(model.calls) == 1 + len(confirmations)
+            for request in model.calls:
+                assert json.loads(request[-1]['content'])['question'] == question
+            if expected == 'inspect':
+                assert json.loads(model.calls[-1][-1]['content']) == dict(question=question, pdb='6SAM',
+                    entries=[dict(position=1, smiles='CCO'), dict(position=2, smiles='CCN')])
+            elif confirmations:
+                assert set(json.loads(model.calls[-1][-1]['content'])) == {'question', 'ligands', 'pdb', 'checked'}
+            if expected == 'form':
+                assert forms == [dict(pdb_id='6SAM', ligands=[
+                    dict(ordinal=1, smiles='CCO'), dict(ordinal=2, smiles='CCN')])]
+            else:
+                assert not forms
+                assert checks == ([('CCO', 'CCN')] if expected == 'inspect' else [])
+                if expected == 'PDB':
+                    assert 'PDB' in frames(sender.websocket)[-1]['content']
+                if expected.startswith('第'):
+                    assert expected in frames(sender.websocket)[-1]['message']
+            assert not rig.calls and not c.coordinator._roots
+
     asyncio.run(run())

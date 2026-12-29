@@ -122,14 +122,23 @@ def test_selected_activity_readback_requires_current_batch_and_session():
 
 
 def test_selected_activity_readback_only_matches_the_requested_operation():
-    from src.agent.contracts.consultation_request import selected_activity_values_requested
-
+    from src.web.result_readback import propose_read
+    from tests.agent.test_activity_evidence_inspection import inspection
+    from tests.agent.test_result_readback import ReadModel
     request = '列出当前选中候选的预测 pIC50 和活性概率'
-    assert selected_activity_values_requested(request + '，无需运行工具。')
-    assert selected_activity_values_requested('刚才选中的那个分子的活性概率和 pIC50 分别是多少？')
-    for query in (request + '，再预测 CCC 的活性。', request + '，并解释原因。',
-                  '请比较这两个候选的活性概率和预测 pIC50。', f'请翻译“{request}”。'):
-        assert not selected_activity_values_requested(query)
+    selected = inspection(brief=True)
+
+    def resolve(question, proposal):
+        table = {'rows': ['CCN', 'CCO'], 'selected_position': 2, 'targets': ['PDE']}
+        return asyncio.run(propose_read(ReadModel(proposal), 'native', question, {'activity': table},
+                                        timeout_seconds=5, max_tokens=400, input_budget=None))
+
+    for question in (request + '，无需运行工具。', '刚才选中的那个分子的活性概率和 pIC50 分别是多少？'):
+        assert resolve(question, selected) == selected
+    assert not resolve(request + '，再预测 CCC 的活性。', selected)
+    assert resolve(request + '，并解释原因。', {**selected, 'remaining': '并解释原因。'})['remaining'] == '并解释原因。'
+    assert not resolve('请比较这两个候选的活性概率和预测 pIC50。', inspection([1, 2]))
+    assert not resolve(f'请翻译“{request}”。', {})
 
 
 @pytest.mark.parametrize('query', [

@@ -355,3 +355,25 @@ class MixedModel(ReadModel):
                 'review_descriptor_group', 'review_science_scope'))):
             return await super().decide(messages, **kwargs)
         return await self.planner.decide(messages, **kwargs)
+
+
+def _row_turns(tmp_path, *proposals):
+    from src.web.docking_preflight import LigandPreflight
+    from tests.agent.pi_web_support import WebSocket
+    from src.web.decision_runtime import _Sender
+    handler = make_web_handler([], SQLiteAgentStateStore(tmp_path / 'ambiguous.sqlite'), MixedModel(*proposals))
+    from tests.agent.test_displayed_science_intent import descriptor_table
+    history = [descriptor_table()]
+    sender = _Sender(WebSocket('owner'))
+    sender._runtime = handler.decision_runtime
+    sender.scientific_memory = history
+    sender._ligand_preflight = LigandPreflight('owner', '6SAM', ('CO','C'),
+        [(1,'CO',{'ok': True,'canonical_smiles':'CO'}), (2,'C',{'ok': True,'canonical_smiles':'C'})])
+    handler.web_senders.append((history, 'owner', sender))
+
+    def ask(query):
+        answer, frames = run_web_turn(handler, query, history, 'owner')
+        assert not any(f.get('tool_result_sequence') or f.get('phase') == 'running' for f in frames)
+        return answer
+
+    return ask, history, sender, handler.model.calls

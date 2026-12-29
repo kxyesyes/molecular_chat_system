@@ -425,9 +425,14 @@ def test_pi_can_name_the_predecessor_without_literal_previous_batch_keyword(tmp_
     assert history[-1]['descriptor_carry']['batch_property_evidence']['evidence_id'] == 'e2'
 
 
-def test_row_identity_does_not_consume_an_additional_nonstandard_imperative():
-    from src.web.molecular_row_readback import row_read_requested
-    assert not row_read_requested('性质表第 2 项的 SMILES 是什么？顺便把最轻的候选圈出来。')
+def test_row_identity_does_not_consume_an_additional_nonstandard_imperative(tmp_path):
+    import json
+    from tests.agent.test_result_readback import _row_turns, read
+    ask, _, _, calls = _row_turns(tmp_path, read('list_properties', 'identity', 2))
+    question = '性质表第 2 项的 SMILES 是什么？顺便把最轻的候选圈出来。'
+    result = ask(question)
+    assert result['status'] != 'completed', result
+    assert json.loads(calls[0][-1]['content'])['question'] == question
 
 
 def test_model_can_point_to_a_verbatim_separate_clause_after_an_em_dash():
