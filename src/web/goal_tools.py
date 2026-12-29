@@ -267,7 +267,13 @@ class GoalTools:
         if provenance.demo_mode or provenance.fallback_used:
             return receipt
         complete = True
-        if step.tool_name == 'activity_predictor':
+        if step.tool_name == 'rag_search':
+            from .ranked_lookup import checked_hits
+            try:
+                facts, message, source = checked_hits(adapter, step, result)
+            except ValueError:
+                return receipt
+        elif step.tool_name == 'activity_predictor':
             from src.agent.tools.activity_predictor_tool import ActivityPredictorTool
             from .decision_chat import _activity_display_answer, activity_display_rows
             if not ActivityPredictorTool().validate_checkpoint_result(step.arguments, result):
@@ -326,6 +332,8 @@ class GoalTools:
         recorded = {
             "tool_name": step.tool_name, "tool_version": step.version, "input_digest": step.key,
             "output_digest": output_digest}
+        if step.tool_name == 'rag_search':
+            recorded['source'] = source
         if step.tool_name == 'activity_predictor' and provenance.model_version:
             recorded['model_version'] = provenance.model_version
         return dict(receipt, ok=complete, facts=facts, message=message, provenance=recorded)

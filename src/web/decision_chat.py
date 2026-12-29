@@ -638,16 +638,20 @@ def _retrieval_table(result, block, audit):
                and item.quality.get('evidence_id') == key and item.status.value == 'succeeded']
     if len(matches) != 1 or type(matches[0].data) is not list:
         return ''
-    hits = matches[0].data
-    if len(hits) != len(block['data']):
+    return retrieval_rows(matches[0].data, block['data'])
+
+
+def retrieval_rows(hits, rows):
+    """Format a verified projection, preserving source indices and literal record names."""
+    if len(hits) != len(rows):
         return ''
-    named = any(isinstance(row, dict) and 'Name' in row for row in block['data'])
+    named = any(isinstance(row, dict) and 'Name' in row for row in rows)
     lines = ['## 本地检索结果', '']
     if named:
         lines.extend(['| SMILES | 检索分数 | 库记录名称 |', '|---|---:|---|'])
     else:
         lines.extend(['| SMILES | 检索分数 |', '|---|---:|'])
-    for hit, shown in zip(hits, block['data'], strict=True):
+    for hit, shown in zip(hits, rows, strict=True):
         if (type(hit) is not dict or type(shown) is not dict
                 or any(hit.get(k) != shown.get(k) for k in ('source_index', 'SMILES', 'similarity_score'))):
             return ''

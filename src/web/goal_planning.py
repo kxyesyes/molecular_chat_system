@@ -51,6 +51,7 @@ class GoalState:
         self.prior_assay = self.delivered_assay = None
         self.assay_only = False
         self.lookup = None
+        self.ranked_lookup = None
         self.pending_candidate = pending_candidate
         self.candidate_reply = None
         self.choice_after_table = None
@@ -98,6 +99,7 @@ class GoalState:
             self.initial_profile_review = None
             self.assay_only = False
             self.lookup = None
+            self.ranked_lookup = None
             self.available_checks = {}
             self.competing_descriptors = False
             self.table_request = None
@@ -1649,6 +1651,11 @@ class _GoalRun:
         revision_plan = None
         self._check_cancel()
         self._drop_stale_predictions()
+        if self.state.ranked_lookup and self.state.revision == 1:
+            from .ranked_lookup import propose_step
+            self.proposal_revision = 1
+            self.decision = await propose_step(self, self.state.ranked_lookup)
+            return self._decision_call()
         if self.proposal_revision != self.state.revision:
             from .activity_quantity import ActivityRequestReview, quantity_scope
             await self.progress(self.state.revision, 'planning', '正在根据目标和已有结果选择下一步。')
@@ -1894,6 +1901,14 @@ class _GoalRun:
         decision = self.decision
         if revision != self.state.revision:
             self.feedback = ''
+        elif self.state.ranked_lookup and revision == 1:
+            from .ranked_lookup import advance_lookup
+            answer = await advance_lookup(self, self.state.ranked_lookup, decision)
+            if revision == self.state.revision and answer:
+                self.answer = answer
+                self.state.sealed = True
+                return {'content': json.dumps({'status': answer['status']}), 'terminate': True}
+            return {'content': json.dumps({'revision': self.state.revision})}
         elif self.waiting_rule and revision == 1:
             key, pending = self.waiting_rule
             return self._ask_candidate(key, pending, {key: self.observations[key]})

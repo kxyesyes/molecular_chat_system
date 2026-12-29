@@ -1667,6 +1667,7 @@ async def review_execution_scope(model, mode, query, verify, *, context=None, do
                                  cards=None, subject_slots=None, rule_selections=(), row_predictors=(),
                                  require_clause_ids=False, records=None, input_predictors=(),
                                  prediction_only=False, allow_structure_lookup=False, review_speaker=False,
+                                 ranked_count=None,
                                  focus=None, **limits):
     """The second reader sees the original turn, never the proposal or its spans."""
     from .result_readback import _read_decision
@@ -2035,6 +2036,24 @@ async def review_execution_scope(model, mode, query, verify, *, context=None, do
             prompt += (
                 ' For a rule-only request use the rule_checks tool ID, metrics: [], and top-level '
                 'rules for the named tests. Bind each allowed or deferred input to its own step.')
+    if ranked_count and focus == 'intake':
+        prompt += ('\nranked_lookup — compare supplied molecules by a property AND use the selected '
+                   'one in a local molecular library search, OR compare now with such a search '
+                   'explicitly forbidden. Choose inspect area ranked_lookup for either, even with '
+                   'presentation instructions. Prefer it to measure, report or stages in these '
+                   'cases only. A global pause always takes precedence.')
+    if focus == 'ranked_lookup':
+        from .ranked_lookup import lookup_review
+        if not ranked_count or not parts:
+            return None
+        input_lists = {f'L{i}': group[0] for i, (group, _) in enumerate(_list_spans(query), 1)}
+        if not input_lists:
+            return None
+        prompt = lookup_review(len(parts))
+        payload = dict(original_message=query, parts=parts, retrieval_limit=ranked_count,
+                       input_lists=input_lists)
+        if verify:
+            prompt += ' Check especially for any missing restriction or omitted input.'
     if focus == 'rules':
         # Neither review sees the other's choices or menus for unrelated operations.
         if 'rule_checks' not in payload:
@@ -2073,10 +2092,20 @@ async def review_execution_scope(model, mode, query, verify, *, context=None, do
             return ScopeQuestion('本轮已暂停，没有启动新的计算。哪些步骤需要等待，哪些可以现在执行？')
         if area == 'rules' and 'rule_checks' in payload:
             return ReviewRequest(area)
+        if area == 'ranked_lookup' and ranked_count:
+            return ReviewRequest(area)
         if area == 'potency':
             return ReviewRequest('quantity')
         if area in ('measure', 'stages', 'analysis', 'quantity', 'writing', 'report'):
             return ReviewRequest(area)
+        return None
+    if focus == 'ranked_lookup':
+        from .ranked_lookup import RankedLookup
+        try:
+            return RankedLookup.bind(query, result, parts, input_lists, operation_tools, ranked_count)
+        except ValueError:
+            return None
+    if 'lookup_k' in result:
         return None
     if focus == 'rules':
         steps = result.get('steps')

@@ -552,6 +552,9 @@ async def execute_goal(runtime, handler, sender, turn, destination, *, model_hel
                       dict(type='complete', content=answer['text'])):
             frame.update(status=status, trace_id=trace, goal_revision=revision)
             await destination.send_text(json.dumps(frame, ensure_ascii=False))
+            if frame['type'] == 'agent_result' and status == 'completed' and state.ranked_lookup and answer.get('hits'):
+                cards = handler._rag_info_payload(answer['hits'], '本地检索结果')
+                await destination.send_text(json.dumps(cards, ensure_ascii=False))
     except asyncio.CancelledError:
         status = 'cancelled'
         raise

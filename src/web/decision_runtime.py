@@ -674,8 +674,14 @@ class _TurnSender:
                         row.get('status') in {'succeeded', 'partial'} and row.get('error') is None
                         for row in retrievals) else None)
             flag = self.turn.payload.get('enable_rag', True)
-            if getattr(self.turn, 'goal', None) is not None:
-                flag = False
+            goal = getattr(self.turn, 'goal', None)
+            if goal is not None:
+                # Goal runs record verified calls in their own revision's receipts.
+                flag = bool(getattr(goal, 'ranked_lookup', None) and goal.ranked_lookup.count)
+                if flag and frame.get('goal_revision') == goal.revision:
+                    frame['metadata']['retrieval_performed'] = any(
+                        r['revision'] == goal.revision and r['tool_name'] == 'rag_search' and r['ok']
+                        for r in goal.receipts)
             if self.turn.waiting is not None:
                 flag = self.turn.waiting.context.metadata['capabilities']['rag']
             frame['metadata']['rag_requested'] = flag if type(flag) is bool else None
@@ -3146,6 +3152,9 @@ class WebDecisionRuntime:
         fresh = operations and not (requested or read_only or recheck_table or table or records or cards
                                     or turn.scientific_update or turn.payload.get('reference')
                                     or turn.payload.get('selection') or intake and (intake.previous or intake.structure))
+        from .ranked_lookup import RankedLookup
+        ranked_count = (intake.envelope.rag_count if fresh and intake and not direct
+                        and 'property_calculator' in operations and self._index_ready(intake.envelope) else None)
         focus = None
 
         async def review(verify, *, initial=False, prediction_only=False, lookup_review=False):
@@ -3156,7 +3165,7 @@ class WebDecisionRuntime:
             request = partial(review_execution_scope, table=table, row_subject=None if verify else row_subject,
                               cards=cards, row_predictors=row_predictors, input_predictors=input_predictors,
                               records=records, prediction_only=prediction_only,
-                              focus='intake' if fresh and initial else focus,
+                              focus='intake' if fresh and initial else focus, ranked_count=ranked_count,
                               review_speaker=not (requested or read_only or table or cards or recheck_table),
                               allow_structure_lookup=(no_prior and not (requested or recheck_table)
                                                       and (not verify or lookup_review)
@@ -3222,6 +3231,15 @@ class WebDecisionRuntime:
             if permission.retain_table:
                 turn.clarified_table = table
             raise DecisionAdmissionError('request_clarification_required', question=permission.question)
+        if isinstance(permission, RankedLookup):
+            checked = await review(True)
+            if (not ranked_count or not confirmed_scope(query, permission, checked)
+                    or not self._index_ready(intake.envelope)):
+                raise DecisionAdmissionError('request_clarification_required')
+            state = GoalState(query, direct=True)
+            state.ranked_lookup = permission
+            state.model_requests = turn.selection_model_requests
+            return state
         if isinstance(permission, StructureLookup) and permission.roles:
             # The second reader sees the complete user turn, never the proposed molecule or roles.
             checked = await review(True, initial=True, lookup_review=True)
