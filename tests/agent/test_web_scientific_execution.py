@@ -2074,7 +2074,11 @@ def test_logd_rejection_identifies_unavailable_metric_without_substitution(web_h
 
 
 @pytest.mark.parametrize('fail_admet', [False, True])
-def test_resumed_compound_obligation_cannot_finish_after_only_one_tool(admet_web_handler, fail_admet):
+@pytest.mark.parametrize('honor_correction', [False, True])
+def test_resumed_compound_obligation_cannot_finish_after_only_one_tool(admet_web_handler, fail_admet, honor_correction):
+    from src.agent.scientific_session.decision_policy import INCOMPLETE_PLAN_FEEDBACK
+    attempts = []
+
     class EarlyFinishModel(PlannedWebModel):
         async def decide(self, messages, **kwargs):
             response = await super().decide(messages, **kwargs)
@@ -2082,6 +2086,12 @@ def test_resumed_compound_obligation_cannot_finish_after_only_one_tool(admet_web
                 ids = [identity for m in messages if m.get('role') == 'tool'
                        if (identity := json.loads(m['content']).get('quality', {}).get('evidence_id'))]
                 if ids:
+                    assert response.decision.tool_name == 'admet_predictor'
+                    correction = [m['content'] for m in messages if m['role'] == 'system'][1:]
+                    attempts.append(correction)
+                    if correction and honor_correction:
+                        assert correction == [INCOMPLETE_PLAN_FEEDBACK]
+                        return response
                     return replace(response, decision=FinishDecision(version='1', action='finish',
                         response_kind='scientific', text='Protocol-only early finish', evidence_ids=ids))
             return response
@@ -2091,6 +2101,8 @@ def test_resumed_compound_obligation_cannot_finish_after_only_one_tool(admet_web
         handler.agent_system.tools['admet_predictor'].backend.fail_ids.add('molecule-001')
     runtime = handler.decision_runtime
     handler.model = runtime.application.model = EarlyFinishModel()
+    review = _review_missing_subject(handler, dict(route='ask_smiles', subjects=['unbound'], requires=['smiles'],
+        tools=['property_calculator', 'admet_predictor'], metrics=['logp']))
 
     async def run():
         sender = _Sender(WebSocket('compound-clarification'))
@@ -2101,6 +2113,7 @@ def test_resumed_compound_obligation_cannot_finish_after_only_one_tool(admet_web
         await runtime._execute(handler, sender, first)
         assert sender.waiting is not None, sender.websocket.messages
         assert sender.waiting.prepared.required_tools == {'property_calculator', 'admet_predictor'}
+        assert len(review.calls) == 1
         start = len(sender.websocket.messages)
         second = _Turn(dict(message='CCO'), trace_id=first.trace_id, waiting=sender.waiting)
         runtime.active_owners.add(second)
@@ -2108,6 +2121,15 @@ def test_resumed_compound_obligation_cannot_finish_after_only_one_tool(admet_web
         return result_of(sender.websocket.messages[start:])
 
     result = asyncio.run(run())
+    assert attempts == [[], [INCOMPLETE_PLAN_FEEDBACK]]
+    executed = handler.agent_system.state_store.get_tool_executions(result['trace_id'])
+    if not honor_correction:
+        assert result['status'] == 'partial' and not result['success']
+        assert [item['tool_name'] for item in executed] == ['property_calculator']
+        assert [item['tool_name'] for item in result['tool_result_sequence']] == ['property_calculator']
+        assert 'Protocol-only early finish' not in result['final_answer']
+        return
+    assert [item['tool_name'] for item in executed] == ['property_calculator', 'admet_predictor']
     assert result['status'] == ('partial' if fail_admet else 'completed'), result
     assert [item['tool_name'] for item in result['tool_result_sequence']] == [
         'property_calculator', 'admet_predictor']
@@ -2224,7 +2246,8 @@ def test_batch_admet_risk_comparison_displays_requested_endpoints(tmp_path, miss
         handler.agent_system.tool_registry.close()
 
 
-def test_batch_property_and_admet_fulfills_both_obligations(tmp_path):
+@pytest.mark.parametrize('explain', [False, True])
+def test_batch_property_and_admet_fulfills_both_obligations(tmp_path, explain):
     class EndpointBackend(FakeBackend):
         def predict_batch(self, smiles, molecule_ids):
             rows = super().predict_batch(smiles, molecule_ids)
@@ -2238,7 +2261,12 @@ def test_batch_property_and_admet_fulfills_both_obligations(tmp_path):
     handler = make_web_handler([PropertyCalculator(), ADMETPredictor(backend=backend)],
         SQLiteAgentStateStore(tmp_path / 'batch-combined.sqlite'), model=PlannedWebModel())
     try:
-        _, frames = run_web_turn(handler, '请比较 CCO 和 CCN 的分子量、logP 和 ADMET，并列出各自的 hERG 预测值。')
+        query = '请比较 CCO 和 CCN 的分子量、logP 和 ADMET，并列出各自的 hERG 预测值。'
+        if explain:
+            handler.model.admet_report = {'hERG': '这列是什么信号？'}
+            query += '这列是什么信号？'
+        answer, frames = run_web_turn(handler, query)
+        assert ('通道阻断' in answer['content']) is explain, answer
         result = result_of(frames)
         assert result['status'] == 'completed', result
         assert [item['tool_name'] for item in result['tool_result_sequence']] == ['property_calculator', 'admet_predictor']
@@ -2677,6 +2705,7 @@ def test_admet_explanation_diagnostics_preserve_partial_without_logging_content(
 
 
 def test_mixed_property_admet_requires_both_observations(admet_web_handler):
+    admet_web_handler.model.profile_tools = {'property_calculator', 'admet_predictor'}
     _, frames = run_web_turn(
         admet_web_handler,
         "请分析 CCO 的分子性质和 ADMET 特征",
@@ -2868,3 +2897,137 @@ def test_reviewed_tool_exclusion_cannot_freeze_an_incomplete_multi_action_reques
     assert not result['metadata'].get('continuation_id')
     assert not result['tool_result_sequence']
     assert not web_handler.agent_system.state_store.get_tool_executions(result['trace_id'])
+
+
+def _water_table():
+    from src.agent.candidate_evidence_followup import accepted_candidate_evidence
+    from tests.agent.test_candidate_evidence_followup import observation
+    rows = [dict(smiles=smiles, properties=dict(molecular_weight=mw, logp=logp))
+            for smiles, mw, logp in [('CCN', 45.08, -0.035), ('CCO', 46.07, -0.001)]]
+    ev = accepted_candidate_evidence(dict(trace_id='source', tool_result_sequence=[
+        observation('property_calculator', rows, 'prop')]), '比较 CCN、CCO 的性质。', 'owner')
+    return [dict(candidate_evidence=ev)]
+
+
+_BATCH_PREDICTION = dict(route='new_work', tool='admet_predictor', group='all')
+
+
+@pytest.mark.parametrize('question,subject,endpoint', [
+    ('请预测这两个分子的水溶解度，并比较预测值。', '这两个分子', '水溶解度'),
+    ('帮这俩跑一遍水溶解度模型，报出各自读数和赢家。', '这俩', '水溶解度'),
+    ('Run an aqueous solubility prediction on both entries and compare the results.', 'both entries', 'aqueous solubility'),
+    ('请用模型估算它们在水里能溶多少，给出比较。', '它们', '在水里能溶多少'),
+])
+def test_pi_batch_prediction_uses_original_order_once_and_preserves_the_request(
+        admet_web_handler, question, subject, endpoint, monkeypatch):
+    from tests.agent.test_result_readback import ReadModel
+    backend = admet_web_handler.agent_system.tools['admet_predictor'].backend
+    backend.endpoint_info = {'Solubility_AqSolDB': {}, 'HIA_Hou': {}}
+    predict = backend.predict_batch
+    def with_solubility(smiles, molecule_ids):
+        rows = predict(smiles, molecule_ids)
+        for i, row in enumerate(rows):
+            row['admet']['endpoints']['Solubility_AqSolDB'] = dict(
+                value=(-0.8, -1.2)[i], unit='log(mol/L)', task_type='regression',
+                source='admet_ai_model', category='Absorption')
+            row['admet']['units']['Solubility_AqSolDB'] = 'log(mol/L)'
+            row['admet']['total_endpoints'] = 2
+        return rows
+    monkeypatch.setattr(backend, 'predict_batch', with_solubility)
+    history = _water_table()
+    class BatchModel(ReadModel):
+        async def decide(self, messages, **kwargs):
+            from src.agent.decision_transport import DecisionResponse
+            if self.calls or 'Task: review_execution_scope.' in messages[0]['content']:
+                return await super().decide(messages, **kwargs)
+            self.calls.append(messages)
+            choice = ToolDecision(version='1', action='tool', tool_name='read_displayed_result',
+                                  purpose='审查新预测', arguments=_BATCH_PREDICTION)
+            return DecisionResponse(choice, None, 'batch', {})
+
+    count = 0 if subject == '它们' else 2
+    model = BatchModel(dict(intent='predict', group_ref=subject, count=count,
+                            endpoint_refs={'Solubility_AqSolDB': endpoint}),
+                       dict(measurements=['admet'], count=count, endpoints=['Solubility_AqSolDB']))
+    admet_web_handler.model.decide = model.decide
+    complete, frames = run_web_turn(admet_web_handler, question, history, 'owner')
+    assert [call[0] for call in backend.calls] == [['CCN', 'CCO']], complete
+    assert len(model.calls) == 3 and all(question in call[-1]['content'] for call in model.calls[1:])
+    assert admet_web_handler.web_turns[-1].scientific_plan.original_query == question
+    assert [s['tool_name'] for s in result_of(frames)['tool_result_sequence']] == ['admet_predictor']
+    assert complete['status'] == 'completed', complete
+    assert all(x in complete['content'] for x in ('-1.2', '-0.8', 'log(mol/L)', 'CCN', '水溶解度更高', '预测'))
+    assert 'HIA_Hou' not in complete['content']
+    admet_web_handler.model.decide = ReadModel(dict(
+        source='admet', field='value', positions=[2], endpoints=[], remaining='')).decide
+    followup, frames = run_web_turn(admet_web_handler, '刚才第二个的水溶解度预测是多少？', history, 'owner')
+    assert followup['status'] == 'completed' and '-1.2' in followup['content'], followup
+    assert 'CCO' in followup['content'] and 'CCN' not in followup['content']
+    assert len(backend.calls) == 1 and not any(f.get('phase') == 'running' for f in frames)
+
+
+@pytest.mark.parametrize('scope', ['foreign', 'missing', 'stale', 'wrong_count'])
+def test_batch_prediction_cannot_borrow_unavailable_inputs(admet_web_handler, scope):
+    from tests.agent.test_result_readback import ReadModel
+    backend = admet_web_handler.agent_system.tools['admet_predictor'].backend
+    backend.endpoint_info = {'Solubility_AqSolDB': {}}
+    history = _water_table()
+    if scope == 'missing':
+        history.clear()
+    if scope == 'stale':
+        history.append({'user': '换一个话题', 'agent_used': False})
+    question = '请预测这两个分子的水溶解度，并比较预测值。'
+    if scope == 'wrong_count':
+        question = question.replace('这两个分子', '这三个分子')
+    model = ReadModel(_BATCH_PREDICTION, dict(intent='predict', group_ref=question[3:8], count=0,
+                      endpoint_refs={'Solubility_AqSolDB': '水溶解度'}),
+                      dict(measurements=['admet'], count=0, endpoints=['Solubility_AqSolDB']))
+    admet_web_handler.model.decide = model.decide
+    reply, frames = run_web_turn(admet_web_handler, question, history, 'other' if scope == 'foreign' else 'owner')
+    assert not backend.calls and not any(f.get('phase') == 'running' for f in frames)
+    assert 'CCO' not in reply['content'] and 'CCN' not in reply['content']
+
+
+@pytest.mark.parametrize('question,options,review', [
+    ('只用现有结果，别跑预测。这俩谁的水溶解度高？', {}, {}),
+    ('这俩的水溶解度都预测一下。', {'enable_tools': False}, {}),
+    ('这俩的水溶解度都预测一下。', {}, {'intent':'read'}),
+    ('这俩的水溶解度都预测一下。', {}, {'count': 3}),
+    ('这俩的水溶解度都预测一下。', {}, {'group_ref': '另外两个'}),
+    ('这俩的水溶解度都预测一下。', {}, {'endpoint_refs': {'DILI': '水溶解度'}}),
+    ('这俩的水溶解度都预测一下。', {}, {'smiles': ['CCC']}),
+    ('这俩只预测第一个的水溶解度。', {}, {}),
+    ('这俩预测 pH 7.4 下的水溶解度。', {}, {}),
+    ('这俩预测水溶解度和活性。', {}, {'measurements': ['admet', 'activity']}),
+    ('这俩加上 CCC 一起预测水溶解度。', {}, {}),
+    ('这俩预测水溶解度并保存。', {}, {}),
+])
+def test_unbound_batch_prediction_never_dispatches(admet_web_handler, question, options, review):
+    from tests.agent.test_result_readback import ReadModel
+    backend = admet_web_handler.agent_system.tools['admet_predictor'].backend
+    backend.endpoint_info = {'Solubility_AqSolDB': {}, 'DILI': {}}
+    proposal = dict(intent='predict', group_ref='这俩', count=2, endpoint_refs={'Solubility_AqSolDB': '水溶解度'})
+    proposed = {**proposal, **review}
+    check = dict(measurements=proposed.pop('measurements', ['admet']), endpoints=['Solubility_AqSolDB'], count=2)
+    model = ReadModel(_BATCH_PREDICTION, proposed, check)
+    admet_web_handler.model.decide = model.decide
+    _, frames = run_web_turn(admet_web_handler, question, _water_table(), 'owner', **options)
+    assert not backend.calls
+    assert not any(f.get('phase') == 'running' for f in frames)
+
+
+def test_whole_batch_cannot_drop_an_added_activity_request(admet_web_handler):
+    from tests.agent.test_result_readback import ReadModel
+    backend = admet_web_handler.agent_system.tools['admet_predictor'].backend
+    backend.endpoint_info = {'Solubility_AqSolDB': {}}
+    question = '请预测这两个分子的水溶解度，并比较预测值。再预测活性。'
+    history = _water_table()
+    model = ReadModel(_BATCH_PREDICTION,
+                      dict(intent='predict', group_ref='这两个分子', count=2,
+                           endpoint_refs={'Solubility_AqSolDB': '水溶解度'}),
+                      dict(measurements=['admet', 'activity'], count=2, endpoints=['Solubility_AqSolDB']))
+    admet_web_handler.model.decide = model.decide
+    reply, frames = run_web_turn(admet_web_handler, question, history, 'owner')
+    assert not backend.calls and reply['status'] != 'completed'
+    assert not any(f.get('phase') == 'running' or f.get('tool_result_sequence') for f in frames)
+    assert model.calls and question in model.calls[0][-1]['content']

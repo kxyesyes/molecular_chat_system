@@ -2170,3 +2170,43 @@ def test_pi_reads_the_selected_admet_fields_without_rerunning(tmp_path, question
         assert not any(f.get('tool_result_sequence') or f.get('phase') == 'running' for f in frames)
     finally:
         handler.agent_system.tool_registry.close()
+
+
+def test_missing_read_never_consumes_an_added_activity_request(tmp_path):
+    from src.web.web_business import WebTurnProjection
+    question = '刚才这两个分子中哪个的分子量更高？各是多少？再预测 CCO 的活性。'
+    assert WebTurnProjection(question, SESSION, []).followup(enable_tools=True) is None
+    result, props, predictions, calls = _missing_turn(tmp_path, question, [],
+        dict(missing='descriptors', remaining='再预测 CCO 的活性。'),
+        dict(intent='work', remaining='再预测 CCN 的活性。', row_ref='', position=0))
+    assert calls and question in calls[0][-1]['content']
+    assert not props and not predictions and result['status'] != 'completed'
+
+
+def test_reviewed_history_survives_rejected_work():
+    # The socket test also proves that a failed new input never reaches the backend.
+    from src.agent.contracts import AgentContext, AgentResult, RunOutcome
+    from src.web.web_business import WebTurnProjection
+    rows = [dict(smiles='CCO', properties=dict(molecular_weight=46.07, logp=-.001)),
+            dict(smiles='CCN', properties=dict(molecular_weight=45.08, logp=-.035))]
+    evidence = accepted_candidate_evidence(dict(trace_id='compare',
+        tool_result_sequence=[observation('property_calculator', rows, 'p')]), 'compare', SESSION)
+    question = '刚才两个分子中哪个分子量更大？'
+    history = [{'candidate_evidence': evidence}]
+    read = _read_property(WebTurnProjection(question, SESSION, history), field='molecular_weight')
+    assert read['status'] == 'completed' and '46.07' in read['content']
+    work = '再预测 C1CC 的 ADMET。'
+    projection = WebTurnProjection(question + work, SESSION, history)
+    assert projection.followup(enable_tools=True) is None
+    projection.mixed_history_view = read
+    rejected = AgentResult('new', False, '无效结构', final_answer='无效结构',
+                           outcome=RunOutcome.REJECTED, metadata={'binding_profile': 'medchat-web-v1'})
+    view = projection.capture(rejected, context=AgentContext(work, 'new'))
+    assert view['mixed_history_failure'] is True
+    assert view['status'] == 'rejected' and '46.07' in view['summary_answer']
+
+
+def test_missing_history_never_masks_independent_work():
+    from src.web.web_business import WebTurnProjection
+    query = '刚才两个分子中哪个分子量更大？再预测 CCO 的 ADMET。'
+    assert WebTurnProjection(query, SESSION, []).followup(enable_tools=True) is None

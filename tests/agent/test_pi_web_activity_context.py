@@ -12,7 +12,7 @@ from src.web.web_business import WebTurnProjection
 from src.web.web_request import prepare_web_request
 from tests.agent.test_browser_evidence_followup import accepted_result
 from tests.agent.test_family_activity_tool import family_row
-from tests.agent.test_web_decision_runtime import actual_app, ActualSocket, cookie_for, chat_decision, result_of
+from tests.agent.test_web_decision_runtime import actual_app, ActualSocket, assert_scope_then, cookie_for, chat_decision, result_of
 
 
 QUESTION = ('这些 PDE 结果能否直接作为人源 PDE4D 的实验效力写进报告？'
@@ -318,4 +318,42 @@ def test_activity_report_explanations_keep_owned_records_and_never_run_tools(act
                     else:
                         assert 'activity_evidence' not in sender.scientific_memory[-1]
                 assert not bundle.protocol_errors
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('query', [
+    '没找到模型是否意味着这个分子对人 BuChE 没有抑制活性？',
+    'Can we claim that the compound is inactive against BuChE when the activity model is missing?',
+])
+@pytest.mark.parametrize('route', ['explain', 'other'])
+def test_missing_activity_model_is_an_explanation_without_a_predictor_call(actual_app, query, route):
+    from tests.agent.ordinary_chat_fixtures import intent_http_response
+
+    async def run():
+        async def respond(payload):
+            if 'review_missing_subject' in str(payload['messages'][:-1]):
+                request = json.loads(payload['messages'][-1]['content'])
+                assert request['question'] == query and request['tools'] == ['activity_predictor']
+                assert request['target'] == 'BCHE' and 'ask_smiles' in str(payload['messages'])
+                return chat_decision(json.dumps(dict(route=route)))
+            if route == 'other' and 'ordinary_intent' in str(payload['messages'][:-1]):
+                assert 'ordinary_intent' in str(payload['messages'])
+                return intent_http_response('general_knowledge')
+            instruction = ' '.join(m['content'] for m in payload['messages'] if m['role'] == 'system')
+            assert 'unavailable predictor' in instruction
+            assert 'ordinary_chat' in instruction and 'prior_candidate_context' not in instruction
+            return chat_decision('模型不可用不能确定有无活性，需要实验验证。本次未重新预测。')
+
+        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+            async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                await socket.ready()
+                frames = await socket.turn({'message': query, 'enable_rag': False})
+                answer = result_of(frames)
+                assert_scope_then(bundle.calls, query, following=2 if route == 'explain' else 3)
+                assert answer['success'], (
+                    bundle.protocol_errors, frames[-1])
+                assert all(term in frames[-1]['content'] for term in ('不能', '活性', '实验', '未重新预测'))
+                assert not bundle.app.agent_state_store.get_tool_executions(answer['trace_id'])
+                assert not bundle.protocol_errors
+
     asyncio.run(run())

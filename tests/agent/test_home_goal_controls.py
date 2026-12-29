@@ -344,3 +344,81 @@ def confirm_measurement(question, inputs, metric):
         return chat_decision(json.dumps(dict(intent='operations', metrics=[metric], steps=[
             dict(text=question, permission='allow', inputs=inputs, tool='property_calculator')])))
     return review
+
+
+def test_first_goal_binds_implicit_work_and_does_not_accept_the_planners_guess(actual_app):
+    from src.agent.evidence import EvidenceLedger
+
+    async def scenario():
+        query = 'CCO、CCN 有多重，评估较轻那位是否能过口服药常用的五项门槛。'
+        batch = ['CCO', 'CCN']
+        reviews, approvals = [], []
+
+        async def review_scope(payload):
+            request = json.loads(payload['messages'][-1]['content'])
+            assert request['original_message'] == query
+            if 'subject_slots' not in request:
+                return chat_decision(json.dumps(dict(intent='ordinary')))
+            from tests.agent.test_goal_planning import permit_rank
+            assert request['require_clause_ids'] is True
+            assert ''.join(request['clauses'].values()) == query
+            assert 'observations' not in request and reviews[-1] == case
+            approvals.append(case)
+            if case == 'unconfirmed':
+                return chat_decision(json.dumps(dict(intent='ordinary')))
+            return chat_decision(json.dumps(permit_rank(query, 'lightest')(request)))
+
+        async def respond(payload):
+            current = json.loads(payload['messages'][-1]['content'])
+            if 'goal_tools' in current:
+                assert current['query'] == query and current['subjects'] == {'smiles:1': 'CCO', 'smiles:2': 'CCN'}
+                assert not {'observations', 'previous_goals', 'plan'} & current.keys()
+                reviews.append(case)
+                return dict(version='1', action='tool', tool_name='plan_goal', purpose='核对任务',
+                            arguments=dict(metrics=['mw'], checks=[
+                                dict(tool='drug_likeness_assessment', scope='lightest')]))
+            if 'rule_request' in current:
+                assert current['rule_request'] == query and current['table_metrics'] == ['mw']
+                return dict(version='1', action='tool', tool_name='rule_scope', purpose='核对入选条件',
+                            arguments=dict(selection='lightest', quote='较轻那位'))
+            if current.get('review_difference'):
+                return dict(version='1', action='finish', response_kind='chat', text='none', evidence_ids=[])
+            assert case != 'unconfirmed' and approvals[-1] == case
+            observations = current['observations']
+            if not observations:
+                step = dict(tool_name='property_calculator', arguments=dict(smiles=batch))
+            elif len(observations) == 1 and case != 'omit':
+                facts = observations[0]['facts']
+                assert [row['smiles'] for row in facts] == batch
+                assert 45 < facts[1]['molecular_weight'] < 46 < facts[0]['molecular_weight'] < 47
+                choose = max if case == 'wrong' else min
+                row = choose(facts, key=lambda fact: fact['molecular_weight'])['smiles']
+                step = dict(tool_name='drug_likeness_assessment', arguments=dict(smiles=[row]))
+            else:
+                return dict(version='1', action='finish', response_kind='scientific', text='完成',
+                            evidence_ids=[r['id'] for r in observations])
+            return dict(version='1', action='tool', tool_name='plan_goal', purpose='执行下一步',
+                        arguments=dict(steps=[step]))
+
+        cases = ['unconfirmed', 'wrong', 'omit', 'correct']
+        async with actual_app(ordinary_policy=None, respond=respond, scope_respond=review_scope) as bundle:
+            for case in cases:
+                async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
+                    await socket.ready()
+                    frames = await socket.turn(dict(type='goal_start', message=query, enable_tools=True))
+                    last = frames[-1]
+                    receipts = bundle.app.decision_runtime.store.get_run(last['trace_id'])['metadata']['goal_receipts']
+                    if case == 'unconfirmed':
+                        assert last['status'] == 'not_calculated' and not receipts
+                        assert not any(frame.get('phase') == 'running' for frame in frames)
+                        assert not bundle.app.decision_runtime.store.get_tool_executions(last['trace_id'])
+                        continue
+                    assert [r['tool_name'] for r in receipts] == ['property_calculator'] + (
+                        ['drug_likeness_assessment'] if case == 'correct' else []), (case, last)
+                    assert (last['status'] == 'completed') == (case == 'correct'), last
+                    if case == 'correct':
+                        assert 'CCN' in last['content'] and 'Lipinski' in last['content'], last
+                        assert receipts[-1]['provenance']['input_digest'] == EvidenceLedger.output_digest(
+                            ['drug_likeness_assessment', receipts[-1]['tool_version'], {'query': 'CCN'}])
+            assert reviews == approvals == cases
+    asyncio.run(scenario())

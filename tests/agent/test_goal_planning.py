@@ -809,6 +809,15 @@ def test_goal_can_choose_an_admet_batch_after_an_observation_and_recheck_its_sou
     from src.web.goal_tools import GoalTools
     from test_admet_ai_integration import FakeBackend
 
+    class BatchModel(Model):
+        async def decide(self, messages, **kwargs):
+            request = json.loads(messages[-1]['content'])
+            if request.get('review_difference'):
+                result = FinishDecision(version='1', action='finish', response_kind='chat',
+                                        text='none', evidence_ids=[])
+                return DecisionResponse(result, None, 'difference', {})
+            return await super().decide(messages, **kwargs)
+
     backend = FakeBackend()
     registry = build_tool_registry([PropertyCalculator(), ADMETPredictor(backend=backend)])
     tools = GoalTools(registry)
@@ -832,14 +841,14 @@ def test_goal_can_choose_an_admet_batch_after_an_observation_and_recheck_its_sou
 
     try:
         state = GoalState('比较 CCN、CCO 的分子量，并给出它们的 ADMET 预测。')
-        answer = asyncio.run(run(state, Model(decide), tools))
+        answer = asyncio.run(run(state, BatchModel(decide), tools))
         assert answer['status'] == 'completed' and 'HIA_Hou' in answer['text']
         assert '0.91' in answer['text'] and 'ADMET-AI' not in answer['text']
         prediction = next(r for r in state.completed_observations.values() if r['tool_name'] == 'admet_predictor')
         assert prediction['facts'][0]['admet']['model_name'] == 'ADMET-AI'
         backend.weights_id = 'sha256:' + 'f' * 64
         next_state = GoalState('再看 CCN、CCO 的分子量。', previous=state.completed_observations)
-        result = asyncio.run(run(next_state, Model(inspect_previous), tools))
+        result = asyncio.run(run(next_state, BatchModel(inspect_previous), tools))
         assert result['status'] == 'completed' and 'HIA_Hou' not in result['text']
         assert backend.calls == [(values, ['molecule-001', 'molecule-002'])]
     finally:
@@ -1731,3 +1740,30 @@ def test_revision_cannot_cite_a_superseded_valid_result_in_final_answer():
         assert result["status"] == "completed" and tools.calls == [TARGET, PROPERTY]
         assert "target_database_search" not in result["text"] and state.model_requests == 4
     asyncio.run(scenario())
+
+
+def permit_table(query, selection='choose_later'):
+    def verify(original):
+        assert original == query
+        from src.agent.planning.evaluation_request import report_clauses
+        answer = dict(intent='authorize', metrics=['mw'], selection=selection, holds={},
+                      work={'smiles:1': ['property_calculator'], 'smiles:2': ['property_calculator']})
+        if clauses := report_clauses(original):
+            answer['calculation'] = list(clauses)
+        return answer
+    return verify
+
+
+def permit_rank(query, selection='lightest'):
+    """Authorize just the stated two-row measurement and its separate selection criterion."""
+    def authorize(request):
+        assert request['original_message'] == query
+        assert request['subject_slots'] == {'smiles:1': 'CCO', 'smiles:2': 'CCN'}
+        assert selection in request['rule_selections'] and 'selection' not in request
+        answer = permit_table(query, selection)(request['original_message'])
+        if request.get('require_clause_ids'):
+            assert answer['calculation'] == [int(i) for i in request['clauses']]
+        else:
+            answer.pop('calculation', None)
+        return answer
+    return authorize

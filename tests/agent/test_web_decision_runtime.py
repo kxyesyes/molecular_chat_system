@@ -775,3 +775,15 @@ def test_science_uses_real_session_tools_and_formatter(actual_app, both):
                 assert len(b.calls) == (3 if both else 2)
                 assert len(b.app.agent_state_store.get_tool_executions(result['trace_id'])) == len(rows)
     asyncio.run(run())
+
+
+def assert_scope_then(calls, question, following):
+    """Account for the full-turn scope decision and every downstream request."""
+    assert len(calls) == 1 + following
+    first, *remaining = calls
+    assert any('Task: review_execution_scope.' in message['content']
+               for message in first['messages'] if message['role'] == 'system')
+    assert json.loads(first['messages'][-1]['content'])['original_message'] == question
+    assert not any('Task: review_execution_scope.' in message['content']
+                   for call in remaining for message in call['messages'] if message['role'] == 'system')
+    return remaining
