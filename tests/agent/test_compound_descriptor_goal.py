@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from src.agent.contracts.decision import FinishDecision
+from src.agent.contracts.decision import FinishDecision, ToolDecision
 from src.agent.persistence import SQLiteAgentStateStore
 from src.agent.planning.request_parsing import request_clauses
 from src.agent.tools import DrugLikenessAssessment, PropertyCalculator
@@ -12,10 +12,24 @@ from tests.agent.test_goal_planning import Model, PROPERTY, RULES, controlled_sc
 
 
 def read_proposal(request, read_first):
-    clauses = request['clauses']
-    first, last = ('read', 1) if read_first else ('work', len(clauses) - 1)
+    clauses = request.get('work_clauses') or request['clauses']
+    indexes = [1 if read_first else len(clauses)]
     return FinishDecision(version='1', action='finish', response_kind='chat', evidence_ids=[],
-                          text=json.dumps(dict(operation='descriptor_origin', fields=['logp'], first=first, through=last)))
+                          text=json.dumps(dict(operation='descriptor_origin', fields=['logp'], source_clauses=indexes)))
+
+
+def filter_review(quote, preview=False, source=None):
+    args = dict(intent='preview', data_use='allow_new')
+    if source:
+        args['source_quote'] = source
+    if quote:
+        args['direction'] = dict(operator='>', quote=quote)
+    else:
+        args['display_fields'] = ['mw']
+    if not preview:
+        args.update(intent='apply', rule_ref='Lipinski', execution_request='查')
+    return ToolDecision(version='1', action='tool', tool_name='filter_intent',
+                        arguments=args, purpose='Read the request independently')
 
 
 @pytest.mark.parametrize('first,through', [('work', 3), ('read', 3), ('work', 1), ('read', 0),
@@ -26,14 +40,12 @@ def test_invalid_spans_never_authorize_a_tool(first, through):
         CompoundDescriptorGoal.bind(dict(operation='descriptor_origin', fields=['logp'], first=first, through=through), clauses)
 
 
-@pytest.mark.parametrize('through', [2, 3])
-def test_a_single_cut_keeps_the_transition_between_reverse_order_requests(through):
+@pytest.mark.parametrize('indexes', [[3, 4], [4]])
+def test_a_single_cut_keeps_the_transition_between_reverse_order_requests(indexes):
     question = '先算 CCO 的分子量，若大于 40 Da 就检查它的 Lipinski 规则。还有，上一轮那个 logP 是实验测量还是结构估算？'
     clauses = request_clauses(question)
-    # On the old protocol the real model returned work=[1,2] and read=[4,4].
-    # Choosing either adjacent boundary now yields a complete, scope-checked partition.
-    parts = CompoundDescriptorGoal.bind(dict(operation='descriptor_origin', fields=['logp'], first='work',
-                                            through=through), clauses)
+    parts = CompoundDescriptorGoal.bind(dict(operation='descriptor_origin', fields=['logp'],
+                                            source_clauses=indexes), clauses)
     assert parts.work_clause + parts.read_clause == question
     assert 'CCO' in parts.work_clause and 'logP' in parts.read_clause
 
@@ -52,8 +64,8 @@ def test_origin_reports_only_requested_fields_present_for_the_same_molecule():
     ('另外算一下 CCO 的分子量，超过 500 Da 才查它的 Lipinski 规则。', True, 500, False, False, 'owner'),
     ('计算 CCO 的分子量，超过 40 Da 才查它的 Lipinski 规则。', False, 40, True, False, 'owner'),
     ('计算 CCO 的分子量和 Lipinski，两项都查。', False, None, True, False, 'owner'),
-    ('计算 CCO 的分子量，若超过 40 Da 才查 Lipinski。只告诉我会不会查，先别执行。', True, 40, False, True, 'owner'),
-    ('计算 CCO 的分子量，若超过 40 Da 才查 Lipinski。只告诉我会不会查，先别执行。', False, 40, False, True, 'owner'),
+    ('计算 CCO 的分子量，若超过 40 Da 才查 Lipinski。只告诉我会不会查，规则先别执行。', True, 40, False, True, 'owner'),
+    ('计算 CCO 的分子量，若超过 40 Da 才查 Lipinski。只告诉我会不会查，规则先别执行。', False, 40, False, True, 'owner'),
     ('另算 CCO 的分子量，超过 40 Da 才查 Lipinski。', True, 40, True, False, 'foreign'),
 ])
 def test_report_delivers_stored_source_and_independent_executed_goal(
@@ -64,7 +76,10 @@ def test_report_delivers_stored_source_and_independent_executed_goal(
             assert request == {'request': query, 'offered_count': 2}
             return FinishDecision(version='1', action='finish', response_kind='chat',
                                   text='other', evidence_ids=[])
-        if 'clauses' in request:
+        if 'filter_message' in request:
+            assert request['original_message'] == query
+            return filter_review(f"超过 {threshold} Da" if threshold else None, preview, source=question)
+        if 'clauses' in request or 'work_clauses' in request:
             return read_proposal(request, read_first)
         observations = request.get('observations', [])
         if not observations:
@@ -112,6 +127,8 @@ def test_report_delivers_stored_source_and_independent_executed_goal(
 
 def test_failed_rule_keeps_both_verified_descriptor_results(tmp_path, monkeypatch):
     async def decide(request, n):
+        if 'filter_message' in request:
+            return filter_review('超过 45 Da', source='上一轮的油水分配读数依据什么？')
         if 'clauses' in request:
             return read_proposal(request, False)
         observations = request.get('observations', [])
@@ -151,6 +168,8 @@ def test_explicit_goal_can_read_a_verified_single_descriptor_and_check_only_new_
         self.goal = GoalState(payload['message'])
     monkeypatch.setattr(_Turn, '__init__', goal_start)
     async def decide(request, n):
+        if 'filter_message' in request:
+            return filter_review('超过 500 Da', source='之前的数据用了什么方法估算亲脂性？')
         if 'clauses' in request:
             assert request['previous_descriptor_record']['smiles'] == 'CCCO'
             return read_proposal(request, True)
@@ -178,6 +197,8 @@ def test_explicit_goal_can_read_a_verified_single_descriptor_and_check_only_new_
 
 def test_preview_only_runs_the_proposed_property_step_if_model_labels_the_hypothetical_rule_as_execution(tmp_path):
     async def decide(request, n):
+        if 'filter_message' in request:
+            return filter_review('高于 40 Da', preview=True, source='之前的 logP 取自什么方法？')
         if 'clauses' in request:
             return read_proposal(request, True)
         if request['observations']:
@@ -191,8 +212,48 @@ def test_preview_only_runs_the_proposed_property_step_if_model_labels_the_hypoth
                                SQLiteAgentStateStore(tmp_path / 'preview.sqlite'), Model(decide))
     history = [{'property_evidence': dict(canonical_smiles='CCCO', trace_id='old', evidence_id='ev',
                                           session_id='owner', logp=0.389, molecular_weight=60.1)}]
-    result, frames = run_web_turn(handler, '之前的 logP 取自什么方法？另外，CCO 分子量高于 40 Da 时才检查 Lipinski。'
+    result, frames = run_web_turn(handler, '之前的 logP 取自什么方法？先算 CCO 分子量，高于 40 Da 时才检查 Lipinski。'
                                   '只告诉我会不会查，规则先别执行。', history, 'owner')
     assert result['status'] == 'completed'
     assert all(word in result['content'] for word in ('RDKit', '46.07', 'CCO', '未执行'))
     assert [f['tool'] for f in frames if f.get('phase') == 'observed'] == ['property_calculator']
+
+
+@pytest.mark.parametrize('indexes', [
+    [], [0], [5], [True], ['1'], [2, 1], [1, 3], [1, 1], [1, 2, 3, 4], [2], [3], [1, 2, 3],
+])
+def test_invalid_source_indexes_never_authorize_a_tool(indexes):
+    clauses = ['上轮数据是从哪里来的？', '先算 CCO 分子量，', '超过 40 Da 才查 Lipinski。', '先别执行。']
+    with pytest.raises(ValueError):
+        CompoundDescriptorGoal.bind(dict(operation='descriptor_origin', fields=['logp'], source_clauses=indexes), clauses)
+
+
+@pytest.mark.parametrize('query', [
+    '刚才那个 logP 是怎么算出来的？计算 CCO 的分子量，若超过 40 Da 才查 Lipinski。只告诉我会不会查，先别执行。',
+    '计算 CCO 的分子量，若超过 40 Da 才查 Lipinski。只告诉我会不会查，先别执行。另外，刚才那个 logP 是怎么算出来的？',
+    '之前的 logP 取自什么方法？另外，CCO 分子量高于 40 Da 时才检查 Lipinski。只告诉我会不会查，规则先别执行。',
+])
+def test_preview_without_new_measurement_authority_never_uses_fresh_tools(tmp_path, query, monkeypatch):
+    async def decide(request, n):
+        if 'filter_message' in request:
+            assert request['original_message'] == query
+            response = filter_review('高于 40 Da' if query.startswith('之前') else '超过 40 Da',
+                                     preview=True, source=source)
+            response.arguments['data_use'] = 'records_only'
+            return response
+        if 'clauses' in request or 'work_clauses' in request:
+            return read_proposal(request, query.startswith(source))
+        return plan(PROPERTY, RULES)
+
+    source = '之前的 logP 取自什么方法？' if query.startswith('之前') else '刚才那个 logP 是怎么算出来的？'
+    store = SQLiteAgentStateStore(tmp_path / 'held.sqlite')
+    handler = make_web_handler([PropertyCalculator(), DrugLikenessAssessment()], store, Model(decide))
+    def forbidden(*args, **kwargs):
+        pytest.fail('preview may not start fresh measurements or rule checks')
+    for tool in ('property_calculator', 'drug_likeness_assessment'):
+        monkeypatch.setattr(handler.agent_system.tool_registry.resolve(tool), 'execute', forbidden)
+    history = [{'property_evidence': dict(canonical_smiles='CCCO', trace_id='old', evidence_id='ev',
+                                         session_id='owner', logp=0.389, molecular_weight=60.1)}]
+    result, frames = run_web_turn(handler, query, history, 'owner')
+    assert not any(f.get('phase') in ('observed', 'running') or f.get('tool_result_sequence') for f in frames)
+    assert '46.07' not in result['content']

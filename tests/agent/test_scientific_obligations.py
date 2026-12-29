@@ -367,7 +367,8 @@ def test_cyp3a4_substrate_question_rejects_malformed_smiles_suffix():
 
 
 def test_calculation_followed_by_explanation_keeps_the_property_obligation():
-    plan = ScientificObligationCompiler().compile('计算 CCO 的 LogP，并解释该指标的含义。')
+    query = '计算 CCO 的 LogP，并解释该指标的含义。'
+    plan = ScientificObligationCompiler().compile(_reviewed_projection(query, 'design').execution_query())
     assert plan.status == 'ready'
     assert plan.metrics == ('logp',)
     assert plan.steps[0].input_data == 'CCO'
@@ -624,10 +625,15 @@ def test_rank_read_binds_an_existing_descriptor_without_swallowing_other_operati
     compiler = ScientificObligationCompiler()
     query = prefix + '，' + question + '？'
     view = WebTurnProjection(query, 'session-check', [])
-    assert view.property_comparison_requested
-    assert view.comparison_metric == metric
-    assert compiler.compile(query).status == 'ready'
-    assert compiler.compile(view.execution_query()).status == 'ready'
+    from src.web.pending_candidate import descriptor_display
+    assert view.execution_query() == query
+    assert not view.comparison_metrics
+    profile = compiler.compile(query)
+    scope = descriptor_display(query, profile)
+    assert scope.unassigned == (question,)
+    assert scope.table.status == 'ready' and metric in scope.table.metrics
+    assert scope.table.smiles == compiler.compile(prefix).smiles
+    assert scope.table.required_tools == ('property_calculator',)
     for malformed in (prefix + ' 和 FooMetric，' + question, query + '再计算 LogD。',
                       prefix + '，' + question + '并生成新分子'):
         assert compiler.compile(WebTurnProjection(malformed, 'session-check', []).execution_query()).status == 'rejected'
@@ -1761,3 +1767,19 @@ def test_property_only_compiler_does_not_claim_three_task_composite():
     plan = ScientificObligationCompiler().compile(query)
     assert plan.status == 'rejected' and not plan.steps
     assert '各项任务分别提交' in plan.message
+
+
+def _reviewed_projection(query, kind='oral', **scope):
+    import asyncio
+    from src.web.compound_descriptor_goal import review_consultation
+    from src.web.web_business import WebTurnProjection
+    from tests.agent.test_result_readback import ReadModel
+
+    projection = WebTurnProjection(query, 'test-session', [])
+    assert projection.execution_query() == query
+    model = ReadModel(dict(intent='descriptor_concept', calculation=[1], interpretations=[kind], **scope))
+    parts = asyncio.run(review_consultation(model, 'native', query, 'descriptor_concept',
+                        timeout_seconds=5, max_tokens=400, input_budget=None))
+    projection.bind_consultation(*parts, enable_tools=True)
+    assert projection.descriptor_interpretations == (kind,)
+    return projection

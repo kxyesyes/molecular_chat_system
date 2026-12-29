@@ -24,9 +24,9 @@ def test_model_can_bind_a_rule_to_an_ordered_table_before_a_winner_exists(initia
     tools.execute_hook = observed
     async def decide(payload, _):
         observations = payload['observations']
-        if not observations or payload.get('review_rule_subjects'):
+        if not observations:
             proposed = plan(measurement)
-            if initial_dependency or payload.get('review_rule_subjects'):
+            if initial_dependency:
                 proposed.arguments['dependency'] = dict(field='molecular_weight', order='min', display_order='ascending',
                                                        subject_ids=['smiles:1', 'smiles:2'])
             return proposed
@@ -34,7 +34,9 @@ def test_model_can_bind_a_rule_to_an_ordered_table_before_a_winner_exists(initia
             return plan(measurement, check)
         return finish(*(row['id'] for row in observations))
 
-    result = asyncio.run(run(GoalState(query), Model(decide), tools))
+    model = Model(decide, scope='lightest', display='ascending', authorize_slots=permit_rank(query))
+    result = asyncio.run(run(GoalState(query), model, tools))
+    assert [r['original_message'] for r in model.requests if 'subject_slots' in r] == [query]
     assert tools.calls == [measurement, check]
     assert result['status'] == 'completed'
     assert result['text'].index('| 2 | `CCN`') < result['text'].index('| 1 | `CCO`')
@@ -58,13 +60,15 @@ def test_threshold_condition_controls_dispatch_and_finish(operator, limit, raw, 
     tools.execute_hook = lambda step: dict(ok=True, message='verified', facts=(
         [row] if step.tool_name == PROPERTY[0] else [dict(smiles='CCO', lipinski_violations=0)]))
     async def decide(payload, n):
-        if n == 1:
+        if 'filter_message' in payload:
+            return ToolDecision(version='1', action='tool', tool_name='filter_intent', purpose='Review scope',
+                                arguments=dict(intent='apply', rule_ref='Lipinski', execution_request='检查', data_use='allow_new',
+                                               direction={'matches': 'keep'}))
+        if not payload['observations']:
             proposed = plan(PROPERTY)
             proposed.arguments['condition'] = dict(metric='molecular_weight', operator=operator, threshold=limit,
                 unit='Da', action='drug_likeness_assessment', smiles=['CCO'])
             return proposed
-        if not payload['observations']:
-            return plan(PROPERTY)
         if expected and len(payload['observations']) == 1:
             return plan(PROPERTY, RULES)
         return finish(*(r['id'] for r in payload['observations']))
@@ -102,6 +106,10 @@ def test_invalid_conditional_proposal_gets_one_actionable_repair_without_dispatc
     tools = Tools()
 
     async def decide(payload, n):
+        if 'filter_message' in payload:
+            return ToolDecision(version='1', action='tool', tool_name='filter_intent', purpose='Review scope',
+                arguments=dict(intent='apply', rule_ref='Lipinski', execution_request='查', data_use='allow_new',
+                               direction=dict(operator='>', quote='超过 500 Da')))
         attempt = plan(PROPERTY)
         attempt.arguments['condition'] = dict(metric='molecular_weight', operator='>', threshold=505,
                                               unit='Da', action='drug_likeness_assessment', smiles=['CCO'])
@@ -109,8 +117,8 @@ def test_invalid_conditional_proposal_gets_one_actionable_repair_without_dispatc
 
     model = Model(decide)
     result = asyncio.run(run(state, model, tools))
-    assert len(model.inputs) == 2
-    assert '条件' in model.inputs[1]['feedback']
+    assert len(model.inputs) == 3 and model.inputs[0]['filter_message'] == state.goal
+    assert '条件' in model.inputs[2]['feedback']
     assert result['status'] == 'not_calculated'
     assert '条件' in result['text']
     assert tools.calls == []
@@ -146,12 +154,60 @@ def finish(*ids):
 
 
 class Model:
-    def __init__(self, decide):
+    def __init__(self, decide, *, scope=None, display=None, difference=None, measurements=None,
+                 verify=None, authorize_slots=None):
+        self.authorize_slots = authorize_slots
+        self.verify = verify
+        self.measurements = measurements
+        self.difference = difference
+        self.scope, self.display = scope, display
         self.decisions = decide
         self.inputs = []
+        self.requests = []
+        self.revision_plan = None
+        self.revision_scope = None
 
     async def decide(self, messages, **kwargs):
+        self.requests.append(json.loads(messages[-1]["content"]))
+        if 'Task: review_execution_scope.' in messages[0]['content']:
+            scope = dict(intent='ordinary')
+            if self.authorize_slots and 'subject_slots' in self.requests[-1]:
+                assert not {'subjects', 'goal_tools', 'plan', 'background_clauses'} & self.requests[-1].keys()
+                scope = self.authorize_slots(self.requests[-1])
+                if 'selection' in scope:
+                    decision = ToolDecision(version='1', action='tool', tool_name='review_stages',
+                                            purpose='Verify both stages', arguments=scope)
+                    return DecisionResponse(decision, None, 'scope', {})
+            elif self.verify and 'revision_context' not in self.requests[-1]:
+                assert 'Check especially for any missing restriction' in messages[0]['content']
+                assert not {'subjects', 'goal_tools', 'plan'} & self.requests[-1].keys()
+                scope = self.verify(self.requests[-1]['original_message'])
+            if self.revision_scope and 'revision_context' in self.requests[-1]:
+                scope = (self.revision_scope(self.requests[-1]['original_message'])
+                         if callable(self.revision_scope) else dict(self.revision_scope))
+            if self.revision_plan and 'revision_context' in self.requests[-1]:
+                scope.update(self.revision_plan['steps'][0])
+                if 'report' in self.revision_plan:
+                    scope['report'] = self.revision_plan['report']
+            return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                text=json.dumps(scope), evidence_ids=[]), None, 'scope', {})
         current = json.loads(messages[-1]["content"])
+        if 'goal_tools' in current and self.measurements is not None:
+            decision = ToolDecision(version='1', action='tool', tool_name='plan_goal',
+                                    purpose='interpret', arguments=self.measurements)
+            return DecisionResponse(decision, None, "measurements", {})
+        if current.get('review_difference') and self.difference:
+            decision = FinishDecision(version='1', action='finish', response_kind='chat',
+                                      text=self.difference, evidence_ids=[])
+            return DecisionResponse(decision, None, "difference", {})
+        if 'rule_request' in current and self.scope:
+            from src.agent.planning.request_parsing import positive_intent_text
+            args = dict(selection=self.scope, quote=positive_intent_text(current['rule_request']).strip('，'))
+            if self.display:
+                args['display_order'] = self.display
+            decision = ToolDecision(version='1', action='tool', tool_name='rule_scope',
+                                    purpose='Interpret the rule scope', arguments=args)
+            return DecisionResponse(decision, None, "scope", {})
         self.inputs.append(current)
         decision = await self.decisions(current, len(self.inputs))
         return DecisionResponse(decision, None, "c1", {})
@@ -180,7 +236,7 @@ def test_property_refresh_uses_whole_request_before_recalculating_existing_rows(
         prior.session_id, prior.trace_id = 'owner', 'prior'
         async def original(payload, turn):
             return plan((PROPERTY[0], {'smiles': old})) if turn == 1 else finish(payload['observations'][0]['id'])
-        assert asyncio.run(run(prior, Model(original), tools))['status'] == 'completed'
+        assert asyncio.run(run(prior, Model(original, difference='none'), tools))['status'] == 'completed'
         calls.clear()
         current = GoalState(request, prior.completed_observations)
         current.session_id, current.trace_id = 'owner', 'current'
@@ -194,7 +250,7 @@ def test_property_refresh_uses_whole_request_before_recalculating_existing_rows(
                 return plan((PROPERTY[0], {'smiles': new, 'refresh_request': '从头独立跑一遍' if fresh else 'CCO'}))
             record = next(r for r in payload['observations'] if r['arguments']['smiles'] == new)
             return finish(*(record.get('evidence_ids') or [record['id']]))
-        result = asyncio.run(run(current, Model(followup), tools))
+        result = asyncio.run(run(current, Model(followup, difference='none'), tools))
         assert calls == (new if fresh else ['CO'])
         assert result['status'] == 'completed', result
         assert [row['smiles'] for row in next(iter(current.completed_observations.values()))['facts']] == new
@@ -231,7 +287,7 @@ def test_expanding_and_reordering_rdkit_table_uses_each_physical_row_and_cites_i
                 if len(set(ids)) > 1 and turn == 2:
                     return finish(ids[0])
                 return finish(*ids)
-            model = Model(decide)
+            model = Model(decide, difference='none')
             answer = asyncio.run(run(state, model, tools))
             assert calls[before:] == expected
             assert answer['status'] == 'completed', answer
@@ -271,7 +327,8 @@ def test_adaptive_property_expansion_consumes_only_the_missing_input_in_a_single
         async def progress(revision, phase, *args):
             if revised and revision == 1 and phase == 'observed':
                 state.revise('现在按 CCN、CCO 的顺序列出 logP。')
-        model = Model(decide)
+        model = Model(decide, difference='none', measurements=dict(metrics=['logp'], checks=[]) if revised else None,
+                      verify=approval('CCN、CCO', 'logp') if revised else None)
         answer = asyncio.run(run(state, model, tools, progress=progress))
         assert answer['status'] == 'completed', (answer, [p['feedback'] for p in model.inputs])
         assert [r['provenance']['input_digest'] for r in state.receipts] == [
@@ -295,7 +352,7 @@ def test_waiting_batch_change_binds_the_reviewed_original_request_and_order(case
         initial.trace_id, initial.session_id = 'first', 'owner'
         async def start(payload, turn):
             return plan((PROPERTY[0], {'smiles': ['CCO', 'CCN']})) if turn == 1 else finish('r1')
-        assert asyncio.run(run(initial, Model(start), tools))['status'] == 'completed'
+        assert asyncio.run(run(initial, Model(start, difference='none'), tools))['status'] == 'completed'
         order = ['CCN', 'CO']
         key, = initial.completed_observations
         goal = '这轮名单我定了，按 CCN、CO 这个次序列出 logP。'
@@ -319,7 +376,7 @@ def test_waiting_batch_change_binds_the_reviewed_original_request_and_order(case
                 return proposal
             record = payload['observations'][-1]
             return finish(*(record.get('evidence_ids') or [record['id']]))
-        answer = asyncio.run(run(state, Model(choose), tools))
+        answer = asyncio.run(run(state, Model(choose, difference='none'), tools))
         if case == 'replace':
             assert answer['status'] == 'completed' and len(state.receipts) == 1
             assert state.receipts[0]['provenance']['input_digest'] == tools.bind(
@@ -405,7 +462,7 @@ def test_duplicated_smiles_does_not_validate_changed_evidence_in_a_different_pos
                     return plan(step)
                 record = payload['observations'][-1]
                 return finish(*(record.get('evidence_ids') or [record['id']]))
-            assert asyncio.run(run(state, Model(decide), tools))['status'] == 'completed'
+            assert asyncio.run(run(state, Model(decide, difference='none'), tools))['status'] == 'completed'
             record, = state.completed_observations.values()
             assert all(row['logp'] < 0 for row in record['facts'])
             previous = deepcopy(state.completed_observations)
@@ -468,26 +525,30 @@ def test_ordinary_descriptor_row_replans_only_from_current_physical_evidence(mon
                 return ClarifyDecision(version='1', action='clarify', question='请核对未完成的输入。',
                                        missing_fields=['goal'])
             return finish(*(record.get('evidence_ids') or [record['id']]))
-        answer = asyncio.run(run(state, Model(decide), tools))
+        answer = asyncio.run(run(state, Model(decide, difference='none'), tools))
         assert calls == (['CCN'] if case in {'ordinary', 'failure'} else order)
         assert answer['status'] == ('partial' if case == 'failure' else 'completed'), answer
         if case == 'failure':
             assert '第 2 项 CCN' in answer['text'] and 'CCO' in answer['text']
         if case == 'ordinary':
             from src.web.property_rows import table_record
-            from src.web.property_comparison import recorded_descriptor
+            from src.web.displayed_science import read_displayed
+            from src.web.web_business import WebTurnProjection
             record, = state.completed_observations.values()
             table = table_record(record, owner, state.trace_id)
             assert table.get('view_id') and 'evidence_id' not in table
-            reply = recorded_descriptor('第二个的 logP 是多少？', [{'batch_property_evidence': table}], owner)
-            selected = reply['history_update']['property_evidence']
+            view = WebTurnProjection('第二个的 logP 是多少？', owner, [{'batch_property_evidence': table}])
+            reply = read_displayed(view, dict(source='descriptors', scope='existing', operation='values',
+                                              positions=[2], fields=['logp'], remaining=''))
+            assert reply['status'] == 'completed'
+            selected = view.entry['property_evidence']
             assert selected['trace_id'] == 'new' and selected['evidence_id'] == 'r1'
     finally:
         registry.close()
 
 
 class Tools:
-    catalog = {name: {} for name, _ in (PROPERTY, RULES, TARGET)}
+    catalog = {name: dict(description=name) for name, _ in (PROPERTY, RULES, TARGET)}
 
     def __init__(self):
         self.calls = []
@@ -497,7 +558,8 @@ class Tools:
     def bind(self, name, arguments, *, user_texts):
         if name not in self.catalog:
             raise ValueError("not allowed")
-        return SimpleNamespace(key=json.dumps([name, arguments, self.version]), arguments=arguments, tool_name=name)
+        return SimpleNamespace(key=json.dumps([name, arguments, self.version]), arguments=arguments,
+                               tool_name=name, version=self.version)
 
     def execute(self, step, *, dispatch_guard=None):
         if dispatch_guard and not dispatch_guard():
@@ -556,15 +618,21 @@ def test_goal_activity_intent_precedes_domain_dispatch(kind):
     query = {'concept': concept, 'measurement': measurement, 'prediction': prediction_clause,
              'mixed': measurement + '；同时' + prediction_clause}[kind]
     explanation = '摩尔浓度取负的常用对数，浓度越小，pIC50 越大。'
-    async def decide(request, _):
+    async def decide(request, n):
+        if n == 2:
+            assert kind == 'mixed' and not activity.calls
+            return confirm_conversion(request, query, '25 nM')
+        assert n == 1 and request['query'] == query
         if kind == 'concept':
             return FinishDecision(version='1', action='finish', response_kind='chat',
                                   evidence_ids=[], text=explanation)
         arguments = {}
         if kind in ('measurement', 'mixed'):
             arguments['measurement'] = dict(quantity='IC50', reading='25 nM', output='pIC50')
-        if kind in ('prediction', 'mixed'):
+        if kind == 'prediction':
             arguments['prediction'] = prediction_clause
+        elif kind == 'mixed':
+            arguments.update(prediction='同时' + prediction_clause, prediction_requires=[])
         return ToolDecision(version='1', action='tool', tool_name='interpret_activity',
                             purpose='辨别实验记录与新预测', arguments=arguments)
 
@@ -574,6 +642,7 @@ def test_goal_activity_intent_precedes_domain_dispatch(kind):
         state = GoalState(query)
         answer = asyncio.run(run(state, Model(decide), GoalTools(registry)))
         assert answer['status'] == 'completed', answer
+        assert state.model_requests == 1 + int(kind == 'mixed')
         assert len(activity.calls) == (1 if kind in ('prediction', 'mixed') else 0)
         assert [r['tool_name'] for r in state.receipts] == [activity.name] * len(activity.calls)
         if kind in ('prediction', 'mixed'):
@@ -609,23 +678,39 @@ def test_goal_mixed_prediction_preserves_all_requested_targets(second_target):
     else:
         query = f'{quoted_prediction}；另外，{measured}。'
 
-    async def decide(request, _):
-        assert request['query'] == query
-        return interpret(measurement=dict(quantity='IC50', reading='25 nM', output='pIC50'),
-                         prediction=quoted_prediction)
+    measurement = dict(quantity='IC50', reading='25 nM', output='pIC50')
+    async def decide(request, n):
+        if n == 1:
+            assert request['query'] == query
+            return interpret(measurement=measurement, prediction=quoted_prediction)
+        assert n == 2 and second_target is None and not activity.calls
+        assert request == dict(clauses=[quoted_prediction + '；', '另外，', '实验 IC50 是 25 nM，', '请换成 pIC50。'],
+                               completed_conversion=measurement)
+        assert ''.join(request['clauses']) == query
+        return FinishDecision(version='1', action='finish', response_kind='chat', evidence_ids=[],
+                              text=json.dumps(dict(operation='activity_predictor',
+                                                   roles=['task', 'converted', 'converted', 'converted'])))
 
     activity = SyntheticActivity([prediction('CCN', 4.8)])
     registry = build_tool_registry([activity])
     try:
         state = GoalState(query)
-        answer = asyncio.run(run(state, Model(decide), GoalTools(registry)))
+        model = Model(decide)
+        answer = asyncio.run(run(state, model, GoalTools(registry)))
         assert '7.6021' in answer['text'], answer
+        assert state.next_candidate_question is None
+        assert len(model.requests) == (1 if second_target else 2)
         if second_target:
             assert answer['status'] == 'partial' and not activity.calls and not state.receipts, answer
             assert '4.8' not in answer['text']
         else:
             assert answer['status'] == 'completed' and len(activity.calls) == len(state.receipts) == 1
             assert '4.8' in answer['text'] and 'BuChE' in answer['text']
+            from src.agent.tools.activity_input import parse_activity_input, requested_activity_endpoint
+            from src.agent.tools.base_tool import BaseMolecularTool
+            _, rows, target = parse_activity_input(activity.calls[0], BaseMolecularTool('test', ''))
+            assert rows == ['CCN'] and target == 'BuChE'
+            assert requested_activity_endpoint(activity.calls[0]) == 'pIC50'
     finally:
         registry.close()
 
@@ -647,10 +732,15 @@ def test_goal_quantity_rechecks_a_numeric_finish_before_dispatch(kind):
     explanation = 'pIC50 使用以十为底的负常用对数。'
     wrong = FinishDecision(version='1', action='finish', response_kind='chat', evidence_ids=[],
                            text='换算结果是 9.87654。' if kind == 'bare_repeat' else 'pIC50 = 9.87654。')
-    prompts = []
+    prompts, approvals = [], []
 
     class Provider:
         async def decide(self, messages, **kwargs):
+            if 'Task: review_single_operation.' in messages[0]['content']:
+                assert kind == 'mixed' and len(prompts) == 2 and not activity.calls
+                approval = confirm_conversion(json.loads(messages[-1]['content']), query, '大于 25 nM')
+                approvals.append(query)
+                return DecisionResponse(approval, None, 'conversion-scope', {})
             prompts.append(messages)
             assert json.loads(messages[-1]['content'])['query'] == query
             if kind == 'schema_then_finish' and len(prompts) == 1:
@@ -663,7 +753,8 @@ def test_goal_quantity_rechecks_a_numeric_finish_before_dispatch(kind):
             elif kind == 'mixed' and len(prompts) == 2:
                 choice = ToolDecision(version='1', action='tool', tool_name='interpret_activity',
                     arguments={'measurement': dict(quantity='IC50', reading='大于 25 nM', output='pIC50'),
-                               'prediction': prediction_clause}, purpose='完成实验换算和所请求的新预测')
+                               'prediction': '另外' + prediction_clause, 'prediction_requires': []},
+                    purpose='完成实验换算和所请求的新预测')
             else:
                 choice = wrong
             return DecisionResponse(choice, None, 'intent', {})
@@ -673,7 +764,9 @@ def test_goal_quantity_rechecks_a_numeric_finish_before_dispatch(kind):
     try:
         state = GoalState(query)
         answer = asyncio.run(run(state, Provider(), GoalTools(registry)))
-        assert state.model_requests == len(prompts) == (1 if kind == 'concept' else 2)
+        assert len(prompts) == (1 if kind == 'concept' else 2)
+        assert approvals == ([query] if kind == 'mixed' else [])
+        assert state.model_requests == len(prompts) + len(approvals)
         assert len(activity.calls) == int(kind == 'mixed')
         assert '9.87654' not in answer['text']
         if kind == 'concept':
@@ -718,8 +811,11 @@ def test_stale_quantity_finish_preserves_the_correction_for_the_current_goal():
                                   text='换算得 9.87654。', evidence_ids=[])
         return interpret(measurement={'quantity': 'IC50', 'reading': '25 nM', 'output': 'pIC50'})
 
-    answer = asyncio.run(run(state, Model(decide), tools))
-    assert state.model_requests == 3 and not tools.calls
+    model = Model(decide)
+    answer = asyncio.run(run(state, model, tools))
+    assert state.model_requests == len(model.requests) == 4 and not tools.calls
+    assert len(model.inputs) == 3 and model.requests[1]['original_message'] == current_goal
+    assert model.requests[1]['revision_context']['previous_goals'] == [old_goal]
     assert answer['status'] == 'completed' and '7.6021' in answer['text'] and '9.87654' not in answer['text']
 
 
@@ -809,15 +905,6 @@ def test_goal_can_choose_an_admet_batch_after_an_observation_and_recheck_its_sou
     from src.web.goal_tools import GoalTools
     from test_admet_ai_integration import FakeBackend
 
-    class BatchModel(Model):
-        async def decide(self, messages, **kwargs):
-            request = json.loads(messages[-1]['content'])
-            if request.get('review_difference'):
-                result = FinishDecision(version='1', action='finish', response_kind='chat',
-                                        text='none', evidence_ids=[])
-                return DecisionResponse(result, None, 'difference', {})
-            return await super().decide(messages, **kwargs)
-
     backend = FakeBackend()
     registry = build_tool_registry([PropertyCalculator(), ADMETPredictor(backend=backend)])
     tools = GoalTools(registry)
@@ -841,14 +928,14 @@ def test_goal_can_choose_an_admet_batch_after_an_observation_and_recheck_its_sou
 
     try:
         state = GoalState('比较 CCN、CCO 的分子量，并给出它们的 ADMET 预测。')
-        answer = asyncio.run(run(state, BatchModel(decide), tools))
+        answer = asyncio.run(run(state, Model(decide, difference='none'), tools))
         assert answer['status'] == 'completed' and 'HIA_Hou' in answer['text']
         assert '0.91' in answer['text'] and 'ADMET-AI' not in answer['text']
         prediction = next(r for r in state.completed_observations.values() if r['tool_name'] == 'admet_predictor')
         assert prediction['facts'][0]['admet']['model_name'] == 'ADMET-AI'
         backend.weights_id = 'sha256:' + 'f' * 64
         next_state = GoalState('再看 CCN、CCO 的分子量。', previous=state.completed_observations)
-        result = asyncio.run(run(next_state, BatchModel(inspect_previous), tools))
+        result = asyncio.run(run(next_state, Model(inspect_previous, difference='none'), tools))
         assert result['status'] == 'completed' and 'HIA_Hou' not in result['text']
         assert backend.calls == [(values, ['molecule-001', 'molecule-002'])]
     finally:
@@ -1003,11 +1090,11 @@ def test_goal_logp_difference_uses_verified_unrounded_pair(legacy, wrong_metric)
     async def decide(payload, n):
         if n == 1 or (wrong_metric and n == 2):
             proposed = plan(batch)
-            if wrong_metric and n == 1:
-                proposed.arguments['mass_difference'] = dict(subject='max', reference='min')
+            key = 'mass_difference' if wrong_metric and n == 1 else 'logp_difference'
+            proposed.arguments[key] = dict(subject='max', reference='min')
             return proposed
         return finish('r1')
-    answer = asyncio.run(run(GoalState('计算 CCO 和 CCN 的 logP 差值。'), Model(decide), tools))
+    answer = asyncio.run(run(GoalState('计算 CCO 和 CCN 的 logP 差值。'), Model(decide, difference='logp'), tools))
     assert tools.calls == [batch] and ' Da' not in answer['text']
     if legacy:
         assert answer['status'] == 'partial' and '原始' in answer['text']
@@ -1041,21 +1128,56 @@ def test_ranked_lipinski_uses_raw_logp_when_display_values_tie(choice, legacy):
     assert (answer['status'] == 'completed') == allowed
 
 
-def test_difference_metric_binds_to_the_requested_measurement():
-    from src.web.property_comparison import difference_metric
-    assert difference_metric('列出 CCO 和 CCN 的 logP，并计算它们的分子量差值') == 'molecular_weight'
-    assert difference_metric('列出分子量，并计算两者的 logP 差值') == 'logp'
-    assert difference_metric('Show logP and the difference in molecular weight for CCO and CCN.') == 'molecular_weight'
-    assert difference_metric('Show molecular weight and the difference in their logP.') == 'logp'
-    assert difference_metric('列出分子量，不要计算分子量差值。') is None
-    assert difference_metric('请计算 logP 差值，不要计算分子量差值。') == 'logp'
+@pytest.mark.parametrize('query, field, expected', [
+    ('列出 CCO 和 CCN 的 logP，表名叫“差值”。', 'logp', None),
+    ('表名叫“差值”。列出 CCO 和 CCN 的分子量。', 'mw', None),
+    ('列出 CCO 和 CCN 的分子量，不要计算分子量差值。', 'mw', None),
+    ('列出 CCO 和 CCN 的 logP，并计算它们的分子量差值', 'logp', '0.99 Da'),
+    ('列出 CCO 和 CCN 的分子量，并计算两者的 logP 差值', 'mw', '0.0336'),
+    ('Show logP and the difference in molecular weight for CCO and CCN.', 'logp', '0.99 Da'),
+    ('Show molecular weight and the difference in their logP for CCO and CCN.', 'mw', '0.0336'),
+    ('请计算 CCO 和 CCN 的 logP 差值，不要计算分子量差值。', 'logp', '0.0336'),
+    ('请列出 CCO、CCN 的 logP，两端隔多远？', 'logp', '0.0336'),
+])
+def test_difference_metric_binds_to_the_requested_measurement(query, field, expected):
+    batch = (PROPERTY[0], {'smiles': ['CCO', 'CCN']})
+    tools = Tools()
+    tools.execute_hook = lambda step: dict(ok=True, message='verified', facts=[
+        dict(smiles=s, molecular_weight=w, logp=round(v, 3), raw_properties={'logp': v})
+        for s, w, v in [('CCO', 46.07, -.0014), ('CCN', 45.08, -.035)]])
+    scope = {None: 'none', '0.99 Da': 'molecular_weight', '0.0336': 'logp'}[expected]
+    async def decide(payload, n):
+        if n == 2:
+            assert not tools.calls and payload == {'goal': query, 'review_difference': True}
+            return FinishDecision(version='1', action='finish', response_kind='chat',
+                                  text=scope, evidence_ids=[])
+        if payload['observations']:
+            return finish('r1')
+        assert not tools.calls and n in (1, 3)
+        proposal = plan(batch)
+        proposal.arguments['report'] = dict(metrics=[field])
+        if n == 3:
+            key = 'logp_difference' if scope == 'logp' else 'mass_difference'
+            assert expected and key in payload['feedback'] and payload['goal'] == query
+            proposal.arguments[key] = dict(subject=1, reference=2)
+        return proposal
+
+    model = Model(decide)
+    result = asyncio.run(run(GoalState(query), model, tools, calls=4))
+    assert result['status'] == 'completed' and tools.calls == [batch], result
+    assert len(model.inputs) == (4 if expected else 3)
+    assert ('0.0336' in result['text']) == (expected == '0.0336')
+    assert ('0.99 Da' in result['text']) == (expected == '0.99 Da')
 
 
 def test_negated_difference_is_not_required_and_cannot_be_added_to_the_plan():
     batch = (PROPERTY[0], {'smiles': ['CCO', 'CCN']})
     tools = Tools()
     async def decide(payload, n):
-        if n <= 2:
+        if payload.get('review_difference'):
+            assert not tools.calls
+            return FinishDecision(version='1', action='finish', response_kind='chat', text='none', evidence_ids=[])
+        if not payload['observations']:
             proposed = plan(batch)
             if n == 1:
                 proposed.arguments['mass_difference'] = dict(subject=1, reference=2)
@@ -1090,7 +1212,10 @@ def test_goal_requires_original_batch_and_the_requested_difference():
          (PROPERTY[0], {"smiles": ["CCO", "CCN"]}), "差"),
     ]:
         async def decide(payload, n):
-            if n == 1:
+            if payload.get('review_difference'):
+                return FinishDecision(version='1', action='finish', response_kind='chat',
+                                      text='molecular_weight', evidence_ids=[])
+            if not payload["observations"]:
                 return plan(step)
             return finish(*(r["id"] for r in payload["observations"]))
         tools = Tools()
@@ -1099,8 +1224,10 @@ def test_goal_requires_original_batch_and_the_requested_difference():
         assert expected in answer["text"]
 
 
-@pytest.mark.parametrize('verb', ['比较', '只列'])
-def test_goal_shows_the_requested_metrics_and_comparison_first(verb):
+@pytest.mark.parametrize('verb, compare', [
+    ('比较', ['mw']), ('只列', []), ('不要比较，只列', []), ('判断孰轻孰重，列出', ['mw']),
+])
+def test_goal_shows_the_requested_metrics_and_comparison_first(verb, compare):
     state = GoalState(f"请{verb} CCO 和 CCN 的分子量，并检查这两个分子的 Lipinski 规则。")
     batch = {'smiles': ['CCO', 'CCN']}
     tools = Tools()
@@ -1110,13 +1237,19 @@ def test_goal_shows_the_requested_metrics_and_comparison_first(verb):
         return dict(ok=True, facts=rows, message='QED 和 Veber 以及其他未要求的指标。')
     tools.execute_hook = actual
     async def decide(payload, n):
-        return plan((PROPERTY[0], batch), (RULES[0], batch)) if n < 3 else finish('r1', 'r2')
-    answer = asyncio.run(run(state, Model(decide), tools))
+        report = dict(metrics=['mw'], compare=compare, rules=['lipinski'])
+        if n == 1:
+            proposal = plan((PROPERTY[0], batch), (RULES[0], batch))
+            proposal.arguments['report'] = report
+            return proposal
+        assert payload['report'] == report
+        return plan((RULES[0], batch)) if n == 2 else finish('r1', 'r2')
+    answer = asyncio.run(run(state, Model(decide, scope='all'), tools))
     assert answer['status'] == 'completed' and len(tools.calls) == 2
     assert all(s in answer['text'] for s in ('CCO', 'CCN', '46.07', '45.08', 'Lipinski'))
     assert 'QED' not in answer['text'] and 'Veber' not in answer['text']
     first = answer['text'].splitlines()[0]
-    if verb == '比较':
+    if compare:
         assert all(s in first for s in ('CCO', 'CCN', '重', '0.99 Da'))
     else:
         assert '0.99' not in answer['text']
@@ -1129,7 +1262,12 @@ def test_goal_delivers_requested_property_threshold_from_raw_evidence():
     tools.execute_hook = lambda step: {"ok": True, "message": "CCO：46.07 Da", "facts": [
         {"smiles": "CCO", "molecular_weight": 46.07, "raw_properties": {"molecular_weight": 46.069}}]}
     async def decide(payload, n):
-        return plan(PROPERTY) if n == 1 else finish("r1")
+        if n == 1:
+            assert payload['filter_message'] == state.goal and not tools.calls
+            return ToolDecision(version='1', action='tool', tool_name='filter_intent', purpose='Report the bound',
+                                arguments={'intent': 'other'})
+        assert 'numeric_condition' not in payload
+        return plan(PROPERTY) if not payload['observations'] else finish("r1")
     answer = asyncio.run(run(state, Model(decide), tools))
     assert answer["status"] == "completed"
     assert "| \x60CCO\x60 | 分子量 < 46.07 Da | 满足 |" in answer["text"]
@@ -1216,22 +1354,29 @@ def test_goal_verifies_the_rule_subjects_from_the_request_and_observed_batch(sco
     async def decide(payload, n):
         if n == 1:
             proposal = plan(batch)
-            if scope != "all" and "review_rule_subjects" in payload:
+            if scope != "all":
                 proposal.arguments["dependency"] = {
                     "field": "molecular_weight", "order": "max" if scope == "wrong_order" else "min",
-                    "subject_ids": list(payload["review_rule_subjects"])}
+                    "subject_ids": ["smiles:1", "smiles:2"]}
             return proposal
         if n == 2:
             return plan(only_ccn)
         return finish("r1", "r2")
 
-    answer = asyncio.run(run(state, Model(decide), tools, calls=4))
+    ranked = scope != 'all'
+    model = Model(decide, scope='lightest' if ranked else 'all',
+                  authorize_slots=permit_rank(query) if ranked else None)
+    answer = asyncio.run(run(state, model, tools, calls=4 + int(ranked)))
+    grants = [r['original_message'] for r in model.requests if 'subject_slots' in r]
+    assert grants == ([query] if ranked else [])
+    assert state.model_requests == len(model.requests)
+    assert len(model.requests) - len(grants) <= 4 and len(model.inputs) <= 3
     if scope == "ranked":
         assert (answer["status"], tools.calls) == ("completed", [batch, only_ccn])
     elif scope == "wrong_order":
         assert answer["status"] != "completed" and not tools.calls
     else:
-        assert answer["status"] == "partial" and tools.calls == [batch, only_ccn]
+        assert answer["status"] == "partial" and tools.calls == [batch]
 
 
 @pytest.mark.parametrize('revision', ['direct', 'echo_difference', 'early_finish', 'wrong_order', 'wrong_winner'])
@@ -1268,7 +1413,14 @@ def test_native_rank_goal_can_measure_before_binding_the_followup(revision):
             'subject_ids': ['smiles:1', 'smiles:2']}
         return proposal
 
-    answer = asyncio.run(run(state, Model(decide), tools, calls=4))
+    model = Model(decide, scope='lightest', difference='molecular_weight', authorize_slots=permit_rank(state.goal))
+    answer = asyncio.run(run(state, model, tools, calls=7))
+    grants = [r['original_message'] for r in model.requests if 'subject_slots' in r]
+    assert grants == [state.goal]
+    assert [r['goal'] for r in model.requests if r.get('review_difference')] == [state.goal]
+    assert state.model_requests == len(model.requests)
+    assert len(model.requests) - len(grants) <= 6
+    assert len(model.inputs) == (3 if revision in ('direct', 'echo_difference') else 4)
     assert (answer['status'], tools.calls) == ('completed', [batch, rules]), answer
     assert [r['id'] for r in state.completed_observations.values()] == ['r1', 'r2']
     assert '0.984 Da' in answer['text']
@@ -1292,9 +1444,28 @@ def test_followup_difference_needs_a_current_batch_and_bounded_repair(fault):
     async def progress(revision, phase, *args):
         if revision == 1 and phase == 'observed' and fault == 'other_revision':
             state.revise(query + ' 再说明比较结果。')
-    answer = asyncio.run(run(state, Model(decide), tools, progress, calls=16))
+    def authorize(request):
+        if state.revision == 1:
+            assert not tools.calls
+            return permit_rank(query)(request)
+        assert fault == 'other_revision' and state.revision == 2 and tools.calls == [batch]
+        return permit_rank(query + ' 再说明比较结果。')(request)
+    model = Model(decide, scope='lightest', authorize_slots=authorize,
+                  measurements=dict(metrics=['mw'], checks=[dict(tool=RULES[0], scope='lightest')]))
+    answer = asyncio.run(run(state, model, tools, progress, calls=16))
     assert answer['status'] != 'completed' and tools.calls == [batch]
-    assert state.model_requests <= 3
+    # Authorize each revision independently. Neither approval extends the repair loop.
+    revised = fault == 'other_revision'
+    scopes = [r['original_message'] for r in model.requests if 'revision_context' in r]
+    assert scopes == ([state.goal] if revised else [])
+    approvals = [r for r in model.requests if 'subject_slots' in r]
+    assert [r['original_message'] for r in approvals] == [query] + ([state.goal] if revised else [])
+    assert [r['subject_slots'] for r in approvals] == [{'smiles:1': 'CCO', 'smiles:2': 'CCN'}] * state.revision
+    assert all('lightest' in r['rule_selections'] and 'selection' not in r for r in approvals)
+    assert state.model_requests == len(model.requests) == (9 if revised else 5)
+    assert len(model.inputs) == 3
+    assert len(model.requests) - len(approvals) == (7 if revised else 4)
+    assert len(model.requests) - len(approvals) - len(scopes) <= 3 + state.revision + int(revised)
 
 
 @pytest.mark.parametrize('case', ['lighter', 'heavier', 'wrong_row', 'tie', 'stale', 'wrong_order', 'ambiguous'])
@@ -1316,7 +1487,7 @@ def test_single_rule_proposal_can_bind_directly_to_the_published_rank_operand(ca
     proposed = (RULES[0], {'smiles': ['CCO' if case in ('heavier', 'wrong_row') else 'CCN']})
     async def decide(payload, n):
         return plan(proposed) if n == 1 else finish('p1', 'r1')
-    answer = asyncio.run(run(state, Model(decide), tools, calls=2))
+    answer = asyncio.run(run(state, Model(decide, scope={'heavier': 'heaviest', 'ambiguous': 'clarify'}.get(case, 'lightest')), tools, calls=3))
     valid = case in ('lighter', 'heavier')
     assert (answer['status'] == 'completed') is valid
     assert tools.calls == ([proposed] if valid else [])
@@ -1341,7 +1512,7 @@ def test_goal_uses_the_replacement_batch_when_the_plan_requests_a_comparison():
             return proposal
         return finish("r2")
 
-    answer = asyncio.run(run(state, Model(decide), tools, calls=3))
+    answer = asyncio.run(run(state, Model(decide, difference='molecular_weight'), tools, calls=4))
     assert answer["status"] == "completed" and "0.99 Da" in answer["text"]
     assert [r["arguments"] for r in state.completed_observations.values()] == [batch[1]]
 
@@ -1427,7 +1598,7 @@ def test_ranked_rule_scope_follows_the_revised_goal(change):
     state = GoalState(original)
     state.rule_dependency = {'field': 'molecular_weight', 'order': 'min', 'smiles': batch[1]['smiles']}
     tools = Tools()
-    tools.execute_hook = lambda step: {'ok': True, 'message': step.tool_name, 'facts': [
+    tools.execute_hook = lambda step: {'ok': True, 'tool_version': step.version, 'message': step.tool_name, 'facts': [
         {'smiles': 'CCCO', 'molecular_weight': 60.10}, {'smiles': 'CCO', 'molecular_weight': 46.07}
     ] if step.tool_name == batch[0] else []}
     events = []
@@ -1457,7 +1628,25 @@ def test_ranked_rule_scope_follows_the_revised_goal(change):
         return finish(*(r['id'] for r in request['observations']
                         if r['tool_name'] in current_names.get(change, [batch[0], heavy[0]])))
 
-    result = asyncio.run(run(state, Model(decide), tools, progress, calls=5))
+    model = Model(decide, difference='none',
+        measurements=dict(metrics=['mw'], checks=[dict(tool=RULES[0], scope='lightest')]),
+        scope={'repeat': 'lightest', 'new_order': 'heaviest', 'wrong_order': 'heaviest',
+        'missing_order': 'clarify'}.get(change, 'all'))
+    if change == 'unrelated':
+        model.revision_scope = dict(intent='lookup', accession='P06276', fields=['structures'])
+    if change in ('new_order', 'wrong_order', 'all_rules', 'end_ranking', 'guessed_subset'):
+        quote = '较重那个' if model.scope == 'heaviest' else '全批'
+        model.revision_scope = dict(intent='operations', metrics=[], steps=[
+            dict(text=revised, inputs=quote, permission='allow', tool=RULES[0], source=1, selection=model.scope)])
+    if change == 'missing_order':
+        model.revision_scope = dict(intent='clarify', question='请确认要按什么条件选择候选？')
+    result = asyncio.run(run(state, model, tools, progress, calls=5))
+    if model.revision_scope and model.revision_scope['intent'] == 'operations':
+        reviews = [p for p in model.requests if 'revision_context' in p]
+        assert len(reviews) == 2 and len(model.inputs) >= 2
+        for p in reviews:
+            assert p['original_message'] == revised
+            assert p['revision_context']['verified_inputs'] == [dict(tool=batch[0], arguments=batch[1])]
     if change in ('repeat', 'missing_order', 'wrong_order', 'guessed_subset'):
         assert result['status'] != 'completed' and tools.calls == [batch]
     else:
@@ -1495,7 +1684,8 @@ def test_ranked_goal_repairs_only_one_consecutive_invalid_plan(corrected):
         assert answer['status'] == 'not_calculated' and '请' in answer['text']
 
 
-def test_goal_revision_during_real_worker_reuses_only_shared_verified_inputs():
+@pytest.mark.parametrize('approved', [True, False])
+def test_goal_revision_during_real_worker_reuses_only_shared_verified_inputs(approved):
     async def scenario():
         state = GoalState("compare CCO and look up P06276")
         tools = Tools()
@@ -1507,26 +1697,43 @@ def test_goal_revision_during_real_worker_reuses_only_shared_verified_inputs():
             if step.tool_name == PROPERTY[0]:
                 loop.call_soon_threadsafe(entered.set)
                 assert release.wait(4)
-            return {"ok": True, "message": f"verified {step.tool_name}", "facts": {"value": 46.07}}
+            return {"ok": True, "message": f"verified {step.tool_name}",
+                    "facts": [dict(smiles='CCO', molecular_weight=46.07)] if step.tool_name == PROPERTY[0] else []}
         tools.execute_hook = actual
         async def decide(payload, n):
             if n == 1:
                 return plan(PROPERTY, TARGET)
             assert payload["goal"] == state.goal and payload["revision"] == 2
             if n == 2:
-                assert payload["observations"][0]["facts"] == {"value": 46.07}
+                assert payload["observations"][0]["facts"] == [dict(smiles='CCO', molecular_weight=46.07)]
                 return plan(PROPERTY, RULES)
             return finish(*(r["id"] for r in payload["observations"]))
         async def progress(*event):
             events.append(event)
-        task = asyncio.create_task(run(state, Model(decide), tools, progress))
+        reviewed = []
+
+        def verify(original):
+            reviewed.append(original)
+            if not approved:
+                return dict(intent='pause')
+            return dict(intent='operations', metrics=['mw'], metric_refs={'mw': 'properties'},
+                        steps=[dict(text=original, inputs='CCO', permission='allow', shared=True)],
+                        actions={PROPERTY[0]: 'properties', RULES[0]: 'replace structure lookup with drug-likeness'})
+
+        model = Model(decide, verify=verify, measurements=dict(metrics=['mw'], checks=[dict(tool=RULES[0], scope='all')]))
+        task = asyncio.create_task(run(state, model, tools, progress))
         await asyncio.wait_for(entered.wait(), 3)
         assert state.revise("Keep CCO properties, replace structure lookup with drug-likeness.") == 2
         release.set()
         result = await task
+        assert reviewed == [state.goal]
+        if not approved:
+            assert tools.calls == [PROPERTY]
+            assert result['status'] != 'completed' and '暂停' in result['text']
+            return
         assert tools.calls == [PROPERTY, RULES]
         assert result["status"] == "completed" and "99999" not in result["text"]
-        assert "verified property_calculator" in result["text"] and "verified drug_likeness_assessment" in result["text"]
+        assert "46.07" in result["text"] and "verified drug_likeness_assessment" in result["text"]
         assert any(e[0:2] == (2, "reused") and e[3] == PROPERTY[0] for e in events)
         assert not any(e[0:2] == (1, "observed") for e in events)
     asyncio.run(scenario())
@@ -1570,14 +1777,18 @@ def test_followup_comparison_uses_the_new_order_and_rejects_missing_rows(wrapped
                 if n == 1:
                     return plan(("property_calculator", {"smiles": order}))
                 return finish(next(r["id"] for r in payload["observations"] if r["arguments"]["smiles"] == order))
-            assert (await run(state, Model(choose), tools))["status"] == "completed"
+            assert (await run(state, Model(choose, difference='none'), tools))["status"] == "completed"
             previous = state.completed_observations
             assert [r["arguments"]["smiles"] for r in previous.values()] == [order]
 
         state = GoalState("compare candidate 2 to the lightest", previous)
         async def compare(payload, n):
+            if payload.get("review_difference"):
+                assert n == 3 and payload == {"review_difference": True, "goal": state.goal}
+                return FinishDecision(version='1', action='finish', response_kind='chat',
+                                      text='molecular_weight', evidence_ids=[])
             record, = payload["observations"]
-            if n == 3:
+            if n == 4:
                 return finish(record["id"])
             proposal = plan(("property_calculator", record["arguments"]))
             position = 3 if n == 1 else 2
@@ -1603,24 +1814,39 @@ def test_new_batch_with_a_difference_still_displays_all_rows_in_input_order():
     assert "30.03 Da" in answer["text"]
 
 
-def test_late_plan_and_revision_during_running_notification_never_dispatch_old_work():
+@pytest.mark.parametrize('early,budget', [(True, 8), (False, 8), (False, 10)])
+def test_late_plan_and_revision_during_running_notification_never_dispatch_old_work(early, budget):
     async def scenario():
         state = GoalState("look up P06276")
         tools = Tools()
         async def decide(payload, n):
+            if 'subjects' in payload:
+                args = (dict(metrics=['mw'], checks=[]) if state.revision == 2 else
+                        dict(metrics=[], checks=[dict(tool=RULES[0], scope='all')]))
+                return ToolDecision(version='1', action='tool', tool_name='plan_goal', purpose='scope', arguments=args)
             if n == 1:
                 state.revise("compare CCO")
                 return plan(TARGET)
-            if n == 2:
+            if n == (2 if early else 3):
                 return plan(PROPERTY)
-            if n == 3:
+            if n == (3 if early else 5):
                 return plan(RULES)
             return finish(payload["observations"][0]["id"])
         async def progress(rev, phase, message, tool=None):
             if rev == 2 and phase == "running":
                 state.revise("check the CCO rules only")
-        result = await run(state, Model(decide), tools, progress)
-        assert tools.calls == [RULES] and result["status"] == "completed"
+        def verify(original):
+            assert original == state.goal
+            return (approval('CCO', 'mw') if state.revision == 2 else approval('CCO', tool=RULES[0]))(original)
+        model = Model(decide, verify=verify)
+        if early:
+            model.revision_scope = verify
+        result = await run(state, model, tools, progress, calls=budget)
+        assert state.revision == 3 and len(model.requests) == state.model_requests == budget
+        if early or budget == 10:
+            assert tools.calls == [RULES] and result["status"] == "completed"
+        else:
+            assert not tools.calls and result['status'] == 'not_calculated' and '已用完' in result['text']
     asyncio.run(scenario())
 
 
@@ -1671,19 +1897,30 @@ def test_failed_check_does_not_become_evidence_or_repeat_on_unchanged_plan():
     asyncio.run(scenario())
 
 
-def test_timeout_on_superseded_model_call_leaves_credit_for_current_goal():
+@pytest.mark.parametrize("combined,budget", [(True, 3), (False, 4), (False, 3)])
+def test_timeout_on_superseded_model_call_leaves_credit_for_current_goal(combined, budget):
     async def scenario():
         state, tools = GoalState("compare CCO"), Tools()
         async def decide(payload, n):
             if n == 1:
                 state.revise("look up P06276")
                 raise asyncio.TimeoutError
-            if n == 2:
+            if n == 2 and not combined:
                 return plan(TARGET)
             return finish(payload["observations"][0]["id"])
-        result = await run(state, Model(decide), tools, calls=3)
-        assert result["status"] == "completed" and tools.calls == [TARGET]
-        assert state.sealed and state.model_requests == 3
+        model = Model(decide)
+        model.revision_scope = dict(intent='lookup', accession='P06276', fields=['structures'])
+        if combined:
+            model.revision_plan = plan(TARGET).arguments
+        result = await run(state, model, tools, calls=budget)
+        assert tools.calls == [TARGET] and state.sealed
+        assert state.model_requests == len(model.requests) == budget
+        assert [next(iter(r)) for r in model.requests] == ['goal', 'original_message', 'goal', 'goal'][:budget]
+        assert model.requests[1]['original_message'] == state.goal
+        if combined or budget == 4:
+            assert result["status"] == "completed" and "已用完" not in result["text"]
+        else:
+            assert result["status"] == "partial" and "已用完" in result["text"]
     asyncio.run(scenario())
 
 
@@ -1736,9 +1973,16 @@ def test_revision_cannot_cite_a_superseded_valid_result_in_final_answer():
         async def progress(revision, phase, message, tool=None):
             if revision == 1 and phase == "observed":
                 state.revise("report CCO properties only")
-        result = await run(state, Model(decide), tools, progress)
+        tools.execute_hook = lambda step: dict(ok=True, message=step.tool_name, facts=[
+            dict(smiles='CCO', molecular_weight=46.07)] if step.tool_name == PROPERTY[0] else [])
+        model = Model(decide, measurements=dict(metrics=['mw'], checks=[]), verify=approval('CCO', 'mw'))
+        result = await run(state, model, tools, progress)
         assert result["status"] == "completed" and tools.calls == [TARGET, PROPERTY]
-        assert "target_database_search" not in result["text"] and state.model_requests == 4
+        assert "target_database_search" not in result["text"] and state.model_requests == len(model.requests) == 7
+        assert [next(iter(r)) for r in model.requests] == [
+            'goal', 'original_message', 'query', 'original_message', 'goal', 'goal', 'goal']
+        assert model.requests[1]['original_message'] == model.requests[3]['original_message'] == state.goal
+        assert model.inputs[-1]['feedback']
     asyncio.run(scenario())
 
 
@@ -1767,3 +2011,74 @@ def permit_rank(query, selection='lightest'):
             answer.pop('calculation', None)
         return answer
     return authorize
+
+
+def approval(inputs, *metrics, tool='property_calculator', **refs):
+    def reply(original):
+        return dict(intent='operations', metrics=list(metrics), steps=[
+            dict(text=original, inputs=inputs, permission='allow', tool=tool)], **refs)
+    return reply
+
+
+def confirm_conversion(request, query, reading):
+    assert set(request) == {'clauses', 'completed_conversion'}
+    assert len(request['clauses']) == 3 and ''.join(request['clauses']) == query
+    assert request['completed_conversion'] == dict(quantity='IC50', reading=reading, output='pIC50')
+    return FinishDecision(version='1', action='finish', response_kind='chat', evidence_ids=[],
+                          text=json.dumps(dict(operation='activity_predictor', roles=['converted', 'converted', 'task'])))
+
+
+@pytest.mark.parametrize('query,keys', [
+    ('请列出 CCO、CCN 的 logP，两端隔多远？', ['mass_difference']),
+    ('请列出 CCO、CCN 的分子量，两端隔多远？', ['logp_difference']),
+    ('请列出 CCO、CCN 的 logD，两端隔多远？', ['logp_difference']),
+    ('请列出 CCO、CCN 的 logP，不要计算 logP 差值。', ['logp_difference']),
+    ('列出 CCO、CCN 的 logP 和分子量，差值只给前一列。', ['mass_difference', 'logp_difference']),
+])
+def test_goal_difference_rejects_conflicting_columns_before_dispatch(query, keys):
+    tools = Tools()
+    async def decide(payload, n):
+        proposed = plan((PROPERTY[0], {'smiles': ['CCO', 'CCN']}))
+        for key in keys:
+            proposed.arguments[key] = dict(subject=1, reference=2)
+        return proposed
+    result = asyncio.run(run(GoalState(query), Model(decide), tools, calls=2))
+    assert tools.calls == [] and result['status'] != 'completed'
+
+
+@pytest.mark.parametrize('query,key,review,expected', [
+    ('列出 CCO、CCN 的 logP，两端隔多远？不要预测 ADMET。', 'logp_difference', 'logp', '0.0336'),
+    ('不要做类药性检查。列出 CCO、CCN 的分子量，给出两数间距。', 'mass_difference', 'molecular_weight', '0.99 Da'),
+    ('Show logP for CCO and CCN. How far apart are the readings? Do not run ADMET.', 'logp_difference', 'logp', '0.0336'),
+    ('CCO 比 CCN 重多少？', 'logp_difference', 'molecular_weight', None),
+    ('CCO 比 CCN 重多少？', 'mass_difference', 'molecular_weight', '0.99 Da'),
+    ('列出 CCO、CCN 的 logP，别算这两个读数隔多远。', 'logp_difference', 'none', None),
+    ('列出 CCO、CCN 的 logP，不要计算 logP 差值。', 'logp_difference', 'none', None),
+    ('列出 CCO、CCN 的 logP，相差多少？不要预测 ADMET。', 'logp_difference', 'molecular_weight', None),
+    ('列出 CCO、CCN 的 logP，相差多少？不要预测 ADMET。', 'logp_difference', 'unknown', None),
+])
+def test_difference_with_restrictions_or_implicit_column_requires_independent_scope(query, key, review, expected):
+    batch = (PROPERTY[0], {'smiles': ['CCO', 'CCN']})
+    tools = Tools()
+    tools.execute_hook = lambda step: dict(ok=True, message='verified', facts=[
+        dict(smiles=s, molecular_weight=w, logp=round(v, 3), raw_properties={'logp': v})
+        for s, w, v in [('CCO', 46.07, -.0014), ('CCN', 45.08, -.035)]])
+    reviews = []
+    async def decide(payload, n):
+        if payload.get('review_difference'):
+            assert not tools.calls and payload == {'goal': query, 'review_difference': True}
+            reviews.append(payload)
+            return FinishDecision(version='1', action='finish', response_kind='chat', text=review, evidence_ids=[])
+        if payload['observations']:
+            return finish('r1')
+        proposal = plan(batch)
+        proposal.arguments[key] = dict(subject=1, reference=2)
+        return proposal
+
+    result = asyncio.run(run(GoalState(query), Model(decide), tools, calls=3))
+    assert len(reviews) == 1, result
+    assert tools.calls == ([batch] if expected else []), result
+    if expected:
+        assert result['status'] == 'completed' and expected in result['text'], result
+    else:
+        assert result['status'] != 'completed', result

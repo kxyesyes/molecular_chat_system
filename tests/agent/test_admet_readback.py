@@ -35,7 +35,9 @@ def test_chat_goal_publishes_its_verified_admet_batch_for_the_next_turn(tmp_path
         if 'observations' in request:
             seen = request['observations']
             if not seen:
-                return plan(('property_calculator', {'smiles': batch}))
+                proposal = plan(('property_calculator', {'smiles': batch}))
+                proposal.arguments['report'] = dict(metrics=['mw'], compare=['mw'])
+                return proposal
             if len(seen) == 1:
                 return plan(('admet_predictor', {'smiles': batch}))
             return finish(*(record['id'] for record in seen))
