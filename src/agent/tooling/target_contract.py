@@ -48,6 +48,8 @@ TargetQuery = str | RecordInput | list[str | RecordInput] | tuple[str | RecordIn
 class TargetSearchInput(_View):
     query: TargetQuery
     include_function: bool = False
+    include_structures: bool = True
+    expected_genes: dict[str, str] | None = None
     organism: Literal['Homo sapiens', 'Mus musculus'] | None = None
     resolution_limit: Annotated[int, Field(ge=1, le=20)] | None = None
 
@@ -300,8 +302,9 @@ class TargetToolAdapter(LegacyPythonToolAdapter):
         self.spec.input_schema.model_validate(view)
         if wrapped and self.spec.name == 'target_database_search' and (
                 input_data.get('include_function') is True or input_data.get('organism') is not None
-                or input_data.get('resolution_limit') is not None):
-            return {key: input_data[key] for key in ('query', 'include_function', 'organism', 'resolution_limit') if key in input_data}
+                or input_data.get('resolution_limit') is not None or 'include_structures' in input_data
+                or input_data.get('expected_genes') is not None):
+            return {k: input_data[k] for k in TargetSearchInput.model_fields if k in input_data}
         return input_data["query"] if wrapped else input_data
 
     def _input_validation_error(self, exc: ValidationError) -> ToolResult:

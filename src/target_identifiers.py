@@ -9,6 +9,11 @@ from types import MappingProxyType
 
 MAX_TARGET_LOOKUPS = 5
 
+# Shared span of a possible accession and its optional database label.
+# Only a server-bound accession can establish which spans are identifiers.
+ACCESSION_TOKEN = re.compile(r"(?<![A-Za-z0-9_./-])(?:UniProt(?:\s+ID)?\s*[:：=]?\s*)?"
+                             r"([A-Za-z0-9]{6,10})(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])", re.I)
+
 PDE_SUBTYPES = (
     '1A', '1B', '1C', '2A', '3A', '3B', '4A', '4B', '4C', '4D',
     '5A', '6A', '6B', '6C', '6D', '6G', '6H', '7A', '7B', '8A',

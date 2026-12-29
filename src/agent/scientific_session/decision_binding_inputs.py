@@ -79,7 +79,11 @@ class BindingInputJournal:
         return _wire(context_value(context, query_content_bytes=True)) == _wire(
             context_value(self.context(input_turn), query_content_bytes=True))
 
-    def admit_context(self, context, *, input_turn):
+    def resume_scope(self, input_turn):
+        """Detached, server-reviewed projection. The journal always retains the raw reply."""
+        return self.export()['entries'][self._turn(input_turn)].get('resume')
+
+    def admit_context(self, context, *, input_turn, resume=None):
         value = context_value(context, query_content_bytes=True)
         current = self.export()
         if (type(input_turn) is not int or input_turn not in (self.head_turn, self.head_turn + 1)
@@ -87,13 +91,17 @@ class BindingInputJournal:
                 _wire({k: v for k, v in current['original'].items() if k not in _VARIABLE})):
             raise DecisionBoundaryError(_ERROR)
         if input_turn == self.head_turn:
-            if not self.matches_context(context):
+            if not self.matches_context(context) or _wire(resume) != _wire(self.resume_scope(input_turn)):
                 raise DecisionBoundaryError(_ERROR)
             return
         if input_turn >= 16:
             raise DecisionBoundaryError(_ERROR)
-        current['entries'].append(dict(input_turn=input_turn,
-            query=value['query'], resolved_molecule=value['resolved_molecule']))
+        entry = dict(input_turn=input_turn, query=value['query'], resolved_molecule=value['resolved_molecule'])
+        if resume is not None:
+            if type(resume) is not dict or resume.get('reply') != value['query']:
+                raise DecisionBoundaryError(_ERROR)
+            entry['resume'] = resume
+        current['entries'].append(entry)
         self._json = _wire(current)  # validate atomically before installation
 
     @classmethod
@@ -113,11 +121,12 @@ class BindingInputJournal:
                     or _wire(value['original']) != _wire(candidate.export()['original'])):
                 raise DecisionBoundaryError(_ERROR)
             for turn, entry in enumerate(value['entries']):
-                if (type(entry) is not dict or set(entry) != {'input_turn', 'query', 'resolved_molecule'}
+                if (type(entry) is not dict or set(entry) - {'resume'} != {'input_turn', 'query', 'resolved_molecule'}
+                        or (not turn and 'resume' in entry)
                         or type(entry['input_turn']) is not int or entry['input_turn'] != turn):
                     raise DecisionBoundaryError(_ERROR)
                 candidate.admit_context(_context({**value['original'],
-                    **{k: entry[k] for k in _VARIABLE}}), input_turn=turn)
+                    **{k: entry[k] for k in _VARIABLE}}), input_turn=turn, resume=entry.get('resume'))
             if candidate._json != raw:
                 raise DecisionBoundaryError(_ERROR)
         except (KeyError, TypeError, ValueError, AttributeError):

@@ -7,6 +7,7 @@ These pointers are private server bookkeeping, never client bearer capabilities.
 """
 from contextlib import closing
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import json
@@ -68,6 +69,62 @@ _SMILES_TOKENS = re.compile(
 _JSON_NUMBER = r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?'
 _VECTOR_TEXT = re.compile(r'\[' + _SPACE + _JSON_NUMBER +
     (r'[ \t\r\n]*,[ \t\r\n]*' + _JSON_NUMBER) * 2 + _SPACE + r'\]', re.ASCII)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ReviewedBatch:
+    """Server-bound operands after the two independent reads. No execution grant."""
+    owner: str
+    query: str
+    pdb_id: str
+    rows: tuple
+    excluded: tuple
+    original_request: str | None = None
+
+    @classmethod
+    def capture(cls, owner, query, batch, skipped, *, original_request=None):
+        if (type(batch) is not dict or set(batch) != {'pdb_id', 'ligands'}
+                or type(batch['pdb_id']) is not str or not re.fullmatch('[1-9][A-Z0-9]{3}', batch['pdb_id'])
+                or type(batch['ligands']) is not list or not batch['ligands']):
+            raise ValueError('invalid_batch')
+        rows = []
+        for row in batch['ligands']:
+            if (type(row) is not dict or set(row) != {'ordinal', 'smiles'}
+                    or type(row['smiles']) is not str or not 1 <= len(row['smiles']) <= 8192
+                    or not _SMILES_TOKENS.fullmatch(row['smiles'])):
+                raise ValueError('invalid_ligand')
+            rows.append((row['ordinal'], row['smiles']))
+        excluded = tuple(item['ordinal'] for item in skipped)
+        positions = [i for i, _ in rows] + list(excluded)
+        if (any(type(i) is not int or i <= 0 for i in positions)
+                or len(set(positions)) != len(positions)):
+            raise ValueError('invalid_batch_positions')
+        return cls(owner, query, batch['pdb_id'], tuple(rows), excluded, original_request)
+
+    def inputs(self):
+        return dict(pdb_id=self.pdb_id, ligands=[dict(ordinal=i, smiles=s) for i, s in self.rows])
+
+    def assessment(self, query, *, enabled, enable_tools):
+        if (enabled is not True or enable_tools is not True or type(query) is not str or not query
+                or query != self.query or len(query) > 16384 or len(query.encode('utf8')) > 32768
+                or any(ord(c) < 32 and c not in '\t\r\n' for c in query)):
+            return _text_rejection()
+        # A reviewed list supplies no file references, grid, or parameter defaults.
+        return dict(assessed=True, inputs=dict(pdb_id=self.pdb_id), fields={}, field_spans={},
+                    pocket_rule_requested=None, missing_fields=list(_DOCKING_FIELDS),
+                    input_ready=False, execution_authorized=False)
+
+
+def assess_docking_source(snapshot, *, enabled, enable_tools):
+    if snapshot.reviewed_batch is not None:
+        return snapshot.reviewed_batch.assessment(snapshot.query, enabled=enabled, enable_tools=enable_tools)
+    return assess_docking_request_text(snapshot.query, enabled=enabled, enable_tools=enable_tools)
+
+
+def validate_docking_source_proposal(snapshot, proposal, *, enabled, enable_tools):
+    assessment = assess_docking_source(snapshot, enabled=enabled, enable_tools=enable_tools)
+    return _validate_docking_text_proposal(snapshot.query, proposal, assessment,
+                                           kind='docking_request', source_id='query')
 
 
 def _text_rejection():

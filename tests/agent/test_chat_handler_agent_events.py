@@ -33,7 +33,7 @@ from src.agent.tools.property_calculator import PropertyCalculator
 from src.agent.tools.drug_likeness_assessment import DrugLikenessAssessment
 from src.agent.contracts.generation_request import GenerationRequestError
 from src.agent.scientific_session.web_requirements import compile_web_requirements
-from tests.agent.pi_web_support import PlannedWebModel
+from tests.agent.pi_web_support import KnowledgeReviewModel, PlannedWebModel
 from tests.agent.test_target_driven_design_workflow import FakeTool
 from tests.agent.pi_web_support import cleanup_web_handlers, make_web_handler, run_web_turn
 from tests.agent.test_web_decision_runtime import (
@@ -2145,3 +2145,72 @@ def test_chat_handler_uses_compiled_routing_and_awaits_pi_decisions(tmp_path, mo
     assert terminal["status"] == "completed"
     assert calls == [query]
     assert len(handler.model.messages) == 2
+
+
+class _IndexReader(KnowledgeReviewModel):
+    def __init__(self, proposal, *, roles=('task',), operation='rag_search'):
+        super().__init__(dict(route='local_lookup'))
+        self.first = []
+        self.first_reply = proposal
+        self.role_calls = []
+        self.operation_review = dict(operation=operation, roles=list(roles))
+
+    async def decide(self, messages, **kwargs):
+        from src.agent.contracts.decision import FinishDecision
+        from src.agent.decision_transport import DecisionResponse
+
+        if 'Task: review_subject_role.' in messages[0]['content']:
+            self.role_calls.append(json.loads(messages[-1]['content']))
+            return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                text=json.dumps(dict(role=self.subject_role)), evidence_ids=[]), None, 'role', {})
+        if 'Task: review_execution_scope.' in messages[0]['content']:
+            assert [m['role'] for m in messages] == ['system', 'user']
+            self.first.append((json.loads(messages[-1]['content'])['original_message'],
+                               'structure_lookup' in messages[0]['content']))
+            return DecisionResponse(FinishDecision(version='1', action='finish', response_kind='chat',
+                text=json.dumps(self.first_reply), evidence_ids=[]), None, 'index-scope', {})
+        return await super().decide(messages, **kwargs)
+
+
+@pytest.mark.parametrize('names, cells', [
+    (('LIB-004', 'LIB-002'), ('LIB-004', 'LIB-002')),
+    ((None, 'B-2'), ('未提供', 'B-2')),
+    ((None, None), None),
+    (('<img src=x onerror=alert(1)>\n| **A**', '[click](javascript:alert(1)) `X`'),
+     ('&lt;img src=x onerror=alert(1)&gt; &#124; &#42;&#42;A&#42;&#42;',
+      '&#91;click&#93;(javascript:alert(1)) &#96;X&#96;')),
+], ids=['duplicate', 'partial', 'absent', 'markup'])
+def test_retrieval_record_names_follow_cited_rows(tmp_path, names, cells):
+    from types import SimpleNamespace
+    from src.agent.tools.rag_search_tool import RAGSearchTool
+    from src.web.decision_chat import web_scientific_display
+    from tests.agent.test_rag_tool_contract import InjectedService, record
+
+    query = '翻一下本地收录，找和 CCN 相近的条目'
+    rows = [dict(record(), SMILES='CCO', similarity_score=score, source_index=i,
+                 provenance=dict(record()['provenance'], vector_label=i))
+            for i, score in enumerate((0.91, 0.72))]
+    for row, name in zip(rows, names, strict=True):
+        if name is not None:
+            row['Name'] = name
+    service = InjectedService(rows)
+    model = _IndexReader(dict(intent='structure_lookup', smiles='CCN'), roles=['task', 'input'])
+    store = SQLiteAgentStateStore(tmp_path / 'records.sqlite')
+    handler = make_web_handler([RAGSearchTool(service)], store, model)
+    answer, frames = run_web_turn(handler, query, enable_rag=True, result_format='summary_details_v1')
+    assert answer['status'] == 'completed' and service.calls == [(query, 5)]
+    cards, = [frame['molecules'] for frame in frames if frame['type'] == 'rag_info']
+    assert [(c['source_index'], c['smiles'], c['similarity'], c['properties'].get('Name'))
+            for c in cards] == [(0, 'CCO', 0.91, names[0]), (1, 'CCO', 0.72, names[1])]
+    table = [line for line in answer['content'].splitlines() if line.startswith('|')]
+    if cells is None:
+        assert table == ['| SMILES | 检索分数 |', '|---|---:|', '| `CCO` | 0.91 |', '| `CCO` | 0.72 |']
+        return
+    assert table == ['| SMILES | 检索分数 | 库记录名称 |', '|---|---:|---|',
+                     f'| `CCO` | 0.91 | {cells[0]} |', f'| `CCO` | 0.72 | {cells[1]} |']
+    result = handler.web_results[-1]
+    audit = json.loads(result.final_answer)
+    audit['observations'][0]['data'][0]['Name'] = 'OTHER-RECORD'
+    edited = SimpleNamespace(metadata=result.metadata, outcome=result.outcome,
+                             final_answer=json.dumps(audit), tool_results=result.tool_results)
+    assert not web_scientific_display(edited, concise=True)

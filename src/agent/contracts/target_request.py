@@ -86,9 +86,12 @@ def _identifier_like(value: str) -> bool:
     )
 
 
-def unrecognized_lookup_qualifier(text: str) -> str | None:
+LOOKUP_VERB = r'(?:查找|检索|搜索|查询|find|search|lookup|look\s+up)'
+
+
+def unrecognized_lookup_qualifier(text: str, *, reviewed_accessions=()) -> str | None:
     """Keep an unrecognized modifier attached to an explicit target lookup."""
-    pattern = (r'(?:查询|检索|查找|搜索)\s*'
+    pattern = (rf'(?i:{LOOKUP_VERB}|查(?!询|找))\s*'
                r'([\u4e00-\u9fff]{1,12}|[A-Za-z]+(?:\s+[a-z]+)?)\s+'
                r'([A-Za-z][A-Za-z0-9_-]*)')
     allowed = {'人', '人类', '人源', '小鼠', '小鼠源', 'human', 'mouse',
@@ -96,7 +99,20 @@ def unrecognized_lookup_qualifier(text: str) -> str | None:
                'protein', 'target', 'gene'}
     for match in re.finditer(pattern, text):
         qualifier, target = match[1], match[2]
+        # Do not invent a modifier by splitting a two-character Chinese
+        # compound before a separately reviewed literal accession. Explicit
+        # species and source constraints are checked on the original text.
+        if (target.upper() in reviewed_accessions and len(qualifier) == 1
+                and match.start(1) == match.start() + 1 and not qualifier.isascii()):
+            continue
+        # Grammatical classifiers can follow the verb or precede the explicit name.
+        # Consume only the classifier, never the remaining species or variant.
+        qualifier = re.sub(r'^(?:一?[下遍次])?(?:[这那]一?个)?', '', qualifier)
+        if not qualifier:
+            continue
         named_target = re.sub(r'^(?:人源|人类|人|小鼠源|小鼠)', '', qualifier)
+        if canonical_target_identifier(named_target) and target.casefold() in {'pdb', 'uniprot'}:
+            continue  # The identifier precedes a database column.
         same_target = (canonical_target_identifier(named_target) is not None
                        and canonical_target_identifier(named_target) == canonical_target_identifier(target))
         if _identifier_like(target) and qualifier.casefold() not in allowed and not same_target:
@@ -278,6 +294,120 @@ def _role_tail(query: str, start: int, end: int) -> tuple[list[str], list[tuple[
     return values, analysis_intervals, False
 
 
+def target_identifier_lists(query, analysis_intervals=(), *, include_unverified=False):
+    """Offer literal neighbors for review without loosening automatic target selection."""
+    def member(value):
+        if include_unverified:
+            return (value.casefold() not in _ACTION_WORDS
+                    and (_IDENTIFIER.fullmatch(value) or canonical_target_identifier(value)))
+        return _identifier_like(value)
+
+    # Unlabelled lists may start with unknown identifiers, but need a known
+    # target anchor: property lists (ADMET, pIC50) and SMILES are not targets.
+    list_end = 0
+    interval_index = 0
+    for match in _IDENTIFIER.finditer(query):
+        while (interval_index < len(analysis_intervals)
+               and analysis_intervals[interval_index][1] <= match.start()):
+            interval_index += 1
+        if (interval_index < len(analysis_intervals)
+                and analysis_intervals[interval_index][0] <= match.start()
+                < analysis_intervals[interval_index][1]):
+            continue  # Only inferred list starts; explicit/known scans stay intact.
+        if match.start() < list_end or not member(match[1]):
+            continue
+        members = [match[1]]
+        list_end = match.end()
+        while following := _FOLLOWING.match(query, list_end):
+            if not member(following[1]):
+                break
+            members.append(following[1])
+            list_end = following.end()
+        if len(members) > 1 and any(canonical_target_identifier(value) for value in members):
+            yield match, members
+
+
+def joined_target_projection(clause: str, end: int, unknown: str) -> str | None:
+    """Test one ambiguous list boundary for review, never for tool input."""
+    following = _FOLLOWING.match(clause, end)
+    if not following or following[1] != unknown or not unknown.islower() or not unknown.isalpha():
+        return None
+    # The target-list and prose grammars must overlap. Keep punctuation,
+    # alternatives and standalone list members as potential targets.
+    connector = clause[end:following.start(1)].strip()
+    rest = clause[following.end():]
+    if (connector.isalpha() and _ROLE_TAIL_CONNECTOR.fullmatch(connector)
+            and rest[:1].isspace() and rest.lstrip()[:1].isalpha()):
+        return clause[:end] + '；' + clause[following.start(1):]
+    return None
+
+
+def parent_target_text(query: str, parent: str) -> str:
+    """Exclude only an overlapping purpose slot from the target scan.
+
+    The parent must already be bound to one whole user input. Never suppress
+    target labels, a joined list, a known identifier or a second occurrence.
+    """
+    if not parent or query.count(parent) != 1 or target_mentions(parent):
+        return query
+    for match in _FOR.finditer(query):
+        start = match.start(1)
+        end = start + len(parent)
+        if (query.startswith(parent, start) and _identifier_like(match[1])
+                and not _FOLLOWING.match(query, end)
+                and (end == len(query) or query[end].isspace() or query[end] in '.!?。！？；;')):
+            return query[:match.start()] + ' ' * (start - match.start()) + query[start:]
+    return query
+
+
+@dataclass(frozen=True)
+class DeclaredDesignTarget:
+    identifier: str
+    offset: int
+    remaining: str  # same length as the original, with only the declared role masked
+
+    def operands(self, clauses):
+        """Preserve the original clause numbers even for a quoted or adjacent identifier."""
+        from itertools import accumulate
+        ends = list(accumulate(map(len, clauses), initial=0))
+        source = next(i for i, end in enumerate(ends) if end > self.offset)
+        return source, tuple(self.remaining[a:b] for a, b in zip(ends, ends[1:]))
+
+
+def declared_design_target(query: str) -> DeclaredDesignTarget | None:
+    """Isolate one complete target declaration for Pi, without parsing its task."""
+    roles = list(_TARGET_ROLE.finditer(query))
+    if len(roles) != 1 or _QUALIFIED.search(query):
+        return None
+    role, = roles
+    identity = canonical_target_identifier(_role_value(role[1]))
+    if identity is None or target_mentions(query) != (identity,):
+        return None
+    # The closing label can also start a second, forward declaration.
+    label = _LABEL.match(query, role.start(2))
+    if label:
+        tail = query[label.end():].lstrip()
+        standalone = _IDENTIFIER.fullmatch(label[1]) and (not tail or _ROLE_TAIL_SEPARATOR.match(tail))
+        if standalone or _identifier_like(label[1]) or query[role.end():].lstrip().startswith((':', '：')):
+            return None
+    remaining = query[:role.start()] + ' ' * len(role[0]) + query[role.end():]
+    # Keep every other label and qualification. The complete role already
+    # supplies the identity, so no trailing action vocabulary is needed.
+    if analyze_target_request(remaining).unknown:
+        return None
+    # A relation inside a measurement phrase is not a target label.
+    # Inspect only separate operands or an explicitly joined relation.
+    joins = {m.end() for m in _ROLE_TAIL_CONNECTOR.finditer(remaining)}
+    for action in _ROLE_TARGET_ACTION.finditer(remaining):
+        if (not action[0][-1].isspace() and action.start() not in joins
+                and not _IDENTIFIER.match(remaining, action.end())):
+            continue
+        value = _ROLE_TARGET_VALUE.match(remaining, action.end())
+        if value and canonical_target_identifier(value[1]) != identity:
+            return None
+    return DeclaredDesignTarget(identity, role.start(), remaining)
+
+
 def analyze_target_request(query: str) -> TargetRequest:
     targets = target_mentions(query)
     role_matches = list(_TARGET_ROLE.finditer(query))
@@ -315,39 +445,22 @@ def analyze_target_request(query: str) -> TargetRequest:
     label_matches = [match for match in _LABEL.finditer(query) if match.start() not in role_labels]
     # "for" is also a purpose marker; require entity syntax, not "for testing".
     for_matches = [match for match in _FOR.finditer(query) if _identifier_like(match[1])]
-    # Unlabelled lists may start with unknown identifiers, but need a known
-    # target anchor: property lists (ADMET, pIC50) and SMILES are not targets.
-    list_matches = []
-    list_end = 0
     analysis_intervals = _analysis_clause_intervals(query)
     if role_analysis_intervals:
         analysis_intervals = tuple(sorted((*analysis_intervals, *role_analysis_intervals)))
-    interval_index = 0
-    for match in _IDENTIFIER.finditer(query):
-        while (interval_index < len(analysis_intervals)
-               and analysis_intervals[interval_index][1] <= match.start()):
-            interval_index += 1
-        if (interval_index < len(analysis_intervals)
-                and analysis_intervals[interval_index][0] <= match.start()
-                < analysis_intervals[interval_index][1]):
-            continue  # Only inferred list starts; explicit/known scans stay intact.
-        if match.start() < list_end or not _identifier_like(match[1]):
-            continue
-        members = [match[1]]
-        list_end = match.end()
-        while following := _FOLLOWING.match(query, list_end):
-            if not _identifier_like(following[1]):
-                break
-            members.append(following[1])
-            list_end = following.end()
-        if len(members) > 1 and any(canonical_target_identifier(value) for value in members):
-            list_matches.append(match)
+    list_matches = [match for match, _ in target_identifier_lists(query, analysis_intervals)]
     starts = (*label_matches, *for_matches, *list_matches, *TARGET_PATTERN.finditer(query))
     consumed_end = 0
     for match in sorted(starts, key=lambda match: match.start()):
         if match.end() <= consumed_end:
             continue
-        values.append(match[1])
+        # A postfix record noun belongs to the preceding identifier. Still
+        # inspect joined identifiers and qualifications in the original text.
+        record_noun = (match.re is _LABEL and values and canonical_target_identifier(values[-1])
+                       and query[consumed_end:match.start()].isspace()
+                       and match[0].casefold().split() == ['target', 'information'])
+        if not record_noun:
+            values.append(match[1])
         consumed_end = match.end()
         while following := _FOLLOWING.match(query, consumed_end):
             if following[1].casefold() in _ACTION_WORDS or _is_candidate_selection(query, following):
@@ -357,3 +470,12 @@ def analyze_target_request(query: str) -> TargetRequest:
     unknown = tuple(dict.fromkeys(v for v in values if canonical_target_identifier(v) is None))
     explicit = bool(role_matches or label_matches or for_matches or list_matches)
     return TargetRequest(targets, unknown, explicit, bool(_QUALIFIED.search(query)))
+
+
+def references_only_target(query: str, expected: str) -> bool:
+    """A prior target may be implicit, but competing identifiers block reuse."""
+    target = analyze_target_request(query)
+    if target.unknown or target.qualified or (target.targets and target.targets != (expected,)):
+        return False
+    return all(canonical_target_identifier(token) == expected
+               for token in _IDENTIFIER.findall(query) if _identifier_like(token))

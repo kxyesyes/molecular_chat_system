@@ -13,6 +13,7 @@ import logging
 from uuid import uuid4
 
 from src.system.model_lifecycle import finish_on_cancel
+from .docking_batch_request import DockingReview, DockingStop, PreflightSelection, ReplacementBatch
 from .docking_consent import DockingControlError, validate_docking_control
 from .docking_coordinator import DockingRequestCoordinator, _owner_label
 from .docking_request import OwnedDockingStructureEvidence, assess_docking_request_text
@@ -162,7 +163,70 @@ class DockingChatController:
             attachment.active = False
             raise
 
-    async def handle(self, sender, payload, *, history=None):
+    async def accept_intake(self, sender, turn, envelope, request, history, *, previous, structure):
+        """Take over a validated home turn without acknowledging or budgeting it twice."""
+        from src.system.env import get_int_env
+        from .decision_request import DecisionAdmissionError
+        from .docking_batch_request import _checked_smiles, review_docking
+        from .docking_preflight import _review_batch_form, review_inspection
+
+        owner, query = envelope.session_id, envelope.query
+
+        def check_owner():
+            if turn.cancel_event.is_set():
+                raise asyncio.CancelledError()
+            if (not self.enabled or not self._live(sender) or sender.scope['agent_session_id'] != owner
+                    or self.busy(sender) or getattr(sender, '_chat_docking', None) is not previous
+                    or getattr(sender, '_ligand_preflight', None) is not None
+                    or getattr(sender, '_docking_structure', None) != structure
+                    or previous and previous.active and previous.root and not self._terminal_settled(previous.root)):
+                raise DecisionAdmissionError('request_clarification_required',
+                    question='对接上下文已变化，请核对当前请求。尚未提交对接任务。')
+
+        check_owner()
+        try:
+            batch = await finish_on_cancel(asyncio.to_thread(request.bind, query, owner, envelope,
+                self.runtime.references, structure, get_int_env('MEDCHAT_DOCKING_MAX_BATCH_LIGANDS', 100)))
+        except ValueError as exc:
+            raise DecisionAdmissionError('request_clarification_required',
+                                         question=str(exc) + '尚未提交对接任务。') from None
+        check_owner()
+        budget = DockingReview(self.runtime.max_model_requests, used=turn.selection_model_requests)
+        single = request.operation == 'single'
+        if request.operation == 'inspect':
+            policy = await review_inspection(self.runtime, query, batch, current=False, budget=budget)
+        else:
+            policy = await review_docking(self.runtime, query, _review_batch_form, batch,
+                'require_all' if single else request.operation, current=False, budget=budget)
+        check_owner()
+
+        prepared_batch = None
+        if policy in ('require_all', 'use_passed') and (single or batch.pdb):
+            if not budget.reserve():
+                raise DecisionAdmissionError('docking_proposal_budget_exhausted')
+            if not single and policy == 'require_all':
+                def validated_rows():
+                    return [dict(ordinal=i, smiles=_checked_smiles(raw, i))
+                            for i, raw in zip(batch.ordinals or range(1, len(batch.inputs) + 1), batch.inputs)]
+                try:
+                    rows = await finish_on_cancel(asyncio.to_thread(validated_rows))
+                except ValueError as exc:
+                    raise DecisionAdmissionError('request_clarification_required',
+                                                 question=str(exc) + '尚未提交对接任务。') from None
+                prepared_batch = dict(pdb_id=batch.pdb, ligands=rows)
+        check_owner()
+        turn.selection_model_requests = budget.used
+        attachment = _Attachment(owner, turn.trace_id, turn.turn_id)
+        sender._chat_docking = attachment
+        if policy == 'require_all' and (single or prepared_batch):
+            operation = self._begin(sender, attachment, query, history, structure,
+                                    **({'batch': prepared_batch} if prepared_batch else {}))
+        else:
+            sender._ligand_preflight = batch
+            operation = self._preflight(sender, attachment, query, history, structure, batch, policy)
+        self._launch(sender, attachment, operation)
+
+    async def handle(self, sender, payload, *, history=None, review_budget=None):
         """Consume only eligible C chat or strict C controls; preserve fallback."""
         if not self.enabled or type(payload) is not dict:
             return False
@@ -179,55 +243,100 @@ class DockingChatController:
             query = payload.get('message')
             if kind != 'chat' or not isinstance(query, str) or payload.get('enable_tools', True) is not True:
                 return False
-            if getattr(sender, '_ligand_preflight', None) and getattr(sender, 'scientific_memory', None):
-                from .molecular_row_readback import pending_table_catalog, row_read_requested
-                previous = sender.scientific_memory[-1]
-                if pending_table_catalog(query, previous.get('row_read_pending'), sender.websocket.scope['agent_session_id']):
-                    return False
-                if row_read_requested(query, previous.get('row_read_pending')) and (
-                        previous.get('row_read_pending') or payload.get('reference')
-                        or previous.get('batch_property_evidence') or previous.get('descriptor_carry')):
-                    return False
+            choice, supplied = None, False
             live = self._live(sender)
             owner = sender.websocket.scope.get('agent_session_id')
             current = getattr(sender, '_ligand_preflight', None)
+            pending_row = pending_selection = None
             unselected_collections = payload.get('unselected_candidate_collections') is True
             if live and current and current.owner == owner:
+                from .molecular_row_readback import pending_table_reply
                 from .docking_batch_request import read_preflight_selection
-                ordinal_request = read_preflight_selection(query, current, payload.get('reference'),
-                    unselected_collections=unselected_collections)
+                memory = getattr(sender, 'scientific_memory', None)
+                pending_row = memory and pending_table_reply(memory[-1].get('row_read_pending'), owner)
+                if not self.busy(sender):
+                    if not pending_row and not payload.get('selection'):
+                        pending_selection = current.pending_selection
+                    current.pending_selection = None
+                if pending_selection:
+                    ordinal_request = pending_selection
+                elif (self.runtime.full_web and not self.busy(sender)
+                      and getattr(self.runtime.application, 'model', None) is not None):
+                    # A pending row read is owned by the table reader. Otherwise
+                    # ask about this whole message before looking for new inputs.
+                    if pending_row:
+                        return False
+                    from .docking_preflight import LigandNote, SuppliedPolicy, review_current
+                    review_budget = review_budget or DockingReview(self.runtime.max_model_requests)
+                    offer = PreflightSelection((), '', 'auto', payload.get('reference'),
+                                               unselected_collections or bool(payload.get('selection')))
+                    choice = await review_current(self.runtime, query, current, offer, budget=review_budget)
+                    if (not self._live(sender) or sender.websocket.scope['agent_session_id'] != owner
+                            or getattr(sender, '_ligand_preflight', None) is not current):
+                        return True
+                    if choice == 'other':
+                        return False
+                    if choice == 'supplied':
+                        supplied, choice = True, None
+                    elif isinstance(choice, (SuppliedPolicy, LigandNote)):
+                        supplied = True
+                    else:
+                        preflight = current
+                else:
+                    ordinal_request = read_preflight_selection(
+                        query, current, payload.get('reference'), unselected_collections=unselected_collections)
                 if ordinal_request:
                     preflight = current
-                if not self.busy(sender):
-                    current.pending_selection = None
-            if live and not ordinal_request and ('对接' in query or 'dock' in query.lower()):
-                from .docking_batch_request import parse_batch_request
+            if live and not preflight and self.runtime.full_web:
+                from .docking_batch_request import bind_batch_fields, linked_batch_fields
                 from src.system.env import get_int_env
                 try:
-                    parsed = await asyncio.to_thread(parse_batch_request, query,
-                        reference=payload.get('reference'), references=self.runtime.references,
-                        session_id=sender.websocket.scope['agent_session_id'],
-                        structure_context=getattr(sender, '_docking_structure', None),
-                        max_ligands=get_int_env('MEDCHAT_DOCKING_MAX_BATCH_LIGANDS', 100))
-                    if parsed:
+                    fields = linked_batch_fields(query)
+                    if fields:
+                        parsed = await asyncio.to_thread(bind_batch_fields, fields,
+                            reference=payload.get('reference'), references=self.runtime.references,
+                            session_id=sender.websocket.scope['agent_session_id'],
+                            structure_context=getattr(sender, '_docking_structure', None),
+                            max_ligands=get_int_env('MEDCHAT_DOCKING_MAX_BATCH_LIGANDS', 100))
                         batch = dict(pdb_id=parsed[0], ligands=parsed[1])
                 except ValueError as exc:
                     clarification = str(exc)
+                if (batch or clarification) and getattr(self.runtime.application, 'model', None) is None:
+                    # Preserve row-specific input errors without inferring authorization offline.
+                    if (not self._live(sender) or sender.websocket.scope['agent_session_id'] != owner
+                            or getattr(sender, '_ligand_preflight', None) is not current):
+                        return True
+                    batch = None
+                    clarification = (clarification or '') + '模型不可用，无法确认本次请求。尚未提交对接任务。'
             single = None
-            if not ordinal_request and not batch and clarification is None:
+            if not preflight and not batch and clarification is None:
                 assessment = assess_docking_request_text(query, enabled=True, enable_tools=True)
                 if assessment['assessed']:
                     single = assessment
             has_cards = bool(payload.get('reference') or payload.get('selection') or unselected_collections)
-            if (live and not ordinal_request and not single and not batch and clarification is None
+            if (live and not preflight and not single and not batch and clarification is None
                     and getattr(self.runtime.application, 'model', None) is not None):
-                from .docking_preflight import read_turn
+                from .docking_preflight import bind_supplied_list, read_turn
                 from src.system.env import get_int_env
                 try:
-                    preflight = read_turn(query, owner, current,
-                        get_int_env('MEDCHAT_DOCKING_MAX_BATCH_LIGANDS', 100), allow_followup=not has_cards)
+                    limit = get_int_env('MEDCHAT_DOCKING_MAX_BATCH_LIGANDS', 100)
+                    if supplied:
+                        preflight = bind_supplied_list(query, owner, current, limit, reviewed=True)
+                    else:
+                        preflight = read_turn(query, owner, current, limit, allow_followup=not has_cards)
                 except ValueError as exc:
-                    clarification = str(exc)
+                    clarification = str(exc) + ('尚未提交对接任务。' if supplied else '')
+            if supplied and not (preflight or batch or single or clarification):
+                clarification = '新输入无法绑定，请完整提供本次配体和受体。尚未提交对接任务。'
+            if preflight and preflight is current and not ordinal_request and pending_row:
+                return False
+            if (not single and not batch and clarification is None and not preflight
+                    and has_cards and not payload.get('selection') and not pending_row and not ordinal_request
+                    and current and current.owner == owner and current.rows and self.runtime.full_web
+                    and getattr(self.runtime.application, 'model', None) is not None):
+                # A visible collection permits source clarification only, never implicit batch reuse.
+                ordinal_request = PreflightSelection((), '', 'auto', payload.get('reference'), unselected_collections)
+                preflight = current
             if (not preflight and not batch and clarification is None and (payload.get('reference') is not None
                     or payload.get('selection') is not None
                     or not single)):
@@ -313,7 +422,8 @@ class DockingChatController:
             await self._error(sender, 'docking_unavailable', rejected=True)
             return True
         history = [dict(item) for item in history]
-        from .docking_preflight import LigandNote, LigandPreflight, bind_ligand_note, choose_policy, receptor_ids
+        from .docking_preflight import (LigandNote, LigandPreflight, ReportReceptor, bind_ligand_note,
+                                         choose_policy, receptor_ids)
         from src.agent.persistence.redaction import contains_secret_material
         from src.system.env import get_int_env
 
@@ -331,37 +441,108 @@ class DockingChatController:
             offered = LigandPreflight(owner, batch['pdb_id'] if batch else inputs.get('pdb_id', ''),
                 tuple(row['smiles'] for row in rows), previous_report=prior,
                 ordinals=tuple(row['ordinal'] for row in rows))
+        if (direct and batch and previous and previous.rows and not previous.input_error
+                and (previous.pdb, previous.inputs) == (offered.pdb, offered.inputs)
+                and tuple((i, raw) for i, raw, _ in previous.rows) == tuple(zip(offered.ordinals, offered.inputs))):
+            # A rephrased form request may use only the exact same ordered, owned preflight.
+            preflight = offered = replace(offered, rows=previous.rows, previous_report=previous.previous_report)
         policy = None
-        if ordinal_request:
-            policy = 'select_ordinals'
-        elif offered is not None and (clarification is None or
-                (not payload.get('reference') and not payload.get('selection')
-                 and getattr(self.runtime.application, 'model', None) is not None)):
-            if contains_secret_material(query):
+        review_budget = review_budget or DockingReview(self.runtime.max_model_requests)
+        if ordinal_request or isinstance(choice, ReplacementBatch):
+            from .docking_batch_request import review_selection
+            if isinstance(choice, ReplacementBatch):
+                source, choice = choice, None
+            elif (pending_selection and (pending_selection.reference != payload.get('reference')
+                    or pending_selection.unselected_collections != unselected_collections)):
+                source = 'changed'
+            else:
+                source = await review_selection(self.runtime, query, ordinal_request,
+                                                pending=bool(pending_selection), budget=review_budget)
+            if (not self._live(sender) or sender.websocket.scope['agent_session_id'] != owner
+                    or getattr(sender, '_ligand_preflight', None) is not preflight):
+                return True
+            if isinstance(source, PreflightSelection):
+                ordinal_request, source = source, source.source
+            if source == 'other':
+                return False
+            if isinstance(source, DockingStop):
+                policy = source
+            elif isinstance(source, ReplacementBatch):
+                from .docking_preflight import bind_replacement
+                ordinal_request = preflight = offered = None
+                try:
+                    preflight = offered = bind_replacement(query, source, owner, previous,
+                        get_int_env('MEDCHAT_DOCKING_MAX_BATCH_LIGANDS', 100))
+                except ValueError as exc:
+                    clarification = str(exc) + '尚未提交对接任务。'
+            elif source in ('clarify', 'unavailable', 'cancel'):
+                policy = source
+                if not pending_selection and source == 'clarify':
+                    policy = 'clarify_ordinals'
+                elif not pending_selection:
+                    ordinal_request = None
+            else:
+                ordinal_request = replace(ordinal_request, source=source)
+                policy = 'select_ordinals'
+        if policy is None and offered is not None and (clarification is None or (
+                getattr(self.runtime.application, 'model', None) is not None
+                and (self.runtime.full_web or not (payload.get('reference') or payload.get('selection'))))):
+            # Cards disable implicit reuse, not review of a newly supplied list.
+            # Even a list error may belong to an unrelated property question.
+            if supplied and isinstance(choice, SuppliedPolicy):
+                policy = choice.action
+                if policy in ('require_all', 'use_passed') and not offered.input_error:
+                    from .docking_preflight import _review_batch_form
+                    from .docking_batch_request import review_docking
+                    policy = await review_docking(self.runtime, query, _review_batch_form, offered,
+                                                  policy, current=False, budget=review_budget)
+            elif choice is not None:
+                policy = choice
+            elif contains_secret_material(query):
                 policy = 'unavailable'
             else:
-                refresh = getattr(self.runtime.application, '_refresh_llm_config_from_env', None)
-                if refresh:
-                    await refresh()
-                policy = await choose_policy(self.runtime.application, query, offered, direct=direct)
-            if not self._live(sender) or sender.websocket.scope['agent_session_id'] != owner:
+                policy = await choose_policy(self.runtime, query, offered, direct=direct,
+                                             current=offered is previous, budget=review_budget)
+            if (not self._live(sender) or sender.websocket.scope['agent_session_id'] != owner
+                    or getattr(sender, '_ligand_preflight', None) is not current):
                 return True
             if policy == 'other':
                 return False
-            if policy == 'unavailable' and clarification is None:
+            if offered is previous and policy == 'clarify':
+                # A single row shared with an existing property table has no
+                # whole-batch authority. Leave its identity to the table reader.
+                from .molecular_row_readback import has_row_reference
+                memory = sender.scientific_memory
+                if memory and memory[-1].get('batch_property_evidence') and has_row_reference(query):
+                    review_budget.ambiguous_row = True
+                    return False
+            if isinstance(policy, PreflightSelection):
+                ordinal_request, policy = policy, 'select_ordinals'
+            elif policy == 'unavailable' and clarification is None and offered is not previous:
                 preflight = LigandPreflight(owner, '', (), previous_report=prior,
                     input_error='上一条请求的配体清单尚未确认，请重新提供要检查的配体。')
             elif isinstance(policy, LigandNote):
                 try:
-                    if payload.get('reference') or payload.get('selection'):
-                        raise ValueError('请确认要预检所选卡片，还是消息中提供的配体清单。')
                     preflight = bind_ligand_note(query, policy.ligands, policy.note, owner, previous,
                                                  get_int_env('MEDCHAT_DOCKING_MAX_BATCH_LIGANDS', 100))
-                    # A quoted span only authorizes checking the inputs. Moving
-                    # beyond that requires a separate request and the normal consent.
-                    clarification, policy = None, 'inspect'
+                    # A visible collection is not a selection. Only the verbatim
+                    # text list is available here, never a card's private fields.
+                    if payload.get('selection'):
+                        clarification = '请确认要预检所选卡片，还是消息中提供的配体清单。'
+                        policy = 'clarify'
+                    else:
+                        # A quoted note only permits inspection, never a form.
+                        clarification, policy = None, 'inspect'
                 except ValueError as exc:
                     clarification, policy = clarification or str(exc), 'clarify'
+            elif isinstance(policy, ReportReceptor):
+                # Only an independently verified assignment can change the
+                # installed receptor during a read. Reuse the original rows.
+                if (offered is not previous or not previous or previous.pdb or not previous.rows
+                        or previous.input_error or receptor_ids(query) != {policy.pdb}):
+                    policy = 'report_mismatch'
+                else:
+                    preflight, policy = replace(previous, pdb=policy.pdb), 'explain'
             elif policy == 'previous_report':
                 preflight, clarification = previous or offered, None
             elif direct and policy != 'require_all':
@@ -374,6 +555,14 @@ class DockingChatController:
                     preflight = offered
                     if not preflight.inputs and policy in {'inspect', 'use_passed'}:
                         policy = 'clarify'
+            if (policy == 'inspect' and clarification is None and preflight
+                    and not preflight.input_error and not preflight.rows):
+                from .docking_preflight import review_inspection
+                policy = await review_inspection(self.runtime, query, preflight,
+                                                 current=preflight is previous, budget=review_budget)
+                if (not self._live(sender) or sender.websocket.scope['agent_session_id'] != owner
+                        or getattr(sender, '_ligand_preflight', None) is not current):
+                    return True
         if (attachment is not None and attachment.active and attachment.root is not None
                 and not self._terminal_settled(attachment.root)):
             await self._error(sender, 'docking_request_active', rejected=True)
@@ -386,13 +575,21 @@ class DockingChatController:
         if preflight:
             # Only a follow-up can supply a missing PDB to the installed batch.
             # A new list has already bound its own receptor phrase.
-            if (not ordinal_request and policy != 'previous_report' and not preflight.input_error
+            if (not ordinal_request and not isinstance(policy, DockingStop)
+                    and policy in ('inspect', 'require_all', 'use_passed') and not preflight.input_error
                     and preflight is getattr(sender, '_ligand_preflight', None)):
                 pdbs = receptor_ids(query)
                 if pdbs and pdbs != {preflight.pdb}:
                     if preflight.pdb or len(pdbs) != 1:
                         return False
                     preflight = replace(preflight, pdb=pdbs.pop())
+        # A proposal consumes a request as well as a durable docking journal slot.
+        if (policy in ('select_ordinals', 'require_all', 'use_passed')
+                and not (ordinal_request and ordinal_request.needs_source)
+                and not (preflight and preflight.input_error) and not review_budget.reserve()):
+            await self._error(sender, 'docking_unavailable', rejected=True,
+                              message='本轮模型请求预算不足，无法准备确认单。尚未提交对接任务。')
+            return True
         structure = deepcopy(getattr(sender, '_docking_structure', None))
         attachment = _Attachment(owner, uuid4().hex, uuid4().hex)
         sender._chat_docking = attachment
@@ -425,7 +622,21 @@ class DockingChatController:
         if not live():
             return True
         text = None
-        if ordinal_request:
+        if isinstance(policy, DockingStop):
+            if policy.route == 'clarify' and ordinal_request and ordinal_request.original_request:
+                preflight.pending_selection = ordinal_request
+            text = (policy.reply or '无法核实本轮答复，未继续准备确认单。') + '\n尚未提交对接任务。'
+        elif policy == 'report_mismatch':
+            text = '无法将这次指定的受体或配体清单与记录对应。请核对受体编号、配体和顺序。尚未提交对接任务。'
+        elif policy == 'clarify_ordinals':
+            text = '请核对完整的候选编号、顺序和清单来源，再说明是否需要生成对接确认单。尚未提交对接任务。'
+        elif ordinal_request and policy == 'cancel':
+            text = '已取消这次清单选择。尚未提交对接任务。'
+        elif ordinal_request and policy in ('clarify', 'unavailable'):
+            preflight.pending_selection = ordinal_request
+            text = ('暂时无法确认清单来源，请重试。' if policy == 'unavailable'
+                    else '请确认是否允许按原编号和顺序准备确认单。') + '尚未提交对接任务。'
+        elif ordinal_request:
             from src.system.env import get_int_env
             try:
                 selected = await asyncio.to_thread(ordinal_request.resolve, preflight, self.runtime.references,
@@ -436,11 +647,12 @@ class DockingChatController:
                 if not live():
                     return True
                 if selected is None:
-                    preflight.pending_selection = ordinal_request
+                    preflight.pending_selection = replace(ordinal_request, original_request=query)
                     text = '这些编号指预检清单，还是生成卡片？'
                 else:
                     batch, prepared = selected
-                    await self._begin(sender, attachment, query, history, structure, batch=batch, prepared=prepared)
+                    await self._begin(sender, attachment, query, history, structure, batch=batch,
+                                      prepared=prepared, original_request=ordinal_request.original_request)
                     return False
         elif policy == 'previous_report':
             # A history question can quote an entire older ligand list.
@@ -455,13 +667,15 @@ class DockingChatController:
             else:
                 text = f'上一批已完成的预检记录：\n受体 {report.pdb or "未指定"}\n{report.text}'
         elif policy == 'unavailable':
-            text = '未能确认本次请求的意思，请重试。本次没有启动对接。'
+            text = '未能确认本次请求的意思，请重试。尚未提交对接任务。'
         elif preflight.input_error:
             text = '本批清单尚未完成预检。' + preflight.input_error
-        elif policy == 'clarify':
-            text = '请说明要预检哪些配体、解释哪项结果，或是否允许跳过未通过的配体。'
+        elif policy not in ('inspect', 'explain', 'compare_history', 'require_all', 'use_passed'):
+            text = '请说明要预检哪些配体、解释哪项结果，或是否允许跳过未通过的配体。尚未提交对接任务。'
         elif policy in {'explain', 'compare_history'} and not preflight.rows:
             text = '当前会话还没有这批配体的预检记录。可以先检查这批配体。'
+        elif not preflight.pdb and not preflight.rows and policy in ('require_all', 'use_passed'):
+            text = '请补充这批配体使用的受体 PDB 编号。尚未提交对接任务。'
         else:
             if not preflight.rows:
                 await check_ligands(preflight, live)
@@ -490,14 +704,16 @@ class DockingChatController:
             # The runtime retains the task until it exits.
             attachment.work = None
 
+        failed = policy in ('unavailable', 'report_mismatch') or isinstance(policy, DockingStop) and not policy.reply
         for frame in (dict(type='agent_result', display_answer=text), dict(type='complete', content=text)):
-            frame.update(status='failed' if policy == 'unavailable' else 'completed',
+            frame.update(status='failed' if failed else 'completed',
                          trace_id=attachment.root_id, turn_id=attachment.origin)
             await sender.send_text(None, capture=lambda: json.dumps(frame, ensure_ascii=False) if live() else None,
                                    on_sent=finish_report if frame['type'] == 'complete' else None)
         return True
 
-    async def _begin(self, sender, attachment, query, history, structure, *, batch=None, prepared=None, skipped=None):
+    async def _begin(self, sender, attachment, query, history, structure, *, batch=None, prepared=None,
+                     skipped=None, original_request=None):
         refresh = getattr(self.runtime.application, '_refresh_llm_config_from_env', None)
         if refresh is not None:
             await refresh()
@@ -506,8 +722,9 @@ class DockingChatController:
         metadata = {'chat_docking': True}
         if batch is not None:
             metadata['batch_request_sha256'] = hashlib.sha256(query.encode('utf-8')).hexdigest()
-            query = (f"用配体 {batch['ligands'][0]['smiles']} 与 PDB {batch['pdb_id']} 进行分子对接。"
-                     "使用共晶配体定义口袋。")
+            from .docking_request import ReviewedBatch
+            batch = ReviewedBatch.capture(attachment.owner, query, batch, skipped or (),
+                                          original_request=original_request)
         await finish_on_cancel(asyncio.to_thread(self.runtime.store.start_run,
             dict(trace_id=attachment.root_id, session_id=attachment.owner,
                  status='running', metadata=metadata), exclusive=True))

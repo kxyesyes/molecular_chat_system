@@ -6,6 +6,8 @@ Ambiguous forms are unverified rather than treated as a satisfied constraint.
 import math
 import re
 
+# A condition on the sample is not a descriptor threshold or a predicted score.
+_PH_PREFIX = re.compile(r'(?<![a-z0-9_])pH\s*(?:[=：:为是≤≥]|[<>]=?)?\s*', re.I)
 _METRIC = re.compile(r"(?<![A-Za-z0-9_])(?:molecular\s+weight|MW|分子量|logP|TPSA|QED|HBA|HBD)(?![A-Za-z0-9_])", re.I)
 _UNITS = {"molecular_weight": "Da", "logp": "dimensionless", "tpsa": "Å²",
           "qed": "dimensionless", "hba": "count", "hbd": "count"}
@@ -31,6 +33,10 @@ _UNSUPPORTED_NUMERIC = re.compile(
     + r"|[+-]?(?:\d|\.\d|NaN\b|inf(?:inity)?\b))", re.I)
 
 
+def ph_value_offsets(query):
+    return {m.end() for m in _PH_PREFIX.finditer(query)}
+
+
 def normalize_property_bound_questions(query):
     """Normalize a bounded two-subject question without removing its tail."""
     pattern = (r'(判断(?:两者|它们)是否都)\s*'
@@ -38,6 +44,19 @@ def normalize_property_bound_questions(query):
                r'(?P<metric>分子量|MW|logP|TPSA|QED|HBA|HBD)'
                r'(?=\s*[+-]?(?:\d|\.\d))')
     return re.sub(pattern, r'\1满足\g<metric>\g<op>', query, flags=re.I)
+
+
+def bounded_calculation(query):
+    """Return the calculation before a single, independently verifiable bound."""
+    match = re.fullmatch(
+        r'(.+?)[，,]\s*(?:并|并且)?\s*判断\s*(?:其|该分子的|这个分子的)?\s*'
+        + _METRIC.pattern + r'\s*(?:是否)?' + _OP.pattern + _NUMBER.pattern
+        + r'\s*(?:Da|g/mol|g·mol-1|Å²|A²|A2)?\s*[。.!！?？]?\s*', query, re.I)
+    if match:
+        bounds, unknown = requested_property_bounds(query)
+        if len(bounds) == 1 and not unknown:
+            return match.group(1)
+    return None
 
 
 def finite_number(value):
@@ -48,10 +67,40 @@ def finite_number(value):
 
 
 def requested_property_bounds(query):
-    bounds, unknown = [], []
     if not isinstance(query, str):
-        return bounds, unknown
+        return [], []
+    return _parse_property_bounds(normalize_property_bound_questions(query))
+
+
+def without_verified_property_bounds(query):
+    """Keep prediction controls visible while excluding parsed descriptor comparisons."""
     query = normalize_property_bound_questions(query)
+    spans = []
+    _parse_property_bounds(query, spans=spans)
+    parts, start = [], 0
+    for left, right in spans:
+        parts.append(query[start:left])
+        start = right
+    return ' '.join([*parts, query[start:]])
+
+
+def without_descriptor_quantities(query):
+    """Exclude descriptor values when looking for counts, not when checking constraints."""
+    # A measurement with an explicit unit is not a number of molecules,
+    # even when we cannot verify the comparison operator. Leave the original
+    # question untouched for reporting supported and unsupported bounds.
+    text = without_verified_property_bounds(query)
+
+    def mask(match):
+        if any(unit.match(text, match.end()) for unit in _EXPLICIT_UNITS.values()):
+            return ' '
+        return match[0]
+
+    return _NUMBER.sub(mask, text)
+
+
+def _parse_property_bounds(query, *, spans=None):
+    bounds, unknown = [], []
     for match in _METRIC.finditer(query):
         name = match[0].casefold()
         metric = name if name in _UNITS else "molecular_weight"
@@ -87,6 +136,8 @@ def requested_property_bounds(query):
                 or not bounded_tail or implicit_bound):
             unknown.append(metric + "_bound")
             continue
+        if spans is not None:
+            spans.append((op.start(), number.end()))
         bounds.append({"metric": metric, "operator": _OPS.get(op[1], op[1]),
                        "threshold": value, "unit": _UNITS[metric]})
     return bounds, list(dict.fromkeys(unknown))

@@ -15,12 +15,12 @@ from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
 from src.agent.routing.hybrid import HybridSkillRouter
 from src.web.chat_handler import ChatHandler
 from src.web.docking_request import OwnedDockingStructureEvidence
-from src.web.ranked_target_structures import rank_followup_kind, reverse_rank_routing_query
+from src.web.ranked_target_structures import references_rank
 from src.web.reverse_target_followup import RankedReverseEvidence
 from src.web.scientific_references import (
     REFERENCE_CLARIFICATION, ScientificReferenceService, prior_molecule_reference,
 )
-from tests.agent.test_chat_reverse_rank_followup import FIRST, make_handler, turn
+from tests.agent.test_chat_reverse_rank_followup import choose_new_prediction, FIRST, make_handler, turn
 from tests.agent.test_docking_chat_receivers import settle
 from tests.agent.pi_web_support import cleanup_web_handlers, make_web_handler, run_web_turn
 from tests.agent.test_reverse_target_rank_followup import ranked
@@ -148,6 +148,9 @@ def test_predict_reverse_fresh_actual_chat_keeps_full_evidence(ranked, monkeypat
     handler, history, calls = make_handler(ranked), [], []
     if previous:
         turn(handler, FIRST, history)
+        reviews = choose_new_prediction(handler, monkeypatch, message)
+    from tests.agent.test_web_reverse_rank_review import review_prediction
+    review_prediction(handler, message)
     old_trace = history[-1]['reverse_target_evidence']['trace_id'] if history else None
     original = handler.process_decision_message
 
@@ -159,7 +162,8 @@ def test_predict_reverse_fresh_actual_chat_keeps_full_evidence(ranked, monkeypat
     monkeypatch.setattr(handler, 'process_decision_message', execute)
     complete, frames = turn(handler, message, history)
     assert len(calls) == 1 and calls[0][0] == message, complete
-    assert rank_followup_kind(message) is None
+    if previous:
+        assert len(reviews) == 1
     context = history[-1].get('reverse_target_evidence')
     assert context, calls[0][1]
     assert context['trace_id'] == calls[0][1]['trace_id'] != old_trace
@@ -188,14 +192,14 @@ def test_predict_reverse_fresh_actual_chat_keeps_full_evidence(ranked, monkeypat
     'Show top 1 reverse targets structure for ligand CCO.CCN',
 ])
 def test_predict_reverse_negative_old_reference_or_ligand_aside_is_not_fresh(message):
-    assert rank_followup_kind(message) == 'clarify'
-    assert reverse_rank_routing_query(message) == message
+    assert references_rank(message)
 
 
 def test_predict_reverse_labeled_admission_does_not_rewrite_execution_query():
     message = 'Please predict reverse targets for SMILES: CCO.CCN and show top 1 target'
-    assert rank_followup_kind(message) is None
-    assert reverse_rank_routing_query(message) == message
+    from src.agent.routing.reverse_request import reverse_prediction_candidate
+    assert reverse_prediction_candidate(message)
+    assert references_rank(message)
 
 
 FRESH_GENERATION = [
@@ -227,8 +231,11 @@ def test_expletive_it_actual_chat_dispatches_fresh_without_resolved_molecule(tmp
     svc = ScientificReferenceService(store)
     event = svc.project(seed(store), session_id='owner')[0]
     assert svc.confirm(event['reference'], session_id='owner')
+    from tests.agent.test_browser_design_followup_integration import ParentModel
+    planner = ParentModel({'operation': 'fresh'})
+    planner.verification = {'operation': 'fresh'}
     tools = {name: Tool(name) for name in ('llm_molecular_generator', 'property_calculator')}
-    handler = make_web_handler(tools, store)
+    handler = make_web_handler(tools, store, planner)
     calls = []
     original = handler.process_decision_message
 
@@ -241,6 +248,8 @@ def test_expletive_it_actual_chat_dispatches_fresh_without_resolved_molecule(tmp
     query = FRESH_GENERATION[0]
     complete, frames = run_web_turn(handler, query, history, 'owner',
         reference=pointer(event), selection={'ordinal': 2})
+    assert planner.parents == [dict(question=query, parent_id='card', count=3)]
+    assert planner.confirmations == [dict(question=query, selected_card=True)]
     assert len(calls) == 1 and calls[0][0] == query, frames
     assert calls[0][1] is None
     assert tools['llm_molecular_generator'].calls

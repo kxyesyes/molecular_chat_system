@@ -144,6 +144,7 @@ def _reverse_diagnostic_text(diagnostic: Mapping[str, str]) -> str:
 
 def partial_projection(
     agent_result: Mapping[str, Any], *,
+    reason_in_answer: bool = False,
     sanitize_text: Callable = sanitize_failure_text,
     sanitize_warnings: Callable = sanitize_warnings,
     on_malformed_step: Callable[[], None] | None = None,
@@ -329,7 +330,7 @@ def partial_projection(
                 parts.append(f"  未执行（依赖：{causes}）")
     elif warnings or (error and any(error.values())):
         parts.append("未提供未完成步骤明细。")
-    else:
+    elif not reason_in_answer:
         parts.append("部分结果原因未提供；不能据此认为其余步骤已完成。")
     if error and any(error.values()):
         parts.append("错误说明：" + "：".join(value for value in error.values() if value))
@@ -347,6 +348,20 @@ def partial_projection(
         "error": error,
         "failed_steps": failed_steps,
     }
+
+
+def admission_failure_content(handler, result, business_view):
+    """Render an admission prompt only from a separate server-side projection."""
+    question = (business_view or {}).get('admission_question')
+    if (type(question) is str and question and question == result.get('final_answer')
+            and not result.get('error') and not result.get('tool_result_sequence')
+            and not result.get('tool_results') and not result.get('success')
+            and result.get('metadata', {}).get('stop_reason') in {
+                'activity_target_conflict_or_unknown', 'model_budget_exhausted'}):
+        # Scan/redact this text as a failure too. The stop code normally
+        # selects generic protocol copy ahead of untrusted model text.
+        return handler._agent_failure_content({'success': False, 'final_answer': question})
+    return handler._agent_failure_content(result)
 
 
 def failure_content(

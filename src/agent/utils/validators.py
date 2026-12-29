@@ -164,10 +164,8 @@ class InputValidator:
     def _extract_candidates_with_sources(
         self, text: str
     ) -> list[tuple[str, CandidateSource]]:
-        from src.system.molecular_input_parser import LABELED_ACTIVITY_COMPARISON, _PDB_REFERENCE
-        comparison = LABELED_ACTIVITY_COMPARISON.fullmatch(text)
-        if comparison:
-            return [(comparison.group('first'), 'labeled'), (comparison.group('second'), 'labeled')]
+        from src.system.molecular_input_parser import expand_labeled_comparison, _PDB_REFERENCE
+        text = expand_labeled_comparison(text)
         candidates: dict[str, CandidateSource] = {}
         for match in self._label_pattern.finditer(text):
             remainder = text[match.end() :]
@@ -425,6 +423,37 @@ class InputValidator:
                 "No calculation request or SMILES structures detected"
             )
         return result
+
+
+def ordered_input_match(text, smiles):
+    separator = r"\s*(?:[、，,；;\n]|和|与|以及|\band\b)\s*"
+    return re.search(separator.join(map(re.escape, smiles)), text) if len(smiles) > 1 else None
+
+
+def question_subjects(text, rows):
+    """RDKit validates structure syntax, not the role of an abbreviation in prose."""
+    from src.system.molecular_input_parser import MolecularInputMissing, _MARKER, expand_labeled_comparison
+
+    values = [row.smiles for row in rows]
+    ambiguous = {s for s in values if InputValidator._is_non_molecular_notation(s)}
+    if not ambiguous:
+        return rows
+    source = _MARKER.sub('SMILES: ', expand_labeled_comparison(text))
+    # Preserve explicit fields and bare batch rows, including a domain token
+    # in a contiguous list with an unambiguous molecular operand.
+    if len(ambiguous) < len(set(values)) and ordered_input_match(text, values):
+        return rows
+    fields = {part.strip() for part in re.split(r'[;\n；。]', source)}
+    unbound = {s for s in ambiguous if s not in fields and not InputValidator._has_explicit_molecular_cue(s, source)}
+    bound = tuple(row for row in rows if row.smiles not in unbound)
+    if not bound:
+        raise MolecularInputMissing('请提供有效 SMILES。')
+    return bound
+
+
+def question_smiles(text, parser):
+    from src.system.molecular_input_parser import parse_molecular_inputs
+    return [row.smiles for row in question_subjects(text, parse_molecular_inputs(text, parser, question=True))]
 
 
 def _load_rdkit_chem():

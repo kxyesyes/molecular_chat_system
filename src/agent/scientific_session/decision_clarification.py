@@ -15,11 +15,11 @@ MAX_EXPLANATION_INPUT_BYTES = 256
 
 
 def checked_clarification_question(value):
-    """Only publish an input/scope question after checking its original contents."""
+    """Validate text of a structured clarification. This never grants a tool call."""
     from .ordinary_chat_policy import scan_claim_risks
     if (type(value) is not str or not 0 < len(value) <= 1000 or contains_sensitive_text(value)
             or scan_claim_risks(value) or re.search(r'https?://|凭据|密钥|密码|password|api[ _-]?key', value, re.I)
-            or not re.search(r'[？?]|请(?:说明|确认|选择|提供|补充)', value)):
+            or not any(char.isalpha() for char in value)):
         return None
     return value.strip()
 
@@ -69,6 +69,7 @@ def has_valid_molecular_input(query, required_tools, *, max_bytes=MAX_EXPLANATIO
 
 
 DECISION_FAILURE_MESSAGES = {
+    'draft_subject_mismatch': '无法核对改写中的分子或任务，请明确需要保留的对象和要求。',
     'answer_length_mismatch': '模型未能按要求的句数完成回答，请重试。',
     'content_review_requires_chat_finish': '模型在复核时没有返回修订后的回答，请重试。',
     'unsupported_split_claim': '现有信息不足以断定训练与测试样本的重叠或新骨架的覆盖情况，本次解释未通过核对。',
@@ -79,6 +80,7 @@ DECISION_FAILURE_MESSAGES = {
         '模型未能完成 Agent 决策；请先在模型设置中运行连接测试，并确认模型支持工具调用或结构化输出。'
     ),
     'model_authentication_failed': '模型服务返回 HTTP 401。请在模型设置中核对凭据并运行连接测试。',
+    'model_payment_required': '模型服务返回 HTTP 402。请核对模型服务的计费状态和可用额度。',
     'model_service_unavailable': '模型服务返回 HTTP 503，暂时不可用，请稍后重试。',
     'invalid_decision_schema': (
         '模型返回的决策格式不符合 MedChat 协议；请更换支持工具调用或结构化输出的模型。'
@@ -89,6 +91,7 @@ DECISION_FAILURE_MESSAGES = {
     'decision_request_failed': (
         '智能体决策接口不可用；请检查模型服务是否运行，以及模型地址和名称是否正确。'
     ),
+    'docking_proposal_budget_exhausted': '本轮模型请求预算不足，无法准备确认单。尚未提交对接任务。',
     'model_budget_exhausted': (
         '模型未在请求预算内完成智能体决策；请缩短请求或调整模型上下文设置。'
     ),

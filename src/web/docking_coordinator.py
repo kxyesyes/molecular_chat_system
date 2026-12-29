@@ -48,7 +48,9 @@ from src.task_runtime.docking_consent import (
 from src.web.docking_proposal import (
     DockingProposalOwner, TextSegmentIssuer, capture_source_snapshot, capture_text_segment,
 )
-from src.web.docking_request import assess_docking_request_text, validate_docking_text_proposal
+from src.web.docking_request import (
+    ReviewedBatch, assess_docking_source, assess_docking_request_text, validate_docking_source_proposal,
+)
 from src.web.docking_request import OwnedDockingStructureEvidence, _STRUCTURE_POINTER
 from src.target_search.remote_clients import _resolve_organism
 from src.docking import source_preparation, chat_preparation
@@ -674,24 +676,28 @@ class DockingRequestCoordinator:
                     or not _owner_label(owner_session_id)
                     or type(mode) is not str or mode not in {"native", "json"}):
                 return _view(reason="invalid_input")
-            assessment = assess_docking_request_text(query, enabled=self._enabled, enable_tools=enable_tools)
+            reviewed = None
+            if type(batch) is ReviewedBatch:
+                reviewed = ReviewedBatch.capture(owner_session_id, query, batch.inputs(), skipped or (),
+                                                 original_request=batch.original_request)
+                if reviewed != batch:
+                    return _view(reason="invalid_input")
+                batch = reviewed.inputs()
+                assessment = reviewed.assessment(query, enabled=self._enabled, enable_tools=enable_tools)
+            else:
+                assessment = assess_docking_request_text(query, enabled=self._enabled, enable_tools=enable_tools)
+                if batch is not None:
+                    # Older internal callers bind a list to a literal first pair.
+                    # They cannot replace the pair or claim a reviewed WebSocket turn.
+                    inputs = assessment.get("inputs", {})
+                    batch = ReviewedBatch.capture(owner_session_id, query, batch, skipped or ()).inputs()
+                    if (batch["pdb_id"] != inputs.get("pdb_id")
+                            or batch["ligands"][0]["smiles"] != inputs.get("smiles")):
+                        return _view(reason="invalid_input")
             if not assessment["assessed"]:
                 return _view(reason="clarification_required", phase="AWAITING_INPUT")
             if batch is not None:
-                # Batch is assembled by the server's request resolver. Bind the
-                # existing proposal/source path to the first canonical ligand.
-                batch = json.loads(_small_json(batch))
-                inputs = assessment["inputs"]
-                if (type(batch) is not dict or set(batch) != {"pdb_id", "ligands"}
-                        or batch["pdb_id"] != inputs.get("pdb_id")
-                        or type(batch["ligands"]) is not list or not batch["ligands"]
-                        or any(type(row) is not dict or set(row) != {"ordinal", "smiles"}
-                               or type(row["ordinal"]) is not int or row["ordinal"] < 1
-                               or type(row["smiles"]) is not str or not row["smiles"]
-                               for row in batch["ligands"])
-                        or len({r["ordinal"] for r in batch["ligands"]}) != len(batch["ligands"])
-                        or batch["ligands"][0]["smiles"] != inputs.get("smiles")):
-                    return _view(reason="invalid_input")
+                _small_json(batch)  # Keep the independent 48 KiB batch limit before creating a root.
             root = self._roots.get(root_id)
             if root is not None:
                 # A duplicate cannot replace or reconstruct the original inputs.
@@ -700,7 +706,8 @@ class DockingRequestCoordinator:
                 return _view(root) if root.owner == owner_session_id else _view()
             if len(self._roots) >= MAX_PENDING_CONSENTS:
                 return _view(reason="coordinator_capacity_full")
-            snapshot = capture_source_snapshot(query=query, history=history, descriptors=descriptors)
+            snapshot = capture_source_snapshot(query=query, history=history, descriptors=descriptors,
+                                               reviewed_batch=reviewed)
             structure_context_json = _capture_structure_context(structure_context)
         except Exception:
             return _view(reason="invalid_input")
@@ -779,8 +786,8 @@ class DockingRequestCoordinator:
                                                expected_version=result.reserved_version)
                 await self._sql(self._capture, root=root)  # Remains inside the original work deadline.
                 root.draft = current_draft
-                checked = validate_docking_text_proposal(root.snapshot.query, result.proposal,
-                                                        enabled=self._enabled, enable_tools=True)
+                checked = validate_docking_source_proposal(root.snapshot, result.proposal,
+                                                           enabled=self._enabled, enable_tools=True)
                 if checked["consistent"]:
                     root.proposal = result.proposal  # Private, not factual input/source authority.
                 root.phase = "AWAITING_INPUT"
@@ -846,7 +853,7 @@ class DockingRequestCoordinator:
         assessed = assess_docking_refinement_text(text, enabled=self._enabled, enable_tools=True)
         if not assessed['assessed'] or any(key.endswith('_ref') for key in assessed['fields']):
             return _view(reason='clarification_required', phase='AWAITING_INPUT')
-        original = assess_docking_request_text(root.snapshot.query, enabled=self._enabled, enable_tools=True)
+        original = assess_docking_source(root.snapshot, enabled=self._enabled, enable_tools=True)
         fixed = dict(original['fields'])
         fixed.update({key: slot['value'] for key, slot in root.accepted_slots.items()
                       if slot['state'] == 'fixed'})
@@ -858,8 +865,9 @@ class DockingRequestCoordinator:
             return _view(root)
         if root.input_context is not None or root.phase == 'READY':
             return await self.status(root_id=root_id, owner_session_id=owner_session_id)
-        # A co-crystal request cannot silently become a user-selected grid.
-        if original['pocket_rule_requested'] and any(key in assessed['fields'] for key in ('center', 'size')):
+        # A batch gets its pocket only from explicit source selection.
+        if ((root.batch is not None or original['pocket_rule_requested'])
+                and any(key in assessed['fields'] for key in ('center', 'size'))):
             return _view(reason='clarification_required', phase='AWAITING_INPUT')
         if root.source_reference is not None:
             # Actual source selection, not wording in the original request,
@@ -1016,7 +1024,7 @@ class DockingRequestCoordinator:
         digest = hashlib.sha256(root.structure_context_json.encode("utf-8")).hexdigest()
         if json.loads(root.claim.binding_json).get("structure_context_digest") != digest:
             raise _Unavailable("source_unavailable")
-        assessment = assess_docking_request_text(root.snapshot.query, enabled=self._enabled, enable_tools=True)
+        assessment = assess_docking_source(root.snapshot, enabled=self._enabled, enable_tools=True)
         pdb_id = assessment["inputs"].get("pdb_id")
         evidence = OwnedDockingStructureEvidence(self._state, clock=lambda: self._wall() / 1000)
         resolved = evidence.resolve(json.loads(root.structure_context_json), session_id=root.owner, pdb_id=pdb_id)
@@ -1239,8 +1247,8 @@ class DockingRequestCoordinator:
     async def _run_selection(self, root):
         try:
             await self._check_source(root)
-            assessed = assess_docking_request_text(root.snapshot.query, enabled=self._enabled, enable_tools=True)
-            if not assessed["inputs"].get("smiles"):
+            assessed = assess_docking_source(root.snapshot, enabled=self._enabled, enable_tools=True)
+            if root.batch is None and not assessed["inputs"].get("smiles"):
                 raise _Unavailable("ligand_input_missing")
             root.projected = await self._selected_child(root, "projection", dict(
                 pdb_bytes=root.source_result["pdb_bytes"], source=root.source_result["source"],

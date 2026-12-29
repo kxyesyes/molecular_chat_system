@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, cookie_for
+from tests.agent.test_web_decision_runtime import ActualSocket, actual_app, chat_decision, cookie_for
 
 
 def test_goal_missing_activity_target_resumes_only_on_its_socket(actual_app, monkeypatch):
@@ -206,29 +206,64 @@ def test_finished_goal_followups_use_only_delivered_socket_evidence(actual_app):
     asyncio.run(scenario())
 
 
-def test_goal_replans_on_the_actual_pi_socket_and_audits_only_real_calls(actual_app):
+@pytest.mark.parametrize('replace', [False, True])
+def test_goal_replans_on_the_actual_pi_socket_and_audits_only_real_calls(actual_app, replace):
     async def check():
         awaiting_old_plan, release = asyncio.Event(), asyncio.Event()
         prop = dict(tool_name="property_calculator", arguments={"smiles": ["CCO"]})
         rule = dict(tool_name="drug_likeness_assessment", arguments={"smiles": ["CCO"]})
+        initial = "先检查 CCO 的性质，再评估类药规则"
+        change = "换成 CCC，只问它更亲油还是更亲水。" if replace else "只保留刚才的性质结果"
+        current_prop = dict(tool_name=prop['tool_name'], arguments={"smiles": ["CCC"]}) if replace else prop
+        reviews = []
         async def respond(payload):
             current = json.loads(payload["messages"][-1]["content"])
+            if "goal_tools" in current:
+                reviews.append(current['query'])
+                if current['query'] == initial:
+                    assert current['subjects'] == {'smiles:1': 'CCO'}
+                    return dict(version="1", action="tool", tool_name="plan_goal", purpose="确认首轮",
+                                arguments=dict(metrics=['mw'], checks=[dict(tool=rule['tool_name'], scope='all')]))
+                assert current['subjects'] == {'smiles:1': 'CCC'}
+                return dict(version="1", action="tool", tool_name="plan_goal", purpose="确认新目标",
+                            arguments=dict(metrics=['logp'], checks=[]))
             if current["revision"] == 1 and current["observations"]:
                 awaiting_old_plan.set()
                 await release.wait()
             if current["revision"] == current["plan_revision"] == 2:
                 return dict(version="1", action="finish", response_kind="scientific", text="仅引用核验记录",
-                            evidence_ids=[current["observations"][0]["id"]])
+                            evidence_ids=[current["observations"][-1]["id"]])
             return dict(version="1", action="tool", tool_name="plan_goal", purpose="核对性质",
-                        arguments={"steps": [prop, rule] if current["revision"] == 1 else [prop]})
-        async with actual_app(ordinary_policy=None, respond=respond) as bundle:
+                        arguments={"steps": [prop, rule] if current["revision"] == 1 else [current_prop]})
+        later = confirm_measurement(change, "CCC", "logp")
+        readings = []
+
+        async def verify(payload):
+            messages = payload['messages']
+            data = json.loads(messages[-1]['content'])
+            text = data['original_message']
+            checking = any('Check especially for any missing restriction' in m['content']
+                           for m in messages if m['role'] == 'system')
+            readings.append((text, checking))
+            if text != initial:
+                assert text == change
+                return await later(payload)
+            assert not {'steps', 'checks', 'actions'} & data.keys()
+            if not checking:
+                return chat_decision('{"intent":"ordinary"}')
+            return chat_decision(json.dumps(dict(intent='operations', metrics=['mw'],
+                steps=[dict(text=initial, inputs='CCO', permission='allow', shared=True)],
+                actions={prop['tool_name']: '性质', rule['tool_name']: '再评估类药规则'},
+                metric_refs={'mw':'性质'})))
+
+        async with actual_app(ordinary_policy=None, respond=respond, scope_respond=verify) as bundle:
             async with ActualSocket(bundle.app, await cookie_for(bundle.app)) as socket:
                 await socket.ready()
-                await socket.send(dict(type="goal_start", message="先检查 CCO 的性质，再评估类药规则", enable_tools=True))
+                await socket.send(dict(type="goal_start", message=initial, enable_tools=True))
                 ack = await socket.receive()
                 await asyncio.wait_for(awaiting_old_plan.wait(), 12)
                 await socket.send(dict(type="goal_update", trace_id=ack["trace_id"], turn_id=ack["turn_id"],
-                                       revision=1, message="只保留刚才的性质结果"))
+                                       revision=1, message=change))
                 frames = []
                 while not frames or frames[-1]["type"] != "goal_updated":
                     frames.append(await socket.receive())
@@ -236,13 +271,24 @@ def test_goal_replans_on_the_actual_pi_socket_and_audits_only_real_calls(actual_
                 while frames[-1]["type"] != "complete":
                     frames.append(await socket.receive())
                 assert frames[-1]["status"] == "completed" and frames[-1]["goal_revision"] == 2
-                assert "46.07" in frames[-1]["content"] and "Lipinski" not in frames[-1]["content"]
-                assert [f["tool"] for f in frames if f.get("phase") == "running"] == ["property_calculator"]
-                assert [f["revision"] for f in frames if f.get("phase") == "reused"] == [2]
+                content = frames[-1]["content"]
+                assert "Lipinski" not in content and reviews == ([initial, change] if replace else [initial])
+                assert readings == [(initial, False), (initial, True), (change, False)] + (
+                    [(change, True)] if replace else [])
+                if replace:
+                    assert "CCC" in content and "logP" in content and "1.416" in content
+                    assert "CCO" not in content and "分子量" not in content
+                else:
+                    assert "46.07" in content
+                revisions = [1, 2] if replace else [1]
+                assert [f["tool"] for f in frames if f.get("phase") == "running"] == ["property_calculator"] * len(revisions)
+                assert [f["revision"] for f in frames if f.get("phase") == "reused"] == ([] if replace else [2])
                 meta = bundle.app.decision_runtime.store.get_run(ack["trace_id"])["metadata"]
-                receipt, = meta["goal_receipts"]
-                assert meta["goal_revision"] == 2 and receipt["ok"] and receipt["revision"] == 1
-                assert receipt["tool_name"] == "property_calculator" and receipt["provenance"]["output_digest"]
+                assert meta["goal_revision"] == 2
+                assert [r['revision'] for r in meta['goal_receipts']] == revisions
+                for receipt in meta['goal_receipts']:
+                    assert receipt['ok'] and receipt["tool_name"] == "property_calculator"
+                    assert receipt["provenance"]["output_digest"]
                 assert not bundle.protocol_errors
     asyncio.run(check())
 
@@ -285,3 +331,16 @@ def test_goal_update_belongs_to_the_active_socket_and_revision(actual_app, monke
                 await first.send({**change, "revision": 2})
                 assert (await first.receive())["code"] == "goal_update_rejected"
     asyncio.run(check())
+
+
+def confirm_measurement(question, inputs, metric):
+    async def review(payload):
+        messages = payload['messages']
+        if not any('Check especially for any missing restriction' in m['content']
+                   for m in messages if m['role'] == 'system'):
+            return chat_decision('{"intent":"ordinary"}')
+        data = json.loads(messages[-1]['content'])
+        assert data['original_message'] == question and 'subjects' not in data
+        return chat_decision(json.dumps(dict(intent='operations', metrics=[metric], steps=[
+            dict(text=question, permission='allow', inputs=inputs, tool='property_calculator')])))
+    return review

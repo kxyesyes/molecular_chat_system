@@ -28,7 +28,7 @@ from src.task_runtime.staging import DockingInputStager, _config_hash
 from src.target_search.remote_clients import _resolve_organism
 from .docking_coordinator import DockingRequestCoordinator, _label, _owner_label
 from .docking_input_context import ChatDockingInputContext, _fingerprint
-from .docking_request import OwnedDockingStructureEvidence, assess_docking_request_text
+from .docking_request import OwnedDockingStructureEvidence, assess_docking_source
 
 
 class DockingPublicationUnavailable(ValueError):
@@ -209,7 +209,7 @@ def _source(context, *, _grant=None):
     digest = hashlib.sha256(root.structure_context_json.encode('utf-8')).hexdigest()
     if json.loads(root.claim.binding_json).get('structure_context_digest') != digest:
         _deny()
-    assessment = assess_docking_request_text(root.snapshot.query, enabled=True, enable_tools=True)
+    assessment = assess_docking_source(root.snapshot, enabled=True, enable_tools=True)
     pdb_id = assessment['inputs'].get('pdb_id')
     resolved = OwnedDockingStructureEvidence(coordinator._state,
         clock=lambda: coordinator._wall() / 1000).resolve(

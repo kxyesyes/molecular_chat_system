@@ -18,8 +18,10 @@ _READINESS = re.compile(r'(?:结构|受体)(?:是否|是不是)(?:已|已经)?�
 _PREPARATION_QUESTION = re.compile(
     r'(?:说明|解释)(?:用于)?(?:小分子|分子)?对接前(?:需要)?准备(?:什么|哪些(?:事项|步骤))'
     r'(?=$|[，,。；;!?！？\n])', re.I)
+# Distinguish an imperative from compounds like 分别/特别/识别/类别.
+IMPERATIVE_BIE = r"(?<![分特区识鉴辨类级差个])别"
 _NEGATED = re.compile(
-    r'(?:不要|无需|不需要|不|禁止|别)\s*(?:再|重新)?(?:进行|运行|执行|做)?\s*(?:小分子|分子)?对接|'
+    rf'(?:不要|无需|不需要|不|禁止|{IMPERATIVE_BIE})\s*(?:再|重新)?(?:进行|运行|执行|做)?\s*(?:小分子|分子)?对接|'
     r"\b(?:do\s+not|don't|not|without)\s+(?:(?:run|perform|execute|start)\s+)?(?:molecular\s+)?dock(?:ing)?\b", re.I)
 _STRONG_ACTION = re.compile(r'(?:把|将|让)\s*[^，,。；;!?！？\n]{1,100}?对接|'
                             r'对接\s*[A-Za-z][A-Za-z0-9@+\-\[\]()=#\\/%.]{1,}', re.I)
@@ -36,49 +38,27 @@ def without_docking_energy_prohibition(query: str) -> str:
     return _ENERGY_PROHIBITION.sub('', query)
 
 
+def mentions_docking(query: str) -> bool:
+    """Topic hint for an independent read review, never an action or permission."""
+    return isinstance(query, str) and _DOCKING.search(query) is not None
+
+
 def docking_readiness_requested(query: str) -> bool:
     return isinstance(query, str) and _READINESS.search(query) is not None
 
 
-def redocking_consultation(query: str):
-    """Recognize a ligand identity/readiness question without swallowing actions."""
-    return re.fullmatch(
-        r'\s*(?P<ligand>[A-Za-z0-9]{1,12})\s*是什么(?:共晶)?配体[？?]\s*'
-        r'(?:能否|是否可以|可以|能不能)(?:直接)?(?:用|使用)(?:这个|该)结构'
-        r'(?:给|对)\s*[A-Za-z\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff -]{0,63}?'
-        r'(?:做|进行)重对接(?:验证)?(?:吗)?[？?]\s*'
-        r'(?:请)?(?:先)?说明(?:依据和还需检查的项目|还需要检查什么)[，,]\s*'
-        r'(?:先|暂时)?(?:不要|别|无需)(?:运行|执行)(?:重|分子)?对接[。.!！]?\s*', query, re.I)
-
-
-def docking_preparation_consultation(query: str) -> bool:
-    """Recognize complete, read-only preparation requests with declared inputs."""
-    clauses = re.split(r'[，,。；;!?！？\n]|和|与', query)
-    found = set()
-    patterns = {
-        'receptor': r'(?:我有\s*)?(?:受体\s*)?(?:PDB\s*|(?:[A-Za-z][\w-]*\s*)?结构\s*)[0-9][A-Za-z0-9]{3}',
-        'ligand': r'(?:我有\s*)?(?:配体\s*)?SMILES\s*[:：]\s*[A-Za-z0-9@+\-\[\]()=#\\/%.:*]{1,512}',
-        'purpose': r'(?:我)?(?:想|计划|准备)(?:做|进行)(?:分子|小分子)?对接',
-        'pocket': r'(?:但|现在|目前|还)*(?:不知道(?:结合)?口袋|(?:结合)?口袋(?:尚未|没有|未)确定)',
-        'question': r'(?:请)?(?:说明|告诉我)?(?:分子)?对接前(?:还)?需要准备(?:什么|哪些(?:步骤|事项))',
-        'no_execution': r'(?:先|暂时)?(?:不要|别|不需要|无需)(?:运行|执行|进行)(?:(?:分子)?对接)?',
-    }
-    for clause in filter(None, (part.strip() for part in clauses)):
-        matches = [name for name, pattern in patterns.items() if re.fullmatch(pattern, clause, re.I)]
-        if not matches:
-            return False
-        found.update(matches)
-    return {'receptor', 'ligand', 'question', 'no_execution'} <= found
-
-
 def explicit_docking_action(query: str) -> bool:
-    """Keep independently requested actions after removing suitability questions."""
+    """Legacy skill hint only. Leave questions to Pi, with no execution authority."""
     if not isinstance(query, str):
         return False
-    if redocking_consultation(query):
-        return False
-    from src.agent.target_structure_followup import parse_domain_suitability_question
-    if parse_domain_suitability_question(query):
+    statements = (part for part in re.split(r'(?<=[。；;！？!?\n])', query)
+                  if not part.endswith(('?', '？')))
+    return needs_docking_review(''.join(statements))
+
+
+def needs_docking_review(query: str) -> bool:
+    """Flag possible work for review, including questions. Never approve an operation."""
+    if not isinstance(query, str):
         return False
     clauses = _CLAUSES.split(without_docking_energy_prohibition(query))
     for index, clause in enumerate(clauses):

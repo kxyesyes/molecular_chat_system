@@ -34,6 +34,7 @@ def test_reverse_source_status_question_uses_live_snapshot_without_guessing_eta(
 
 def make_handler(case, *, summarize=False):
     handler = make_web_handler({case.tool.name: case.tool}, case.store)
+    handler.model.operation_review = dict(operation='reverse_target_predictor', roles=['task', 'presentation'])
     handler.config.update(agent={'summarize_workflow_results': summarize}, inference={'stream': False})
     return handler
 
@@ -355,3 +356,42 @@ def test_owned_transport_cleanup_never_leaks_through_domain_frames_or_logs(ranke
     else:
         assert len(completed) == 2
         assert completed[1]['status'] == 'completed' and '1ABC' in completed[1]['content']
+
+
+from src.web.first_read import READ_GUIDE
+
+
+def choose_new_prediction(handler, monkeypatch, message):
+    from tests.agent.test_result_readback import ReadModel
+    model = ReadModel({'route': 'new_work'})
+    original = handler.model.decide
+
+    async def decide(messages, **kwargs):
+        assert messages[0]['role'] == 'system'
+        if messages[0]['content'].removeprefix(READ_GUIDE).startswith(
+                'Resolve a reference to a previously displayed result.'):
+            request = json.loads(messages[-1]['content'])
+            assert request['question'] == message
+            assert request['catalog']['rank_list']['review_new_work']
+            return await model.decide(messages, **kwargs)
+        return await original(messages, **kwargs)
+
+    monkeypatch.setattr(handler.model, 'decide', decide)
+    return model.calls
+
+
+def observe_scope_only(handler, monkeypatch, message):
+    """Read the original question, forbid every later provider decision."""
+    calls = []
+    original = handler.model.decide
+
+    async def review(messages, **kwargs):
+        assert [m['role'] for m in messages] == ['system', 'user']
+        assert 'Task: review_execution_scope.' in messages[0]['content']
+        assert json.loads(messages[-1]['content'])['original_message'] == message
+        assert not calls
+        calls.append(messages)
+        return await original(messages, **kwargs)
+
+    monkeypatch.setattr(handler.model, 'decide', review)
+    return calls

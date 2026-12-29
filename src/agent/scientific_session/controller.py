@@ -41,7 +41,7 @@ from src.agent.persistence.redaction import contains_secret_material
 from .decision_policy import (
     DecisionBoundaryError, authorized_catalog, encode_observation,
     scientific_answer, usable, verify_finish, family_review_observation,
-    model_call_metadata, schema_correction, decision_system_message, model_observation,
+    model_call_metadata, schema_correction, decision_system_message, model_observation, INCOMPLETE_PLAN_FEEDBACK,
 )
 from .decision_execution import DecisionEvents, SingleAttemptTool, settle_action, settle_owned_call, retry_persistence
 from .decision_inputs import (
@@ -70,24 +70,18 @@ from .binding_policy import get_binding_policy
 _now = time.monotonic
 
 
-def next_required_web_step(steps, dependencies, *, completed, unusable=(), include_optional=False):
-    """Return the next plan step that is ready after an early finish.
-
-    This is a narrow recovery path for the Web binding: it advances only a
-    required compiled step whose dependencies are already complete (or are
-    optional steps that the resolver explicitly permits to be absent). It
-    never invents a step or changes the compiled plan.
-    """
+def next_required_web_step(steps, dependencies, *, completed, unusable=()):
+    """Find an available required step for plan review without authorizing execution."""
     by_name = {step.name: step for step in steps}
     completed = set(completed)
     for step in steps:
-        if (not step.required and not include_optional) or step.name in completed:
+        if not step.required or step.name in completed:
             continue
         needs = dependencies.get(step.name, ())
         if any(dependency in unusable and by_name[dependency].output_key not in
                step.metadata.get('workflow_optional_output_keys', ()) for dependency in needs):
             continue
-        if all(dependency in completed or (not include_optional and dependency in by_name
+        if all(dependency in completed or (dependency in by_name
                and not by_name[dependency].required) for dependency in needs):
             return step
     return None
@@ -559,11 +553,15 @@ class ScientificSession:
                     error=AgentExecutionError(AgentErrorCode.INVALID_INPUT, 'Binding admission rejected'),
                     outcome=RunOutcome.REJECTED,
                     metadata={'backend': 'pi', 'stop_reason': str(exc)})
-        from src.agent.contracts.concept_request import selectivity_planning_model_query
-        model_query = (selectivity_planning_model_query(context.query)
+        from src.agent.contracts.concept_request import masked_planning_query
+        model_query = (masked_planning_query(context.query)
                        if binding and policy.is_web and request_kind == 'chat' else None)
         model_requirements = requirement_payload
         if model_query is not None:
+            model_query += (
+                ' 用户已提供结构，无需重新提供结构。本轮仅作通用说明，不要推断该结构的名称、药理作用或靶点。'
+                '如涉及比较不同蛋白的实验结果，应核对测定条件、实验机制及各酶底物浓度与 Km 的关系。'
+                '相同底物或相同浓度本身不能保证结果可比。')
             model_requirements = {**requirement_payload, 'request': {
                 **requirement_payload['request'], 'query': model_query, 'memory': []}}
         system_message = decision_system_message(request_kind, required_tools, catalog, model_requirements,
@@ -695,6 +693,20 @@ class ScientificSession:
                                outcome=RunOutcome.REJECTED,
                                metadata={'backend': 'pi', 'stop_reason': 'trace_exists'})
         state = _Run(prefix, root_deadline if binding else clock() + self.runtime.timeout_seconds)
+        web_reply = replay is not None and policy.is_web and request_kind == 'scientific'
+        pending_reply = web_reply
+
+        async def admit_reply(resume=None):
+            nonlocal context
+            context = journal.context()
+            context.query = clarified_query
+            # Selection omission does not clear the original scientific identity.
+            context.resolved_molecule = None
+            journal.admit_context(context, input_turn=journal.head_turn + 1, resume=resume)
+            session.context = context
+            session.input_queries = list(restored['input_queries']) + [clarified_query]
+            await owned(lambda: resolver.verify_binding_closure())
+
         if replay is not None:
             # Confirmed CAS alone permits the failure-only started Session.
             # No old observations or reply are installed until post-start checks.
@@ -722,15 +734,8 @@ class ScientificSession:
                     original_context=journal.context(0), adapters=adapters, input_journal=journal))
                 await owned(lambda: resolver.restore_records(replay.records))
                 await owned(lambda: resolver.verify_binding_closure())
-                context = journal.context()
-                context.query = clarified_query
-                # Raw omission is not effective selection clearing. The journal
-                # reducer retains/revalidates the original scientific identity.
-                context.resolved_molecule = None
-                journal.admit_context(context, input_turn=journal.head_turn + 1)
-                session.context = context
-                session.input_queries = list(restored['input_queries']) + [clarified_query]
-                await owned(lambda: resolver.verify_binding_closure())
+                if not web_reply:
+                    await admit_reply()
             except (Exception, asyncio.CancelledError) as exc:
                 return _finalization.invalidate('cancelled' if isinstance(exc, asyncio.CancelledError) else
                     str(exc) if isinstance(exc, DecisionBoundaryError) else 'continuation_restore_failed', 'continuation_restore')
@@ -817,11 +822,93 @@ class ScientificSession:
             return {'toolCall': {'id': 'repair-' + state.decision_id,
                 'name': 'protocol_feedback', 'arguments': {'feedback': feedback}}}
 
+        if web_reply:
+            from .web_resume import GUIDE, step_list
+            model_system_message = {**model_system_message, 'content': model_system_message['content'] + (
+                ' Interpret the entire latest user reply in context before proposing any action. '
+                'A supplied structure alone may fill the requested field of a previously authorized task. '
+                'Choose a tool with its exact step_ref only if this reply authorizes continuing that '
+                'step now. A hold, withdrawal, quotation, change of goal or unclear authority is not '
+                'permission. Ask one clarification question in the user’s language in that case. '
+                'Never propose a different task or silently ignore a new constraint.' + GUIDE
+                + ' Required steps: ' + encode_observation(step_list(requirements)))}
         next_system_message = model_system_message
         admitted_query = getattr(self.runtime, 'admitted_activity_query', None)
 
+        async def read_review(prompt, body, reason, *, resume_digest=None):
+            from src.agent.contracts.decision import DecisionProtocolError, decode_protocol_json
+            await boundary()
+            if state.intent_requests + state.model_requests >= self.runtime.max_model_requests:
+                raise DecisionBoundaryError('model_budget_exhausted')
+            remaining = min(25, state.deadline - clock())
+            if remaining <= 0:
+                raise DecisionBoundaryError('task_deadline_exceeded')
+            state.model_requests += 1
+            persist('deciding')
+            response = await asyncio.wait_for(ModelProviderAdapter(self.runtime.model, self.runtime.mode).request(
+                [{'role': 'user', 'content': json.dumps(body, ensure_ascii=False)}],
+                timeout_seconds=remaining, system_message={'role': 'system', 'content': prompt}, temperature=0,
+                max_tokens=min(500, context.metadata.get('decision_output_limit', 1500)),
+                input_budget={'max_chars': context.metadata.get('decision_input_max_chars', 24000),
+                              'history_max_chars': 0, 'history': []}), timeout=remaining)
+            await boundary()
+            state.model_calls.append({**model_call_metadata(response), 'decision_id': uuid4().hex,
+                                      **({'resume_digest': resume_digest} if resume_digest else {}),
+                                      'round': state.model_requests})
+            persist('decision_received')
+            decision = response.decision
+            if resume_digest and not response.success:
+                from src.agent.decision_transport import model_failure_reason
+                raise DecisionBoundaryError(model_failure_reason(response.error))
+            if (not response.success or not isinstance(decision, FinishDecision)
+                    or decision.response_kind != 'chat' or decision.evidence_ids):
+                raise DecisionBoundaryError(reason)
+            try:
+                return decode_protocol_json(decision.text, max_bytes=4096, max_depth=5)
+            except DecisionProtocolError:
+                raise DecisionBoundaryError(reason) from None
+
+        async def check_molecular_draft(text, subjects):
+            from src.agent.contracts.molecular_draft import REVIEW, review_input, verified_draft
+            review = await read_review(REVIEW, review_input(context.query, text), 'draft_subject_mismatch')
+            return verified_draft(review, context.query, text, subjects)
+
+        async def review_reply(decision):
+            from .web_resume import CHANGED, REVIEW, review_digest
+            args = decision.arguments
+            steps = step_list(requirements)
+            if (set(args) != {'step_ref', 'resume'} or type(args['resume']) is not dict
+                    or dict(ref=args['step_ref'], tool=decision.tool_name) not in steps):
+                raise DecisionBoundaryError(CHANGED)
+            scope = args['resume']
+            await owned(lambda: resolver._reply_molecules(clarified_query, resume=scope, proposal=True))
+            body = dict(previous=restored['input_queries'], reply=clarified_query, steps=steps,
+                        missing_fields=restored['proposals'][-1]['decision']['missing_fields'])
+            if 'row_authority' in context.metadata:
+                proof = context.metadata['row_authority']
+                body.update(original_message=proof['original'],
+                            source_row=dict(position=proof['position'], smiles=proof['smiles']))
+            reviewed = await read_review(REVIEW, body, CHANGED,
+                resume_digest=review_digest(scope, state.decision_id, journal.head_turn + 1))
+            if (type(reviewed) is dict and reviewed.get('intent') == 'pause'
+                    and set(reviewed) <= {'intent', 'message'}):
+                # Only the independent reader may stop with a pause acknowledgement.
+                # Never publish an unverified result or accept a new journal entry.
+                acknowledgement = checked_clarification_question(reviewed.get('message'))
+                return FinishDecision(version='1', action='finish', response_kind='chat',
+                    text=acknowledgement or '本轮已暂停，没有启动新的计算。', evidence_ids=[])
+            if (type(reviewed) is dict and set(reviewed) == {'intent', 'question'}
+                    and reviewed['intent'] == 'clarify' and type(reviewed['question']) is str
+                    and checked_clarification_question(reviewed['question'])):
+                return ClarifyDecision(version='1', action='clarify', question=reviewed['question'],
+                                       missing_fields=['query'])
+            if reviewed != scope:
+                raise DecisionBoundaryError(CHANGED)
+            await owned(lambda: resolver._reply_molecules(clarified_query, resume=scope))
+            return decision.model_copy(update={'arguments': {'step_ref': args['step_ref']}})
+
         async def request_model(payload):
-            nonlocal review_draft, next_system_message
+            nonlocal review_draft, next_system_message, pending_reply
             await boundary()
             if binding:
                 state.task_acceptance = await acceptance()
@@ -902,13 +989,21 @@ class ScientificSession:
             state.model_calls.append({**model_call_metadata(response),
                                       'decision_id': state.decision_id, 'round': state.model_requests})
             persist('decision_received')
+            # A stalled event send can keep the cancellation consumer alive
+            # after allocation expires. Record the actual provider call, but
+            # never offer a late proposal to Pi for repair or action resolution.
+            from src.agent.runtime.allocation import allocation_cancelled
+            if allocation_cancelled():
+                raise asyncio.CancelledError()
             if binding:
                 await boundary()
             if not response.success:
                 error = response.error
                 from src.agent.decision_transport import model_failure_reason
                 reason = model_failure_reason(error)
-                if reason != 'invalid_decision_schema':
+                # A correction to a malformed first reply must not turn an
+                # unresolved continuation into permission for the frozen plan.
+                if pending_reply or reason != 'invalid_decision_schema':
                     raise DecisionBoundaryError(reason)
                 feedback = schema_correction(response)
                 if matched_step is not None and state.protocol_repairs:
@@ -939,11 +1034,55 @@ class ScientificSession:
                 decision = parse_decision_json(json.dumps(proposal, ensure_ascii=False, allow_nan=False))
             else:
                 decision = parse_decision_json(encode_observation(proposal))
+            if pending_reply:
+                # A valid missing field permits one review, never dispatch.
+                # Keep the original user reply in context. Only a new explicit
+                # proposal can authorize continuing the previously sealed step.
+                if (not state.protocol_repairs and isinstance(decision, ClarifyDecision)
+                        and decision.missing_fields == ['SMILES']
+                        and len(requirements.steps) == 1 and not session.results):
+                    step = requirements.steps[0]
+                    missing = restored['proposals'][-1]['decision'].get('missing_fields')
+                    if (step.required and step.tool_name in required_tools
+                            and step.name in state.task_acceptance.get('missing_required_steps', [])):
+                        if (missing == ['SMILES'] and context.metadata.get('allow_molecular_clarification') is True
+                                and await owned(lambda: resolver._reply_molecules(clarified_query))):
+                            return schedule_correction(INCOMPLETE_PLAN_FEEDBACK, 'repeat_molecular_field')
+                        if (missing == ['target'] and step.tool_name == 'activity_predictor'
+                                and await owned(lambda: has_valid_molecular_input(
+                                    requirements.request['query'], required_tools, max_bytes=None))
+                                and not await owned(lambda: resolver._reply_molecules(clarified_query))):
+                            # A target-only reply must still bind to the original
+                            # user input. No suggestion can substitute a molecule
+                            # or update the input journal during a correction.
+                            from .web_bindings import bind_web_activity_input
+                            inputs = [*restored['input_queries'], clarified_query]
+                            bound = await owned(lambda: bind_web_activity_input(journal.context(0), inputs, {}))
+                            if bound.get('target'):
+                                return schedule_correction(INCOMPLETE_PLAN_FEEDBACK, 'repeat_molecular_field')
+                if isinstance(decision, ToolDecision):
+                    scope = decision.arguments.get('resume')
+                    if 'resume' in decision.arguments:
+                        decision = await review_reply(decision)
+                        if isinstance(decision, (ClarifyDecision, FinishDecision)):
+                            return await prepare_call(decision, response.tool_call_id)
+                    else:
+                        await owned(lambda: resolver._reply_molecules(clarified_query))
+                    await admit_reply(scope)
+                    pending_reply = False
+                elif isinstance(decision, FinishDecision):
+                    raise DecisionBoundaryError('task_requirements_unfulfilled')
             chat_finish = (isinstance(decision, FinishDecision) and decision.response_kind == 'chat'
                            and not decision.evidence_ids)
             if content_revision_requested and not chat_finish:
                 raise DecisionBoundaryError('content_review_requires_chat_finish')
             if binding and policy.is_web and request_kind == 'chat' and chat_finish:
+                subjects = context.metadata.get('draft_subjects')
+                if subjects is not None and not await check_molecular_draft(decision.text, subjects):
+                    if content_revision_requested:
+                        raise DecisionBoundaryError('draft_subject_mismatch')
+                    from src.agent.contracts.molecular_draft import DRAFT_FEEDBACK
+                    return schedule_correction(DRAFT_FEEDBACK, 'draft_subject_mismatch', content_revision=True)
                 review = evaluation_review(context.query, decision.text)
                 if review and not content_revision_requested:
                     review_draft = decision.text
@@ -955,23 +1094,16 @@ class ScientificSession:
                 if (content_revision_requested and review == SPLIT_SCOPE_FEEDBACK
                         and unsupported_split_claim(decision.text)):
                     raise DecisionBoundaryError('unsupported_split_claim')
-            if (binding and policy.is_web and request_kind == 'scientific'
+            if (binding and policy.is_web and request_kind == 'scientific' and not pending_reply
                     and context.metadata.get('allow_molecular_clarification') is True):
                 # Compiler-admitted missing-input requests retain their frozen
-                # Web obligations. Model preference cannot dispatch without a
-                # structure, nor ignore a valid subject supplied on resume.
+                # Web obligations. A proposal cannot dispatch without a structure.
                 subject = (await owned(lambda: resolver._context(journal.head_turn))
                            if restored is not None else context)
                 if not has_explicit_molecule(subject.query) and effective_molecule(subject) is None:
                     decision = ClarifyDecision(version='1', action='clarify',
                         question=scientific_clarification(context.query, required_tools),
                         missing_fields=['SMILES'])
-                elif restored is not None and isinstance(decision, (ClarifyDecision, FinishDecision)):
-                    pending = state.task_acceptance.get('missing_required_steps', [])
-                    step = next((step for step in requirements.steps if step.name in pending), None)
-                    if step is not None and all(usable(result) for result in session.results):
-                        decision = ToolDecision(version='1', action='tool', tool_name=step.tool_name,
-                            arguments={'step_ref': step.name}, purpose='use the supplied molecular input')
             if admission_carry is not None and request_kind == 'chat' and not isinstance(decision, ToolDecision):
                 try:
                     validate_ordinary_display(
@@ -1022,19 +1154,10 @@ class ScientificSession:
                             purpose=('satisfy the pending molecular requirement' if pending_molecular
                                      else 'satisfy the pending workflow requirement'),
                         )
-            supplied_target = (binding and policy.is_web and restored is not None
-                               and isinstance(decision, (ClarifyDecision, FinishDecision))
-                               and restored['proposals'][-1]['decision'].get('missing_fields') == ['target']
-                               and activity_input_target(session) is not None)
             if (binding and policy.is_web and request_kind == 'scientific'
-                    and (isinstance(decision, FinishDecision)
-                         or supplied_target or (repeat_evaluation and isinstance(decision, ClarifyDecision)))):
-                # A Web workflow is compiled into an exact dependency graph.
-                # If the model attempts to finish before the graph is closed,
-                # recover the next ready required step instead of invalidating
-                # the whole publication. Optional prediction steps remain
-                # optional; resolver dependency checks still authorize the
-                # actual action and evidence closure remains unchanged.
+                    and not pending_reply and isinstance(decision, FinishDecision)):
+                # Readiness permits a planning correction, never a tool call. Only
+                # a fresh proposal may pass the resolver and execution guards.
                 from .web_requirements import workflow_steps
                 from .web_bindings import has_web_workflow_output
                 records = resolver.export_records()
@@ -1045,20 +1168,11 @@ class ScientificSession:
                         completed_refs.add(step_ref)
                         if not has_web_workflow_output(result):
                             unusable.add(step_ref)
-                steps = workflow_steps(requirements)
-                next_step = None
-                if repeat_evaluation or supplied_target:
-                    next_step = next_required_web_step(steps, requirements.dependencies,
-                        completed=completed_refs, unusable=unusable, include_optional=True)
-                if next_step is None:
-                    next_step = next_required_web_step(steps, requirements.dependencies,
-                        completed=completed_refs, unusable=unusable)
-                if next_step is not None:
-                    decision = ToolDecision(
-                        version='1', action='tool', tool_name=next_step.tool_name,
-                        arguments={'step_ref': next_step.name},
-                        purpose='complete the next required step in the compiled scientific plan',
-                    )
+                if next_required_web_step(workflow_steps(requirements), requirements.dependencies,
+                                          completed=completed_refs, unusable=unusable) is not None:
+                    if state.protocol_repairs:
+                        raise DecisionBoundaryError('task_requirements_unfulfilled')
+                    return schedule_correction(INCOMPLETE_PLAN_FEEDBACK, 'required_step_unobserved')
             if (binding and policy.is_web and isinstance(decision, ToolDecision)
                     and decision.tool_name == 'activity_predictor'
                     and requirements.workflow_name in ('activity_prediction', 'comprehensive_evaluation')
@@ -1101,15 +1215,31 @@ class ScientificSession:
             return decision_tool_call(decision, call_id if self.runtime.mode == 'native' else state.decision_id)
 
         async def complete(decision):
-            if isinstance(decision, ClarifyDecision):
+            if pending_reply and isinstance(decision, FinishDecision):
+                # A direct model finish while pending is rejected by request_model.
+                state.answer = decision.text
+                state.outcome = RunOutcome.REJECTED
+                state.stop_reason = 'execution_paused'
+            elif pending_reply and isinstance(decision, ClarifyDecision):
+                # No new input was accepted into the sealed journal. Do not
+                # mint a continuation capable of reviving the disputed plan.
+                state.answer = checked_clarification_question(decision.question) or GENERIC
+                state.outcome = RunOutcome.REJECTED
+                state.stop_reason = 'request_clarification_required'
+            elif isinstance(decision, ClarifyDecision):
                 state.waiting_for_input = True
                 # Free scientific prose must not smuggle fabricated results into clarify.
-                state.answer = (decision.question if request_kind == 'chat'
-                                else scientific_clarification(context.query, required_tools))
+                if request_kind == 'chat':
+                    state.answer = decision.question
+                elif 'row_authority' in context.metadata:
+                    # This operand comes from a verified result, not inline SMILES.
+                    state.answer = checked_clarification_question(decision.question) or GENERIC
+                else:
+                    state.answer = scientific_clarification(context.query, required_tools)
                 if state.answer == GENERIC and 'smiles' not in {f.casefold() for f in decision.missing_fields}:
                     state.answer = checked_clarification_question(decision.question) or state.answer
                 if (binding and policy.is_web and decision.missing_fields == ['target']
-                        and 'activity_predictor' in required_tools):
+                        and 'activity_predictor' in required_tools and 'row_authority' not in context.metadata):
                     state.answer = '请补充活性预测靶点（PDE 或 BuChE），以继续本次任务。'
                 state.outcome = RunOutcome.PARTIAL if any(map(usable, session.results if binding else active_results(session))) else RunOutcome.REJECTED
                 state.stop_reason = 'clarification_required'

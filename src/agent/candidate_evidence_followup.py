@@ -14,18 +14,9 @@ from collections import OrderedDict
 from rdkit import Chem
 
 from src.agent.persistence.redaction import contains_secret_material
-from src.agent.planning.request_parsing import positive_intent_text
 
 
 _MAX_CANDIDATES = 32
-_RANKING_REQUEST = re.compile(r"(?:重新|再次|再)?\s*(?:排序|排名|重排|rank(?:ing)?)", re.I)
-_CANDIDATE_CONTEXT = re.compile(r"候选|分子|compound|candidate|molecule|ADMET|性质|evidence", re.I)
-_GENERATION = re.compile(r"生成|设计|优化|generate|design|optimi[sz]", re.I)
-_OTHER_RANKING_DOMAIN = re.compile(
-    r"反向|寻靶|候选靶点|活性|pIC50|IC50|\b(?:reverse|targets?|activity|potency)\b", re.I)
-_REUSE_REQUEST = re.compile(
-    r"刚才|之前|上一轮|已返回|已有|重新排序|再次排序|重排|"
-    r"\b(?:previous|prior|earlier|existing|returned|rerank|re-rank)\b", re.I)
 
 
 def _canonical(value):
@@ -77,32 +68,6 @@ def hydrophobic_comparison(evidence, session_id):
         winner = left if a > b else right
         comparison = f"按计算 logP 比较，`{winner['canonical_smiles']}` 更亲脂。"
     return values + comparison + '计算 logP 不是水溶解度测量；电离状态和溶液条件也会影响实际表现。'
-
-
-def solubility_prediction_comparison(evidence, session_id, requested):
-    rows = evidence.get('candidates') if isinstance(evidence, dict) else None
-    if (not session_id or not isinstance(evidence, dict) or evidence.get('session_id') != session_id
-            or not evidence.get('trace_id') or not isinstance(rows, list) or len(rows) != 2
-            or not isinstance(requested, list) or len(requested) != 2
-            or [row.get('canonical_smiles') for row in rows] != requested):
-        return None
-    endpoints = []
-    for row in rows:
-        if not any(isinstance(source, dict) and source.get('tool_name') == 'admet_predictor'
-                   and source.get('evidence_id') for source in row.get('sources', [])):
-            return None
-        endpoint = row.get('admet', {}).get('endpoints', {}).get('Solubility_AqSolDB')
-        if (not isinstance(endpoint, dict) or endpoint.get('unit') != 'log(mol/L)'
-                or endpoint.get('task_type') != 'regression' or _safe_number(endpoint.get('value')) is None):
-            return None
-        endpoints.append(endpoint['value'])
-    a, b = endpoints
-    values = f"`{requested[0]}`：{a:.6g}；`{requested[1]}`：{b:.6g} log(mol/L)。"
-    if a == b:
-        return values + '显示的预测值相同，舍入精度不足以判断差异；结果不是实测值。'
-    winner = requested[0] if a > b else requested[1]
-    return (values + f'按该模型预测，`{winner}` 的水溶解度更高；预测值不是实测值。'
-            '本次未评估模型适用域，也未指定 pH 等测量条件。')
 
 
 def _add_source(row, item):
@@ -162,6 +127,9 @@ def admet_readback_fields(admet):
                 number = _safe_number(endpoint.get('value'))
                 unit = endpoint.get('unit')
                 task, category = endpoint.get('task_type'), endpoint.get('category')
+                # Older DILI classifiers emitted a dimensionless score without a unit.
+                if unit is None and key == 'DILI' and task == 'classification' and category == 'Toxicity':
+                    unit = '-'
                 if number is None or not isinstance(unit, str) or len(unit) > 80:
                     continue
                 record = {'value': number, 'unit': unit, 'task_type': task}
@@ -177,18 +145,6 @@ def admet_readback_fields(admet):
                 endpoint_records[key] = record
             prediction['endpoints'] = endpoint_records
             prediction['invalid_endpoints'] = invalid_endpoints
-        dili = [(key, endpoints[key]) for key in endpoints if 'DILI' in key.upper()
-                and isinstance(endpoints[key], dict)]
-        if threshold is not None and 0 <= threshold <= 1 and len(dili) == 1:
-            endpoint = dili[0][1]
-            probability = _safe_number(endpoint.get('value'))
-            if (probability is not None and 0 <= probability <= 1
-                    and (dili[0][0] in ids) == (probability >= threshold)
-                    and endpoint.get('task_type') == 'classification'
-                    and endpoint.get('category') == 'Toxicity'
-                    and endpoint.get('source') == 'admet_ai_model'):
-                prediction['dili_risk'] = {'value': probability, 'threshold': threshold,
-                                            'hit': probability >= threshold}
     return prediction
 
 
@@ -300,57 +256,41 @@ def checked_candidate_snapshot(payload):
     return payload
 
 
-def ranking_explanation_followup(query, history, session_id):
-    """Explain the recorded ranking of two displayed generated candidates."""
-    safety = re.fullmatch(
-        r'\s*候选\s*(\d+)\s*的\s*ADMET\s*得分(?:是|为)\s*(\d+(?:\.\d+)?)'
-        r'\s*[，,]\s*(?:这)?(?:是否|是不是|能否|可以)说明(?:它|该分子)?完全安全[？?。.!！]?\s*',
-        query, re.I)
-    if safety:
-        evidence = history[-1].get('candidate_evidence') if history else None
-        if (not isinstance(evidence, dict) or evidence.get('session_id') != session_id
-                or evidence.get('generation_scope_verified') is not True):
-            return {'content': '无法确认上一轮候选及其排序证据，请核对候选记录。', 'status': 'not_calculated'}
-        order = evidence.get('generated_order', [])
-        number = int(safety.group(1))
-        rows = {row['canonical_smiles']: row for row in evidence.get('candidates', [])}
-        row = rows.get(order[number - 1]) if 1 <= number <= len(order) else None
-        details = row.get('ranking_evidence') if row else None
+def ranked_candidates(evidence, session_id):
+    """Use original card order, independent of rank or the order of observations."""
+    if (not session_id or not isinstance(evidence, dict) or evidence.get('session_id') != session_id
+            or not evidence.get('trace_id') or evidence.get('generation_scope_verified') is not True):
+        return []
+    order = evidence.get('generated_order')
+    rows = evidence.get('candidates')
+    if (not isinstance(order, list) or not order or not isinstance(rows, list) or len(order) != len(rows)
+            or not all(isinstance(value, str) and value for value in order) or len(set(order)) != len(order)):
+        return []
+    indexed = {row['canonical_smiles']: row for row in rows
+               if isinstance(row, dict) and isinstance(row.get('canonical_smiles'), str)}
+    if set(indexed) != set(order) or not any('baseline_rank' in row for row in rows):
+        return []
+    return [indexed[smiles] for smiles in order]
+
+
+def ranking_explanation(rows, numbers, operation, claimed=None):
+    """Report only the scores that were used by the original ranker."""
+    if any(not 1 <= n <= len(rows) for n in numbers):
+        return {'content': '无法对应所指候选，请核对上一轮展示的候选序号。', 'status': 'not_calculated'}
+    selected = [rows[n - 1] for n in numbers]
+    if operation == 'admet_score':
+        number, row = numbers[0], selected[0]
+        details = row.get('ranking_evidence')
         score = _safe_number(details.get('admet_score')) if isinstance(details, dict) else None
         if score is None or not 0 <= score <= 1:
             return {'content': '该候选缺少可核对的 ADMET 排序分项，不能判断其安全性；未重新预测。',
-                    'status': 'partial', 'reused_evidence': evidence}
-        claimed = float(safety.group(2))
-        discrepancy = '问题中的分数与记录不一致。' if abs(claimed - score) > 0.000001 else ''
+                    'status': 'partial'}
+        mismatch = claimed is not None and abs(claimed - score) > 0.000001
+        discrepancy = '问题中的分数与记录不一致。' if mismatch else ''
         return {'content': f"候选 {number} `{row['canonical_smiles']}` 的 ADMET 排序分项为 {score:.6g}。"
                 + discrepancy + '这项分数概括预测的风险筛查阈值命中情况，不能说明分子完全安全，'
                 '也不是人体安全概率。未命中不等于没有风险；仍需结合模型适用范围、暴露条件和实验结果判断。'
-                '未重新预测。', 'status': 'completed', 'reused_evidence': evidence}
-    match = re.fullmatch(
-        r'\s*为什么\s*候选\s*(\d+)\s*排在\s*候选\s*(\d+)\s*之前[？?]'
-        r'(?:\s*请分别说明性质[、,，]\s*ADMET\s*和活性对排序的影响[。.!！]?)?\s*',
-        query, re.I)
-    if not match:
-        match = re.fullmatch(r'\s*为什么\s*候选\s*(\d+)\s*比\s*候选\s*(\d+)\s*(?:的)?(?:排名|排序)(?:更)?高[？?。.!！]?\s*', query)
-    neutral = False
-    if not match:
-        match = re.fullmatch(r'\s*(?:请)?(?:解释|说明)\s*候选\s*(\d+)\s*(?:和|与|及)\s*候选\s*(\d+)\s*的(?:排序|排名)(?:依据|原因)[？?。.!！]?\s*', query)
-        neutral = match is not None
-    if not match:
-        return None
-    evidence = history[-1].get('candidate_evidence') if history else None
-    if (not isinstance(evidence, dict) or evidence.get('session_id') != session_id
-            or evidence.get('generation_scope_verified') is not True):
-        return {'content': '无法确认上一轮候选及其排序证据，请重新运行候选设计和排序。',
-                'status': 'not_calculated'}
-    order = evidence.get('generated_order', [])
-    numbers = [int(match.group(i)) for i in (1, 2)]
-    rows = {row['canonical_smiles']: row for row in evidence.get('candidates', [])}
-    if (numbers[0] == numbers[1] or not all(1 <= n <= len(order) for n in numbers)
-            or any(order[n - 1] not in rows for n in numbers)):
-        return {'content': '无法对应所指候选，请核对上一轮展示的候选序号。', 'status': 'not_calculated',
-                'reused_evidence': evidence}
-    selected = [rows[order[n - 1]] for n in numbers]
+                '未重新预测。', 'status': 'completed'}
     lines, all_contributions = [], []
     for number, row in zip(numbers, selected):
         details = row.get('ranking_evidence')
@@ -363,7 +303,7 @@ def ranking_explanation_followup(query, history, session_id):
                 or any(_safe_number(v) is None or not 0 <= v <= 1 for v in scores + used)
                 or abs(sum(s * w for s, w in zip(scores, used)) - total) > 0.000002):
             return {'content': '上一轮缺少可核对的完整排序分项，无法解释这两个候选的分数；未重新计算。',
-                    'status': 'partial', 'reused_evidence': evidence}
+                    'status': 'partial'}
         contributions = [s * w for s, w in zip(scores, used)]
         all_contributions.append(contributions)
         lines.append(f"候选 {number} `{row['canonical_smiles']}`：第 {rank} 名，总分 {total:.6g}；"
@@ -374,218 +314,181 @@ def ranking_explanation_followup(query, history, session_id):
     differences = [a - b for a, b in zip(*all_contributions)]
     comparison = '；'.join(f'{label}贡献差 {difference:+.6g}' for label, difference in
                           zip(('性质', 'ADMET', '活性'), differences))
-    introduction = (f'以下是上一轮候选 {numbers[0]} 与候选 {numbers[1]} 的实际排序依据。' if neutral
-                    else f'按上一轮实际排序，候选 {numbers[0]} {relation}。')
+    introduction = f'按上一轮实际排序，候选 {numbers[0]} 相对候选 {numbers[1]} {relation}。'
     return {'content': introduction + '\n\n' + '\n\n'.join(lines)
             + f'\n\n候选 {numbers[0]} 相对候选 {numbers[1]}：{comparison}；正值有利于前者。'
             + '\n\n分项是该次排序使用的归一化得分；这是固定权重的研究优先级，不代表实验验证。未重新计算。',
-            'status': 'completed', 'reused_evidence': evidence}
+            'status': 'completed'}
 
 
-def ranking_followup_requested(query):
-    if not isinstance(query, str):
-        return False
-    positive = positive_intent_text(query)
-    return bool(_RANKING_REQUEST.search(positive)
-                and _CANDIDATE_CONTEXT.search(positive)
-                and _REUSE_REQUEST.search(positive)
-                and not _GENERATION.search(positive)
-                and not _OTHER_RANKING_DOMAIN.search(positive))
+def _review_row(row):
+    from .admet_readback import _prediction
+    prediction = _prediction(row)
+    return {'canonical_smiles': row['canonical_smiles'], 'baseline_rank': row.get('baseline_rank', '未记录'),
+            'properties': row.get('properties'),
+            'admet': {key: prediction.get(key) for key in ('risk_count', 'total_endpoints')}}
 
 
-def _merge(history, session_id):
-    merged = OrderedDict()
-    for entry in history if isinstance(history, list) else []:
-        evidence = entry.get("candidate_evidence") if isinstance(entry, dict) else None
-        if not isinstance(evidence, dict) or evidence.get("session_id") != session_id:
-            continue
-        for candidate in evidence.get("candidates", []):
-            canonical = candidate.get("canonical_smiles") if isinstance(candidate, dict) else None
-            if not canonical:
-                continue
-            current = merged.setdefault(canonical, {"canonical_smiles": canonical})
-            for key in ("properties", "admet"):
-                if isinstance(candidate.get(key), dict):
-                    current[key] = deepcopy(candidate[key])
-            for key in ("baseline_rank", "baseline_score"):
-                if key in candidate and key not in current:
-                    current[key] = candidate[key]
-            current.setdefault("sources", []).extend(deepcopy(candidate.get("sources", [])))
-    return list(merged.values())
+def review_batch(evidence, session_id):
+    """Read only the latest result or its bound, display-only ranking summary."""
+    from .admet_readback import _rows
+    rows = _rows(evidence, session_id)
+    if len(rows) == 1:
+        return evidence.get('ranking_review', [])
+    if not any('baseline_rank' in row for row in rows):
+        return []
+    if evidence.get('generated_order'):
+        rows = ranked_candidates(evidence, session_id)
+    return [_review_row(row) for row in rows]
 
 
-def endpoint_explanation_followup(query, history, session_id):
-    """Explain a single molecule's previously validated hERG and DILI scores."""
-    unavailable = re.fullmatch(
-        r'\s*基于刚才的结果[，,]哪些预测不可用[？?]请分别列出\s*'
-        r'(?P<first>\S+)\s+和\s+(?P<second>\S+)\s*的端点[，,]不要补造数值[。.!！]?\s*', query)
-    if unavailable:
-        evidence = history[-1].get('candidate_evidence') if history else None
-        rows = evidence.get('candidates') if isinstance(evidence, dict) else None
-        requested = [_canonical(unavailable.group(key)) for key in ('first', 'second')]
-        if (not session_id or not isinstance(evidence, dict) or evidence.get('session_id') != session_id
-                or not evidence.get('trace_id') or not isinstance(rows, list)
-                or None in requested or len(set(requested)) != 2):
-            return {'content': '无法确认上一轮对应分子的 ADMET 记录；未重新计算。', 'status': 'not_calculated'}
-        selected = [next((row for row in rows if isinstance(row, dict)
-                          and row.get('canonical_smiles') == name), None) for name in requested]
-        if any(not row or not isinstance(row.get('admet'), dict)
-               or not isinstance(row['admet'].get('invalid_endpoints'), list)
-               or not any(isinstance(source, dict) and source.get('tool_name') == 'admet_predictor'
-                          and source.get('evidence_id') for source in row.get('sources', []))
-               for row in selected):
-            return {'content': '无法确认上一轮对应分子的 ADMET 记录；未重新计算。', 'status': 'not_calculated'}
-        lines = []
-        for row in selected:
-            endpoints = row['admet']['invalid_endpoints']
-            detail = '、'.join(endpoints) if endpoints else '未记录超出物理范围的端点'
-            lines.append(f"`{row['canonical_smiles']}`：{detail}。")
-        lines.append('列出的端点因模型输出超出物理范围而不可用；未重新计算。')
-        return {'content': '\n\n'.join(lines), 'status': 'completed', 'reused_evidence': evidence}
-    half_life = re.fullmatch(
-        r'\s*(?:这个|该|刚才的|上一轮的)(?:分子)?的?\s*(?:预测)?半衰期(?:是)?多少[？?。]?\s*', query)
-    if half_life:
-        evidence = history[-1].get('candidate_evidence') if history else None
-        rows = evidence.get('candidates', []) if isinstance(evidence, dict) and session_id and evidence.get('session_id') == session_id else []
-        if len(rows) != 1 or not isinstance(rows[0].get('admet'), dict):
-            return {'content': '无法确认上一轮唯一分子的 ADMET 结果，请指定分子并先完成预测；未重新计算。',
-                    'status': 'not_calculated'}
-        row = rows[0]
-        admet = row['admet']
-        name = row['canonical_smiles']
-        if 'Half_Life_Obach' in admet.get('invalid_endpoints', []):
-            text = f'分子 `{name}` 的半衰期模型输出超出物理范围，预测不可用；未重新计算。'
-            status = 'partial'
-        else:
-            endpoint = admet.get('endpoints', {}).get('Half_Life_Obach')
-            value = _safe_number(endpoint.get('value')) if isinstance(endpoint, dict) else None
-            if value is None or value < 0 or endpoint.get('unit') != 'hr' or endpoint.get('task_type') != 'regression':
-                text = f'分子 `{name}` 的可用半衰期预测未返回或无法核对；未重新计算。'
-                status = 'not_calculated'
-            else:
-                text = f'分子 `{name}` 的模型预测半衰期为 {value:.6g} 小时；这是预测值，不是实验测定结果。未重新计算。'
-                status = 'completed'
-        return {'content': text, 'status': status, 'reused_evidence': evidence}
-    match = re.fullmatch(
-        r'\s*(?:刚才|上一轮|上次)(?:的)?\s*(?:hERG\s*(?:和|与|、)\s*DILI|'
-        r'DILI\s*(?:和|与|、)\s*hERG)\s*(?:数值|预测值|结果)'
-        r'(?:分别)?(?:代表什么|意味着什么|是什么意思)[？?。]'
-        r'(?:\s*(?:可以|能否|是否)(?:直接)?(?:当作|视为)人体(?:发生)?'
-        r'(?:心脏毒性(?:和|与|、)肝损伤|肝损伤(?:和|与|、)心脏毒性)的概率吗?[？?。]?)?\s*',
-        query, re.I)
-    if not match:
+def bind_ranking_review(previous, current, session_id):
+    """Keep an adjacent single prediction with its ranked parent, never as tool input."""
+    from .admet_readback import _rows, _prediction
+    rows = _rows(current, session_id)
+    if (len(rows) != 1 or 'properties' in rows[0] or 'baseline_rank' in rows[0] or not _prediction(rows[0])):
+        return
+    batch = review_batch(previous, session_id)
+    matches = [i for i, row in enumerate(batch) if row['canonical_smiles'] == rows[0]['canonical_smiles']]
+    if len(matches) == 1:
+        merged = deepcopy(batch)
+        merged[matches[0]]['admet'] = _review_row(rows[0])['admet']
+        current['ranking_review'] = merged
+
+
+def candidate_property_rows(evidence, owner):
+    """Read a candidate table only when each displayed row cites its property's producer."""
+    if not owner or not isinstance(evidence, dict) or evidence.get('session_id') != owner or not evidence.get('trace_id'):
+        return []
+    candidates = evidence.get('candidates')
+    if not isinstance(candidates, list) or not candidates or not all(isinstance(row, dict)
+            and isinstance(row.get('canonical_smiles'), str) and isinstance(row.get('properties'), dict)
+            and row['properties'] and isinstance(row.get('sources'), list)
+            and any(isinstance(source, dict) and source.get('tool_name') == 'property_calculator'
+                    and isinstance(source.get('evidence_id'), str) and source['evidence_id']
+                    for source in row['sources']) for row in candidates):
+        return []
+    by_smiles = {row['canonical_smiles']: row for row in candidates}
+    order = evidence.get('generated_order') or list(by_smiles)
+    if (not isinstance(order, list) or len(order) != len(candidates)
+            or not all(isinstance(s, str) for s in order) or set(order) != set(by_smiles) or len(by_smiles) != len(order)):
+        return []
+    return [by_smiles[s] for s in order]
+
+
+def screen_bounds(query):
+    """Only conjunctive limits with complete numeric operands can be evaluated here."""
+    from .property_constraints import requested_property_bounds
+    bounds, unknown = requested_property_bounds(query)
+    if (unknown or any(b['metric'] not in ('molecular_weight', 'logp') for b in bounds)
+            or len(bounds) > 1 and re.search(r'或|\bor\b|\|\|', query, re.I)):
         return None
-    evidence = history[-1].get('candidate_evidence') if history else None
-    rows = evidence.get('candidates') if isinstance(evidence, dict) else None
-    if (not isinstance(evidence, dict) or evidence.get('session_id') != session_id
-            or not evidence.get('trace_id') or not isinstance(rows, list) or len(rows) != 1
-            or not any(source.get('tool_name') == 'admet_predictor' and source.get('evidence_id')
-                       for source in rows[0].get('sources', []) if isinstance(source, dict))):
-        return {'content': '无法确认上一轮单个分子的 ADMET 预测记录，请重新提供结构并预测。',
-                'status': 'not_calculated'}
-    row = rows[0]
-    endpoints = row.get('admet', {}).get('endpoints', {})
-    lines = [f"分子：`{row['canonical_smiles']}`。"]
-    missing = False
-    for key in ('hERG', 'DILI'):
-        endpoint = endpoints.get(key)
-        value = _safe_number(endpoint.get('value')) if isinstance(endpoint, dict) else None
-        if (value is None or not 0 <= value <= 1 or endpoint.get('task_type') != 'classification'):
-            lines.append(f'{key}：上一轮未返回可核对的分类预测值。')
-            missing = True
-            continue
-        meaning = 'hERG 通道阻断' if key == 'hERG' else '药物性肝损伤'
-        lines.append(f'{key}：{value:.4g}，是{meaning}的模型分类预测分数。')
-    lines.append('这些分数不能直接当作人体发生心脏毒性或肝损伤的概率；'
-                 '应结合模型适用域、剂量和暴露水平及相关实验和临床证据判断。')
-    return {'content': '\n\n'.join(lines), 'status': 'partial' if missing else 'completed',
-            'reused_evidence': evidence}
+    return bounds
 
 
-def followup_answer(query, history, session_id):
-    """Explain/reuse candidate evidence without running generation or predictors."""
-    oral = re.fullmatch(
-        r'\s*(?:根据|基于)(?:刚才|上一轮|之前)的(?:计算|结果|性质)[，,]\s*'
-        r'(?:这两者|这两个(?:分子|候选)?|它们)(?:中)?(?:哪一个|哪个)更适合'
-        r'(?:作为)?口服(?:药物)?先导物[？?。.!！]'
-        r'(?:\s*(?:请)?(?:解释|说明)(?:依据|原因)(?:[，,]\s*(?:并)?说明(?:还)?缺少哪些(?:关键)?数据)?)?'
-        r'[？?。.!！]?\s*', query)
-    if not oral:
-        oral = re.fullmatch(
-            r'\s*(?:结合|根据|基于)(?:这些|上述|刚才的|上一轮的)(?:性质|结果|计算)[，,]\s*'
-            r'(?:你|请)?\s*(?:推荐|选择|建议)\s*(?:哪一个|哪个|哪种)(?:优先)?'
-            r'(?:作为|做)?口服(?:药物)?先导(?:物)?[？?。.!！]'
-            r'(?:\s*(?:为什么|请解释(?:原因|依据)?)[？?。.!！]?)?\s*', query)
-    if not oral:
-        from src.agent.utils.validators import InputValidator
-        positive = positive_intent_text(query)
-        oral = (re.search(r'口服(?:药物)?先导(?:物)?', positive)
-                and _REUSE_REQUEST.search(positive)
-                and re.search(r'更适合|推荐|选择|认定|断定', positive)
-                and not InputValidator().contains_calculation_request(positive)
-                and not re.search(r'生成|设计|优化|对接|检索|搜索|查询|测定|测量', positive))
-    if oral:
-        evidence = history[-1].get('candidate_evidence') if history else None
-        rows = evidence.get('candidates') if isinstance(evidence, dict) else None
-        if isinstance(rows, list) and len(rows) == 2:
-            requested = [row.get('canonical_smiles') for row in rows]
-            solubility = solubility_prediction_comparison(evidence, session_id, requested)
-            if solubility:
-                return {'content': ('不能仅据水溶解度预测认定哪个分子更适合作为口服先导物。\n\n'
-                    + solubility + '\n\n还需结合目标靶点的活性和选择性、相关 pH 下的实测溶解度与溶出、'
-                    '渗透性、代谢稳定性、体内暴露和安全性证据综合判断。'
-                    '这些验证证据尚未在本轮结果中建立；本次仅复用已有预测，未重新计算。'),
-                    'status': 'partial', 'reused_evidence': evidence}
-        if (not session_id or not isinstance(evidence, dict) or evidence.get('session_id') != session_id
-                or not isinstance(rows, list) or len(rows) != 2
-                or any(not isinstance(row, dict) or not isinstance(row.get('properties'), dict)
-                       or not any(source.get('tool_name') == 'property_calculator' and source.get('evidence_id')
-                                  for source in row.get('sources', []) if isinstance(source, dict))
-                       for row in rows)):
-            return {'content': '缺少当前会话中两者可核对的性质结果，无法比较口服先导物；请重新计算。',
-                    'status': 'partial'}
-        lines = ['根据上一轮已验证的计算结果：']
+def screen_generated_candidates(rows, bounds):
+    """Recheck every row at original precision and preserve uncertainty on old rounded observations."""
+    from .property_constraints import check_reported_property_bounds
+    label = {'molecular_weight': '分子量', 'logp': 'logP'}
+    conditions = ' 且 '.join(f"{label[b['metric']]} {b['operator']} {b['threshold']}"
+                             + (' Da' if b['metric'] == 'molecular_weight' else '') for b in bounds)
+    lines = [f'按已计算的性质筛选，条件为 {conditions}。']
+    incomplete = matched = False
+    for position, row in enumerate(rows, 1):
+        checks = check_reported_property_bounds(bounds, row)
+        states = [check['satisfied'] for check in checks]
+        status = '不满足' if False in states else '未验证' if None in states else '满足'
+        incomplete |= status == '未验证'
+        matched |= status == '满足'
+        props = {**row['properties'], **{c['metric']: c['value'] for c in checks if c['value'] is not None}}
+        lines.append(f"候选 {position} `{row['canonical_smiles']}`：分子量 {props.get('molecular_weight', '未返回')} Da，"
+                     f"logP {props.get('logp', '未返回')}；{status}。")
+    if not matched and not incomplete:
+        lines.append('没有候选满足全部条件。')
+    return {'content': '\n'.join(lines), 'status': 'partial' if incomplete else 'completed'}
+
+
+def review_experiment_priority(evidence, session_id, question):
+    """Compare a complete generated batch only for its verified design target."""
+    from .admet_readback import _prediction
+    from .contracts.target_request import analyze_target_request
+    from .evidence_followup import accepted_generated_activity_evidence
+
+    rows = candidate_property_rows(evidence, session_id)
+    prior = analyze_target_request(evidence.get('query', '') if rows else '')
+    requested = analyze_target_request(question)
+    if (not rows or evidence.get('generation_scope_verified') is not True
+            or prior.needs_clarification or requested.needs_clarification or prior.targets != requested.targets):
+        return {'content': '请确认本批候选对应的唯一实验靶点。未重新计算。', 'status': 'not_calculated'}
+    for row in rows:
+        props = row.get('properties')
+        if _safe_number(props.get('molecular_weight')) is None or _safe_number(props.get('logp')) is None:
+            return {'content': '无法核对本批全部候选的性质记录，未重新计算。', 'status': 'not_calculated'}
+    lines = ['现有证据不足以确定唯一优先候选。以下比较复用上一轮已核对的分子性质和 ADMET 记录：',
+             '', '| 候选 SMILES | 分子量 (Da) | logP | DILI 分类预测 | hERG 分类预测 |',
+             '|---|---:|---:|---:|---:|']
+    for row in rows:
+        props = row['properties']
+        endpoints = _prediction(row).get('endpoints', {})
+        values = []
+        for name in ('DILI', 'hERG'):
+            item = endpoints.get(name)
+            value = (_safe_number(item.get('value')) if isinstance(item, dict)
+                     and item.get('task_type') == 'classification' else None)
+            values.append(f'{value:.4g}' if value is not None else '未返回')
+        lines.append(f"| `{row['canonical_smiles']}` | {props['molecular_weight']:.2f} | "
+                     f"{props['logp']:.3f} | {values[0]} | {values[1]} |")
+    saved_activity = evidence.get('generated_activity_evidence')
+    checked_activity = None
+    if isinstance(saved_activity, dict) and saved_activity.get('session_id') == session_id:
+        checked_activity = accepted_generated_activity_evidence(
+            {'trace_id': saved_activity.get('trace_id'),
+             'tool_result_sequence': saved_activity.get('observations')},
+            evidence, evidence.get('query', ''), session_id)
+    if checked_activity:
+        activity_rows = {_canonical(row['smiles']): row
+                         for row in checked_activity['observations'][0]['data']}
+        lines.extend(['', '| 候选 SMILES | 预测 pIC50 | 活性概率 | 分类与回归 | 模型物种范围 |',
+                      '|---|---:|---:|---|---|'])
         for row in rows:
-            props = row['properties']
-            parts = [f"分子量 {props['molecular_weight']:.2f} Da", f"logP {props['logp']:.3f}"]
-            if 'tpsa' in props:
-                parts.append(f"TPSA {props['tpsa']:.2f} Å²")
-            for key in ('hbd', 'hba'):
-                if key in props:
-                    parts.append(f'{key.upper()} {props[key]}')
-            lines.append(f"- `{row['canonical_smiles']}`：" + '；'.join(parts) + '。')
-        lines.append('这些结构计算的描述符可用于初筛，'
-                     '但不足以确定哪个更适合作为口服先导物。'
-                     '还需结合目标及生化活性、选择性、溶解度、渗透性、代谢稳定性、暴露和安全性数据综合判断；'
-                     '本次未重新计算或预测。')
-        return {'content': '\n'.join(lines), 'status': 'partial', 'reused_evidence': evidence}
-    if not ranking_followup_requested(query):
-        return None
-    rows = _merge(history, session_id)
-    if not rows:
-        return {"final_answer": "缺少当前会话中可复核的候选证据；未重新生成或重新预测。",
-                "status": "not_calculated", "success": False}
-    rows.sort(key=lambda row: (row.get("baseline_rank", 10**9), row["canonical_smiles"]))
-    missing_admet = [row for row in rows if not isinstance(row.get("admet"), dict)]
-    lines = ["候选证据复核", "", "本次只复用当前会话已接受的性质、ADMET 和原始性质排序记录；未重新生成分子或调用预测工具。", "",
-             "| 候选 | 分子性质 | ADMET | 原有性质排序 |", "|---|---|---|---:|"]
+            activity = activity_rows[row['canonical_smiles']]
+            value, probability = activity.get('predicted_pIC50'), activity.get('activity_probability')
+            value = f'{value:.4g}' if _safe_number(value) is not None else '未返回'
+            probability = f'{probability:.4g}' if _safe_number(probability) is not None else '未返回'
+            consistency = activity.get('classification_regression_consistent')
+            label = '一致' if consistency is True else '不一致，需复核' if consistency is False else '未确定'
+            scope = (activity.get('provenance') or {}).get('scope') or {}
+            species = {'mixed': '混合物种', 'human': '人源'}.get(scope.get('species'), '未标明')
+            lines.append(f"| `{row['canonical_smiles']}` | {value} | {probability} | {label} | {species} |")
+        lines.append('活性与 ADMET 均为模型预测；分类与回归不一致的结果需复核，'
+                     '混合物种模型不能视为人源特异预测。')
+    else:
+        lines.append('本次未复核上一轮活性预测，不能据此排序。')
+    lines.append('需结合模型适用域、项目筛选标准及靶点活性、选择性和安全性实验；'
+                 '预测值不是实验结论，未重新运行工具。')
+    return {'content': '\n'.join(lines), 'status': 'partial'}
+
+
+def review_ranking_evidence(rows):
+    """Show the original rank and gaps without creating new weights or renumbering."""
+    missing_admet = False
+    lines = ["候选证据复核", "", "本次只复用当前会话已接受的性质、ADMET 和原排名；未重新生成分子或调用预测工具。", "",
+             "| 候选 | 分子性质 | ADMET | 原排名 |", "|---|---|---|---:|"]
     for index, row in enumerate(rows, 1):
         props = row.get("properties")
         prop_text = (f"MW {props['molecular_weight']:.2f}；logP {props['logp']:.3f}"
                      if props else "缺失")
         admet = row.get("admet")
-        admet_text = (f"已返回，风险筛查 {admet['risk_count']:.0f}/{admet['total_endpoints']:.0f}"
-                      if admet and admet.get("risk_count") is not None and admet.get("total_endpoints") is not None
-                      else "缺失")
+        risk, total = admet.get('risk_count'), admet.get('total_endpoints')
+        if (_safe_number(risk) is None or _safe_number(total) is None or not 0 <= risk <= total or total == 0):
+            missing_admet = True
+            admet_text = '缺失'
+        else:
+            admet_text = f'风险筛查命中 {risk:.0f} 项（筛查分类端点 {total:.0f} 项）'
         rank = row.get("baseline_rank", "未记录")
         lines.append(f"| 候选 {index} `{row['canonical_smiles']}` | {prop_text} | {admet_text} | {rank} |")
     if missing_admet:
-        lines.extend(["", "当前不能完成完整的 ADMET 加权重排：至少一个候选缺少可对应的 ADMET 证据。"
-                      "已有性质排序仅作为参考，不能把缺失证据当作低风险或零分。",
-                      "请先对缺少 ADMET 的候选执行预测，再要求基于完整证据重排。"])
-        status, success = "partial", False
+        lines.extend(["", "本批的 ADMET 证据不完整，暂时保留原排名。缺失数据不能当作低风险或零分。"])
     else:
-        lines.extend(["", "所有候选均有可对应的 ADMET 汇总，但当前仅复核已记录证据；如需新的权重规则，请明确排序标准。"])
-        status, success = "completed", True
-    return {"final_answer": "\n".join(lines), "status": status, "success": success,
-            "partial": status == "partial"}
+        lines.extend(["", "本批均有 ADMET 汇总。若需重排，请指定权重或优先标准。本次保留原排名。"])
+    return {"content": "\n".join(lines), "status": "partial"}

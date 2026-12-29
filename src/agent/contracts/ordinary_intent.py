@@ -31,17 +31,34 @@ class OrdinaryIntent(BaseModel):
         return self
 
 
+class ScopeReviewRequest(OrdinaryIntent):
+    """A request for another decision. Never an ordinary authorization."""
+    kind: Literal["request_scope_review"]
+    history_relation: Literal["none"]
+
+    @model_validator(mode="after")
+    def requires_clear_route(self):
+        if self.unresolved:
+            raise ValueError("unclear_review_request")
+        return self
+
+
 class IntentEnvelope(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
     intent: OrdinaryIntent
 
 
-def ordinary_intent_json_schema() -> dict:
-    return IntentEnvelope.model_json_schema()
+class ReviewableIntentEnvelope(IntentEnvelope):
+    intent: OrdinaryIntent | ScopeReviewRequest
 
 
-def parse_ordinary_intent_json(raw: str) -> OrdinaryIntent:
+def ordinary_intent_json_schema(*, offer_review=False) -> dict:
+    contract = ReviewableIntentEnvelope if offer_review else IntentEnvelope
+    return contract.model_json_schema()
+
+
+def parse_ordinary_intent_json(raw: str, *, offer_review=False) -> OrdinaryIntent:
     """Decode the whole bounded document, returning only a validated proposal."""
     value = decode_protocol_json(raw, max_bytes=MAX_ORDINARY_INTENT_BYTES)
     stack = [(value, 0)]
@@ -52,6 +69,7 @@ def parse_ordinary_intent_json(raw: str) -> OrdinaryIntent:
         children = item.values() if type(item) is dict else item if type(item) is list else ()
         stack.extend((child, depth + 1) for child in children)
     try:
-        return IntentEnvelope.model_validate(value, strict=True).intent
+        contract = ReviewableIntentEnvelope if offer_review else IntentEnvelope
+        return contract.model_validate(value, strict=True).intent
     except ValidationError:
         raise DecisionProtocolError("invalid_ordinary_intent") from None

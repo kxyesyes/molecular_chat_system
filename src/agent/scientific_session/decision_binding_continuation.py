@@ -298,12 +298,14 @@ def _replay(saved, loop, projection, resolver, historical, journal, adapters, re
     calls, proposals = saved['model_calls'], saved['proposals']
     if type(calls) is not list or len(calls) != saved['model_requests'] or not calls:
         raise ValueError('invalid model calls')
-    identities = set()
+    identities, reviews = set(), {}
     for index, call in enumerate(calls, 1):
         required = {'success', 'usage', 'round', 'decision_id'}
         strings = {'request_id', 'provider', 'model', 'mode', 'finish_reason'}
         numbers = {'elapsed_ms', 'request_attempts'}
         optional = strings | numbers | {'usage_unit', 'error_code', 'reason', 'schema_issues', 'native_response_shape'}
+        if policy.is_web:
+            optional.add('resume_digest')
         if (type(call) is not dict or not required <= set(call) or not set(call) <= required | optional
                 or any(type(call[k]) is not str or len(call[k]) > 256 for k in strings & set(call))
                 or any(type(call[k]) is not int or not 0 <= call[k] <= 10**9 for k in numbers & set(call))
@@ -324,8 +326,13 @@ def _replay(saved, loop, projection, resolver, historical, journal, adapters, re
                 or re.fullmatch(r'[a-f0-9]{32}', call['decision_id']) is None or call['decision_id'] in identities):
             raise ValueError('invalid model call identity')
         identities.add(call['decision_id'])
+        if 'resume_digest' in call:
+            if (index == 1 or not call['success'] or not calls[index - 2]['success']
+                    or 'resume_digest' in calls[index - 2] or type(call['resume_digest']) is not str):
+                raise ValueError('invalid review position')
+            reviews[calls[index - 2]['decision_id']] = call['resume_digest']
     failed = [c for c in calls if not c['success']]
-    successful = [c for c in calls if c['success']]
+    successful = [c for c in calls if c['success'] and 'resume_digest' not in c]
     if (len(failed) != saved['protocol_repairs'] or not calls[-1]['success']
             or any(not repair_record_valid(c) for c in failed)
             or type(proposals) is not list or len(proposals) != len(successful)):
@@ -342,6 +349,16 @@ def _replay(saved, loop, projection, resolver, historical, journal, adapters, re
         decision = parse_decision_json(json.dumps({'decision': proposal['decision']}, ensure_ascii=False, allow_nan=False))
         if not _equal(decision.model_dump(), proposal['decision']):
             raise ValueError('proposal codec changed')
+        first_after_reply = index > 0 and proposals[index - 1]['input_turn'] == turn
+        scope = journal.resume_scope(turn) if first_after_reply else None
+        digest = reviews.get(call['decision_id'])
+        if scope is not None:
+            from .web_resume import review_digest
+            if (not policy.is_web or not isinstance(decision, ToolDecision)
+                    or review_digest(scope, call['decision_id'], turn) != digest):
+                raise ValueError('invalid continuation review')
+        elif digest is not None:
+            raise ValueError('unexpected continuation review')
         call_id = proposal['tool_call_id']
         if loop.mode == 'native':
             if (type(call_id) is not str or re.fullmatch(r'[A-Za-z0-9_-]{1,128}', call_id) is None or call_id in call_ids):
@@ -356,7 +373,7 @@ def _replay(saved, loop, projection, resolver, historical, journal, adapters, re
                 continue
             turn += 1
             projection.context = journal.context(turn)
-            historical.admit_context(projection.context, input_turn=turn)
+            historical.admit_context(projection.context, input_turn=turn, resume=journal.resume_scope(turn))
             resolver.verify_binding_closure()
             messages.extend([{'role': 'assistant', 'content': '需要用户补充完整输入；尚未完成任务。'},
                              {'role': 'user', 'content': projection.context.query}])

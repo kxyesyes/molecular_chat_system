@@ -2,20 +2,38 @@
 import re
 
 
-_QUERY = re.compile(
-    r'\s*(?:请)?(?:查询|检索|核对)\s*PDB\s*(?P<id>[0-9][A-Za-z0-9]{3})\s*'
-    r'的(?:结构)?(?:来源和物种|物种和来源|来源|物种)[。.!！?？]?\s*', re.I)
-_NATURAL_QUERY = re.compile(
-    r'\s*(?:请问\s*)?(?:PDB\s*)?(?P<id>[0-9][A-Za-z0-9]{3})\s*(?:的)?(?:结构|蛋白)?\s*'
-    r'(?:是(?:哪个|什么|哪种)物种的(?:蛋白|结构)?|来自(?:哪个|什么|哪种)物种|'
-    r'是(?:不是)?人源的?吗)[？?。.!！]?\s*', re.I)
-_HUMAN_FOLLOWUP = re.compile(r'\s*(?:它|这个结构|该结构)是(?:不是)?人源的?吗[？?。.!！]?\s*')
-_DOCKING_QUESTION = re.compile(
-    r'\s*我想用\s*PDB\s*(?P<id>[0-9][A-Za-z0-9]{3})\s*的\s*'
-    r'[A-Za-z][A-Za-z0-9_-]*\s*结构与[\w\u4e00-\u9fff-]{1,64}做对接[。.!！]'
-    r'这个结构是人源的吗[？?]对接分数可以直接说明它对人体\s*'
-    r'[A-Za-z][A-Za-z0-9_-]*\s*的活性吗[？?]'
-    r'先核对结构来源并解释[，,]不要运行对接[。.!！]?\s*', re.I)
+# Only identify possible inputs here. A four-character token alone says
+# nothing about whether the user wants a polymer source lookup.
+_ENTRY = re.compile(r'(?<![A-Za-z0-9_./-])(?:(PDB(?:\s+ID)?\s*[:：=]?\s*))?'
+                    r'([0-9][A-Za-z0-9]{3})(?![A-Za-z0-9_/-])', re.I | re.ASCII)
+
+
+def entry_references(text):
+    """A PDB label disambiguates entries that resemble years, masses or concentrations."""
+    return [m for m in _ENTRY.finditer(text)
+            if m[1] or not re.fullmatch(r'\d+(?:Da|[fpnum]?M)?', m[2], re.I)]
+
+
+def origin_candidate(question, history, session_id):
+    """Bind one supplied entry or the last owned record, never a model-supplied ID."""
+    from src.agent.planning.request_parsing import positive_intent_text
+    matches = entry_references(question)
+    evidence = history[-1].get('pdb_origin_evidence') if history else None
+    if not isinstance(evidence, dict) or not session_id or evidence.get('session_id') != session_id:
+        evidence = None
+    if not matches:
+        if not evidence:
+            return None
+        # This only offers a local record. Pi reviews the whole question,
+        # including whether a score is being discussed or work requested.
+        if re.search(r'\bPDB(?:\s+ID)?\s*[:：=]?\s*[0-9]', question, re.I | re.ASCII):
+            return None
+        return evidence['pdb_id'], evidence
+    ids = {m[2].upper() for m in matches}
+    if len(ids) != 1 or matches[0][0] not in positive_intent_text(question):
+        return None
+    pdb_id = ids.pop()
+    return pdb_id, evidence if evidence and evidence['pdb_id'] == pdb_id else None
 
 
 def _human_origin_statement(entities):
@@ -27,44 +45,35 @@ def _human_origin_statement(entities):
     return '结构包含不同或未确认的聚合物来源；需要结合具体链确认目标蛋白的物种。'
 
 
-def answer_pdb_origin(query, *, enable_tools, history=(), session_id=None):
-    if _HUMAN_FOLLOWUP.fullmatch(query):
-        evidence = history[-1].get('pdb_origin_evidence') if history else None
-        if not isinstance(evidence, dict) or not session_id or evidence.get('session_id') != session_id:
-            return None
-        return {'content': f"根据上一轮 PDB {evidence['pdb_id']} 的记录，"
-                + _human_origin_statement(evidence['entities']), 'status': 'partial', 'evidence': evidence}
-    mixed = re.fullmatch(r'\s*(?P<origin>.+?[。.!！?？])\s*(?:然后|再)\s*'
-                         r'(?:请)?(?:执行|运行|进行|做)(?:分子)?对接[。.!！]?\s*', query, re.I)
-    mixed_origin = _QUERY.fullmatch(mixed['origin']) if mixed else None
-    natural = _NATURAL_QUERY.fullmatch(query)
-    match = _QUERY.fullmatch(query) or natural or _DOCKING_QUESTION.fullmatch(query) or mixed_origin
-    if not match:
-        return None
-    if not enable_tools:
-        message = '当前工具未启用，本次未查询结构来源。'
-        if mixed_origin:
+def answer_pdb_origin(pdb_id, view, *, evidence, session_id, fetch):
+    """Resolve only the proposed read. This path cannot create a docking task."""
+    incomplete = view == 'missing_docking_inputs'
+    if evidence:
+        entities = evidence['entities']
+    elif not fetch:
+        message = '当前未启用外部检索，本次未查询结构来源。'
+        if incomplete:
             message += '本次未执行对接。'
         return {'content': message, 'status': 'not_calculated'}
-    from src.target_search.remote_clients import BoundedJsonClient, RcsbClient, RemoteSourceError
-    pdb_id = match['id'].upper()
-    try:
-        with BoundedJsonClient(operation_timeout=15, timeout=(3, 5), max_attempts=2) as http:
-            entities = RcsbClient(http).lookup_entry_origins(pdb_id)
-    except RemoteSourceError:
-        message = f'暂时无法核实 PDB {pdb_id} 的结构来源，请稍后重试。'
-        if mixed_origin:
-            message += '本次未执行对接。'
-        return {'content': message, 'status': 'partial'}
+    else:
+        from src.target_search.remote_clients import BoundedJsonClient, RcsbClient, RemoteSourceError
+        try:
+            with BoundedJsonClient(operation_timeout=15, timeout=(3, 5), max_attempts=2) as http:
+                entities = RcsbClient(http).lookup_entry_origins(pdb_id)
+        except RemoteSourceError:
+            message = f'暂时无法核实 PDB {pdb_id} 的结构来源，请稍后重试。'
+            if incomplete:
+                message += '本次未执行对接。'
+            return {'content': message, 'status': 'partial'}
     lines = [f'[{pdb_id} 的 RCSB PDB 记录](https://www.rcsb.org/structure/{pdb_id})中的聚合物来源：']
     for entity in entities:
         names = '、'.join(f'{name}（分类号 {taxid}）' for name, taxid in entity['organisms'])
         lines.append(f"- {entity['entity_id']}：{names or '未提供物种信息'}。")
-    if _DOCKING_QUESTION.fullmatch(query) or (natural and '人源' in query):
+    if view in ('human', 'score_limits'):
         lines.append(_human_origin_statement(entities))
-    if _DOCKING_QUESTION.fullmatch(query):
+    if view == 'score_limits':
         lines.append('不能仅凭对接评分直接确定人源靶点活性；还需核对具体蛋白和物种，并进行相应实验验证。本次未执行对接。')
-    if mixed_origin:
+    if incomplete:
         lines.append('请在分子对接页面提供受体结构文件、配体结构，以及对接盒中心和大小。'
                      'PDB 编号本身不是已准备的受体文件；本次未执行对接。')
     return {'content': '\n'.join(lines), 'status': 'partial',

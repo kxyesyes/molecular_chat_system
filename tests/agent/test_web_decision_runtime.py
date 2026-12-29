@@ -96,14 +96,17 @@ def actual_app(tmp_path, monkeypatch):
     rag.retrieve.side_effect = AssertionError('RAG retrieval is forbidden')
     monkeypatch.setattr('src.rag.service.RAGSystem', Mock(return_value=rag))
     generator = Mock(model_name='gmm-llama:latest')
-    monkeypatch.setattr('src.web.models.OllamaModel', Mock(return_value=generator))
-    module = importlib.import_module('src.web.app')
+    # Mock only the constructor app.py imports. The chat adapter uses the
+    # original class in isinstance() to decide which generation options apply.
+    with monkeypatch.context() as construction:
+        construction.setattr('src.system.model_clients.OllamaModel', Mock(return_value=generator))
+        module = importlib.import_module('src.web.app')
     monkeypatch.setattr(module, 'RAGSystem', Mock(return_value=rag))
     monkeypatch.setattr(module, 'OllamaModel', Mock(return_value=generator))
 
     @asynccontextmanager
     async def build(*, mode=None, wire='native', respond=None, optional_tools=False,
-                    ordinary_policy='a1_closed', async_assembly=False):
+                    ordinary_policy='a1_closed', async_assembly=False, scope_respond=None):
         if optional_tools:
             # Constructors are lazy; clarification tests never load a predictor
             # or target service and still use the actual registry/adapters.
@@ -136,7 +139,14 @@ def actual_app(tmp_path, monkeypatch):
             payload = json.loads(request.content)
             calls.append(payload)
             try:
-                decision = await respond(payload) if respond else chat_decision()
+                if any('Task: review_execution_scope.' in m['content'] for m in payload['messages']
+                       if m['role'] == 'system'):
+                    # Existing protocol fixtures script the subsequent operation. Keep the
+                    # extra scope decision on the wire and in the actual request count.
+                    decision = (await scope_respond(payload) if scope_respond else
+                                chat_decision(json.dumps(dict(intent='ordinary'))))
+                else:
+                    decision = await respond(payload) if respond else chat_decision()
             except Exception as exc:
                 protocol_errors.append(exc)
                 raise

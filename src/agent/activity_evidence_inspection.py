@@ -1,74 +1,18 @@
-"""Read-only activity inspection language and report, never an executor.
-
-Complete clauses select a view of already accepted observations. Unrecognized
-no-recalculation inspection requests fail here rather than becoming new science.
-"""
+"""Render accepted activity observations and guard unresolved read-only requests."""
 import re
 
-from .contracts.displayed_row import ORDINAL, displayed_row_position, ordinal_number
+from .contracts.displayed_row import displayed_row_position
 
 
 _SMILES = r'[A-Za-z0-9@+\-\[\]().=#\\/:%*]+'
-_PRIOR_ZH = r'(?:(?:上一轮|上次|刚才|上述)(?:的)?(?:比较|预测|计算)?(?:结果)?(?:中)?(?:的)?\s*)?'
-_SUBJECT_ZH = rf'(?:它们?|该分子|这些候选|所有候选|全部候选|(?:候选|分子)?\s*({_SMILES}))'
-_FIELDS_ZH = (r'(?:原始\s*)?(?:活性概率|pIC50|活性分类|分类结果|一致性(?:检查)?(?:结果)?|'
-              r'排除原因|模型来源|(?:预测)?(?:结果|数值))')
-_FIELDS_EN = (r'(?:(?:original|raw)\s+)?(?:activity\s+probabilit(?:y|ies)|pIC50|'
-              r'activity\s+class(?:es)?|consistency(?:\s+checks?)?|exclusion\s+reasons|'
-              r'model\s+provenance|predictions?|results?|values?)')
 ACTIVITY_EXPLANATION = re.compile(r'(?:请\s*)?(?:为什么|为何|解释)|(?:please\s+)?\b(?:why|explain)\b', re.I)
-_WHY_ZH = re.compile(rf'(?:为什么|为何)\s*{_PRIOR_ZH}{_SUBJECT_ZH}\s*'
-                     r'(?:被排除|未参与(?:比较|排序)|没有参与(?:比较|排序))', re.I)
-_WHY_EN = re.compile(rf'why\s+(?:was|were|is)\s+({_SMILES})\s+excluded'
-                     r'(?:\s+from\s+(?:the\s+)?(?:previous|last)\s+comparison)?', re.I)
-_SHOW_ZH = re.compile(rf'(?:请\s*)?(?:列出|展示|显示|提供|查看)\s*{_PRIOR_ZH}'
-                      rf'(?:{_SUBJECT_ZH}\s*的?\s*)?{_FIELDS_ZH}'
-                      rf'(?:\s*(?:和|与|及|以及|、)\s*{_FIELDS_ZH})*', re.I)
-_SHOW_EN = re.compile(rf'(?:please\s+)?(?:show|list|display|provide)\s+'
-                      rf'(?:(?:its|their|the|(?:previous|last)(?:\s+comparison)?\s+results?\s*)\s+)?'
-                      rf'{_FIELDS_EN}(?:\s+and\s+{_FIELDS_EN})*', re.I)
-_PRIOR_VALUE = re.compile(
-    r'(?:我)?(?:上一轮|上次|刚才)(?:的)?\s*(?:预测的?)?pIC50\s*(?:是)?(?:多少|什么)|'
-    r'what\s+(?:was|is)\s+(?:my|the)\s+(?:previous|last)\s+(?:predicted\s+)?pIC50', re.I)
-_ORDINAL_CONSISTENCY = re.compile(
-    rf'(?:请\s*)?(?:(?:解释|说明|查看)\s*)?{_PRIOR_ZH}第\s*'
-    rf'(?P<position>{ORDINAL})\s*个\s*(?:分子|候选(?:分子)?)的'
-    r'分类(?:和|与)回归(?:预测|结果)?(?:是否一致|一致吗|为什么不一致)')
-_BRIEF_CONSISTENCY = re.compile(
-    r'(?:这|那)两(?:种|项|个)(?:估计|预测|结果)(?:怎么|为什么|为啥)(?:对不上|不一致|有分歧)'
-    r'[，,？?]\s*(?:你能|请)?(?:用)?一句话(?:说说|说明|解释)(?:是怎么回事|一下|原因)?(?:吗)?[？?。]?\s*')
-_EXPLAIN = re.compile(
-    r'(?:请\s*)?(?:并\s*)?解释(?:分类(?:与|和)回归不一致(?:意味着什么|的含义|的原因)?|'
-    r'(?:上一轮|上次|刚才|上述)(?:的)?活性(?:结果|预测))|'
-    r'(?:and\s+)?(?:please\s+)?explain\s+(?:the\s+)?(?:'
-    r'classification(?:/|\s+and\s+)regression\s+(?:disagreement|inconsistency)|'
-    r'(?:previous|last)\s+activity\s+(?:results?|predictions?))', re.I)
 _NO_RECALCULATE = re.compile(
     r'(?:请\s*)?(?:不要|不用|无需|不必)(?:再|重新)?(?:计算|重算|预测|运行科学工具)|'
     r'(?:please\s+)?(?:do\s+not|don[’\x27]t)\s+(?:recalculate|recompute|rerun(?:\s+(?:tools|predictions|calculations))?)|'
     r'without\s+(?:recalculating|recomputing|rerunning(?:\s+tools)?)', re.I)
-_DISCLAIMER = re.compile(
-    r'(?:也)?(?:请)?不要把预测当作实验结论|'
-    r'(?:model\s+)?predictions?\s+are\s+not\s+experimental\s+(?:results?|conclusions?)', re.I)
 _ACTIVITY_FIELDS = re.compile(
     r'活性|pIC50|分类|回归|一致性|排除|模型来源|'
     r'\b(?:activity|excluded|exclusion|classification|regression|consistency)\b|model\s+provenance', re.I)
-
-
-def split_concept_prior_value(query):
-    """Separate only fully recognized concept + prior-value requests."""
-    from .contracts.concept_request import is_concept_explanation
-
-    if not isinstance(query, str):
-        return None
-    clauses = [part.strip() for part in re.split(r'[，,；;。!?！？\n]|\.(?=\s|$)', query)
-               if part.strip()]
-    prior = [clause for clause in clauses if _PRIOR_VALUE.fullmatch(clause)]
-    concepts = [clause for clause in clauses if not _PRIOR_VALUE.fullmatch(clause)]
-    concept_query = '. '.join(concepts)
-    if len(prior) != 1 or not is_concept_explanation(concept_query):
-        return None
-    return concept_query, prior[0]
 
 
 def batch_reply_position(query, current, *, choices=()):
@@ -77,72 +21,50 @@ def batch_reply_position(query, current, *, choices=()):
     return displayed_row_position(query, current, count=len(choices) if choices else None)
 
 
-def inspection_request(query, *, batch=None):
-    """None: other intent; dict: supported selection; False: denied inspection.
-
-    A selector is a complete user-supplied structure, not a molecular name to
-    resolve. Canonicalization/membership checks happen against validated data.
-    """
-    if not isinstance(query, str):
+def literal_activity_selection(query, batch):
+    """Resolve only a literal reply against the displayed batch."""
+    if not isinstance(query, str) or not batch:
         return None
-    if batch:
-        current = batch.get('activity_position')
-        if _BRIEF_CONSISTENCY.fullmatch(query.strip()):
-            return {'selectors': (), 'all': False, 'positions': (current,) if current else (), 'brief': True}
-        brief = batch.get('activity_brief', False)
-        choices = batch.get('activity_display_order', ()) if current is not None or brief else ()
-        position = batch_reply_position(query, current, choices=choices)
-        if brief and current is None and position is None and re.fullmatch(_SMILES, query.strip()):
-            from .evidence_followup import _canonical
-            smiles = _canonical(query.strip())
-            if smiles:
-                position = next((i for i, choice in enumerate(choices, 1) if _canonical(choice) == smiles), None)
-                if position is None:
-                    return {'selectors': (smiles,), 'all': False, 'brief': True}
-        if position is not None:
-            return {'selectors': (), 'all': False, 'positions': (position,), 'brief': brief}
+    current = batch.get('activity_position')
+    brief = batch.get('activity_brief', False)
+    choices = batch.get('activity_display_order', ()) if current is not None or brief else ()
+    position = batch_reply_position(query, current, choices=choices)
+    if brief and current is None and position is None and re.fullmatch(_SMILES, query.strip()):
+        from .evidence_followup import _canonical
+        smiles = _canonical(query.strip())
+        if smiles:
+            position = next((i for i, choice in enumerate(choices, 1) if _canonical(choice) == smiles), None)
+            if position is None:
+                return {'selectors': (smiles,), 'all': False, 'brief': True}
+    if position is not None:
+        return {'selectors': (), 'all': False, 'positions': (position,), 'brief': brief}
+    return None
+
+
+def rerun_prohibited(query):
+    from .contracts.consultation_request import mentions_assay_concentration
+    # A supplied measurement is a separate source. Prohibiting a prediction
+    # does not prevent Pi from converting that measurement locally.
+    return bool(_NO_RECALCULATE.search(query)) and not mentions_assay_concentration(query)
+
+
+def requires_activity_evidence(query):
+    """An unbound historical explanation or prohibited rerun cannot authorize prediction."""
+    if not isinstance(query, str):
+        return False
+    prohibited = rerun_prohibited(query)
     clauses = [part.strip() for part in re.split(r'[，,；;。!?！？\n]|\.(?=\s|$)', query)
                if part.strip()]
-    selectors, recognized, unknown, all_candidates = [], False, False, False
-    activity_inspection = False
-    positions = []
     for clause in clauses:
-        match = next((match for pattern in (_WHY_ZH, _WHY_EN, _SHOW_ZH, _SHOW_EN)
-                      if (match := pattern.fullmatch(clause))), None)
-        if match is not None:
-            recognized = True
-            activity_inspection = activity_inspection or match.re in (_WHY_ZH, _WHY_EN) or bool(
-                _ACTIVITY_FIELDS.search(clause))
-            selectors.extend(value for value in match.groups() if value is not None)
-            all_candidates = all_candidates or bool(re.search(r'所有候选|全部候选|这些候选|它们', clause))
-        elif ordinal := _ORDINAL_CONSISTENCY.fullmatch(clause):
-            positions.append(ordinal_number(ordinal['position']))
-            recognized = activity_inspection = True
-        elif _EXPLAIN.fullmatch(clause) or _PRIOR_VALUE.fullmatch(clause):
-            recognized = True
-            activity_inspection = True
-        elif not (_NO_RECALCULATE.fullmatch(clause) or _DISCLAIMER.fullmatch(clause)):
-            unknown = True
-    # Bind the domain to an affirmative inspection clause, not an unrelated
-    # "do not recalculate activity" qualifier on property work.
-    # Only this restrictive intent view omits prohibition tails. The admission
-    # grammar above still checks every original clause, including unknown text.
-    intent_clauses = [_NO_RECALCULATE.split(clause, maxsplit=1)[0].strip() for clause in clauses]
-    if recognized and not unknown and activity_inspection:
-        return {'selectors': tuple(selectors), 'all': all_candidates,
-                **({'positions': positions} if positions else {}),
-                'raw_values': bool(re.search(r'原始|\b(?:original|raw)\b', query, re.I))}
-    # Keep this guard in the evidence-inspection domain. Quoting a prohibition
-    # in unrelated chat must not disable scientific work in subsequent turns.
-    inspection_intent = any(_ACTIVITY_FIELDS.search(clause) and (
-        re.search(r'上一轮|上次|刚才|上述|\b(?:previous|last)\b', clause, re.I) or
-        ACTIVITY_EXPLANATION.match(clause) or re.match(r'(?:请\s*)?(?:列出|展示|显示|提供|查看)|'
-                 r'(?:please\s+)?(?:show|list|display|provide)\b', clause, re.I))
-        for clause in intent_clauses)
-    # Permission detection is independent of the closed clause grammar. A
-    # qualifier after a prohibition cannot restore permission to run tools.
-    no_recalculation = _NO_RECALCULATE.search(query)
-    return False if no_recalculation and inspection_intent else None
+        positive = _NO_RECALCULATE.split(clause, maxsplit=1)[0].strip()
+        if not _ACTIVITY_FIELDS.search(positive):
+            continue
+        if prohibited:
+            return True
+        if ACTIVITY_EXPLANATION.match(positive) and re.search(
+                r'上一轮|上次|刚才|上述|\b(?:previous|last)\b', positive, re.I):
+            return True
+    return False
 
 
 def valid_inspection_evidence(evidence):
@@ -175,7 +97,7 @@ def valid_inspection_evidence(evidence):
     return True
 
 
-def inspection_answer(evidence, selection):
+def inspection_answer(evidence, selection, *, order=None, reasons=None):
     """Render immutable original rows, including excluded/partial predictions."""
     from .evidence_followup import _canonical, _cell, _exclusion
     from src.activity.family_contract import LABEL_THRESHOLD, PROBABILITY_THRESHOLD
@@ -193,6 +115,9 @@ def inspection_answer(evidence, selection):
                 **({'activity_evidence': evidence} if selection.get('brief') else {})}
     selected = set(canonical) if canonical and not selection['all'] else set(evidence['smiles'])
     rows = [row for row in observation['data'] if _canonical(row['smiles']) in selected]
+    if order:
+        by_smiles = {_canonical(row['smiles']): row for row in rows}
+        rows = [by_smiles[smi] for smi in order if smi in by_smiles]
     if selection.get('brief'):
         if len(rows) != 1:
             return {'final_answer': '请指定要解释的分子序号或 SMILES。', 'status': 'not_calculated',
@@ -221,7 +146,7 @@ def inspection_answer(evidence, selection):
     summary_lines = ['活性预测解读', '', '复用已有模型预测，非实验测量；未重新计算。']
     partial = observation['status'] == 'partial'
     for row in rows:
-        reason = _exclusion(row)
+        reason = reasons.get(_canonical(row['smiles'])) if reasons is not None else _exclusion(row)
         partial = partial or reason is not None
         consistency = row.get('classification_regression_consistent')
         lines.extend(['', f"候选 `{_cell(row['smiles'])}` · 靶点 `{_cell(row.get('requested_target'))}`",

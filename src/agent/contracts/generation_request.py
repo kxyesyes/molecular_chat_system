@@ -213,9 +213,9 @@ _ENGLISH_COUNT_TAIL = (
     rf"(?={_ENGLISH_COUNT_BOUNDARY})"
 )
 _CHINESE_REFERENCE = r"[A-Za-z0-9\u3400-\u9fff-]{1,24}"
-# Returning an ordinal selects an existing result, not a new candidate count.
+# An ordinal or a relative clause after 返回 refers to existing output.
 _CHINESE_OPTIMIZE_TO = r"(?:优化|改造)成"
-_CHINESE_GENERATION_VERB = rf"(?:生成|创建|设计|制作|构建|合成|给我|提供|{_CHINESE_OPTIMIZE_TO}|返回(?!\s*第))"
+_CHINESE_GENERATION_VERB = rf"(?:生成|创建|设计|制作|构建|合成|给我|提供|{_CHINESE_OPTIMIZE_TO}|返回(?!\s*[第的]))"
 _CHINESE_MOLECULAR_NOUN = (
     r"(?:分子|化合物|结构|候选|配体|骨架|类似物|抑制剂|激动剂|拮抗剂|药物|(?i:SMILES))"
 )
@@ -753,6 +753,176 @@ def _has_chinese_molecular_head(object_phrase: str) -> bool:
     if molecular is None:
         return False
     return non_molecular is None or molecular.start() < non_molecular.start()
+
+
+_BATCH_QUANTITY = re.compile(
+    rf"(?P<zh>{_CHINESE_REQUEST_COUNT})\s*(?:个|种)|(?P<en>{_ARABIC_COUNT}|{_ENGLISH_COUNT})\s+",
+    re.I,
+)
+
+
+def parent_design_count(query, requested_count=None, *, default=None):
+    """Find a possible output size without classifying the purpose of the molecule."""
+    from src.agent.planning.request_parsing import request_clauses
+
+    quantity = molecular_batch_operand(request_clauses(query))
+    stated = parse_generation_count(query, default=0)
+    if not (quantity or stated) and default is None:
+        return None
+    if requested_count is not None:
+        return validate_generation_count(requested_count)
+    if quantity and stated and quantity[1] != stated:
+        raise GenerationRequestError('conflicting generation counts')
+    return validate_generation_count(quantity[1] if quantity else stated or default)
+
+
+def parent_offer_count(query, requested_count, default=None):
+    """Offer a quantity without deciding whether a stop applies to the current task."""
+    from src.agent.contracts.concept_request import parent_design_restricted
+    from src.agent.planning.request_parsing import request_clauses
+
+    count = parent_design_count(query, requested_count, default=default)
+    if count is not None:
+        return count
+    clauses = request_clauses(query)
+    if len(clauses) < 2 or not (generation_stop_ids(clauses) or parent_design_restricted(query)):
+        return None
+    # A negation anywhere can suppress a batch operand. Collect possible sizes
+    # without removing any clause. Rebind after both readings identify current work.
+    sizes = {size for clause in clauses if (size := parent_design_count(clause))}
+    if len(sizes) > 1:
+        return None
+    return validate_generation_count(requested_count if requested_count is not None
+                                     else next(iter(sizes), DEFAULT_GENERATION_COUNT))
+
+
+def generation_stop_ids(clauses):
+    """Locate possible stops for independent scope review without classifying their time or intent."""
+    return frozenset(i for i, clause in enumerate(clauses, 1) if _has_generation_negation(clause))
+
+
+def contains_batch_quantity(text):
+    """A quantity inside a negated or quoted instruction is still a potential operand."""
+    return bool(_BATCH_QUANTITY.search(unicodedata.normalize('NFKC', text)))
+
+
+def unquantified_molecular_clauses(clauses: Sequence[str], *, require_noun=True) -> tuple[int, ...]:
+    """Locate possible outputs, without assigning an operation or inventing a quantity."""
+    from src.target_identifiers import TARGET_PATTERN
+    from src.agent.contracts.descriptor_request import DESCRIPTOR_FIELD
+    from src.agent.planning.request_parsing import positive_intent_text
+    from src.agent.property_constraints import without_descriptor_quantities
+
+    subjects = []
+    for index, clause in enumerate(clauses):
+        text = _strip_generation_literals(clause)
+        if text != unicodedata.normalize("NFKC", clause) or _has_generation_negation(text):
+            return ()
+        # An unresolved numeric operand must not become the default batch size.
+        body = TARGET_PATTERN.sub(" ", without_descriptor_quantities(text))
+        if re.search(rf"\d|{_ENGLISH_COUNT}|{_CHINESE_COUNT}\s*(?:个|种)", body, re.I):
+            return ()
+        if positive_intent_text(clause) != clause:
+            continue
+        body = DESCRIPTOR_FIELD.sub(" ", body)
+        # With a separate source decision, any remaining phrase can describe
+        # new work. Its wording cannot grant or remove permission to generate.
+        if ((not require_noun and any(c.isalpha() for c in body))
+                or _CHINESE_MOLECULAR_ENTITY.search(body)
+                or any(_MOLECULAR_ENTITY.fullmatch(m[0]) for m in _OBJECT_WORD.finditer(body))):
+            subjects.append(index)
+    return tuple(subjects)
+
+
+def manual_batch_subjects(clauses: Sequence[str]) -> tuple[int, ...]:
+    """Locate one molecular output when the UI replaces an invalid text quantity."""
+    stripped = [_BATCH_QUANTITY.subn(" ", clause) for clause in clauses]
+    if sum(n for _, n in stripped) != 1:
+        return ()
+    subjects = unquantified_molecular_clauses([body for body, _ in stripped])
+    return tuple(i for i in subjects if stripped[i][1])
+
+
+def molecular_batch_operand(clauses: Sequence[str]) -> tuple[int, int] | None:
+    """Return one count and its clause index, without deciding whether to generate.
+
+    A quantity can describe existing results, an example or a new batch. It is
+    never an executable request by itself. Preserve the original clause indices
+    so the planner cannot move a measurement or ordinal onto a generation step.
+    """
+    slot = _batch_slot(clauses)
+    return slot[:2] if slot else None
+
+
+def ends_in_batch_quantity(text: str) -> bool:
+    """Whether a validated quantity ends the text without naming another object."""
+    return any(match.end() == len(text) for match in _BATCH_QUANTITY.finditer(text))
+
+
+def without_batch_size(clause: str) -> str:
+    """Exclude only the validated output quantity when looking for numeric constraints."""
+    normalized = unicodedata.normalize("NFKC", clause)
+    if len(normalized) != len(clause) or _strip_generation_literals(clause) != normalized:
+        return clause
+    try:
+        slot = _batch_slot([clause])
+    except GenerationRequestError:
+        return clause
+    if slot is None:
+        return clause
+    start, end = slot[2]
+    return clause[:start] + clause[end:]
+
+
+def _batch_slot(clauses):
+    slots = _batch_slots(clauses, molecular_only=True)
+    return slots[0] if slots else None
+
+
+def batch_quantities(clauses):
+    """Literal operands for Pi to assign. Only current outputs have a batch limit."""
+    slots = _batch_slots(clauses, molecular_only=False)
+    if slots is None:
+        # An incomplete operand cannot silently reduce the request to a valid prefix.
+        raise GenerationRequestError("ambiguous batch quantity")
+    return tuple((i, n) for i, n, _ in slots)
+
+
+def _batch_slots(clauses, *, molecular_only):
+    from src.agent.planning.request_parsing import positive_intent_text
+
+    texts = [_strip_generation_literals(c) for c in clauses]
+    # A quoted example may itself contain clause separators.
+    if _strip_generation_literals("".join(clauses)) != "".join(texts):
+        return ()
+    found = []
+    prefix = ""
+    for index, (clause, text) in enumerate(zip(clauses, texts)):
+        if _has_generation_negation(text):
+            return ()
+        for match in _BATCH_QUANTITY.finditer(text):
+            tail = text[match.end():]
+            if molecular_only and match["zh"]:
+                # A following possessive can introduce properties of the batch.
+                if not (_has_chinese_molecular_head(tail.partition("的")[0]) or _has_chinese_molecular_head(tail)):
+                    continue
+            elif molecular_only and not _has_immediate_molecular_head(tail):
+                continue
+            before = prefix + text[:match.start()]
+            if ((found and molecular_only) or positive_intent_text(clause) != clause
+                    or (not molecular_only and re.search(rf"{_ENGLISH_DECIMAL_PART}\s+$", before, re.I))
+                    or re.search(r"(?:第|[.+\-−~—–]|\d\s*[,，]?)\s*$", before)
+                    or re.search(rf"{_CHINESE_DECIMAL_PART}\s*[点到至]\s*$", before)
+                    or re.search(r"[A-Za-z0-9_]$", before)):
+                return None
+            count = _parse_count_token(match["zh"] or match["en"])
+            if molecular_only:
+                count = validate_generation_count(count)
+            elif count is None:
+                return None
+            found.append((index, count, match.span()))
+        prefix = text
+    return found
 
 
 def _occurrence_has_molecular_scope(

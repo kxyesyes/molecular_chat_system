@@ -32,12 +32,16 @@ from src.rag.index import (
     validate_manifest,
 )
 
-try:
-    import faiss  # type: ignore
-except Exception:  # pragma: no cover - optional dependency handling
-    faiss = None
-
 logger = logging.getLogger(__name__)
+
+
+def _require_faiss():
+    # Importing the native library can commit several GiB even without an index.
+    try:
+        import faiss  # type: ignore
+    except Exception as exc:
+        raise RAGIndexCompatibilityError('unavailable: faiss is not installed') from exc
+    return faiss
 
 
 @dataclass(frozen=True)
@@ -212,8 +216,7 @@ class RAGSystem:
             self.vector_index = self.manifest = self._index_sha256 = None
             self.molecules_df = None
         try:
-            if faiss is None:
-                raise RAGIndexCompatibilityError('unavailable: faiss is not installed')
+            faiss = _require_faiss()
             source_bytes = config.source.read_bytes()
             source_digest = hashlib.sha256(source_bytes).hexdigest()
             frame = _copy_frame(pd.read_csv(BytesIO(source_bytes)))
@@ -311,7 +314,7 @@ class RAGSystem:
                 candidate_manifest = load_manifest(index_manifest_path)
                 with immutable_index_snapshot(index_path) as index_snapshot_path:
                     candidate_index_sha256 = file_sha256(index_snapshot_path)
-                    candidate_index = faiss.read_index(str(index_snapshot_path))
+                    candidate_index = _require_faiss().read_index(str(index_snapshot_path))
                     self._validate_candidate(candidate_index, candidate_manifest, frame,
                                              config, candidate_index_sha256)
                     if source_digest is not None and (
@@ -369,6 +372,7 @@ class RAGSystem:
         embeddings_array = np.vstack(embeddings)
 
         dimension = embeddings_array.shape[1]
+        faiss = _require_faiss()
         candidate_index = faiss.IndexFlatIP(dimension)  # Inner product for similarity
 
         embeddings_float32 = embeddings_array.astype(np.float32)
@@ -451,7 +455,7 @@ class RAGSystem:
                 index, manifest = candidate
                 if built:
                     manifest = atomic_save_index_pair(index, Path(f'{config.store}.index'),
-                                                      manifest, faiss_module=faiss)
+                                                      manifest, faiss_module=_require_faiss())
                 check_configuration()
                 self._check_source(config, source_digest)
                 self.vector_index, self.manifest = index, manifest

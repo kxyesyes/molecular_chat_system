@@ -166,8 +166,9 @@ def prepare_summary(handler, result, *, business_view=None):
     if terminal_failure or status == 'waiting_for_input':
         body = result.final_answer or result.message
         if terminal_failure:
-            body = handler._agent_failure_content({**details, 'final_answer': body,
-                'success': False, 'metadata': result.metadata})
+            from .agent_result_presentation import admission_failure_content
+            body = admission_failure_content(handler, {**details, 'final_answer': body,
+                'success': False, 'metadata': result.metadata}, business_view)
         if (business_view is not None and business_view.get('mixed_history_failure') is True
                 and type(business_view.get('summary_answer')) is str):
             body = business_view['summary_answer'] + '\n\n' + body

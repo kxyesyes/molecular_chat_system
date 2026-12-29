@@ -79,6 +79,24 @@ def _checkpoint_value(checkpoint, run, trace):
     return value, digest, receipt_entry['input_smiles']
 
 
+def source_progress(boundary):
+    """Read the existing producer's snapshot without starting prediction or initialization."""
+    tool = getattr(boundary, 'reverse_tool', None)
+    if not callable(getattr(tool, 'source_status', None)):
+        return {'content': '反向寻靶数据源状态暂不可用，无法估计剩余时间。', 'status': 'partial'}
+    status = tool.source_status()
+    if status['state'] == 'loading':
+        verified, total = status['verified_rows'], status['total_rows']
+        progress = f'已校验 {verified}/{total} 条。' if total else '正在准备校验。'
+        return {'content': f'反向寻靶数据源仍在校验。{progress}无法预计剩余时间；校验完成后可重新发起预测。',
+                'status': 'partial'}
+    if status['state'] == 'ready':
+        return {'content': '反向寻靶数据源校验已完成，可以重新发起预测；本次未运行预测。',
+                'status': 'completed'}
+    return {'content': '反向寻靶数据源暂不可用，无法预计恢复时间；本次未运行预测。',
+            'status': 'partial'}
+
+
 class RankedReverseEvidence:
     def __init__(self, store, reverse_tool):
         self.store, self.reverse_tool = store, reverse_tool
@@ -127,7 +145,7 @@ class RankedReverseEvidence:
         except Exception:
             return None
 
-    def _current(self, context, session_id):
+    def _current(self, context, session_id, *, subject=None):
         _bounded(context)
         if (type(context) is not dict or set(context) != _POINTER
                 or type(context['schema_version']) is not int or context['schema_version'] != 1
@@ -136,7 +154,24 @@ class RankedReverseEvidence:
         pointer, value = self._read(context['trace_id'], session_id)
         if _canonical(pointer) != _canonical(context):
             raise ValueError('rank_source_unavailable')
+        if subject is not None:
+            from src.agent.candidate_evidence_followup import _canonical as canonical_smiles
+            # Only the verified query structure owns the ranking, never a hit ligand.
+            original = next(v['input_smiles'] for v in value['evidence'] if 'prediction_receipt' in v)
+            identity = canonical_smiles(subject)
+            if not identity or identity != canonical_smiles(original):
+                raise ValueError('rank_subject_mismatch')
         return pointer, value
+
+    def matches_input(self, context, *, session_id, subject):
+        """Check the original input without rendering or exposing any ranking rows."""
+        if not subject:
+            return False
+        try:
+            self._current(context, session_id, subject=subject)
+            return True
+        except Exception:
+            return False
 
     def resolve(self, context, *, session_id, rank=1):
         try:
@@ -154,11 +189,11 @@ class RankedReverseEvidence:
         except Exception:
             return None
 
-    def render_prefix(self, context, *, session_id, count, concise=False, include_sources=False):
+    def render_prefix(self, context, *, session_id, count, concise=False, include_sources=False, subject=None):
         try:
             if type(count) is not int or not 1 <= count <= 10:
                 return None
-            pointer, value = self._current(context, session_id)
+            pointer, value = self._current(context, session_id, subject=subject)
             rows = value['data']
             if not rows:
                 lines = [

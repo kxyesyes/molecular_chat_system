@@ -37,24 +37,27 @@ class TaskPlanner:
     MAX_GENERATION_COUNT = MAX_GENERATION_COUNT
     DEFAULT_GENERATION_COUNT = DEFAULT_GENERATION_COUNT
 
-    def plan(self, context: AgentContext) -> WorkflowPlan:
+    def plan(self, context: AgentContext, *, parent_literal: str | None = None) -> WorkflowPlan:
         molecule = context.resolved_molecule
-        if molecule is None:
+        if molecule is None and parent_literal is None:
             return self._plan(context)
-        bound_query = molecule.routing_query(context.query)
-        plan = self._plan(replace(context, query=bound_query))
+        if parent_literal is not None and (molecule or context.active_skill != 'hit_to_lead_optimization'):
+            raise ValueError('task_requirements_not_authorized')
+        smiles = molecule.canonical_smiles if molecule else parent_literal
+        bound_query = molecule.routing_query(context.query) if molecule else context.query
+        plan = self._plan(replace(context, query=bound_query), parent_literal=parent_literal)
         structure_tools = {"property_calculator", "drug_likeness_assessment",
                            "admet_predictor", "reverse_target_predictor"}
         for index, step in enumerate(plan.steps):
             # Preserve compiled upstream bindings and all generation semantics.
             if step.input_data == bound_query and not step.input_binding:
                 if step.tool_name in structure_tools:
-                    plan.steps[index] = replace(step, input_data=molecule.canonical_smiles)
+                    plan.steps[index] = replace(step, input_data=smiles)
                 elif step.tool_name == "activity_predictor":
-                    plan.steps[index] = replace(step, input_data={"smiles": molecule.canonical_smiles, "query": context.query})
+                    plan.steps[index] = replace(step, input_data={"smiles": smiles, "query": context.query})
         return plan
 
-    def _plan(self, context: AgentContext) -> WorkflowPlan:
+    def _plan(self, context: AgentContext, *, parent_literal=None) -> WorkflowPlan:
         skill = context.active_skill or ""
         query = context.query
         selected = workflow_selection.select_workflow(skill, query, looks_like_design=self._looks_like_design)
@@ -69,7 +72,8 @@ class TaskPlanner:
             return self._target_driven_design_plan(query, context.metadata)
 
         if selected == "hit_to_lead_optimization":
-            request = analyze_target_request(query)
+            from src.agent.contracts.target_request import parent_target_text
+            request = analyze_target_request(parent_target_text(query, parent_literal) if parent_literal else query)
             if (request.explicit or request.targets) and request.needs_clarification:
                 return self._target_clarification_plan(skill, request.targets)
             return self._lead_optimization_plan(query, context.metadata)
@@ -194,22 +198,27 @@ class TaskPlanner:
             if not smiles:
                 return WorkflowPlan("comprehensive_evaluation", [],
                     {"reason": "comparison_input_required", "message": "请提供不超过 16 个明确有效的候选 SMILES。"})
-            # Every independent endpoint gets exactly the same explicit batch.
-            # Failure of one endpoint must not suppress the other requested work.
-            batch = "\n".join(smiles)
-            steps = [replace(step, required=False, continue_on_error=True,
-                input_data=({"smiles": list(smiles), "query": query}
-                            if step.tool_name == "activity_predictor" else batch))
-                for step in step_templates.comprehensive_steps(query) if step.tool_name in requested_tools]
-            metadata = {"input_type": "explicit_comparison", "requested_tools": list(requested_tools)}
-            if ranking_requested(query):
-                metadata["ranking_criterion"] = "consistent_valid_pIC50_descending"
-            return WorkflowPlan("comprehensive_evaluation", steps, metadata)
+            return self.comparison_plan(query, smiles, requested_tools,
+                                        'pic50_desc' if ranking_requested(query) else 'input')
         return WorkflowPlan(
             workflow_name="comprehensive_evaluation",
             steps=step_templates.comprehensive_steps(query),
             metadata={"input_type": "molecule"},
         )
+
+    @staticmethod
+    def comparison_plan(query, smiles, requested_tools, order) -> WorkflowPlan:
+        from src.agent.contracts.comparison_presentation import ACTIVITY_RANKINGS
+        # Every endpoint gets the same batch, regardless of report order.
+        batch = "\n".join(smiles)
+        steps = [replace(step, required=False, continue_on_error=True,
+            input_data=({"smiles": list(smiles), "query": query}
+                        if step.tool_name == "activity_predictor" else batch))
+            for step in step_templates.report_steps(query, requested_tools)]
+        metadata = {"input_type": "explicit_comparison", "requested_tools": list(requested_tools)}
+        if order != 'input':
+            metadata["ranking_criterion"] = ACTIVITY_RANKINGS[order].criterion
+        return WorkflowPlan("comprehensive_evaluation", steps, metadata)
 
     def _target_driven_design_plan(
         self,
@@ -220,7 +229,16 @@ class TaskPlanner:
         target_request = analyze_target_request(query)
         if target_request.needs_clarification:
             return self._target_clarification_plan("target_driven_design", target_request.targets)
-        request_metadata = request_metadata or {}
+        return self.bound_design_plan(query, request_metadata or {}, lookup_target=target_hint)
+
+    def bound_design_plan(
+        self, query: str, request_metadata: dict[str, Any], *, lookup_target: str | None,
+        analyses: frozenset[str] | None = None, return_count: int | None = None,
+    ) -> WorkflowPlan:
+        """Use the resolved identity only when the authorized workflow includes lookup."""
+        if lookup_target is None:
+            return self._molecular_design_plan(query, request_metadata, analyses=analyses)
+        target_hint = lookup_target
         requested_count: Any = None
         try:
             requested_count = request_parsing.requested_count(
@@ -236,8 +254,13 @@ class TaskPlanner:
                 rejected_value,
                 classification=generation_request_error_details(exc),
             )
-        docking_top_n = self._extract_top_n(query, default=min(5, requested_count))
-        ranking_evidence = self._requested_ranking_evidence(query)
+        if analyses is None:
+            docking_top_n = self._extract_top_n(query, default=min(5, requested_count))
+            ranking_evidence = self._requested_ranking_evidence(query)
+        else:
+            # The web compiler binds evidence to the steps in the reviewed plan.
+            docking_top_n = requested_count if return_count is None else return_count
+            ranking_evidence = ()
         target_step_kwargs = {
             "target_hint": target_hint,
             "generation_request": build_generation_request(query, requested_count),
@@ -322,6 +345,7 @@ class TaskPlanner:
         self,
         query: str,
         request_metadata: dict[str, Any] | None = None,
+        *, analyses: frozenset[str] | None = None,
     ) -> WorkflowPlan:
         request_metadata = request_metadata or {}
         requested_count: Any = None
@@ -348,10 +372,14 @@ class TaskPlanner:
                     },
                 },
             )
-        bounds, unknown = requested_property_bounds(query)
-        include_properties = (not request_parsing.property_calculation_forbidden(query)
-                              and bool(bounds or unknown or request_parsing.requests_generated_properties(query)))
-        check_lipinski = request_parsing.requests_lipinski_compliant_candidates(query)
+        if analyses is None:
+            bounds, unknown = requested_property_bounds(query)
+            include_properties = (not request_parsing.property_calculation_forbidden(query)
+                                  and bool(bounds or unknown or request_parsing.requests_generated_properties(query)))
+            check_lipinski = request_parsing.requests_lipinski_compliant_candidates(query)
+        else:
+            include_properties = 'property_calculator' in analyses
+            check_lipinski = 'drug_likeness_assessment' in analyses
         return WorkflowPlan(
             workflow_name="molecular_design",
             steps=step_templates.molecular_design_steps(

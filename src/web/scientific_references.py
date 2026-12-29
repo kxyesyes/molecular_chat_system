@@ -8,46 +8,66 @@ import json
 import math
 import re
 
+from src.agent.contracts.descriptor_request import SELECTED_SUBJECT
 from src.agent.contracts.scientific_references import reference_json
 from src.agent.contracts.resolved_molecule import ResolvedScientificMolecule
 from src.agent.contracts.generation_request import has_generation_intent, requests_structural_modification
 from src.agent.contracts.target_request import analyze_target_request
 from src.agent.utils.validators import InputValidator
-from src.agent.routing.hybrid import HybridSkillRouter
 from src.target_identifiers import canonical_target_identifier
 
 
 REFERENCE_CLARIFICATION = "请重新选择一个已确认的候选集合及其中一个分子（序号 1–32）。"
 
 
+_TARGET_INSTRUCTION = re.compile(r"靶点|针对|\b(?:targets?|targeting|against)\b", re.I)
+
+
+def _carry_target(query, target, review):
+    """Only a verified source clause can resolve an otherwise ambiguous target reference."""
+    request = analyze_target_request(query)
+    current = request.targets or request.unknown or request.explicit or request.qualified
+    if not isinstance(review, dict) or 'card_target' not in review:
+        return target and not current and not _TARGET_INSTRUCTION.search(query)
+    if review['card_target'] is None:
+        return False
+
+    from src.agent.contracts.descriptor_request import ADMET_TOPIC, DESCRIPTOR_FIELD
+    from src.agent.contracts.target_request import references_only_target
+    from src.agent.planning.request_parsing import bound_source_clauses, request_clauses
+
+    source = bound_source_clauses(query, [review['card_target']])
+    # Check labelled identifiers on the complete request first. Only the scan
+    # for stray identifiers should disregard names of other scientific fields.
+    residual = DESCRIPTOR_FIELD.sub(' ', re.sub(ADMET_TOPIC, ' ', query, flags=re.I))
+    if (current or not target or not source or not references_only_target(residual, target)
+            or any(_TARGET_INSTRUCTION.search(part) for part in request_clauses(query) if part not in source)):
+        raise ValueError('target_clarification_required')
+    return True
+
+
 def scientific_intent(query):
+    """Compatibility check for synchronous callers without a reviewed card."""
+    from src.agent.contracts.docking_intent import explicit_docking_action
     from src.agent.planning.request_parsing import positive_intent_text, without_past_result_actions
     from src.agent.contracts.concept_request import is_concept_explanation
-    from src.agent.target_structure_followup import is_resolution_docking_question
     # Complete consultation grammars may require an explicit no-execution
     # clause. Classify the original before removing prohibited operations.
     if is_concept_explanation(query):
         return False
     query = without_past_result_actions(positive_intent_text(query))
-    if is_resolution_docking_question(query):
-        return False
     if re.search(r"什么是|是什么|是什么意思|解释|介绍|\b(?:explain|what\s+(?:is|are)|define)\b", query, re.I):
         return False
     # Generation can use a prior molecule. Resolve distinguishes source
     # references from output counts, independently of endpoint/router scores.
     if has_generation_intent(query) or requests_structural_modification(query):
         return True
-    # Reuse the existing local routing policy, without an LLM or memory. A
-    # docking-readiness search is not a request to calculate the selected ligand.
-    if HybridSkillRouter().decide(query).selected_skill in {
-        "target_database_search", "rag_search", "molecular_design", "target_driven_design",
-    }:
-        return False
     # Prediction-result nouns do not authorize another calculation. Keep the
     # original words above for endpoint/workflow recognition.
     action_text = re.sub(r'预测(?=\s*(?:值|数值|结果|分数))', '', query)
     return (InputValidator().contains_calculation_request(action_text)
-            or bool(re.search(r"对接|活性|性质|反向寻靶|体检|\b(?:dock(?:ing)?|admet|logp|qed)\b", query, re.I)))
+            or explicit_docking_action(query)
+            or bool(re.search(r"活性|性质|反向寻靶|体检|\b(?:admet|logp|qed)\b", query, re.I)))
 
 
 def explicit_ordinal(query):
@@ -101,12 +121,28 @@ def explicit_ordinal(query):
     return numbers[matches[0]]
 
 
-def prior_molecule_reference(query):
+def offers_card(query, selection):
+    """Only a click or one supported ordinal offers a row for Pi to consider."""
+    if selection is not None:
+        return True
+    try:
+        return explicit_ordinal(query) is not None
+    except ValueError:
+        # An ambiguous list may be prose. No row is offered and any later
+        # binding must still validate the original ordinal without this fallback.
+        return False
+
+
+def prior_molecule_reference(query, *, current_work=None):
+    # Bare time markers can describe a previous topic. Only an independently
+    # bound partition can narrow their scope. Actual sources always use the original.
+    if re.search(r"刚才|之前|\b(?:previous|earlier)\b", query if current_work is None else current_work, re.I):
+        return True
     # Source relations are references even without a known demonstrative: e.g.
     # "based on the previously optimized candidate". Do not cross a generation
     # verb into its output noun, or confuse a target source with a molecule.
     chinese_source = (
-        r"(?:基于|根据|参照|参考|使用|利用|沿用|以|从)"
+        r"(?:基于|根据|参照|参考|使用|利用|沿用|以|从|刚才|之前)"
         # "使用分子生成工具" names the requested tool, not a prior molecule
         # reference.  Keep that noun phrase out of the source relation before
         # looking for a later candidate/molecule token.
@@ -115,7 +151,7 @@ def prior_molecule_reference(query):
         r"(?:候选|分子(?!量))"
     )
     english_source = (
-        r"\b(?:from|using|like|based\s+on)\s+"
+        r"\b(?:from|using|like|based\s+on|previous|earlier)\s+"
         r"(?:(?!(?:and|then|targets?|generate|design|create|produce|make|build|synthesize)\b)"
         r"[a-z][a-z'’-]*\s+){0,8}(?:candidates?|molecules?)\b"
     )
@@ -136,11 +172,10 @@ def prior_molecule_reference(query):
         r"\s+(?:(?:also|only|further)\s+){0,2}it\b"
     )
     return bool(re.search(
-        r"刚才|之前|上一个|前一个|(?:这|那)(?:个|些)(?:候选|分子)|"
-        r"(?:上面|前面|上文|上次|上述|该|选中|已确认)的?\s*(?:候选|分子)|"
-        r"\b(?:previous|earlier|"
-        r"(?:above|selected|confirmed|last|former|latter|this|that|these|those)\s+"
-        r"(?:candidates?|molecules?))\b|"
+        r"上一个|前一个|(?:这|那)(?:个|些)(?:候选|分子)|"
+        rf"(?:上面|前面|上文|上次|上述|该)的?\s*(?:候选|分子)|{SELECTED_SUBJECT.pattern}|"
+        r"\b(?:above|selected|confirmed|last|former|latter|this|that|these|those)\s+"
+        r"(?:candidates?|molecules?)\b|"
         + chinese_source + "|" + english_source + "|" + english_pronoun_source
         + "|" + english_it_relation, query, re.I))
 
@@ -361,7 +396,7 @@ class ScientificReferenceService:
         except Exception:
             return None
 
-    def continuation_query(self, query, resolved_molecule=None, *, session_id):
+    def continuation_query(self, query, resolved_molecule=None, *, session_id, reviewed_optimization=None):
         """Carry a confirmed source target into an otherwise target-free optimization.
 
         Call with the original current query, before routing_query adds SMILES.
@@ -379,68 +414,101 @@ class ScientificReferenceService:
                 and row["candidate"]["canonical_smiles"] == resolved_molecule.canonical_smiles
                 for row in view["ordered_candidates"]):
             raise ValueError(REFERENCE_CLARIFICATION)
-        optimization = r"优化|\b(?:optimi[sz](?:e|ation|ing)|hit-to-lead)\b"
-        if (not (re.search(optimization, query, re.I) or requests_structural_modification(query))
-                or re.search(r"(?:不(?:要|需要)?|无需|别|勿|停止)\s*(?:再)?\s*(?:优化|改造)|"
-                             r"\b(?:not|never|don't)\s+(?:\w+\s+){0,3}optimi[sz]|"
-                             r"解释|介绍|什么是|\b(?:explain|define|what\s+(?:is|are))\b",
-                             query, re.I)
+        from src.agent.contracts.concept_request import parent_design_restricted
+        if not reviewed_optimization:
+            # Only synchronous callers need a provisional operation. A reviewed plan
+            # already distinguishes a request to explain results from advice alone.
+            if (not (re.search(r"优化|\b(?:optimi[sz](?:e|ation|ing)|hit-to-lead)\b", query, re.I)
+                     or requests_structural_modification(query))
+                    or re.search(r"解释|介绍|什么是|\b(?:explain|define|what\s+(?:is|are))\b", query, re.I)):
+                return query
+        # A reviewed request still needs the compiler's independent authorization.
+        # Bind the owned target here so it cannot disappear during scope verification.
+        if ((not reviewed_optimization and parent_design_restricted(query))
                 or InputValidator().analyze_molecular_input(query).potential_smiles):
             return query
-        request = analyze_target_request(query)
-        # Even an unknown or incomplete current target instruction wins over
-        # inheritance. Let the existing target boundary clarify it normally.
-        if (request.targets or request.unknown or request.explicit or request.qualified
-                or re.search(r"靶点|针对|\b(?:targets?|targeting|against)\b", query, re.I)):
-            return query
         target = canonical_target_identifier(view["target"])
-        if target is None:
+        if not _carry_target(query, target, reviewed_optimization):
             return query
         # Reject a revocation/source change during the read/analysis window.
         if self.get(pointer, session_id=session_id) != view:
             raise ValueError(REFERENCE_CLARIFICATION)
         return query + "\n靶点: " + target
 
-    def resolve(self, query, pointer=None, selection=None, *, session_id, enable_tools, conditional_goal=False):
-        if not enable_tools or not (conditional_goal or scientific_intent(query)):
+    def card_offer(self, pointer, selection, *, session_id):
+        """Describe an owned presentation without inferring intent or disclosing structures."""
+        view = self.get(pointer, session_id=session_id)
+        if not view:
+            return None
+        rows = view['ordered_candidates']
+        position = None
+        if selection is not None:
+            try:
+                position = self._selected_position(rows, selection)
+            except ValueError:
+                return None
+        return dict(row_count=len(rows), selected_position=position, tools=['property_calculator'])
+
+    @staticmethod
+    def _selected_position(rows, selection):
+        if type(selection) is dict:
+            if set(selection) == {'ordinal'} and type(selection['ordinal']) is int:
+                if 1 <= selection['ordinal'] <= min(32, len(rows)):
+                    return selection['ordinal']
+            elif set(selection) == {'observation_id', 'candidate_id'}:
+                for number, row in enumerate(rows, 1):
+                    if (row['observation_id'] == selection['observation_id']
+                            and row['candidate']['candidate_id'] == selection['candidate_id']):
+                        return number
+        raise ValueError(REFERENCE_CLARIFICATION)
+
+    def resolve(self, query, pointer=None, selection=None, *, session_id, enable_tools,
+                conditional_goal=False, require_selection=False):
+        if not enable_tools:
             return None
         # New valid OR invalid explicit structure stays authoritative and goes
         # through the normal input validator. Never rescue it with an old molecule.
-        if InputValidator().analyze_molecular_input(query).potential_smiles:
+        from src.agent.routing.reverse_request import reverse_prediction_candidate
+        if InputValidator().analyze_molecular_input(query).potential_smiles or reverse_prediction_candidate(query):
+            return None
+        if not (require_selection or conditional_goal or scientific_intent(query)):
             return None
         ordinal = explicit_ordinal(query)
-        prior = prior_molecule_reference(query)
-        # "Generate three candidates" names outputs, not candidate #3. A stale
-        # browser card must not turn a new generation request into a reference.
-        # Explicit ordinals/deictic references still require the confirmed view.
-        if has_generation_intent(query) and ordinal is None and not prior:
-            return None
-        refers = prior or bool(re.search(r"候选|\b(?:candidate|molecule)\b", query, re.I))
-        if pointer is None and selection is None and ordinal is None and not refers:
-            return None
+        if require_selection:
+            # Offer an authenticated operand, never an inferred action. The
+            # same lookup is repeated after Pi decides how the card is used.
+            if selection is None and ordinal is None:
+                return None
+        else:
+            # Synchronous callers have no model review of the card's role.
+            prior = prior_molecule_reference(query)
+            if has_generation_intent(query) and ordinal is None and not prior:
+                return None
+            if (pointer is None and selection is None and ordinal is None and not prior
+                    and not re.search(r"候选|\b(?:candidate|molecule)\b", query, re.I)):
+                return None
+        return self.resolve_position(pointer, selection, ordinal, session_id=session_id,
+                                     check_query=query if require_selection else None)
+
+    def resolve_position(self, pointer, selection, ordinal, *, session_id, check_query=None):
+        """Rebind the reviewed position against the current owner, revision and ordered keys."""
         view = self.get(pointer, session_id=session_id)
         if not view:
             raise ValueError(REFERENCE_CLARIFICATION)
         rows = view["ordered_candidates"]
-        row = None
         if selection is not None:
-            if type(selection) is not dict:
+            selected = self._selected_position(rows, selection)
+            if ordinal is not None and ordinal != selected:
                 raise ValueError(REFERENCE_CLARIFICATION)
-            if set(selection) == {"ordinal"} and type(selection["ordinal"]) is int:
-                selected = selection["ordinal"]
-                if ordinal is not None and ordinal != selected:
-                    raise ValueError(REFERENCE_CLARIFICATION)
-                ordinal = selected
-            elif set(selection) == {"observation_id", "candidate_id"}:
-                row = next((r for r in rows if r["observation_id"] == selection["observation_id"]
-                            and r["candidate"]["candidate_id"] == selection["candidate_id"]), None)
-                if row is None or (ordinal is not None and (not 1 <= ordinal <= len(rows) or rows[ordinal - 1] != row)):
-                    raise ValueError(REFERENCE_CLARIFICATION)
-            else:
+            ordinal = selected
+        if type(ordinal) is not int or not 1 <= ordinal <= min(32, len(rows)):
+            raise ValueError(REFERENCE_CLARIFICATION)
+        row = rows[ordinal - 1]
+        if check_query is not None:
+            query = check_query
+            from src.agent.contracts.displayed_row import descriptor_positions, prediction_operation_text
+            positions = descriptor_positions(query, len(rows))
+            if positions and (positions != [rows.index(row) + 1] or prediction_operation_text(query) != query):
                 raise ValueError(REFERENCE_CLARIFICATION)
-        if row is None:
-            if ordinal is None or not 1 <= ordinal <= min(32, len(rows)):
-                raise ValueError(REFERENCE_CLARIFICATION)
-            row = rows[ordinal - 1]
         return ResolvedScientificMolecule(**pointer, observation_id=row["observation_id"],
             candidate_id=row["candidate"]["candidate_id"], canonical_smiles=row["candidate"]["canonical_smiles"])

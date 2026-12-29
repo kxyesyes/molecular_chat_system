@@ -17,7 +17,9 @@ from src.agent.contracts.decision import (
 )
 from src.agent.decision_transport import DecisionResponse, _snapshot_messages
 from src.agent.scientific_session.decision_bounds import validate_json
-from src.agent.scientific_session.decision_policy import DecisionBoundaryError, schema_correction
+from src.agent.scientific_session.decision_policy import (
+    DecisionBoundaryError, INCOMPLETE_PLAN_FEEDBACK, schema_correction,
+)
 from src.agent.contracts import AgentErrorCode, AgentExecutionError
 
 
@@ -141,7 +143,9 @@ def _message(message, *, trusted_system=False):
 def _safe_feedback(text):
     from src.agent.contracts.response_length import THREE_SENTENCE_FEEDBACK
     from src.agent.contracts.evaluation_claims import SPLIT_SCOPE_FEEDBACK, TIED_SCORE_FEEDBACK
-    if text in (THREE_SENTENCE_FEEDBACK, SPLIT_SCOPE_FEEDBACK, TIED_SCORE_FEEDBACK):
+    from src.agent.contracts.molecular_draft import DRAFT_FEEDBACK
+    if text in (THREE_SENTENCE_FEEDBACK, SPLIT_SCOPE_FEEDBACK, TIED_SCORE_FEEDBACK, DRAFT_FEEDBACK,
+                INCOMPLETE_PLAN_FEEDBACK):
         return text
     for reason, count in (('ambiguous_decision_response', 2), ('invalid_decision_json', 1)):
         fixed = schema_correction(SimpleNamespace(error=SimpleNamespace(

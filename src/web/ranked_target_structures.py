@@ -8,9 +8,6 @@ from html import escape
 import re
 
 from src.agent.scientific_session.decision_bounds import validate_json
-from src.agent.routing.reverse_request import (
-    _fresh_molecule_reverse_request, reverse_rank_routing_query,
-)
 from src.target_search.authoritative_resolver import AuthoritativeTargetResolver
 from src.target_search.exact_name import ExactTargetNameResolver
 from src.target_search.remote_clients import (
@@ -138,25 +135,18 @@ def resolve_ranked_structures(boundary, context, *, session_id, http=None):
                 return _failure('ranked_structure_unavailable')
 
 
-def rank_followup_kind(message):
-    if _fresh_molecule_reverse_request(message):
-        return None
+def references_rank(message):
+    """Recognize references needing a guard without authorizing a lookup."""
     ranked_row = re.search(r'排名第|排行第|第[一二三四五六七八九十0-9]+(?:名|个)[^，,；;。.!！?？\n]*?靶点|'
                            r'\brank(?:ed)?\s*(?:one|first|1)\b|\btop\s*1\b', message, re.I)
     if (re.search(r'反向寻靶|反向靶点预测|reverse.target', message, re.I)
             and not ranked_row):
         # A fresh ranking request still goes through the normal molecular-input
         # and negation/routing checks. Merely saying "排名" is not a reference.
-        return None
+        return False
     ranked_structure = (re.search(r'排名|排行|第(?:一|1)名|\brank(?:ed)?\b|\btop\s*1\b', message, re.I)
                         and re.search(r'结构|受体|对接|structure|receptor|dock', message, re.I))
-    if not ranked_structure and not (ranked_row and re.search(r'靶点|target', message, re.I)):
-        return None
-    compact = re.sub(r'\s+', '', message)
-    if re.fullmatch(r'(?:请)?(?:查找|查询|搜索)(?:排名第[一1]|第[一1]名)的靶点结构'
-                    r'(?:[，,]?并说明(?:能否|是否可以)继续对接)?[。.!！]?', compact):
-        return 'first'
-    return 'clarify'
+    return bool(ranked_structure or ranked_row and re.search(r'靶点|target', message, re.I))
 
 
 def _text(value):
@@ -164,14 +154,21 @@ def _text(value):
     return ''.join(f'&#{ord(c)};' if c in '|`*_[\\]#' else ' ' if c in '\r\n' else c for c in value)
 
 
-def ranked_structure_followup(message, history, *, session_id, enable_tools, boundary):
-    """Socket-local continuation, not generic conversation or a consent route."""
-    kind = rank_followup_kind(message)
-    if kind is None:
-        return None
-    if kind != 'first':
-        return dict(status='partial', content='请明确要引用的排名、靶点及物种；当前仅支持查询刚才排名第一的靶点结构。结构查询不授权对接。', context=None)
-    return read_first_rank_structures(history, session_id=session_id, enable_tools=enable_tools, boundary=boundary)
+def rank_identity_problem(query, ranked):
+    from src.target_search.remote_clients import _is_uniprot_accession
+    from src.agent.contracts.target_request import UNSUPPORTED_TARGET_SPECIES
+    identifiers = {token.upper() for token in re.findall(r'[A-Za-z0-9]+', query) if _is_uniprot_accession(token.upper())}
+    taxa = {organism for organism, pattern in (
+        ('homo sapiens', r'人源|人类|\bhuman\b|\bhomo sapiens\b|\b9606\b'),
+        ('mus musculus', r'小鼠|鼠源|\bmouse\b|\bmus musculus\b|\b10090\b')) if re.search(pattern, query, re.I)}
+    if re.search(r'(?<![a-z])(?:' + UNSUPPORTED_TARGET_SPECIES + r')(?![a-z])', query, re.I):
+        return {'content': '请核对排名记录中的原始物种。', 'status': 'partial'}
+    if identifiers or taxa:
+        row = ranked['record'] if ranked else {}
+        if ((taxa and taxa != {str(row.get('organism')).casefold()})
+                or identifiers - {row.get('target_uniprot_id'), row.get('target_identifier')}):
+            return {'content': '指定的物种或 UniProt 编号与排名记录不一致，请明确要看的靶点。', 'status': 'partial'}
+    return None
 
 
 def read_first_rank_structures(history, *, session_id, enable_tools, boundary, refresh=False):

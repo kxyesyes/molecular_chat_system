@@ -3,11 +3,12 @@ import re
 from collections.abc import Mapping
 
 from src.activity.family_contract import resolve_activity_family
-from src.agent.contracts.comparison_presentation import without_comparison_presentation
 from src.agent.contracts.activity_training_request import requests_activity_training
-from src.agent.contracts.concept_request import is_concept_explanation
+from src.agent.contracts.concept_request import activity_report_candidate
 from src.agent.contracts.target_request import _TARGET_ROLE, UNSUPPORTED_TARGET_SPECIES, analyze_target_request
-from src.system.molecular_input_parser import LABELED_ACTIVITY_COMPARISON, _wrapped_smiles_field
+from src.system.molecular_input_parser import (
+    assay_input_fields, expand_labeled_comparison, molecular_question_text, prose_sentence_periods, _wrapped_smiles_field,
+)
 from src.target_identifiers import TARGET_PATTERN, canonical_target_identifier, target_mentions
 from .molecular_input import (
     _FIELD_END, _MARKER, _looks_like_structure, _unquote, parse_molecular_smiles,
@@ -32,18 +33,23 @@ _ACTIVITY_NEGATION = re.compile(
 _GENERIC_SUBJECTS = frozenset({"分子", "这个分子", "该分子", "它们"})
 _CONTEXT_WORDS = frozenset({"target", "activity", "potency", "inhibition", "assess"})
 _BACKGROUND = re.compile(r"\s*(?:研究背景|背景|background\b)", re.I)
-_TARGET_LABEL = r"(针对|靶点\s*[:：]?|对|(?<![A-Za-z])(?:target|for|against)\s*[:=：]?)\s*"
+# An English target field cannot start or end inside another word.
+# The Chinese preposition 对 may directly precede a target, except in 对接.
+_TARGET_LABEL = r"(针对|靶点\s*[:：]?|对(?!接)|(?<![A-Za-z])(?:target|for|against)(?![A-Za-z])\s*[:=：]?)\s*"
+_TARGET_JOIN = r"\s*(?:和|及|与|、|[,，/]|\band\b|\bor\b)\s*"
 # Include unrecognized values so explicit intent cannot vanish before validation.
 _TARGET_VALUE = (
     # Only a recognized target introduces a parenthesized alias. Otherwise
     # keep the complete token so 'for CC(C)O' retains its SMILES branch.
-    rf"({TARGET_PATTERN.pattern}(?=[（(])"
+    rf"({TARGET_PATTERN.pattern}(?=[（(]|\.(?:\s|$))"
     r"|(?:丁酰胆碱酯酶|[A-Za-z][A-Za-z0-9_-]*)(?=$|[\s；，,/和及与、]|(?:的)?(?:抑制活性|活性|p?IC50|p?EC50|p?Ki|p?Kd))"
     r"|[^\s；，,/和及与、]+)"
 )
 _LABELLED_TARGET = re.compile(
     r"(?:预测|评估)\s*([^\s；，,对]+?)\s*(?:的)?活性|"
-    r"\b(?:predict|assess|evaluate)\s+([^\s；，,]+)\s+(?:activity|potency)\b",
+    # An article can precede either an identifier or the endpoint noun itself.
+    # Keep unknown identifiers visible even after the optional article.
+    r"\b(?:predict|assess|evaluate)\s+(?:the\s+)?(?!the\s)([^\s；，,]+)\s+(?:activity|potency)\b",
     re.I,
 )
 _MOLECULE_LIST_TOKEN = r"[^\s\u4e00-\u9fff，！？：、；。;,]"
@@ -95,10 +101,10 @@ def _canonical_endpoint(value):
 
 
 def activity_prediction_query(text):
-    """Bind an explicitly subsequent prediction separately from a complete explanation."""
-    boundary = re.search(r'(?<=[。.!！?？])\s*(?:再|然后)\s*(?=(?:请)?预测)', text)
-    if boundary and is_concept_explanation(text[:boundary.start()]):
-        return text[boundary.end():]
+    """Scope only the parameters of an independently supplied activity input."""
+    parts = activity_report_candidate(text)
+    if parts and target_mentions(parts[1]):
+        return parts[1]
     return text
 
 
@@ -125,13 +131,14 @@ def requested_activity_species(payload):
     if not isinstance(text, str):
         return None
     text = activity_prediction_query(text)
-    if re.search(r'(?<!小)(?<!大)鼠源|非人源', text):
+    human_target = rf'人(?:的)?[ \t]*{TARGET_PATTERN.pattern}'
+    if re.search(rf'(?<!小)(?<!大)鼠源|非人源|非{human_target}', text, re.I):
         raise ValueError('物种限定不明确，请明确指定物种。')
     for match in re.finditer(r'的([\u4e00-\u9fff]{1,8})源(?:活性|抑制)', text):
         if match[1] not in {'人', '小鼠', '大鼠', '犬', '狗', '猪'}:
             raise ValueError('暂不支持识别该物种名称，未进行预测。')
     patterns = {
-        'human': r'人源|人类|人(?:的)?(?:BuChE|丁酰胆碱酯酶)|\bhuman\b|\bHomo\s+sapiens\b',
+        'human': rf'人源|人类|{human_target}|\bhuman\b|\bHomo\s+sapiens\b',
         'mouse': r'小鼠|\bmouse\b|\bMus\s+musculus\b',
         'rat': r'大鼠源?|\brat\b|\bRattus\s+norvegicus\b',
         'dog': r'犬源|狗源|\bdog\b|\bcanine\b|\bCanis\s+lupus\s+familiaris\b',
@@ -161,24 +168,77 @@ def requested_activity_species(payload):
     return next(iter(found)) if found else None
 
 
-def is_bare_generic_activity_request(query):
-    """Admit a structure clarification only for a complete generic request."""
-    if not isinstance(query, str):
-        return False
-    match = re.fullmatch(
-        r'\s*(?:请\s*)?(?:预测|评估)\s*分子\s*对\s*'
-        r'(丁酰胆碱酯酶|[A-Za-z][A-Za-z0-9_-]*)\s*(?:的)?(?:抑制)?活性'
-        r'(?:[，,]\s*(?:靶点)?物种\s*(?:为|是|[:：=])\s*[^，,。；;!?！？\n]+)?'
-        r'\s*[。.!！?？]?\s*', query, re.I,
-    )
-    if not match:
-        return False
-    try:
-        _strict_family(match[1])
-        requested_activity_species(query)
-    except ValueError:
-        return False
-    return True
+def reviewed_target_species(query, accessions, scope, *, subject_roles=None):
+    """Rebind reviewed species roles without removing operands or unassigned clauses."""
+    from src.agent.planning.request_parsing import request_clause_parts
+    from src.target_identifiers import ACCESSION_TOKEN
+
+    error = '请明确所有靶点共同适用的物种，当前仅支持人源和小鼠。本次未检索。'
+    if not isinstance(scope, dict) or scope.keys() - {'species_ref', 'species_context'}:
+        raise ValueError(error)
+    ref, context = scope.get('species_ref', ''), scope.get('species_context', [])
+    if not isinstance(ref, str) or not isinstance(context, list) or (context and not ref):
+        raise ValueError(error)
+    clauses = [body.strip() for body, _ in request_clause_parts(query)]
+    ignored = set()
+    for item in context:
+        if (not isinstance(item, dict) or set(item) != {'quote', 'role'}
+                or item['role'] not in ('background', 'excluded')):
+            raise ValueError(error)
+        quote = item['quote']
+        if (not isinstance(quote, str) or not quote or clauses.count(quote) != 1
+                or quote in ignored or not requested_activity_species(quote)):
+            raise ValueError(error)
+        if subject_roles is None:
+            if target_mentions(quote) or any(m[1].upper() in accessions for m in ACCESSION_TOKEN.finditer(quote)):
+                raise ValueError(error)
+        else:
+            # Only an independently bound, non-lookup operand with exactly
+            # this role may occur in an excluded species clause.
+            from src.agent.contracts.target_lookup import _identifiers
+            refs, structures = _identifiers(quote)
+            if structures or any(subject_roles.get(ref) != item['role'] for ref in refs):
+                raise ValueError(error)
+        ignored.add(quote)
+    active = ''.join(body + end for body, end in request_clause_parts(query) if body.strip() not in ignored)
+    if ref not in active:
+        raise ValueError(error)
+    # A bound identifier's label is part of that operand. Preserve the value
+    # so an unknown modifier before it cannot disappear.
+    active = ACCESSION_TOKEN.sub(lambda m: m[1] if m[1].upper() in accessions else m[0], active)
+    species = requested_target_species(active, reviewed_accessions=accessions)
+    cited = 'human' if ref == '人' else requested_target_species(ref) if ref else None
+    if (ref and not cited) or cited != species:
+        raise ValueError(error)
+    return species, active
+
+
+def requested_target_species(query: str, *, reviewed_accessions=()) -> str | None:
+    """Validate the lookup constraint independently of the requested output fields."""
+    from src.agent.contracts.target_request import unrecognized_lookup_qualifier
+
+    unsupported = re.search(rf'(?<![A-Za-z])(?:{UNSUPPORTED_TARGET_SPECIES})\s*'
+                            r'(?=[A-Za-z][A-Za-z0-9_-]*)', query, re.I)
+    qualifier = unrecognized_lookup_qualifier(query, reviewed_accessions=reviewed_accessions)
+    source = next((value for value in re.findall(r'([\u4e00-\u9fff]{1,12}源)\s*(?=[A-Za-z][A-Za-z0-9_-]*)', query)
+                   if not value.endswith(('人源', '小鼠源', '大鼠源', '犬源', '狗源', '猪源'))), None)
+    if unsupported or source or qualifier:
+        label = unsupported[0].strip() if unsupported else qualifier or source
+        if qualifier and not (unsupported or source):
+            raise ValueError(f'请核对靶点和物种限定“{label}”。当前仅支持人源和小鼠，本次未检索。')
+    else:
+        try:
+            species = requested_activity_species(query)
+        except ValueError:
+            species = 'unknown'
+        if species in (None, 'human', 'mouse'):
+            return species
+        declarations = _SPECIES_DECLARATION.findall(query)
+        label = declarations[0].strip() if len(declarations) == 1 else ''
+        if not re.fullmatch(r'[\u4e00-\u9fffA-Za-z -]{1,48}', label):
+            label = ''
+    reason = f'不支持或无法确认物种“{label}”' if label else '无法确认唯一的受支持物种'
+    raise ValueError(f'当前靶点检索仅支持人源和小鼠，{reason}。请核对物种，本次未检索。')
 
 
 def _strict_family(value):
@@ -224,6 +284,57 @@ def requested_activity_targets(text):
     return target_mentions('；'.join(_context_clauses(text)))
 
 
+def activity_target_families(text, validate_smiles):
+    """Preserve source order and subtype identity. Only the family contract establishes support."""
+    from src.agent.contracts.target_request import target_identifier_lists
+
+    labels = {}
+    for clause in _context_clauses(text):
+        listed = {name for _, names in target_identifier_lists(clause, include_unverified=True)
+                  for name in names}
+        for value in _TOKENS.findall(clause):
+            key = canonical_target_identifier(value)
+            if key:
+                labels.setdefault(key, value)
+            elif (value in listed and value.casefold() not in _METRICS | _CONTEXT_WORDS
+                  and not validate_smiles(value)):
+                labels.setdefault(value.casefold(), value)
+    families = {}
+    for label in labels.values():
+        try:
+            families[label] = resolve_activity_family(label)
+        except ValueError:
+            families[label] = None
+    return families
+
+
+def evaluation_activity_query(query, smiles):
+    """Keep the target parser from claiming a comparison or the sole bound input.
+
+    Only the overlapping label is masked. Explicit fields, aliases, joined
+    identifiers and multiple occurrences still go through target validation.
+    """
+    from src.agent.contracts.descriptor_request import PROFILE_COMPARISON
+
+    unique = smiles and query.count(smiles) == 1 and not target_mentions(smiles)
+
+    def disambiguate(match):
+        if match[1] != '对':
+            return match[0]
+        if PROFILE_COMPARISON.match(query, match.start()):
+            return ' '
+        if not unique or not query.startswith(smiles, match.end()):
+            return match[0]
+        tail = query[match.end() + len(smiles):]
+        if tail and not tail[0].isspace() and tail[0] not in '。！？；;!?':
+            return match[0]
+        if re.match(_TARGET_JOIN, tail, re.I) or tail.lstrip().startswith(('（', '(')):
+            return match[0]
+        return ' ' + match[0][1:]
+
+    return re.sub(_TARGET_LABEL, disambiguate, query, flags=re.I)
+
+
 def activity_target(text, validate_smiles):
     """Resolve bounded target positions; never infer arbitrary biomedical intent."""
     text = activity_prediction_query(text)
@@ -235,19 +346,7 @@ def activity_target(text, validate_smiles):
         r'(?=丁酰胆碱酯酶|BuChE|BChE|PDE\d)',
         r'\1', text, flags=re.I,
     )
-    # Target extraction must use only positive operation clauses.  Otherwise a
-    # prohibition such as “不要做对接” is misread by the single-character
-    # Chinese target label “对” as an additional target named “接”.
-    text = re.sub(
-        r"(?:不要|无需|不需要|不做|不运行|不执行|禁止|跳过|避免|勿|"
-        r"do\s+not|don't|without|skip|exclude)\s*"
-        r"(?:做|进行|运行|执行|开始)?\s*(?:对接|docking)"
-        r"(?=\s|$|[。.!?！？；;，,])",
-        "",
-        text,
-        flags=re.I,
-    )
-    text = _prose_sentence_periods(text, validate_smiles)
+    text = prose_sentence_periods(text, validate_smiles)
     text = re.sub(r'对(?=[\u4e00-\u9fff]{2,12}做(?:综合|全面)评价)|'
                   r'(?:潜在靶点(?=和|[、，。])|靶点结构证据)', '语境', text)
     if _TARGET_ROLE.search(text):
@@ -289,16 +388,40 @@ def activity_target(text, validate_smiles):
     for match in positions:
         if match.start() in molecule_name_positions:
             continue
-        if (match[1].strip() == '靶点' and text[:match.start()].endswith('该')
-                and re.match(r'以及该分子是否在模型适用域内(?:$|[。.!！?？;；])', text[match.end():])):
+        # An anaphoric noun can refer to a single known target. It cannot
+        # consume a new assignment, an identifier or an alias.
+        if (len(named_targets) == 1 and match[1] == '靶点'
+                and text[:match.start()].endswith(('该', '这个'))
+                and not re.match(r'(?:[是为]\s*)?(?:[a-zA-Z0-9_=:：（(]|丁酰胆碱酯酶)', text[match.end():])):
             continue
-        # A resolved candidate ordinal is a molecule object, not a target name.
-        # Structure/reference admission remains the caller's responsibility.
-        if match[1] == "对" and re.match(
-                r"第\s*(?:[1-9]\d?|[一二三四五六七八九十]+)\s*个\s*(?:候选(?:分子)?|分子)"
-                r"(?=\s*(?:做|进行|优化|$|[，,。;；]))", text[match.end():]):
-            continue
+        # A numbered molecule can occupy the same grammatical slot as a
+        # target. Bound the noun, not the verb that happens to follow it.
+        # A possessive, an attached identifier or a protein label still
+        # requires target validation, as do all other declarations below.
+        if match[1] == "对":
+            ordinal = re.match(
+                r"第\s*(?:[1-9]\d?|[一二三四五六七八九十]+)\s*个\s*(?:候选(?:分子)?|分子)",
+                text[match.end():])
+            if ordinal:
+                suffix = text[match.end() + ordinal.end():].lstrip()
+                token = re.match(_TARGET_VALUE, suffix, re.I)
+                if not suffix or suffix.startswith(('，', ',')):
+                    continue
+                if not (token and _TARGET_LIKE_LABEL.search(token[1])
+                        or re.match(r"[的A-Za-z0-9_:=：/（(]", suffix)
+                        or re.match(_TARGET_JOIN, suffix, re.I)):
+                    continue
         label = match[1]
+        if match.start() == 0 and label.strip().casefold() == 'for' and len(named_targets) == 1:
+            # An introductory phrase can precede a separately specified target.
+            # Keep single identifiers, lists, assignments and aliases authoritative.
+            from src.agent.planning.request_parsing import request_clause_parts
+            phrase, boundary = next(request_clause_parts(text))
+            words = phrase[match.end():].split()
+            if (boundary and len(words) > 1 and not target_mentions(phrase)
+                    and all(w.isascii() and w.isalpha() and w.islower() for w in words)
+                    and not re.search(_TARGET_JOIN, phrase, re.I)):
+                continue
         value_match = re.match(_TARGET_VALUE, text[match.end():], re.I)
         if value_match is None:
             raise ValueError("Missing explicit target")
@@ -317,9 +440,7 @@ def activity_target(text, validate_smiles):
             tail = tail[alias.end():]
             if re.match(r'[A-Za-z0-9_-]', tail):
                 raise ValueError('Invalid target suffix')
-        while following := re.match(
-                r"\s*(?:和|及|与|、|[,，/]|\band\b|\bor\b)\s*"
-                + _TARGET_VALUE, tail, re.I):
+        while following := re.match(_TARGET_JOIN + _TARGET_VALUE, tail, re.I):
             values.append(following[1])
             tail = tail[following.end():]
         positioned.extend(value for value in values
@@ -347,8 +468,11 @@ def activity_target(text, validate_smiles):
 def _molecular_context(clause, tool):
     if not clause.strip() or _BACKGROUND.match(clause):
         return ""
+    if assay_input_fields(clause, tool):
+        # A field in a bare list is authoritative, even when it resembles an assay label.
+        return clause
     first = clause.strip().split()[0]
-    if _looks_like_structure(_unquote(first), tool):
+    if first.casefold() not in _METRICS and _looks_like_structure(_unquote(first), tool):
         # Names/invalid suffixes following a leading structure remain authoritative.
         return clause
 
@@ -368,28 +492,8 @@ def _molecular_context(clause, tool):
     return clause
 
 
-def _prose_sentence_periods(text, validate_smiles):
-    """Disambiguate one sentence period only after a complete prose molecule."""
-    if re.match(r'\s*(?:(?:请\s*)?(?:比较|对比)|(?:please\s+)?compare\b)', text, re.I):
-        # Admission, binding and tool parsing must see the same complete
-        # comparison operands. This local view never replaces the raw query.
-        text = without_comparison_presentation(text)
-    clauses = re.split(r"([\r\n；。;])", text)
-    for index in range(0, len(clauses), 2):
-        clause = clauses[index]
-        # An explicit field or a structure-leading batch is authoritative. Only
-        # a bounded English request may give its final period prose meaning.
-        if _MARKER.search(clause) or not re.match(
-                r"\s*(?:please\s+)?(?:compare|predict|assess|evaluate|calculate|analyze)\b",
-                clause, re.I):
-            continue
-        ending = re.search(r"(?<=\s)([^\s]+)\.([ \t]*)$", clause)
-        if ending and validate_smiles(ending[1]):
-            # Validate the entire remainder: internal salt/disconnection dots,
-            # malformed suffixes and repeated trailing dots must not be sliced.
-            period = ending.end(1)
-            clauses[index] = clause[:period] + clause[period + 1:]
-    return "".join(clauses)
+class ActivityTargetError(ValueError):
+    """The requested prediction target cannot be bound to one supported family."""
 
 
 def parse_activity_input(payload, tool):
@@ -406,7 +510,7 @@ def parse_activity_input(payload, tool):
         if query_target is not None and _strict_family(query_target) != _strict_family(target):
             raise ValueError("Conflicting structured and query targets")
     except ValueError:
-        raise ValueError("靶点未知或存在歧义，请明确选择 PDE 或 BuChE 靶点。") from None
+        raise ActivityTargetError("靶点未知或存在歧义，请明确选择 PDE 或 BuChE 靶点。") from None
 
     if "smiles" in data:
         values = data["smiles"]
@@ -420,41 +524,40 @@ def parse_activity_input(payload, tool):
                 raise ValueError(_INVALID)
         return text, list(values), target
 
-    comparison = LABELED_ACTIVITY_COMPARISON.fullmatch(text)
-    if comparison:
-        values = [comparison.group('first'), comparison.group('second')]
-        for value in values:
-            if parse_molecular_smiles('SMILES: ' + value, tool) != [value]:
-                raise ValueError(_INVALID)
-        return text, values, target
+    return text, activity_structure_values(text, tool, target_present=bool(target)), target
 
-    labeled_buche = re.fullmatch(
-        r'\s*(?:请\s*)?(?:重新|再次)?预测\s*SMILES\s*[:：=]\s*([^\s，。；;]+)\s+'
-        r'对(?:人源?|人类)?\s*(?:丁酰胆碱酯酶(?:[（(](?:BuChE|BChE)[）)])?|BuChE|BChE)'
-        r'\s*的(?:抑制)?活性(?:\s*[，,]\s*(?:给出\s*pIC50(?:\s*和\s*模型(?:适用|物种)范围)?|'
-        r'并?说明(?:模型是否支持该靶点以及)?该分子是否在模型适用域内|'
-        r'并?给出模型信息与适用范围))?'
-        r'[。.!！?？]?\s*', text, re.I)
-    if labeled_buche:
-        value = labeled_buche.group(1)
-        if parse_molecular_smiles('SMILES: ' + value, tool) != [value]:
-            raise ValueError(_INVALID)
-        return text, [value], target
 
+def activity_structure_values(text, tool, *, target_present):
+    """Read structural operands only. A tool call must still bind the exact target."""
     # Only context is adapted. Labelled SMILES fields (including quoted suffixes)
     # go byte-for-byte to the stronger shared parser; no lexical truncation.
-    context = _prose_sentence_periods(text, tool.validate_smiles)
+    expanded = expand_labeled_comparison(text)
+    context = prose_sentence_periods(molecular_question_text(expanded), tool.validate_smiles)
     clauses = re.split(r"([\r\n；。;])", context)
     for index in range(0, len(clauses), 2):
         clause = clauses[index]
         marker = _MARKER.search(clause)
-        if (marker and not clause[marker.end():].isascii()
-                and _wrapped_smiles_field(clause[:marker.start()], clause[marker.end():]) is None):
-            # The shared parser validates the full value inside a matched wrapper.
-            # Keep unbounded activity fields strict when prose follows the marker.
-            raise ValueError(_INVALID)
+        if marker and _wrapped_smiles_field(clause[:marker.start()], clause[marker.end():]) is None:
+            tail = clause[marker.end():]
+            fields = tail.split(maxsplit=1)
+            if (target_present and len(fields) == 2 and fields[0].isascii()
+                    and re.match(_TARGET_LABEL, fields[1], re.I)):
+                # A separately validated target field bounds the preceding value.
+                # Preserve its full token and scan the remaining prose for other inputs.
+                clauses[index] = (_molecular_context(clause[:marker.start()], tool)
+                    + marker[0] + fields[0] + '；' + _molecular_context(fields[1], tool))
+                continue
+            if not tail.isascii():
+                raise ValueError(_INVALID)
         clauses[index] = (
             _molecular_context(clause[:marker.start()], tool) + clause[marker.start():]
             if marker else _molecular_context(clause, tool)
         )
-    return text, parse_molecular_smiles("".join(clauses), tool), target
+    values = parse_molecular_smiles("".join(clauses), tool)
+    if expanded != text:
+        # A structure list establishes the operands only. Do not silently
+        # discard an unsupported field requested alongside the prediction.
+        from src.agent.contracts.property_ranking_request import supported_columns
+        if not supported_columns(_ACTIVITY_ENDPOINTS.sub(' ', expanded), structures=values):
+            raise ValueError("请核对该批次要求的预测字段。")
+    return values

@@ -30,6 +30,18 @@ assert(summaryTable.includes('<td class="home-structure-cell">' + structure + '<
 assert(summaryTable.includes('>0.758019</td>'));
 assert(render('| SMILES | MW |\n| --- | --- |\n| `CCO` | 46.07 |', {displayKind: 'scientific_summary'})
   .includes('<td class="home-structure-cell">CCO</td>'));
+const ragNames = render([
+  "| SMILES | 检索分数 | 库记录名称 |",
+  "|---|---:|---|",
+  "| `CCO` | 0.91 | &lt;img src=x onerror=alert(1)&gt; &#124; &#42;&#42;A&#42;&#42; |",
+  "| `CCO` | 0.72 | &#91;click&#93;(javascript:alert(1)) &#96;X&#96; |",
+  "| `CCC` | 0.55 | &amp;lt;script&amp;gt; IC50 |",
+].join("\n"), {displayKind: "scientific_summary"});
+assert.strictEqual((ragNames.match(/<td\b/g) || []).length, 9);
+assert(ragNames.includes("<td>0.91</td><td>&lt;img src=x onerror=alert(1)&gt; &#124; &#42;&#42;A&#42;&#42;</td>"));
+assert(ragNames.includes("<td>0.72</td><td>&#91;click&#93;(javascript:alert(1)) &#96;X&#96;</td>"));
+assert(ragNames.includes("<td>&amp;lt;script&amp;gt; IC50</td>"));
+assert(!/<(?:img|script|a|strong|em|code|sub)\b/i.test(ragNames));
 const combined = render(input + "\n类药性评估结果\nLipinski 五规则：符合。", {displayKind:"scientific_summary"});
 const chiral = "N[C@@H](C)C(=O)O";
 for (const [heading, options] of [["SMILES", {}], ["候选 SMILES", {displayKind: "scientific_summary"}]]) {
@@ -58,7 +70,7 @@ for (const value of ["CCO", "46.07", "0", "6.123", "unavailable"]) {
   assert(wide.includes(">" + value + "</td>"), "all scientific values must remain intact: " + value);
 }
 const template = fs.readFileSync(path.join(__dirname, "../src/web/templates/index.html"), "utf8");
-assert(template.includes('/static/js/home/formatters.js?v=20261130-routes'), "refresh must load the structure-preserving formatter");
+assert(template.includes('/static/js/home/formatters.js?v=20261229-rag-names'), "refresh must load the structure-preserving formatter");
 
 const unsafe = render("| 分子 | 来源 |\n| --- | --- |\n| <img src=x onerror=alert(1)> | [link](javascript:alert) |");
 assert(!unsafe.includes("<img"), "Table cells must retain HTML escaping");

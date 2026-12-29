@@ -27,6 +27,9 @@ from src.agent.runtime.worker_ownership import OwnedCallStopped, provider_call_t
 from .molecular_input import (
     MolecularInputMissing,
     MolecularInputUnavailable,
+    _MARKER,
+    _bare_values,
+    _looks_like_structure,
     parse_molecular_smiles,
 )
 from src.agent.contracts.generation_request import (
@@ -39,7 +42,6 @@ from src.agent.contracts.generation_request import (
     MIN_GENERATION_COUNT,
     generation_request_error_details,
     has_generation_intent,
-    parse_chinese_integer,
     parse_generation_count,
     requests_structural_modification,
     serialize_target_evidence,
@@ -115,7 +117,6 @@ class LLMMolecularGenerator(BaseMolecularTool):
         self.optimization_prompt_template = (
             "You are an experienced medicinal chemist. Improve the molecule below while keeping its core recognizable.\n"
             "Original SMILES: {smiles}\n"
-            "Targets: {objectives}\n"
             "Request: {requirements}\n\n"
             "Produce {count} alternative SMILES. Each line must contain exactly one valid SMILES with no additional text.\n"
             "Guidelines:\n"
@@ -129,25 +130,7 @@ class LLMMolecularGenerator(BaseMolecularTool):
     
     def should_use(self, query: str) -> bool:
         """Use the canonical request grammar to recognize generation intent."""
-        query_lower = query.lower()
-        generation_intent = has_generation_intent(query)
-        
-        # 排除：如果是分析现有分子（包含SMILES），则不触发生成
-        has_smiles = bool(self.extract_smiles(query))
-        if has_smiles and not generation_intent:
-            # 如果查询中有SMILES且不是明确的生成请求，可能是分析任务
-            if any(word in query_lower for word in ['分析', '计算', '预测', 'analyze', 'calculate', 'predict']):
-                logger.info("检测到SMILES分析任务，不触发分子生成")
-                return False
-        
-        # 决策逻辑
-        result = generation_intent
-        
-        if result:
-            logger.info(f"✅ LLMMolecularGenerator触发: 检测到分子生成需求")
-            logger.info("   - 生成意图: canonical_generation_grammar")
-        
-        return result
+        return has_generation_intent(query)
     
     def execute(self, query: Any, temperature: float = 0.7, mol_count: int = None) -> Dict[str, Any]:
         """执行LLM驱动的分子生成 - 带重试机制"""
@@ -206,14 +189,15 @@ class LLMMolecularGenerator(BaseMolecularTool):
         try:
             logger.info("Molecular generation started")
             
-            # 分析查询意图
+            # The parent of a bound workflow must agree with the measured input.
             try:
                 outputs = query.get('outputs') if isinstance(query, Mapping) else None
+                baseline_bound = isinstance(outputs, Mapping) and 'baseline' in outputs
                 intent = self._analyze_generation_intent(
-                    query_text,
-                    requested_count=requested_count,
-                    baseline_bound=isinstance(outputs, Mapping) and 'baseline' in outputs,
+                    query_text, requested_count=requested_count, baseline_bound=baseline_bound,
                 )
+                if baseline_bound:
+                    self._verify_baseline(outputs['baseline'], intent['base_smiles'])
             except MolecularInputUnavailable:
                 result['message'] = 'SMILES 校验暂不可用，未执行分子生成。'
                 result['error'] = {
@@ -344,13 +328,6 @@ class LLMMolecularGenerator(BaseMolecularTool):
 
         target_evidence = cls._serialize_target_evidence(value)
         return query, requested_count, target_evidence
-
-    @classmethod
-    def _validate_requested_count(cls, value: Any) -> int:
-        return validate_generation_count(
-            value,
-            field="metadata.requested_count",
-        )
 
     @classmethod
     def _serialize_target_evidence(cls, value: Any) -> Optional[str]:
@@ -505,6 +482,40 @@ class LLMMolecularGenerator(BaseMolecularTool):
                 filtered.append(candidate)
         return filtered
     
+    def _parent_source(self, source):
+        """Use the same structure fields for detection and validation."""
+        from src.agent.contracts.target_request import analyze_target_request
+
+        marker = _MARKER.search(source)
+        end = marker.start() if marker else len(source)
+        prose = source[:end]
+        # Only disambiguate prose outside explicit fields. Standalone iodine,
+        # bracket atoms and terminal malformed ring closures remain inputs.
+        prose = re.sub(r'(?<!\S)I(?=[ \t]+[a-z]{2,}\b)', ' ', prose)
+        if re.search(r'\b[a-z]\d+\b', prose):
+            targets = analyze_target_request(prose).unknown
+            prose = re.sub(r'(?<!\S)([a-z]\d+)\.?(?=\s|$)',
+                           lambda m: ' ' if m[1] in targets or re.match(
+                               r'[ \t]+[a-z]{2,}\b', prose[m.end():]) else m[0], prose)
+        if marker:
+            return prose + source[end:]
+        # Keep quoted single fields intact. Multiword inline code is prose.
+        prose = re.sub(r'`[^`\r\n]*[ \t][^`\r\n]*`', ' ', prose)
+        if any(_looks_like_structure(token, self) for token in _bare_values(prose, self)):
+            return prose
+        return None
+
+    @staticmethod
+    def _verify_baseline(rows, seed):
+        from src.system.molecular_input_parser import _validate_fields
+        if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], Mapping)
+                or rows[0].get('status', 'succeeded') != 'succeeded'
+                or not isinstance(rows[0].get('smiles'), str)):
+            raise ValueError('Expected one measured parent structure.')
+        parent, supplied = _validate_fields([rows[0]['smiles'], seed])
+        if parent.canonical_smiles != supplied.canonical_smiles:
+            raise ValueError('Parent structure does not match the baseline.')
+
     def _analyze_generation_intent(
         self,
         query: str,
@@ -512,35 +523,34 @@ class LLMMolecularGenerator(BaseMolecularTool):
         *,
         baseline_bound: bool = False,
     ) -> Dict[str, Any]:
-        """分析生成意图 - 改进版，更准确识别数量"""
+        """Bind the input and count without rewriting goals or exclusions in the request."""
         intent = {
             'type': 'description',
             'base_smiles': None,
             'requirements': query,
-            'count': 1,  # 默认生成1个分子
-            'objectives': []
         }
         
-        query_lower = query.lower()
-        
-        # 检查是否是优化任务
+        from src.agent.planning.request_parsing import positive_intent_text
         requires_parent = baseline_bound or requests_structural_modification(query)
-        if requires_parent or any(word in query_lower for word in ['optimize', '优化', 'improve', '改进', 'modify', '修改']):
-            intent['type'] = 'optimization'
+        source = self._parent_source(query if requires_parent else positive_intent_text(query))
+        if requires_parent and source is None:
+            raise ValueError('A structural modification requires one parent molecule.')
+        if source is not None:
             if '|' in query:
                 raise ValueError('CXSMILES extensions are not supported for optimization.')
             try:
                 from .activity_input import activity_intent_requested, parse_activity_input
-                if activity_intent_requested(query):
-                    _, smiles_list, _ = parse_activity_input(query, self)
+                if activity_intent_requested(source):
+                    _, smiles_list, _ = parse_activity_input(source, self)
                 else:
-                    smiles_list = parse_molecular_smiles(query, self)
+                    smiles_list = parse_molecular_smiles(source, self)
             except MolecularInputMissing:
                 # Only genuinely seedless prose retains description generation.
                 smiles_list = []
             if requires_parent and len(smiles_list) != 1:
                 raise ValueError('A structural modification requires one parent molecule.')
             if smiles_list:
+                intent['type'] = 'optimization'
                 intent['base_smiles'] = smiles_list[0]
         
         intent['count'] = (
@@ -555,21 +565,8 @@ class LLMMolecularGenerator(BaseMolecularTool):
             )
         )
         
-        # 提取优化目标
-        if 'drug' in query_lower or '药' in query_lower or '类药' in query_lower:
-            intent['objectives'].append('drug-like properties')
-        if 'solub' in query_lower or '溶解' in query_lower:
-            intent['objectives'].append('water solubility')
-        if 'potency' in query_lower or '活性' in query_lower:
-            intent['objectives'].append('biological activity')
-        
         return intent
 
-    @staticmethod
-    def _parse_chinese_count(text: str) -> Optional[int]:
-        """Parse common Chinese integer words used in generation requests."""
-        return parse_chinese_integer(text)
-    
     def _generate_with_llm(self, intent: Dict[str, Any]) -> List[str]:
         """使用LLM从描述生成分子"""
         from src.system.model_clients import OllamaGenerationError
@@ -603,11 +600,8 @@ class LLMMolecularGenerator(BaseMolecularTool):
 
         try:
             base_smiles = intent['base_smiles']
-            objectives = ', '.join(intent['objectives']) if intent['objectives'] else 'improve drug-likeness'
-            
             prompt = self.optimization_prompt_template.format(
                 smiles=base_smiles,
-                objectives=objectives,
                 requirements=intent.get('requirements', ''),
                 count=intent['count']
             )

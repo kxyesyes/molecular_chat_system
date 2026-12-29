@@ -15,6 +15,7 @@ try:
 except ImportError:
     RDKIT_AVAILABLE = False
 
+from src.agent.contracts.descriptor_request import descriptor_tool_hint
 from .base_tool import BaseMolecularTool
 from .molecular_input import parse_molecular_smiles
 from src.agent.property_constraints import lipinski_checks
@@ -36,34 +37,8 @@ class DrugLikenessAssessment(BaseMolecularTool):
             description="Assess drug-likeness and medicinal chemistry properties from SMILES"
         )
 
-        # 触发关键词
-        self.trigger_words = [
-            'drug-like', 'druglike', 'drug likeness', '类药', '药物相似性', '药物性质',
-            'qed', 'medicinal', 'pharmaceutical', '药用', '医药',
-            'lipinski', '利平斯基', 'rule of five', '五规则',
-            'assess', 'evaluate', 'analysis', '评估', '分析', '评价'
-        ]
-
     def should_use(self, query: str) -> bool:
-        """判断是否应该使用此工具"""
-        query_lower = query.lower()
-
-        # 检查触发词
-        has_trigger = any(word in query_lower for word in self.trigger_words)
-
-        # 提取并验证SMILES
-        try:
-            smiles_list = parse_molecular_smiles(query, self)
-        except ValueError:
-            return False
-        has_valid_smiles = len(smiles_list) > 0
-
-        result = has_trigger and has_valid_smiles
-
-        if result:
-            logger.info(f"DrugLikenessAssessment triggered: found {len(smiles_list)} valid SMILES")
-
-        return result
+        return descriptor_tool_hint(self, query)
 
     def execute(self, query: str) -> Dict[str, Any]:
         """执行类药评估"""

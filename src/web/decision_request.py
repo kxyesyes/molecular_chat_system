@@ -21,7 +21,7 @@ from src.agent.scientific_session.decision_requirements import prepare_requireme
 from src.agent.persistence.redaction import contains_secret_material
 
 
-SOCIAL_TURN = re.compile(r'\s*(?:你好|您好|谢谢|再见|hi|hello|thanks|thank\s+you)[!！。.\s]*', re.I)
+_A1_SOCIAL_TURN = re.compile(r'\s*(?:你好|您好|再见|hi|hello|谢谢|thanks|thank\s+you)[!！。.\s]*', re.I)
 _FIELDS = frozenset({'type', 'message', 'enable_tools', 'enable_rag', 'mol_count',
     'rag_count', 'temperature', 'timestamp', 'client_id', 'reference', 'selection',
     'unselected_candidate_collections'})
@@ -55,11 +55,21 @@ _METRICS = {
 }
 
 
+DOCKING_SETUP_MESSAGE = (
+    '本次未执行对接。请在“分子对接”页面提供受体 PDB 和配体，设置对接盒子的中心和大小。'
+    '仅有靶点名称还不能确定受体结构。'
+)
+
+
 class DecisionAdmissionError(ValueError):
     """Fixed public code only; never echoes user/provider/validation text."""
-    def __init__(self, code, *, question=None):
+    def __init__(self, code, *, question=None, failed_response=None):
         self.code = code
         self.question = question
+        self.failed_call = None
+        if failed_response is not None:
+            from src.agent.scientific_session.decision_policy import model_call_metadata
+            self.failed_call = model_call_metadata(failed_response)
         super().__init__(code)
 
 
@@ -170,7 +180,11 @@ def _classify(query):
             'target_database_search', 'property_calculator', 'admet_predictor',
         }), ()
     if _UNSUPPORTED.search(query) and not target_lookup_purpose:
-        raise DecisionAdmissionError('unsupported_scientific_request')
+        # This legacy profile already rejected the operation. Only its
+        # guidance varies. Pi's Web profile receives a typed routing error.
+        from src.agent.contracts.docking_intent import explicit_docking_action
+        raise DecisionAdmissionError('unsupported_scientific_request',
+            question=DOCKING_SETUP_MESSAGE if explicit_docking_action(query) else None)
     metrics = tuple(name for name, pattern in _METRICS.items() if re.search(pattern, query, re.I))
     tools = set()
     if re.search(r'性质|属性|理化|\bpropert(?:y|ies)\b', query, re.I) or metrics:
@@ -191,7 +205,7 @@ def _classify(query):
         if not target_lookup_purpose:
             _require_complete_coverage(query, tools, metrics)
         return 'scientific', frozenset(tools), metrics
-    if SOCIAL_TURN.fullmatch(query):
+    if _A1_SOCIAL_TURN.fullmatch(query):
         return 'chat', frozenset(), ()
     # A1 has no reliable general intent classifier. Unknown does not mean chat.
     raise DecisionAdmissionError('request_clarification_required')

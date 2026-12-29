@@ -121,36 +121,8 @@ class ChatHandler:
 
     @staticmethod
     def _reverse_display_count(message):
-        counts = list(re.finditer(
-            r'前\s*([0-9一二三四五六七八九十百]+)'
-            r'(?=\s*(?:个\s*)?(?:的\s*)?(?:(?:最相似的?)?(?:候选)?靶点|候选(?=及其|以及|和|[，,。！？;；]|$)|目标|排名|结果|行|名|$|[，,。！？;；]))|'
-            r'\btop\s*(one|two|three|four|five|six|seven|eight|nine|ten|[0-9]+)\b'
-            r'(?=\s*(?:targets?|candidates?|results?|ranks?|$|[,;.!?]))', message, re.I))
-        def forbidden(match):
-            prefix = re.split(r'[，,;；。.!?！？\n]|\b(?:and|but|then)\b|并且|然后|但是?',
-                              message[:match.start()], flags=re.I)[-1]
-            negated = re.search(r"不要|不用|不是|不只|不仅|别|勿|无需|\binstead\s+of\b|\b(?:not|never|don['’]t)\b", prefix, re.I)
-            postfix_negated = re.match(
-                r'\s*(?:个)?\s*(?:的\s*)?(?:最相似的?)?(?:候选)?(?:靶点)?\s*(?:不要|不用|无需|别|勿)\s*(?:列出|展示|显示)|'
-                r'\s*(?:targets?\s*)?(?:(?:are|is|should|must)\s*)?not\s+(?:be\s+)?(?:requested|wanted|shown|displayed)\b',
-                message[match.end():], re.I)
-            return bool(negated or postfix_negated)
-        counts = [match for match in counts if not forbidden(match)]
-        target_counts = [match for match in counts if re.match(
-            r'\s*(?:个\s*)?(?:的\s*)?(?:(?:最相似的?)?(?:候选)?靶点|目标|targets?)',
-            message[match.end():], re.I)]
-        if target_counts:
-            counts = target_counts
-        if len(counts) != 1:
-            return 10
-        word = ''.join(value or '' for value in counts[0].groups()).casefold()
-        names = ('一', '二', '三', '四', '五', '六', '七', '八', '九', '十')
-        english = ('one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten')
-        number = int(word) if word.isascii() and word.isdigit() else (
-            names.index(word) + 1 if word in names else english.index(word) + 1 if word in english else 0)
-        if not 1 <= number <= 10:
-            return 10
-        return number
+        from src.agent.routing.reverse_request import requested_reverse_count
+        return requested_reverse_count(message) or 10
 
     @staticmethod
     def _reverse_display_restricted(message):

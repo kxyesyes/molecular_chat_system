@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-from src.agent.contracts.docking_intent import explicit_docking_action
+from src.agent.contracts.docking_intent import needs_docking_review
 from src.agent.contracts.target_request import analyze_target_request
 from src.agent.planning.request_parsing import positive_intent_text
 from src.agent.tools.base_tool import BaseMolecularTool
@@ -64,7 +64,7 @@ def parse_target_structure_molecule_request(
         target_request = analyze_target_request(query)
         if (len(target_parts) == len(admet_matches) == len(property_matches) == 1
                 and len(target_request.targets) == 1 and not target_request.unknown
-                and not target_request.qualified and not explicit_docking_action(query)):
+                and not target_request.qualified and not needs_docking_review(query)):
             parser = BaseMolecularTool('composite_request', '')
             try:
                 admet_smiles = tuple(parse_molecular_smiles(admet_matches[0].group(1), parser))
@@ -81,7 +81,7 @@ def parse_target_structure_molecule_request(
         + admet_clause + connector + target_clause + r')[。.!！?？]?\s*', positive, re.I))
     if ((not _TARGET_LOOKUP.search(positive) and not function_admet_only)
             or not _MOLECULAR_ANALYSIS.search(positive)
-            or explicit_docking_action(query)
+            or needs_docking_review(query)
             or _FORBIDDEN_POSITIVE.search(positive)):
         return None
 

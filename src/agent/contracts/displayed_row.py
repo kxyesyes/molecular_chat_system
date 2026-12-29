@@ -14,9 +14,10 @@ _PREDICTION_ROW = re.compile(_ROW_TOKEN, re.I)
 _ROW_SUBTRACTION = re.compile(rf'(?P<left>{_ROW_TOKEN})\s*(?:减去?|[−-]|\bminus\b)\s*(?P<right>{_ROW_TOKEN})', re.I)
 _NEGATION = r'(?:不要|不用|无需|别|不)\s*(?:再)?'
 _NEGATIVE_ACTION = rf'{_NEGATION}\s*(?:预测|计算|评估|跳过|排除)'
+_ROW_LABELS = re.compile(rf'{_ROW_TOKEN}(?:\s*(?:[、,，和与及到至-]|and|to)\s*{_ROW_TOKEN})*', re.I)
 _ROW_SELECTION = re.compile(
     rf'(?P<exclude>(?:除(?:了)?|排除|跳过|{_NEGATIVE_ACTION}|\bexcept(?: for)?\b|\bexcluding\b)\s*)?'
-    rf'(?P<rows>{_ROW_TOKEN}(?:\s*(?:[、,，和与及到至-]|and|to)\s*{_ROW_TOKEN})*)'
+    rf'(?P<rows>{_ROW_LABELS.pattern})'
     rf'(?P<skip>\s*(?:也|都|先|暂时)?(?:除外|以外|之外|跳过|排除|{_NEGATIVE_ACTION}))?', re.I)
 _REMAINDER = r'(?:剩下|剩余|其余|余下|其他|其它)(?:的)?'
 _PREDICT_REMAINDER = re.compile(
@@ -63,10 +64,8 @@ def _row_selections(query):
     return matches
 
 
-def _selected_positions(match, count, ordinals=None):
-    """Resolve one complete row expression against the original display."""
-    labels = range(1, count + 1) if ordinals is None else ordinals
-    expression = match['rows']
+def _literal_positions(expression, labels):
+    """Parse a written row ID or range, without interpreting its role in a request."""
     positions = []
     end = 0
     for row in _PREDICTION_ROW.finditer(expression):
@@ -90,6 +89,21 @@ def _selected_positions(match, count, ordinals=None):
             numbers = range(numbers[0], numbers[1] + 1)
         positions.extend(numbers)
         end = row.end()
+    return positions
+
+
+def literal_row_numbers(text, count):
+    """Numbers for cross-checking model proposals, never an inclusion or exclusion decision."""
+    labels = range(1, count + 1)
+    return [n for match in _ROW_LABELS.finditer(text) for n in _literal_positions(match[0], labels)]
+
+
+def _selected_positions(match, count, ordinals=None):
+    """Resolve one complete row expression against the original display."""
+    labels = range(1, count + 1) if ordinals is None else ordinals
+    positions = _literal_positions(match['rows'], labels)
+    if 0 in positions:
+        return [0]
     if match['exclude'] or match['skip']:
         return [i for i in labels if i not in positions] or [0]
     return positions
@@ -97,6 +111,61 @@ def _selected_positions(match, count, ordinals=None):
 
 def descriptor_positions(query, count, *, ordinals=None):
     return [n for match in _row_selections(query) for n in _selected_positions(match, count, ordinals)]
+
+
+def arithmetic_positions(query, count):
+    """Keep separately written operands distinct from a range selecting tool inputs."""
+    matches = _row_selections(query)
+    if any(match['exclude'] or match['skip'] for match in matches):
+        raise ValueError('ambiguous_arithmetic_operands')
+    return tuple(i for match in matches for row in _PREDICTION_ROW.finditer(match['rows'])
+                 for i in descriptor_positions(row[0], count))
+
+
+def row_reference_spans(query, count):
+    """Pair each row selection with the text up to the next selection."""
+    selections = list(_row_selections(query))
+    for index, match in enumerate(selections):
+        end = selections[index + 1].start() if index + 1 < len(selections) else len(query)
+        yield _selected_positions(match, count, None), query[match.end():end]
+
+
+def literal_row_list(value, count):
+    """Only accept a complete, positive selection, never part of a longer request."""
+    if value in ('前两个', '前两种', '前两行'):
+        return [1, 2]
+    match = _ROW_SELECTION.fullmatch(value)
+    if match and not match['exclude'] and not match['skip']:
+        return _selected_positions(match, count)
+    # The general selector represents positions from the end as 倒数第N.
+    if '最后一' in value:
+        parts = re.split(r'\s*[和与、]\s*', value)
+        if all(re.fullmatch(rf'(?:第{ORDINAL}|最后一){_ROW_UNIT}', p) for p in parts):
+            return [displayed_row_position(p, count=count) for p in parts]
+    return None
+
+
+def literal_ordinal(value):
+    """Return an absolute ID for a single quoted ordinal, independent of table size."""
+    word = value.strip().casefold()
+    if word in _EN_ORDINALS:
+        return _EN_ORDINALS.index(word) + 1
+    if _PREDICTION_ROW.fullmatch(word) and not word.startswith('倒数'):
+        labels = re.findall(ORDINAL, word)
+        if len(labels) == 1:
+            return ordinal_number(labels[0])
+        if match := re.search(_EN_ORDINAL, word, re.I):
+            return _EN_ORDINALS.index(match[0]) + 1
+    return None
+
+
+def literal_row_position(value, count):
+    """Accept a standalone table key without interpreting the surrounding conversation."""
+    if re.fullmatch(ORDINAL, value):
+        return ordinal_number(value)
+    if _PREDICTION_ROW.fullmatch(value):
+        positions = literal_row_numbers(value, count)
+        return positions[0] if len(positions) == 1 else 0
 
 
 def separate_row_subtraction(query, count):
@@ -131,6 +200,11 @@ def prediction_operation_text(query):
     return query
 
 
+def references_previous_rows(query):
+    """A reference to an older table cannot inherit the current literal list."""
+    return bool(re.search(r'上一批|上次|上表(?!现)|前面那|之前的|\bprevious\b', query, re.I))
+
+
 def prediction_list_indices(query, smiles):
     """Resolve an ordinal subject following a complete list of validated structures."""
     matches = _row_selections(query)
@@ -144,7 +218,7 @@ def prediction_list_indices(query, smiles):
     # operand cannot inherit the numbering of the literal list in this turn.
     if (len(matches) != 1 or not re.search(listing + r'[\s,，;；:：。]*(?:(?:中|里|的|请|仅|只|帮我|看|预测|分析|评估|对比|比较|对|从|'
                       r'can|will|does|would|only|please|predict|compare|for)\s*)*$', lead, re.I)
-            or re.search(r'上一批|上次|上表(?!现)|前面那|之前的|\bprevious\b', query, re.I)
+            or references_previous_rows(query)
             or not (selection['exclude'] or selection['skip']) and re.search(
                 r'(?:其[他它余]|另[一外])(?:的|个|种|分子|候选)|\b(?:other|remaining)\b', query, re.I)):
         raise ValueError('prediction_row_clarification_required')

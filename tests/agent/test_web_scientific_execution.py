@@ -13,7 +13,8 @@ from src.agent.tools.property_calculator import PropertyCalculator
 from test_admet_ai_integration import FakeBackend
 from test_web_decision_runtime import ActualSocket, actual_app, cookie_for, result_of
 from pi_web_support import PlannedWebModel, WebSocket, make_web_handler, run_web_turn
-from src.web.decision_runtime import _Sender, _Turn, _resumable_scientific_clarification
+from src.web.decision_runtime import _Sender, _Turn
+from src.web.default_tool_selection import missing_subject_offer
 from src.web.scientific_obligations import ScientificObligationCompiler
 
 
@@ -360,8 +361,7 @@ def test_target_resolution_ranking_does_not_claim_complete_corpus(tmp_path, trun
         handler.agent_system.tool_registry.close()
 
 
-def test_property_comparison_explains_oral_absorption_limits(web_handler):
-    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'oral_comparison', 'question': [2]}
+def test_property_comparison_explains_oral_absorption_limits(web_handler, oral_review):
     query = ('比较阿司匹林（CC(=O)Oc1ccccc1C(=O)O）和布洛芬（CC(C)Cc1ccc(C(C)C(=O)O)cc1）'
              '的 logP 与 TPSA，并解释这些差异对口服吸收的意义。')
     _, frames = run_web_turn(web_handler, query)
@@ -934,8 +934,12 @@ def test_name_warning_does_not_mark_completed_explanation_as_partial(web_handler
     assert '结果解释' in result['display_answer']
 
 
-def test_descriptor_significance_keeps_calculation_and_explanation(web_handler, monkeypatch):
-    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'descriptor_significance', 'question': [2]}
+@pytest.mark.parametrize('focus', [None, 'logp'])
+def test_descriptor_significance_keeps_calculation_and_explanation(web_handler, monkeypatch, focus):
+    web_handler.model.independent_work = [1]
+    web_handler.model.consultation = dict(intent='descriptor_concept', calculation=[1], interpretations=['design'],
+                                          focus_metric=focus)
+    web_handler.model.calculation_scope = dict(prerequisites=[], discussion_roles={'2': 'design'})
     async def explanation(*args, **kwargs):
         return 'logP 描述分子的亲脂性，可用于药物设计中的初步筛选。'
 
@@ -947,18 +951,26 @@ def test_descriptor_significance_keeps_calculation_and_explanation(web_handler, 
     assert 'CCO' in result['display_answer'] and '结果解释' in result['display_answer']
 
 
-@pytest.mark.parametrize('question,positions', [
-    ('做初筛时，这个数究竟能告诉我什么？', [2, 3]),
-    ('How should I use this number in an initial screen?', [2]),
-    ('做 ADMET 初筛时，这个数能告诉我什么？', [2, 3]),
+@pytest.mark.parametrize('question', [
+    '做初筛时，这个数究竟能告诉我什么？',
+    'How should I use this number in an initial screen?',
+    '做 ADMET 初筛时，这个数能告诉我什么？',
 ])
-def test_property_interpretation_uses_the_original_question_and_one_result(web_handler, monkeypatch, question, positions):
-    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'interpret': 'descriptor_significance', 'question': positions}
+def test_property_interpretation_uses_the_original_question_and_one_result(web_handler, monkeypatch, question):
+    web_handler.model.independent_work = [1]
+    web_handler.model.consultation = dict(intent='descriptor_concept', calculation=[1], interpretations=['design'])
+    from src.agent.planning.request_parsing import request_clauses
+    explanation = list(range(2, 2 + len(request_clauses(question))))
+    web_handler.model.calculation_scope = dict(prerequisites=[], discussion_roles=_one_question(explanation, 'design'))
+    web_handler.model.profile_reply = ToolDecision(
+        version='1', action='tool', tool_name='property_calculator', purpose='Explain only the calculated field',
+        arguments=dict(subject_ids=['smiles:1'], metrics=['logp'],
+                       interpretation=dict(clauses=explanation, interpretations=['design'])))
     seen = []
-    async def explain(model, prompt, **kwargs):
+    async def explain(prompt, **kwargs):
         seen.append(prompt)
         return '计算的亲脂性可以辅助初筛，但不能确定药效。'
-    monkeypatch.setattr('src.web.models.generate_for_chat', explain)
+    monkeypatch.setattr(web_handler.decision_runtime.application.model, 'generate', explain)
     complete, _ = run_web_turn(web_handler, '计算 CCO 的 logP。' + question, result_format='summary_details_v1')
     assert complete['status'] == 'completed' and '可以辅助初筛' in complete['content']
     assert len(seen) == 1 and question in seen[0] and 'logp' in seen[0]
@@ -968,10 +980,12 @@ def test_property_interpretation_uses_the_original_question_and_one_result(web_h
 
 def test_requested_origin_cannot_complete_a_missing_interpretation(web_handler, monkeypatch):
     from unittest.mock import AsyncMock
-    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'origin': 2,
-        'interpret': 'descriptor_significance', 'question': [3]}
+    web_handler.model.independent_work = [1]
+    web_handler.model.consultation = dict(intent='descriptor_concept', calculation=[1],
+                                          interpretations=['origin', 'design'])
+    web_handler.model.calculation_scope = dict(prerequisites=[], discussion_roles={'2': 'origin', '3': 'design'})
     explain = AsyncMock(side_effect=RuntimeError('unavailable'))
-    monkeypatch.setattr('src.web.models.generate_for_chat', explain)
+    monkeypatch.setattr(web_handler.decision_runtime.application.model, 'generate', explain)
     complete, _ = run_web_turn(web_handler, '计算 CCO 的 logP。这个数怎么来的？它对初筛有什么参考价值？',
                                result_format='summary_details_v1')
     assert complete['status'] == 'partial' and '非实测' in complete['content']
@@ -986,23 +1000,60 @@ def test_requested_origin_cannot_complete_a_missing_interpretation(web_handler, 
     ('请重新计算 CCN 的 logP。', None),
 ])
 def test_interpretation_cannot_hide_an_additional_operation(web_handler, additional, other_tool):
-    web_handler.model.property_delivery = {'work': [1], 'fields': {},
-        'interpret': 'oral_significance', 'question': [2, 3]}
+    web_handler.model.independent_work = [1]
+    web_handler.model.consultation = dict(intent='descriptor_concept', calculation=[1], interpretations=['oral'])
+    if other_tool:
+        # The second operation has its own literal input only in the absorption request.
+        positions = {'property_calculator': [1], other_tool: [2 if other_tool == 'admet_predictor' else 1]}
+        explanation = dict(clauses=[2], interpretations=['design'])
+        web_handler.model.profile_reply = ToolDecision(
+            version='1', action='tool', tool_name='plan_goal', purpose='Keep both independent obligations',
+            arguments=dict(assignments={name: [f'smiles:{i}' for i in ids] for name, ids in positions.items()},
+                           interpretation=explanation))
+        web_handler.model.profile_work = dict(prerequisites=[], calculation=[1, 3], assignments=positions,
+                                              interpretation=dict(clauses=[2], interpretations=['design']))
+
     complete, _ = run_web_turn(web_handler, '计算 CCO 的 logP。这对初筛有什么参考价值？' + additional)
     runs = web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
     if other_tool:
         assert complete['status'] == 'partial'
         assert [(r['tool_name'], r['status']) for r in runs] == [
             ('property_calculator', 'succeeded'), (other_tool, 'unavailable')]
-        assert not any('Review the complete descriptor request' in m[0]['content'] for m in web_handler.model.messages)
+        assert [row['smiles'] for row in runs[0]['output']['data']] == ['CCO']
+        reviews = [json.loads(m[-1]['content']) for m in web_handler.model.messages
+                   if 'Task: review_profile_work' in m[0]['content']]
+        assert len(reviews) == 1 and ''.join(reviews[0]['clauses'].values()).endswith(additional)
+        assert not {'assignments', 'interpretation'}.intersection(reviews[0])
+        assert not any('review_descriptor_work' in m[0]['content'] for m in web_handler.model.messages)
     else:
         assert complete['status'] == 'rejected' and not runs
 
 
 def test_descriptor_significance_does_not_hide_unknown_metric(web_handler):
-    _, frames = run_web_turn(web_handler, '计算 CCO 的 logP 和 FooMetric，并解释这个数值对药物设计的意义。')
+    from src.agent.decision_transport import DecisionResponse
+    query = '计算 CCO 的 logP 和 FooMetric，并解释这个数值对药物设计的意义。'
+    offers = []
+
+    decide = web_handler.model.decide
+
+    async def omit_field(messages, **kwargs):
+        if 'Task: review_execution_scope.' in messages[0]['content']:
+            assert json.loads(messages[-1]['content'])['original_message'] == query
+            return await decide(messages, **kwargs)
+        request = json.loads(messages[-1]['content'])
+        assert ''.join(request['clauses'].values()) == query
+        offers.append(request['subjects'])
+        decision = ToolDecision(version='1', action='tool', tool_name='property_calculator',
+            arguments=dict(subject_ids=['smiles:1'], metrics=['logp'], background_clauses=[2]),
+            purpose='Attempt only the known column')
+        return DecisionResponse(decision, None, 'omitted-column', {})
+
+    web_handler.model.decide = omit_field
+    _, frames = run_web_turn(web_handler, query)
     result = result_of(frames)
+    assert offers == [{'smiles:1': 'CCO'}]
     assert result['status'] == 'rejected' and result['tool_result_sequence'] == []
+    assert not web_handler.agent_system.state_store.get_tool_executions(result['trace_id'])
 
 
 def test_property_comparison_identifies_computed_values(web_handler):
@@ -1018,32 +1069,41 @@ def test_property_comparison_identifies_computed_values(web_handler):
 
 
 def test_property_experiment_origin_and_followup_reuse_actual_evidence(web_handler):
-    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'origin': 2}
+    web_handler.model.independent_work = [1]
+    web_handler.model.consultation = dict(intent='descriptor_concept', calculation=[1], interpretations=['origin'])
+    web_handler.model.calculation_scope = dict(prerequisites=[], discussion_roles={'2': 'origin'})
     history = []
     session = 'property-origin-followup'
     first, _ = run_web_turn(web_handler,
         '请计算 SMILES: CC(=O)Oc1ccccc1C(=O)O 的分子量和 LogP，并说明这些数值是否来自实验测量。',
         history=history, session=session)
     assert '计算' in first['content'] and '非实测' in first['content']
+    from tests.agent.test_result_readback import ReadModel, origin
+    web_handler.model.decide = ReadModel(origin()).decide
     followup, frames = run_web_turn(web_handler,
         '刚才的 LogP 是实验测得的吗？这两个数值是怎么得到的？', history=history, session=session)
-    assert all(term in followup['content'] for term in ('1.31', '180.16', 'RDKit', '实验'))
+    assert all(term in followup['content'] for term in ('1.31', '180.16', 'RDKit', '实验')), followup['content']
     assert not result_of(frames)['tool_result_sequence']
 
 
-@pytest.mark.parametrize('question, origin', [
-    ('请计算 SMILES: CCO 的分子量和 LogP。顺带说下，这两个数是仪器量的还是结构算的？', 3),
-    ('请计算 SMILES: CCO 的分子量和 LogP。And how did you obtain those figures?', 2),
-    ('请计算 SMILES: CCO 的分子量和 LogP。表中的分子量是怎么来的？', 2),
+@pytest.mark.parametrize('question', [
+    '请计算 SMILES: CCO 的分子量和 LogP。顺带说下，这两个数是仪器量的还是结构算的？',
+    '请计算 SMILES: CCO 的分子量和 LogP。And how did you obtain those figures?',
+    '请计算 SMILES: CCO 的分子量和 LogP。表中的分子量是怎么来的？',
 ])
-def test_first_descriptor_calculation_delivers_requested_origin_from_one_execution(web_handler, question, origin):
-    web_handler.model.property_delivery = {'work': [1], 'fields': {}, 'origin': origin}
+def test_first_descriptor_calculation_delivers_requested_origin_from_one_execution(web_handler, question):
+    web_handler.model.independent_work = [1]
+    web_handler.model.consultation = dict(intent='descriptor_concept', calculation=[1], interpretations=['origin'])
+    from src.agent.planning.request_parsing import request_clauses
+    clauses = request_clauses(question)
+    web_handler.model.calculation_scope = dict(
+        prerequisites=[], discussion_roles=_one_question(range(2, len(clauses) + 1), 'origin'))
     complete, _ = run_web_turn(web_handler, question, result_format='summary_details_v1')
     assert complete['status'] == 'completed' and '46.07' in complete['content']
     assert '结构计算' in complete['content'] and '非实测' in complete['content']
     run, = web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
     assert run['tool_name'] == 'property_calculator' and run['output']['data'][0]['smiles'] == 'CCO'
-    assert sum('Review the complete descriptor request' in messages[0]['content']
+    assert sum('review_consultation' in messages[0]['content'] or 'review_descriptor_display' in messages[0]['content']
                for messages in web_handler.model.messages) == 1
 
 
@@ -1057,12 +1117,13 @@ def test_known_output_format_does_not_need_a_delivery_review(web_handler):
 
 @pytest.mark.parametrize('second_clause,proposal', [
     ('它是怎么算出来的？', {}),
-    ('它是怎么算出来的？', {'work': [1], 'fields': {}, 'origin': 1}),
-    ('请对 CCN 重新计算分子量。', {'work': [1], 'fields': {}, 'origin': 2}),
-    ('请再算一次分子量。', {'work': [1], 'fields': {}, 'origin': 2}),
+    ('它是怎么算出来的？', dict(intent='descriptor_concept', calculation=[2], interpretations=['origin'])),
+    ('请对 CCN 重新计算分子量。', dict(intent='descriptor_concept', calculation=[1], interpretations=['origin'])),
+    ('请再算一次分子量。', dict(intent='descriptor_concept', calculation=[1], interpretations=['origin'])),
 ])
 def test_unbound_origin_review_cannot_start_a_calculation(web_handler, second_clause, proposal):
-    web_handler.model.property_delivery = proposal
+    web_handler.model.independent_work = [1]
+    web_handler.model.consultation = proposal
     complete, _ = run_web_turn(web_handler, '请计算 CCO 的分子量。' + second_clause)
     assert complete['status'] != 'completed'
     assert not web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
@@ -1101,10 +1162,12 @@ def test_salt_property_origin_and_followup_use_whole_input(web_handler):
         history=history, session=session)
     assert '67.52' in first['content'] and '-4.138' in first['content']
     assert '完整' in first['content'] and '游离碱' in first['content']
+    from tests.agent.test_result_readback import ReadModel, origin
+    web_handler.model.decide = ReadModel(origin('structure_scope')).decide
     followup, frames = run_web_turn(web_handler,
         '刚才的分子量包含氯离子吗？这个 LogP 能否直接作为游离碱的实验分配系数？',
         history=history, session=session)
-    assert all(term in followup['content'] for term in ('氯离子', '67.52', '-4.138', '不能', '实验'))
+    assert all(term in followup['content'] for term in ('氯离子', '67.52', '-4.138', '不能', '实验')), followup['content']
     assert not result_of(frames)['tool_result_sequence']
 
 
@@ -1914,11 +1977,15 @@ def test_browser_cannot_enable_missing_structure_admission(web_handler, query):
     'Calculate the logP of this molecule. It is aspirin.',
     '预测该分子的 ADMET 特征，结构是阿司匹林。',
     '只计算阿司匹林的分子量和 logP，不要预测 ADMET。',
-    '只计算分子量和 logP，不要预测 ADMET。另查找靶点。',
+    '计算 LogP 并预测阿司匹林的 DILI',
+    '计算这个分子的 LogP，并预测阿司匹林的 DILI',
 ])
-def test_bare_subject_clarification_requires_the_entire_generic_request(query):
-    plan = ScientificObligationCompiler().compile(query)
-    assert not _resumable_scientific_clarification(plan)
+def test_bare_subject_clarification_requires_the_entire_generic_request(web_handler, query):
+    _review_missing_subject(web_handler, dict(route='other'), source_query=query)
+    _, frames = run_web_turn(web_handler, query)
+    result = result_of(frames)
+    assert not result['metadata'].get('continuation_id')
+    assert not result['tool_result_sequence']
 
 
 @pytest.mark.parametrize('query', [
@@ -1927,8 +1994,8 @@ def test_bare_subject_clarification_requires_the_entire_generic_request(query):
 ])
 def test_missing_molecule_preserves_a_second_reviewed_action(query):
     compiler = ScientificObligationCompiler()
-    assert _resumable_scientific_clarification(compiler.compile(query))
-    assert set(compiler.clarification_tools(query)) == {'property_calculator', 'admet_predictor'}
+    offer = missing_subject_offer(query, compiler.compile(query))
+    assert offer.tools == compiler.clarification_tools(query) == ('property_calculator', 'admet_predictor')
 
 
 @pytest.mark.parametrize('query', [
@@ -2660,3 +2727,144 @@ def test_admet_only_excluding_explanation_runs_no_extra_tools(admet_web_handler,
         assert result['status'] != 'completed'
     else:
         assert result['status'] == 'completed'
+
+
+@pytest.fixture
+def oral_review(web_handler, monkeypatch):
+    from src.agent.contracts.decision import ToolDecision
+    web_handler.model.profile_reply = ToolDecision(version='1', action='tool', tool_name='property_calculator',
+        arguments=dict(subject_ids=['smiles:1', 'smiles:2'], metrics=['logp', 'tpsa'],
+                       interpretation=dict(clauses=[2], interpretations=['oral'])),
+        purpose='Explain both columns without predicting absorption')
+    web_handler.model.independent_work = [1]
+    web_handler.model.consultation = dict(intent='descriptor_concept', calculation=[1], interpretations=['oral'])
+    web_handler.model.calculation_scope = dict(prerequisites=[], discussion_roles={'2': 'oral'})
+
+    async def explain(prompt, **kwargs):
+        return 'LogP 描述中性分子的亲脂性。'
+
+    monkeypatch.setattr(web_handler.decision_runtime.application.model, 'generate', explain)
+    return web_handler.model.consultation
+
+
+def _one_question(ids, role):
+    """A lead-in and its question count as one goal, including in the reversed order tests."""
+    *context, question = ids
+    return {**{str(i): {'context_for': question} for i in context}, str(question): role}
+
+
+def _review_missing_subject(handler, decision, *, source_query=None):
+    from tests.agent.test_result_readback import ReadModel
+
+    review = ReadModel(decision)
+    regular = handler.model.decide
+
+    async def decide(messages, **kwargs):
+        if source_query and 'knowledge_request' in messages[0]['content']:
+            assert json.loads(messages[-1]['content']) == {'knowledge_request': source_query}
+            return await ReadModel(dict(route='clarify')).decide(messages, **kwargs)
+        if 'review_missing_subject' in messages[0]['content']:
+            return await review.decide(messages, **kwargs)
+        return await regular(messages, **kwargs)
+
+    handler.model.decide = decide
+    return review
+
+
+@pytest.mark.parametrize('query,ids,kind,confirmed,smiles', [
+    ('计算 CCO 的 logP，如果用在药物设计中，这个值有什么意义？', [1], 'design', [1], ['CCO']),
+    ('如果用在药物设计中，这个值有什么意义？请计算 CCO 的 logP。', [3], 'design', [3], ['CCO']),
+    ('计算 CCO 的 logP，假设用来初筛口服药，该怎么理解这个数？', [1], 'oral', [1], ['CCO']),
+    ('比较 CCO 和 CCN 的分子量和 logP；如果用来初筛口服药，这些数怎么理解？',
+     [1], 'oral', [1], ['CCO', 'CCN']),
+    ('计算 CCO 的 logP。如果实验通过才需要这项计算，用于口服早筛。', [1], 'oral', [], []),
+    ('计算 CCO 的 logP。实验通过才需要这项计算，用于口服早筛。', [1], 'oral', [], []),
+    ('计算 CCO 的 logP。它和实验值有什么区别？', [1], 'origin', [2], []),
+])
+def test_interpretation_requires_independent_work_scope(web_handler, oral_review, query, ids, kind, confirmed, smiles):
+    oral_review.update(calculation=ids, interpretations=[kind])
+    web_handler.model.independent_work = confirmed
+    from src.agent.planning.request_parsing import request_clauses
+    if confirmed:
+        roles = _one_question([i for i in range(1, len(request_clauses(query)) + 1) if i not in confirmed], kind)
+        web_handler.model.calculation_scope = dict(prerequisites=[], discussion_roles=roles)
+    answer, frames = run_web_turn(web_handler, query)
+    result = result_of(frames)
+    executions = web_handler.agent_system.state_store.get_tool_executions(result['trace_id'])
+    assert [item['tool_name'] for item in executions] == ['property_calculator'] * bool(smiles), answer
+    if smiles:
+        assert result['status'] == 'completed', answer
+        step, = result['tool_result_sequence']
+        assert [row['smiles'] for row in step['data']] == smiles
+    else:
+        assert not result['tool_result_sequence']
+    checks = [json.loads(m[-1]['content']) for m in web_handler.model.messages
+              if 'review_descriptor_work' in m[0]['content']]
+    check, = checks
+    assert ''.join(check['clauses'].values()) == query
+    assert 'calculation' not in check and 'interpretations' not in check
+
+
+@pytest.mark.parametrize('tail,roles,accepted', [
+    ('请再算一遍。', None, False),
+    ('Run the calculation again.', {'2': 'work'}, False),
+    ('请问这些数字来自哪里？', {'1': 'origin'}, False),
+    ('请问这些数字来自哪里？', {'2': 'design'}, False),
+    ('请问这些数字来自哪里？', {'2': 'origin'}, True),
+    ('Were these figures obtained experimentally?', {'2': 'origin'}, True),
+])
+def test_origin_requires_independent_clause_binding(web_handler, tail, roles, accepted):
+    query = '计算 CCN 的分子量。' + tail
+    model = web_handler.model
+    model.consultation = dict(intent='descriptor_concept', calculation=[1], interpretations=['origin'])
+    model.independent_work = [1]
+    if roles is not None:
+        model.calculation_scope = dict(prerequisites=[], discussion_roles=roles)
+    answer, frames = run_web_turn(web_handler, query)
+    requests = [json.loads(m[-1]['content']) for m in model.messages
+                if 'review_descriptor_work' in m[0]['content']]
+    assert len(requests) == 1 and ''.join(requests[0]['clauses'].values()) == query
+    assert not {'discussion_roles', 'calculation', 'interpretations'}.intersection(requests[0])
+    runs = web_handler.agent_system.state_store.get_tool_executions(web_handler.web_turns[-1].trace_id)
+    if accepted:
+        assert answer['status'] == 'completed' and '45.08' in answer['content'] and '非实测' in answer['content']
+        run, = runs
+        assert run['tool_name'] == 'property_calculator'
+        assert [row['smiles'] for row in run['output']['data']] == ['CCN']
+    else:
+        assert answer['status'] == 'rejected' and not runs
+        assert not any(f.get('tool_result_sequence') for f in frames)
+
+
+@pytest.mark.parametrize('quality,provenance', [
+    ({'evidence_id': ''}, {}), ({'validated': False}, {}), ({'demo_mode': True}, {}),
+    ({}, {'demo_mode': True}), ({}, {'fallback_used': True}), ({}, {'output_digest': 'wrong'}),
+])
+def test_pi_design_scope_requires_every_descriptor_receipt(quality, provenance):
+    from dataclasses import replace
+    from src.agent.contracts.result import AgentResult, RunOutcome
+    from src.system.scientific_contracts import ToolProvenance, ToolResult
+    from src.web.compound_descriptor_goal import interpret_descriptors
+
+    receipt = ToolResult.success_result('property_calculator',
+        data=[{'smiles': 'CCO', 'properties': {'molecular_weight': 46.07}}],
+        quality={'validated': True, 'evidence_id': 'observation'},
+        provenance=ToolProvenance('property_calculator', input_digest='input'))
+    other = replace(receipt, quality={**receipt.quality, **quality},
+                    provenance=replace(receipt.provenance, **provenance))
+    result = AgentResult('trace', True, '', outcome=RunOutcome.COMPLETED, tool_results=[receipt, other])
+    view = interpret_descriptors(result, {'final_answer': '既有结果'}, ('origin', 'design_scope'), None)
+    assert view['status'] == 'partial'
+    assert '既有结果' in view['final_answer'] and '未能核实' in view['final_answer']
+    assert '非实测' not in view['final_answer'] and '位点' not in view['final_answer']
+
+
+def test_reviewed_tool_exclusion_cannot_freeze_an_incomplete_multi_action_request(web_handler):
+    _review_missing_subject(web_handler, dict(route='other'))
+    web_handler.model.exclusion_reply = {'other_tools': [2]}
+    _, frames = run_web_turn(web_handler, '只计算分子量和 logP，不要预测 ADMET。另查找靶点。')
+    assert any('review_profile_exclusions' in m[0]['content'] for m in web_handler.model.messages)
+    result = result_of(frames)
+    assert not result['metadata'].get('continuation_id')
+    assert not result['tool_result_sequence']
+    assert not web_handler.agent_system.state_store.get_tool_executions(result['trace_id'])

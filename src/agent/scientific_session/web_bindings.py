@@ -54,21 +54,9 @@ def _initial_key(record):
     return _digest({'kind': 'web-preparation-input', 'record_sha256': _digest(record, _RECORD_LIMIT)})
 
 
-def _clarification_molecules(query, original, tools, *, molecular_input):
-    """Closed additive reply grammar; changed requirements require a new run.
-
-    A checksum authenticates text, not its meaning. Do not strip arbitrary
-    prose and then reuse the old plan: that could discard a cancellation or a
-    new constraint. Only exact acknowledgements, complete structures and an
-    activity target field are additive inputs to this immutable plan.
-    """
-    if query == original or not tools:
-        return query
-    from src.agent.tools.base_tool import BaseMolecularTool
-    from src.agent.tools.molecular_input import _MARKER, _unquote, parse_molecular_smiles
-    from src.activity.family_contract import resolve_activity_family
-    acknowledgements = {'继续', '请继续', '确认', '好的', 'continue', 'proceed', 'ok', 'yes'}
-    operations = {
+def _legacy_acknowledgements(tools):
+    """Reproduce already recorded pre-review inputs. Never interpret a new reply here."""
+    labels = {
         'property_calculator': ('计算理化性质', '计算性质'),
         'drug_likeness_assessment': ('评估类药性',),
         'activity_predictor': ('预测活性',),
@@ -79,15 +67,30 @@ def _clarification_molecules(query, original, tools, *, molecular_input):
         'target_database_search': ('查找结构',),
         'reverse_target_predictor': ('反向寻靶',),
     }
-    for name in tools:
-        acknowledgements.update('继续' + op for op in operations.get(name, ()))
+    return {'继续', '请继续', '确认', '好的', 'continue', 'proceed', 'ok', 'yes'} | {
+        '继续' + label for name in tools for label in labels.get(name, ())}
+
+
+def _clarification_molecules(query, original, tools, *, molecular_input, historical=False):
+    """Closed additive reply grammar; changed requirements require a new run.
+
+    A checksum authenticates text, not its meaning. Do not strip arbitrary
+    prose and then reuse the old plan: that could discard a cancellation or a
+    new constraint. Only exact acknowledgements, complete structures and an
+    activity target field are additive inputs to this immutable plan.
+    """
+    if historical and query == original or not tools:
+        return query
+    from src.agent.tools.base_tool import BaseMolecularTool
+    from src.agent.tools.molecular_input import _MARKER, _unquote, parse_molecular_smiles
+    from src.activity.family_contract import resolve_activity_family
     parser = BaseMolecularTool('web-clarification', '')
     molecules = []
     clauses = [part.strip() for part in re.split(r'[;；\r\n]', query) if part.strip()]
     if not clauses:
         raise DecisionBoundaryError('web_clarification_changes_request')
     for clause in clauses:
-        if clause.casefold().rstrip('。!！') in acknowledgements:
+        if historical and clause.casefold().rstrip('。!！') in _legacy_acknowledgements(tools):
             continue
         if 'activity_predictor' in tools:
             from src.agent.tools.activity_input import _SPECIES_DECLARATION, requested_activity_species
@@ -127,6 +130,44 @@ def _clarification_molecules(query, original, tools, *, molecular_input):
     return ';'.join('SMILES: ' + value for value in molecules) or None
 
 
+def bind_web_activity_input(original, queries, resolved):
+    """Apply the same user-authored target and species to goal and chat predictions."""
+    from .decision_inputs import activity_input_target
+    from src.agent.tools.activity_input import requested_activity_species
+
+    target = activity_input_target(SimpleNamespace(context=original, input_queries=queries))
+    if target is not None:
+        resolved = ({**resolved, 'target': target} if type(resolved) is dict
+                    else {'query': resolved, 'target': target})
+    try:
+        species = {value for query in queries if (value := requested_activity_species(query)) is not None}
+    except ValueError:
+        raise DecisionBoundaryError('web_clarification_changes_request') from None
+    if len(species) > 1:
+        raise DecisionBoundaryError('web_clarification_changes_request')
+    if species:
+        model_request = dict(resolved.get('model_request') or {})
+        value = next(iter(species))
+        if 'species' in model_request and model_request['species'] != value:
+            raise DecisionBoundaryError('web_clarification_changes_request')
+        model_request['species'] = value
+        resolved = {**resolved, 'model_request': model_request}
+    return resolved
+
+
+def row_activity_input(context):
+    """Reconstruct a table input from the sealed selection, never from model-generated text."""
+    from src.agent.contracts.table_reference import authorized_row_task
+
+    meta = context.metadata
+    selected = meta.get('selected_prediction')
+    if (authorized_row_task(selected, meta.get('row_authority')) != context.query
+            or selected.get('tool') != 'activity_predictor'):
+        raise DecisionBoundaryError('invalid_row_prediction')
+    inputs = dict(query=context.query, smiles=selected['smiles'])
+    return bind_web_activity_input(context, [context.query], inputs)
+
+
 class WebBindingResolver:
     def __init__(self, *, session, requirements, original_context, adapters, input_journal=None):
         if type(session) is not WorkflowRunSession or not session.dynamic:
@@ -149,6 +190,7 @@ class WebBindingResolver:
             request_kind='scientific' if parsed.steps else 'chat', allowed_tools=set(adapters), required_tools=())
         self.requirements_sha256 = _digest(self.requirements.model_dump(mode='json'))
         self._records, self._issued = {}, set()
+        self._reviewed_replies = {}
         self._check_owner()
 
     def _check_owner(self):
@@ -159,17 +201,35 @@ class WebBindingResolver:
         if _digest(checked.model_dump(mode='json')) != self.requirements_sha256:
             raise DecisionBoundaryError(_ERROR)
         for turn in range(1, self._input_journal.head_turn + 1):
-            self._reply_molecules(self._input_journal.context(turn).query)
+            self._bound_reply(turn)
 
-    def _reply_molecules(self, query):
+    def _bound_reply(self, turn):
+        # Cache only the immutable field projection in this resolver. Authority,
+        # source ownership and evidence are checked on every lookup as before.
+        journal = self._input_journal
+        scope = journal.resume_scope(turn)
+        if scope is None:
+            return self._reply_molecules(journal.context(turn).query, historical=True)
+        identity = (self.requirements_sha256, journal.prefix_digest(turn))
+        checked = self._reviewed_replies.get(turn)
+        if checked is None or checked[0] != identity:
+            text = self._reply_molecules(journal.context(turn).query, resume=scope)
+            checked = self._reviewed_replies[turn] = (identity, text)
+        return checked[1]
+
+    def _reply_molecules(self, query, *, resume=None, historical=False, proposal=False):
         steps = self.requirements.steps
         # Only a direct molecular-input action can consume an added structure.
         # Generated-candidate dependants must not silently ignore a new seed.
         molecular_input = any(step.tool_name in {'property_calculator', 'drug_likeness_assessment',
             'admet_predictor', 'activity_predictor', 'reverse_target_predictor'}
             and step.input_binding is None and step.input_from is None for step in steps)
+        if resume is not None:
+            from .web_resume import bind_resume
+            return bind_resume(resume, query, self.requirements, molecular_input=molecular_input,
+                               proposal=proposal)
         return _clarification_molecules(query, self._input_journal.context(0).query,
-            {step.tool_name for step in steps}, molecular_input=molecular_input)
+            {step.tool_name for step in steps}, molecular_input=molecular_input, historical=historical)
 
     def _steps(self):
         return {step.name: step for step in workflow_steps(self.requirements)}
@@ -210,17 +270,43 @@ class WebBindingResolver:
             return original  # Retrieval text is not an asserted molecular batch.
 
         def subject_context(context):
+            if context is original and 'row_authority' in context.metadata:
+                # Validate the sealed source before comparing identities with
+                # later replies. Never parse free prose as a second tool input.
+                from src.agent.contracts.table_reference import authorized_row_task
+                selected = context.metadata.get('selected_prediction')
+                try:
+                    task = authorized_row_task(selected, context.metadata['row_authority'])
+                except ValueError:
+                    raise DecisionBoundaryError(_ERROR) from None
+                if task != context.query or tools != {selected['tool']} or context.resolved_molecule:
+                    raise DecisionBoundaryError(_ERROR)
+                return replace(context, query='SMILES: ' + selected['smiles'][0])
+            # Only a sealed original decision may disambiguate I. Rebuild it
+            # from the original question, never from a later clarification.
+            from .web_requirements import SCOPED_PREDICTORS, reviewed_prediction_text
+            if context is original and len(tools) == 1 and tools <= SCOPED_PREDICTORS:
+                text = reviewed_prediction_text(context)
+                if text != context.query:
+                    return replace(context, query=text)
+            report = context.metadata.get('reviewed_evaluation') or context.metadata.get('reviewed_comparison')
+            if context is original and report and not context.resolved_molecule:
+                from src.agent.planning.evaluation_request import reviewed_report_text
+                text = reviewed_report_text(context.query, report, tools)
+                if text != context.query:
+                    return replace(context, query=text)
             if tools == {'reverse_target_predictor'}:
                 from src.agent.routing.reverse_request import reverse_molecular_input_query
                 return replace(context, query=reverse_molecular_input_query(context.query))
-            if 'llm_molecular_generator' not in tools:
-                return context
-            # "Is" can resemble a structure lexeme to the analysis parser.
-            # Strip only this complete generation prelude for subject detection;
-            # the original prompt, explicit fields and all suffixes stay intact.
-            query = re.sub(r'^\s*(?:is\s+it\s+possible\s+to|would\s+it\s+be\s+possible\s+to|'
-                           r'it\s+is\s+possible\s+to)\s+(?=generate\b)', '', context.query, flags=re.I)
-            return replace(context, query=query)
+            if self.requirements.workflow_name == 'hit_to_lead_optimization' and not context.resolved_molecule:
+                reviewed = context.metadata.get('reviewed_optimization')
+                if reviewed and 'parent_literal' in reviewed:
+                    from .web_requirements import parent_role_candidate
+                    parent = parent_role_candidate(context.query)
+                    if not parent or parent != reviewed['parent_literal']:
+                        raise DecisionBoundaryError(_ERROR)
+                    return replace(context, query=parent)
+            return context
 
         original_subject = subject_context(original)
         current = original
@@ -228,11 +314,11 @@ class WebBindingResolver:
         for index in range(turn + 1):
             context = self._input_journal.context(index)
             if index:
-                query = self._reply_molecules(context.query)
+                query = self._bound_reply(index)
                 if query is None and context.resolved_molecule is None:
                     continue
                 context = replace(context, query=query or '')
-            molecular_context = subject_context(context)
+            molecular_context = subject_context(context) if index else original_subject
             selected = effective_molecule(molecular_context)
             explicit = has_explicit_molecule(molecular_context.query)
             if selected is not None:
@@ -294,15 +380,22 @@ class WebBindingResolver:
     def _resolve(self, name, arguments, prior, *, turn):
         validate_json(arguments, max_bytes=4096, reason=_ERROR)
         args = WebActionArguments.model_validate(arguments, strict=True)
+        scope = self._input_journal.resume_scope(turn)
+        if scope is not None and args.step_ref not in scope['steps']:
+            raise DecisionBoundaryError('tool_not_authorized')
         steps = self._steps()
         step = steps.get(args.step_ref)
         if step is None or step.tool_name != name:
+            raise DecisionBoundaryError(_ERROR)
+        if (name == 'target_database_search' and step.input_from == 'targets'
+                and sum(s.output_key == 'targets' for s in steps.values()) != 1):
             raise DecisionBoundaryError(_ERROR)
         adapter = self._adapter(name)
         context = self._context(turn)
         completed, outputs = self._outputs(prior)
         roles = []
         optional = set(step.metadata.get('workflow_optional_output_keys', ()))
+        reverse_source = None
         for dependency in self.requirements.dependencies[step.name]:
             if dependency not in completed:
                 dependency_step = steps.get(dependency)
@@ -315,6 +408,10 @@ class WebBindingResolver:
                 raise DecisionBoundaryError('web_dependency_not_ready')
             identity, source = completed[dependency]
             output_key = steps[dependency].output_key
+            if (name == 'target_database_search' and step.input_from == output_key == 'targets'
+                    and step.input_binding == '$.outputs.targets'
+                    and steps[dependency].tool_name == 'reverse_target_predictor' and usable(source)):
+                reverse_source = source
             if (name == 'target_database_search' and step.input_from == output_key
                     and source.tool_name == 'reverse_target_predictor' and usable(source)
                     and source.data == [] and source.quality.get('prediction_status') == 'verified_empty'):
@@ -342,6 +439,9 @@ class WebBindingResolver:
         if not semantic.allowed:
             raise DecisionBoundaryError('web_semantic_precondition_failed')
         resolved = WorkflowOrchestrator._resolve_input(context, step, outputs)
+        if reverse_source is not None:
+            from src.agent.tools.target_database_tool import ranked_target_shortlist
+            resolved = ranked_target_shortlist(reverse_source, resolved)
         if (self.requirements.workflow_name == 'hit_to_lead_optimization'
                 and step.name in {'baseline_properties', 'baseline_admet'}
                 and isinstance(resolved, str)
@@ -369,52 +469,38 @@ class WebBindingResolver:
                 raise DecisionBoundaryError(_ERROR)
             resolved = {'query': resolved, 'k': count}
         if name == 'activity_predictor':
-            from .decision_inputs import activity_input_target
-            from src.agent.tools.activity_input import requested_activity_species
-            queries = [self._input_journal.context(index).query for index in range(turn + 1)]
-            target = activity_input_target(SimpleNamespace(context=original,
-                input_queries=queries))
-            if target is not None:
-                resolved = ({**resolved, 'target': target} if type(resolved) is dict
-                            else {'query': resolved, 'target': target})
-            try:
-                species = {value for query in queries if (value := requested_activity_species(query)) is not None}
-            except ValueError:
-                raise DecisionBoundaryError('web_clarification_changes_request') from None
-            if len(species) > 1:
-                raise DecisionBoundaryError('web_clarification_changes_request')
-            if species:
-                model_request = dict(resolved.get('model_request') or {})
-                value = next(iter(species))
-                if 'species' in model_request and model_request['species'] != value:
-                    raise DecisionBoundaryError('web_clarification_changes_request')
-                model_request['species'] = value
-                resolved = {**resolved, 'model_request': model_request}
+            # A reviewed approval cannot supply additional activity parameters.
+            queries = [self._input_journal.context(index).query for index in range(turn + 1)
+                       if self._input_journal.resume_scope(index) is None]
+            resolved = bind_web_activity_input(original, queries, resolved)
         # The optimization verifier's existing typed adapter consumes the
         # workflow envelope directly; other domain adapters accept query views.
         payload = resolved if name == 'lead_optimization_verifier' else {'query': resolved}
         if name == 'target_database_search':
-            from src.agent.contracts.target_request import UNSUPPORTED_TARGET_SPECIES, unrecognized_lookup_qualifier
-            from src.agent.tools.target_observation import target_resolution_limit
-            from src.agent.planning.request_parsing import positive_intent_text
-            from src.agent.tools.activity_input import requested_activity_species
-            qualifiers = re.findall(r'([\u4e00-\u9fff]{1,12}源)\s*(?=[A-Za-z][A-Za-z0-9_-]*)', original.query)
-            if (unrecognized_lookup_qualifier(original.query)
-                    or any(not qualifier.endswith(('人源', '小鼠源', '大鼠源', '犬源', '狗源', '猪源'))
-                    for qualifier in qualifiers)
-                    or re.search(rf'(?<![A-Za-z])(?:{UNSUPPORTED_TARGET_SPECIES})\s*'
-                                 r'(?=[A-Za-z][A-Za-z0-9_-]*)', original.query, re.I)):
-                raise DecisionBoundaryError('web_clarification_changes_request')
+            from src.agent.tools.activity_input import reviewed_target_species, requested_target_species
+            from src.agent.tools.target_observation import requested_target_fields, target_resolution_limit
             try:
-                species = requested_activity_species(original.query)
+                accessions = original.metadata.get('selected_target_accessions', ())
+                scope = original.metadata.get('target_species_scope')
+                role_review = original.metadata.get('target_role_review')
+                if role_review is not None:
+                    from src.agent.contracts.target_lookup import checked_named_selection
+                    subject, organism = checked_named_selection(
+                        original.query, original.metadata.get('target_view_fields'), scope, role_review)
+                    if subject != resolved:
+                        raise ValueError('unbound_subject')
+                    if organism:
+                        payload['organism'] = organism
+                else:
+                    species = (reviewed_target_species(original.query, accessions, scope or {})[0]
+                               if accessions or scope else requested_target_species(original.query))
+                    if species == 'mouse':
+                        payload['organism'] = 'Mus musculus'
+                    elif scope and species == 'human':
+                        payload['organism'] = 'Homo sapiens'
             except ValueError:
                 raise DecisionBoundaryError('web_clarification_changes_request') from None
-            if species not in (None, 'human', 'mouse'):
-                raise DecisionBoundaryError('web_clarification_changes_request')
-            if species == 'mouse':
-                payload['organism'] = 'Mus musculus'
-            if ('selected_target_accessions' in original.metadata
-                    or re.search(r'功能|\bfunction\b', positive_intent_text(original.query), re.I)):
+            if 'function' in requested_target_fields(original.query, original.metadata):
                 payload['include_function'] = True
             limit = target_resolution_limit(original.query)
             if limit is not None:

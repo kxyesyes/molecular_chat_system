@@ -116,29 +116,19 @@ def property_table(rows, metrics, *, original_positions=None):
 
 def _requested_admet_endpoints(query):
     from src.agent.planning.request_parsing import positive_intent_text
-    from .scientific_obligations import (_BBB_REQUEST, _COLLOQUIAL_BBB, _CYP3A4_INHIBITION,
-                                         _CYP3A4_SUBSTRATE, _FOCUSED_ADMET_ENDPOINTS,
-                                         _ADMET_ENDPOINT_PREDICTION, endpoint_prediction_text,
-                                         solubility_prediction_requested)
+    from .scientific_obligations import (admet_column_lists, _BBB_REQUEST, _COLLOQUIAL_BBB, _CYP3A4_INHIBITION,
+                                         _CYP3A4_SUBSTRATE, _ADMET_ENDPOINT_PREDICTION,
+                                         endpoint_prediction_text)
+    from src.agent.contracts.descriptor_request import ADMET_ENDPOINT_ID, ENDPOINT_ALIASES, SOLUBILITY_ENDPOINT
     if not isinstance(query, str):
         return ()
     positive = positive_intent_text(query)
-    matches = re.finditer(
-        r'(?:重点(?:给出|关注|查看)|给出|显示|列出|查看)\s*(?:各自的)?\s*'
-        r'([A-Za-z][A-Za-z0-9_-]{0,63}(?:\s*(?:、|，|,|和|与|及|and)\s*'
-        r'[A-Za-z][A-Za-z0-9_-]{0,63})*)\s*'
-        r'(?:端点|(?:的)?(?:预测结果|预测值|数值|结果))|'
-        r'的\s*([A-Za-z][A-Za-z0-9_-]{0,63}(?:\s*(?:、|，|,|和|与|及|and)\s*'
-        r'[A-Za-z][A-Za-z0-9_-]{0,63})*)\s*(?:的\s*)?(?:毒性|风险|端点|预测)',
-        positive, re.I)
-    names = [name for match in matches
-        for name in re.findall(r'[A-Za-z][A-Za-z0-9_-]{0,63}', match.group(1) or match.group(2))
-        if name.casefold() not in {'adme', 'admet', 'and'}]
+    names = [name for _, _, columns in admet_column_lists(positive) for name in columns
+             if name.casefold() not in {'adme', 'admet'}]
     endpoint_query = endpoint_prediction_text(positive)
     for match in _ADMET_ENDPOINT_PREDICTION.finditer(endpoint_query):
         names.extend({'herg': 'hERG', 'dili': 'DILI', 'bbb': 'BBB_Martins'}[name.casefold()]
                      for name in re.findall(r'hERG|DILI|BBB', match.group(), re.I))
-    from src.agent.admet_readback import ENDPOINT_ALIASES
     endpoint_name = '(?:' + '|'.join(map(re.escape, ENDPOINT_ALIASES)) + r'|[A-Za-z][A-Za-z0-9_-]{0,63})'
     focused_lists = re.finditer(
         rf'重点(?:列出|查看|关注|给出)\s*(?:各自的)?\s*({endpoint_name}'
@@ -153,10 +143,6 @@ def _requested_admet_endpoints(query):
     names.extend(name for match in included_lists
                  for name in re.findall(r'[A-Za-z][A-Za-z0-9_-]{0,63}', match.group(1))
                  if name.casefold() not in {'adme', 'admet', 'and'})
-    direct_pair = re.search(r'的\s*((?:hERG\s*(?:和|与|、|,)\s*DILI|'
-                            r'DILI\s*(?:和|与|、|,)\s*hERG))(?=\s*[，,。；;！？!?]|\s*$)', positive, re.I)
-    if direct_pair:
-        names.extend(re.findall(r'hERG|DILI', direct_pair.group(1), re.I))
     comparisons = re.finditer(
         r'(?:比较|对比)\s*(?:(?:它们|两者|这两个分子|两个分子)的\s*)?'
         r'([A-Za-z][A-Za-z0-9_-]{0,63}(?:\s*(?:、|，|,|和|与|及|and)\s*'
@@ -171,14 +157,15 @@ def _requested_admet_endpoints(query):
         names.append('CYP3A4_Veith')
     if _CYP3A4_SUBSTRATE.search(positive):
         names.append('CYP3A4_Substrate_CarbonMangels')
-    if solubility_prediction_requested(positive):
+    if SOLUBILITY_ENDPOINT.search(positive):
         names.append('Solubility_AqSolDB')
-    focused = _FOCUSED_ADMET_ENDPOINTS.search(positive)
-    if focused:
-        for pattern, endpoint in ((r'溶解度', 'Solubility_AqSolDB'),
-                                  (r'肝毒性', 'DILI'), (r'\bhERG\b', 'hERG')):
-            if re.search(pattern, focused.group(1), re.I):
-                names.append(endpoint)
+    if '肝毒性' in positive:
+        names.append(ENDPOINT_ALIASES['肝毒性'])
+    # Preserve any explicit list order, then account for individual IDs even
+    # when the question also contains descriptors or unrelated punctuation.
+    known = {name.casefold() for name in names}
+    names.extend(ENDPOINT_ALIASES[m[0].casefold()] for m in ADMET_ENDPOINT_ID.finditer(positive)
+                 if m[0].casefold() not in known)
     # Direct endpoint lists and prediction phrases may both match. Canonicalize
     # the BBB shorthand before deduplication so it cannot become a missing row.
     return tuple(dict.fromkeys('BBB_Martins' if name.casefold() == 'bbb' else name for name in names))
@@ -637,7 +624,53 @@ def _bound_activity_display_observations(result):
     return blocks or None
 
 
-def web_display_observations(result, *, concise=False):
+def _retrieval_table(result, block, audit):
+    """Only project cited hits that match this turn's original tool rows in order."""
+    if (block.get('status') != 'succeeded' or block.get('scientific_usable') is not True
+            or block.get('error') is not None):
+        return ''
+    cited = audit.get('cited_closure_ids')
+    key = block.get('evidence_id')
+    if (audit.get('citation_checked') is not True or type(cited) is not list
+            or type(key) is not str or not key or key not in cited):
+        return ''
+    matches = [item for item in result.tool_results if item.tool_name == 'rag_search'
+               and item.quality.get('evidence_id') == key and item.status.value == 'succeeded']
+    if len(matches) != 1 or type(matches[0].data) is not list:
+        return ''
+    hits = matches[0].data
+    if len(hits) != len(block['data']):
+        return ''
+    named = any(isinstance(row, dict) and 'Name' in row for row in block['data'])
+    lines = ['## 本地检索结果', '']
+    if named:
+        lines.extend(['| SMILES | 检索分数 | 库记录名称 |', '|---|---:|---|'])
+    else:
+        lines.extend(['| SMILES | 检索分数 |', '|---|---:|'])
+    for hit, shown in zip(hits, block['data'], strict=True):
+        if (type(hit) is not dict or type(shown) is not dict
+                or any(hit.get(k) != shown.get(k) for k in ('source_index', 'SMILES', 'similarity_score'))):
+            return ''
+        smiles, score = hit.get('SMILES'), hit.get('similarity_score')
+        if (type(smiles) is not str or not smiles.strip() or not smiles.isprintable()
+                or '`' in smiles or type(score) not in (float, int) or not math.isfinite(score)):
+            return ''
+        line = f'| `{_display_cell(smiles)}` | {score} |'
+        if named:
+            label = '未提供'
+            if 'Name' in shown:
+                name = shown['Name']
+                if type(name) is not str or name != hit.get('Name'):
+                    return ''
+                # Names are external data. Keep each one in a single literal cell.
+                text = escape(' '.join(name.splitlines()))
+                label = ''.join(f'&#{ord(c)};' if c in '|`*_[\\]' else c for c in text)
+            line += f' {label} |'
+        lines.append(line)
+    return '\n'.join(lines)
+
+
+def web_display_observations(result, *, concise=False, _acceptance=None):
     """Read the structured observations eligible for display on this turn."""
     if (result.metadata.get('binding_profile') != 'medchat-web-v1'
             or result.metadata.get('waiting_for_input')
@@ -651,6 +684,8 @@ def web_display_observations(result, *, concise=False):
             and payload['acceptance'].get('profile') == 'medchat-web-v1'
             and type(payload.get('observations')) is list):
         observations = payload['observations']
+        if _acceptance is not None:
+            _acceptance.update(payload['acceptance'])
     else:
         # The default/legacy rendering contract stays unchanged.
         observations = _compiled_display_observations(result) if concise else None
@@ -662,17 +697,21 @@ def web_display_observations(result, *, concise=False):
 def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(), experimental_only=False,
                            focused_admet_only=False, include_target_function=True):
     """Project cited answers or reviewed compiled records, never raw tool prose."""
-    observations = web_display_observations(result, concise=concise)
+    audit = {}
+    observations = web_display_observations(result, concise=concise, _acceptance=audit)
     if observations is None:
         return None
     from types import SimpleNamespace
-    metrics = None
-    if concise:
+    requirements = result.metadata.get('task_requirements') or {}
+    request = requirements.get('request') or {}
+    # Reuse the fields bound before dispatch, including on a resumed card.
+    metrics = (request.get('metadata') or {}).get('reviewed_card_metrics')
+    if metrics is not None:
+        concise = True
+    elif concise:
         if (result.metadata.get('workflow_version') in {'web-admet-v1', 'web-property-batch-v1', 'web-property-admet-batch-v1'}
                 and 'property_calculator' in result.metadata.get('required_tools', [])):
             metrics = result.metadata.get('metrics')
-        requirements = result.metadata.get('task_requirements') or {}
-        request = requirements.get('request') or {}
         query = request.get('query')
         if metrics is None and isinstance(query, str):
             from .scientific_obligations import requested_descriptor_metrics
@@ -729,6 +768,8 @@ def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(
             if not concise:
                 lines.append('本结果来自 RDKit 描述符计算与启发式规则判断；综合评分为既有加权规则评分，'
                              '不是成药成功概率，不能确定口服生物利用度或疗效。')
+        elif concise and name == 'rag_search' and type(data) is list and data:
+            lines.append(_retrieval_table(result, block, audit))
         elif name == 'admet_predictor' and data:
             lines.append(_admet_display_answer(data, block.get('evidence_id'), concise=concise,
                                                requested_endpoints=requested_admet_endpoints,
@@ -763,8 +804,11 @@ def web_scientific_display(result, *, concise=False, requested_admet_endpoints=(
                     value_shown = display_descriptor(metric, value)
                     if baseline_shown == value_shown and baseline != value:
                         rounded_tie = True
+                    label = 'logP' if metric == 'logp' else metric
+                    if metric == 'solubility' and comparison.get('units') in ('log(mol/L)', 'mg/mL'):
+                        label = f"水溶解度预测（{comparison['units']}）"
                     section.append('| ' + ' | '.join(_display_cell(item) for item in (
-                        candidate.get('smiles'), 'logP' if metric == 'logp' else metric,
+                        candidate.get('smiles'), label,
                         baseline_shown, value_shown, status)) + ' |')
                 if not comparisons:
                     section.append(f"| {_display_cell(candidate.get('smiles'))} | 未验证 | — | — | 缺少可比较的证据 |")
@@ -1041,7 +1085,7 @@ def _result_frame(handler, result, display_changed, *, business_view=None,
             and result.tool_results
               and all(item.tool_name == 'property_calculator' and not item.warnings
                       for item in result.tool_results)):
-        display_answer = scientific_display_answer(result.tool_results)
+        display_answer = scientific_display_answer(result.tool_results, metrics=result.metadata.get('metrics'))
         if display_answer:
             # Keep final_answer as the authoritative structured audit payload.
             # The extra field is presentation-only and is consumed by Web.
@@ -1050,7 +1094,8 @@ def _result_frame(handler, result, display_changed, *, business_view=None,
         # decision_a2 has its own transport serializer, so apply the same
         # terminal claim boundary as the legacy ChatHandler path before any
         # frame is sent to the browser.
-        envelope['final_answer'] = handler._agent_failure_content(envelope)
+        from .agent_result_presentation import admission_failure_content
+        envelope['final_answer'] = admission_failure_content(handler, envelope, business_view)
         envelope['warnings'] = handler._sanitize_agent_warnings(
             envelope.get('warnings'), reject_claims=True,
         )
@@ -1087,8 +1132,18 @@ def _result_frame(handler, result, display_changed, *, business_view=None,
             envelope['display_answer'] = (terminal_message_for_reason('decision_input_budget_exceeded')
                 + '\n\n' + envelope.get('display_answer', envelope['final_answer']))
         partial_view = partial_projection({**envelope,
-            'final_answer': envelope.get('display_answer', envelope['final_answer'])})
+            'final_answer': envelope.get('display_answer', envelope['final_answer'])},
+            reason_in_answer=bool(result.success and business_view and business_view.get('prefix')
+                                  and business_view['status'] == 'partial'))
         envelope['display_answer'] = partial_view['content']
+        # A rejected lookup has no publishable record. Keep the audit payload
+        # and step diagnostics in their structured fields, outside the reply.
+        if (not business_view and len(result.tool_results) == 1
+                and result.tool_results[0].tool_name == 'target_database_search'
+                and not result.tool_results[0].success and not result.tool_results[0].data
+                and (envelope.get('error') or {}).get('code') == 'validation_error'
+                and web_display_observations(result) is not None):
+            envelope['display_answer'] = '靶点检索未通过校验。请核对名称、编号和物种后重试。'
         envelope['failed_steps'] = partial_view['failed_steps']
         display_changed |= envelope['warnings'] != partial_view['warnings']
         envelope['warnings'] = partial_view['warnings']
@@ -1379,6 +1434,11 @@ async def process_decision_message(handler, websocket, *, context, decision_loop
             business_view = await settle_owned_call(lambda: web_projection.capture(
                 result, context=context, reverse_count=handler._reverse_display_count(context.query),
                 reverse_restricted=handler._reverse_display_restricted(context.query)))
+        if web_projection and web_projection.card_metrics and context.resolved_molecule:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError()
+            await handler.decision_runtime.complete_interpretation(
+                result, context, web_projection, business_view, web_projection.card_metrics)
         # The Pi-loop watcher is already drained. A cancellation arriving while
         # a physical business projection settles must still prevent publication.
         if cancel_event is not None and cancel_event.is_set():

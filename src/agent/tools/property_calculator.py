@@ -14,6 +14,7 @@ try:
 except ImportError:
     RDKIT_AVAILABLE = False
 
+from src.agent.contracts.descriptor_request import descriptor_tool_hint
 from .base_tool import BaseMolecularTool
 from .molecular_input import parse_molecular_smiles
 from src.agent.property_constraints import display_descriptor
@@ -35,41 +36,8 @@ class PropertyCalculator(BaseMolecularTool):
             description="Calculate molecular properties from SMILES"
         )
 
-        # 触发关键词 - 覆盖"分析分子"所有常见表达
-        self.trigger_words = [
-            'calculate', 'compute', 'predict', 'estimate', 'analyze', 'evaluate',
-            'property', 'properties', 'logp', 'qed', 'tpsa', 'lipinski',
-            '计算', '预测', '估计', '分析', '评估', '查看',
-            '属性', '性质', '性能', '分子量', '亲脂', '极性',
-            '类药', '规则', '药物性质', '物化', '理化', '告诉我', '该分子',
-        ]
-
     def should_use(self, query: str) -> bool:
-        """判断是否应该使用此工具"""
-        query_lower = query.lower()
-
-        # 先提取 SMILES，有效 SMILES 是使用本工具的必要条件
-        try:
-            smiles_list = parse_molecular_smiles(query, self)
-        except ValueError:
-            return False
-        has_valid_smiles = len(smiles_list) > 0
-        if not has_valid_smiles:
-            return False
-
-        # 有 SMILES + 触发词，直接触发
-        if any(word in query_lower for word in self.trigger_words):
-            logger.info(f"PropertyCalculator triggered: {len(smiles_list)} SMILES found")
-            return True
-
-        # 有 SMILES 但无显式触发词，检查是否是"分析该分子"类型句式
-        analysis_phrases = ['分析', '这个分子', '此分子', '这种分子',
-                            'analyze', 'show', 'what is', 'tell me']
-        if any(p in query_lower for p in analysis_phrases):
-            logger.info("PropertyCalculator triggered by analysis phrase with SMILES")
-            return True
-
-        return False
+        return descriptor_tool_hint(self, query)
 
     def execute(self, query: str) -> Dict[str, Any]:
         """执行属性计算"""

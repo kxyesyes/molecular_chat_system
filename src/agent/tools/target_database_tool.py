@@ -15,6 +15,31 @@ from .target_observation import resolution_preview, target_planning_data
 
 logger = logging.getLogger(__name__)
 
+
+def _record_keyword(row):
+    for key in ('gene_symbol', 'target_gene', 'uniprot_id', 'target_name', 'protein_name'):
+        if row.get(key):
+            value = str(row[key]).strip()
+            return canonical_target_identifier(value) or value
+    return None
+
+
+def ranked_target_shortlist(source, rows):
+    """Keep the first record for each distinct search key in predictor order."""
+    if (source.tool_name != 'reverse_target_predictor' or not source.success
+            or not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
+            or source.data != rows):
+        return rows
+    selected = {}
+    for row in rows:
+        key = _record_keyword(row)
+        if key:
+            selected.setdefault(key, row)
+        if len(selected) == MAX_TARGET_LOOKUPS:
+            break
+    return list(selected.values())
+
+
 # Only explicitly labelled accessions (or a complete short lookup command)
 # are separated from prose. Never truncate an unknown identifier to a valid
 # prefix, or treat arbitrary words in a protein name as a target identifier.
@@ -58,6 +83,14 @@ _EXPLICIT_ACCESSION_QUERY = re.compile(
 _TARGET_EVIDENCE_BUDGET = 48 * 1024
 _TARGET_PARTIAL_EVIDENCE_BUDGET = 24 * 1024
 _TARGET_OBSERVATION_BUDGET = 12 * 1024
+
+
+def _verified_record(row, accession):
+    return (isinstance(row, dict) and isinstance(accession, str) and re.fullmatch(_ACCESSION, accession)
+            and row.get('uniprot_id') == accession and row.get('source') == 'UniProt'
+            and row.get('source_record_id') == accession
+            and row.get('source_url') == f'https://www.uniprot.org/uniprotkb/{accession}/entry'
+            and not row.get('target_stale') and not row.get('stale'))
 
 
 class TargetDatabaseTool(BaseMolecularTool):
@@ -134,6 +167,8 @@ class TargetDatabaseTool(BaseMolecularTool):
     def execute(self, query: Any) -> Dict[str, Any]:
         result = self._create_base_result(query)
         include_function = isinstance(query, dict) and query.get('include_function') is True
+        include_structures = not isinstance(query, dict) or query.get('include_structures', True)
+        expected_genes = query.get('expected_genes') if isinstance(query, dict) else None
         resolution_limit = query.get('resolution_limit') if isinstance(query, dict) else None
         organism = query.get('organism') if isinstance(query, dict) else None
         if organism not in (None, 'Homo sapiens', 'Mus musculus'):
@@ -158,13 +193,17 @@ class TargetDatabaseTool(BaseMolecularTool):
             return result
         target_query = target_text_without_pdb(query) if pdb_id is not None else query
         search_queries = self._search_queries(target_query)
-        if isinstance(target_query, str) and len(search_queries) > MAX_TARGET_LOOKUPS:
+        if expected_genes is not None and (
+                not isinstance(expected_genes, dict) or expected_genes.keys() - set(search_queries)
+                or not all(isinstance(v, str) and v for v in expected_genes.values())):
+            result.update(status='invalid_input', message='Invalid target bindings.',
+                          error={'code': 'validation_error', 'message': 'Invalid target bindings.'})
+            return result
+        if len(search_queries) > MAX_TARGET_LOOKUPS:
             message = f"每次最多查询 {MAX_TARGET_LOOKUPS} 个不同靶点，请缩小范围后重试。"
             result.update(status="invalid_input", message=message,
                           error={"code": "validation_error", "message": message})
             return result
-        # Ranked records from reverse-target workflows use a bounded shortlist.
-        search_queries = search_queries[:MAX_TARGET_LOOKUPS]
         named_comparison = (isinstance(query, (list, tuple)) and len(query) > 1
                             and all(canonical_target_identifier(item) for item in query))
         # Preserve names when prose was reduced to accession lookup keys, but
@@ -215,8 +254,12 @@ class TargetDatabaseTool(BaseMolecularTool):
             return result
 
         logger.info("Target database search queries: %s", search_queries)
-        batch_functions = (include_function and len(search_queries) > 1
-                           and all(re.fullmatch(_ACCESSION, key) for key in search_queries))
+        accession_queries = all(re.fullmatch(_ACCESSION, key) for key in search_queries)
+        batch_functions = include_function and len(search_queries) > 1 and (accession_queries or named_comparison)
+        # An accession stays bound in a mixed list and in an exact PDB request.
+        # Unstructured legacy prose keeps its own qualification checks.
+        structured = isinstance(query, (list, tuple, dict))
+        bound_accessions = {key for key in search_queries if structured and re.fullmatch(_ACCESSION, key)}
 
         try:
             service = self._get_service(organism) if organism == 'Mus musculus' else self._get_service()
@@ -242,13 +285,21 @@ class TargetDatabaseTool(BaseMolecularTool):
                 service_results = search_result.get("results", [])
                 if batch_functions:
                     status = search_result.get('status', 'resolved' if service_results else 'not_found')
+                    accession = search_query
+                    if named_comparison:
+                        # A name is not an accession. Do not publish a numbered
+                        # table unless every slot has its own verified identity.
+                        row = service_results[0] if len(service_results) == 1 else None
+                        accession = row.get('uniprot_id') if isinstance(row, dict) else None
+                        if (not isinstance(accession, str) or not re.fullmatch(_ACCESSION, accession)
+                                or canonical_target_identifier(row.get('gene_symbol')) != search_query
+                                or any(item['accession'] == accession for item in accession_functions)):
+                            result.update(status='unavailable', message='无法核实本批靶点与 UniProt 记录的对应关系。',
+                                          error={'code': 'provider_error', 'message': 'Unverified protein identity.'})
+                            return result
                     if service_results:
                         row = service_results[0]
-                        if (len(service_results) != 1 or not isinstance(row, dict)
-                                or row.get('uniprot_id') != search_query or row.get('source') != 'UniProt'
-                                or row.get('source_record_id') != search_query
-                                or row.get('source_url') != f'https://www.uniprot.org/uniprotkb/{search_query}/entry'
-                                or row.get('target_stale') or row.get('stale')
+                        if (len(service_results) != 1 or not _verified_record(row, accession)
                                 or status not in {'resolved', 'partial'}):
                             status, service_results = 'unverified', []
                         elif not isinstance(row.get('function'), str) or not row['function'].strip():
@@ -257,7 +308,16 @@ class TargetDatabaseTool(BaseMolecularTool):
                             status = 'annotated'
                     elif status not in {'not_found', 'unavailable', 'ambiguous'}:
                         status = 'unavailable'
-                    accession_functions.append({'accession': search_query, 'status': status})
+                    accession_functions.append({'accession': accession, 'status': status})
+                elif search_query in bound_accessions and service_results and (
+                        len(service_results) != 1 or not isinstance(service_results[0], dict)
+                        or service_results[0].get('uniprot_id') != search_query):
+                    # Do not attach another record's annotations or structures to
+                    # a server-bound slot. Function batches report this per row above.
+                    result.update(status='unavailable', message='Unable to verify the requested UniProt accession.',
+                                  quality={'retryable': False},
+                                  error={'code': 'provider_error', 'message': 'UniProt accession mismatch.'})
+                    return result
                 if organism is not None and any(
                         not isinstance(target, dict) or target.get('organism') != organism
                         for target in service_results):
@@ -267,6 +327,12 @@ class TargetDatabaseTool(BaseMolecularTool):
                 # A labelled accession is a lookup key, not permission to drop
                 # a named target. Bind both against authoritative gene evidence.
                 expected_name = accession_names.get(search_query) or (named_targets[0] if named_targets else None)
+                if expected_genes and search_query in expected_genes:
+                    if expected_name and expected_name != expected_genes[search_query]:
+                        result.update(status='invalid_input', message='Conflicting target names.',
+                                      error={'code': 'validation_error', 'message': 'Conflicting target names.'})
+                        return result
+                    expected_name = expected_genes[search_query]
                 if expected_name and any(
                     not isinstance(target, dict) or
                     (canonical_target_identifier(target.get("gene_symbol")) or
@@ -276,7 +342,7 @@ class TargetDatabaseTool(BaseMolecularTool):
                     for target in service_results
                 ):
                     result.update(status="invalid_input", message="Target name and accession do not agree.",
-                        error={"code": "validation_error", "message": "Conflicting target name and accession identifiers."})
+                        error={"code": "validation_error", "message": "返回记录与靶点名称或编号不符，请核对后重试。"})
                     return result
                 service_status = search_result.get("status")
                 if not isinstance(service_status, str):
@@ -324,7 +390,7 @@ class TargetDatabaseTool(BaseMolecularTool):
                             else:
                                 recommended_structures = []
                                 result["warnings"].append("未取得完整结构列表，无法核对分辨率排序。")
-                        if target_id not in (None, ""):
+                        if include_structures and target_id not in (None, ""):
                             try:
                                 structure_payload = service.get_target_structures(
                                     int(target_id)
@@ -453,6 +519,21 @@ class TargetDatabaseTool(BaseMolecularTool):
                        for structure in target.get('recommended_structures', [])):
                     partial = True
                     result['warnings'].append('structure_resolution_missing')
+            if include_function and not batch_functions and any(
+                    not isinstance(row.get('function'), str) or not row['function'].strip()
+                    for row in targets if isinstance(row, dict)):
+                partial = True
+                result['warnings'].append('function_annotation_missing')
+                # A verified record can lack an annotation. Use the same typed
+                # limitation as a batch without promoting the lookup to success.
+                if len(targets) == 1 and service_statuses == ['resolved']:
+                    row = targets[0]
+                    accession = row.get('uniprot_id')
+                    if (_verified_record(row, accession)
+                            and (not row.get('gene_symbol') or not canonical_target_identifier(search_queries[0])
+                                 or canonical_target_identifier(row['gene_symbol']) == search_queries[0])):
+                        result['quality']['accession_functions'] = [
+                            dict(accession=accession, status='missing_annotation')]
             if batch_functions and any(item['status'] != 'annotated' for item in accession_functions):
                 partial = True
             if partial:
@@ -796,16 +877,7 @@ class TargetDatabaseTool(BaseMolecularTool):
                 add(value)
                 return
             if isinstance(value, dict):
-                for key in (
-                    "gene_symbol",
-                    "target_gene",
-                    "uniprot_id",
-                    "target_name",
-                    "protein_name",
-                ):
-                    if value.get(key):
-                        add(value[key])
-                        return
+                add(_record_keyword(value))
                 return
             if isinstance(value, (list, tuple)):
                 for item in value:

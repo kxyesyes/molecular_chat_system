@@ -19,7 +19,6 @@ from src.agent.property_constraints import requested_property_bounds
 from src.target_identifiers import TARGET_PATTERN
 from src.agent.tooling import ToolRegistry
 from src.agent.tools.activity_input import activity_intent_requested
-from src.system.molecular_input_parser import LABELED_ACTIVITY_COMPARISON
 from src.agent.evidence_followup import comparison_tools
 from src.agent.utils.validators import InputValidator, MolecularInputAnalysis
 from src.agent.runtime.allocation import (
@@ -265,18 +264,13 @@ class HybridSkillRouter:
             "配体",
         ) and self._contains(lower, "center", "size", "box"):
             add("docking_simulation", 1.0, "structured docking files and box intent")
+        # Comparing labelled molecules need not compare protein records.
+        # Keep independent lookup evidence even when the batch is well formed.
+        compares_molecules = ('activity_prediction' in scores and len(molecular_input.labeled_candidates) > 1
+                              and not molecular_input.blocks_execution)
         if (lookup_has_target and not modify_molecule
-                and not (LABELED_ACTIVITY_COMPARISON.fullmatch(text) and not molecular_input.blocks_execution)
-                and self._contains(
-            lookup_text,
-            "比较",
-            "差异",
-            "准备",
-            "结构信息",
-            "靶点数据库",
-            "compare",
-            "structure information",
-        )):
+                and (self._contains(lookup_text, "准备", "结构信息", "靶点数据库", "structure information")
+                     or not compares_molecules and self._contains(lookup_text, "比较", "差异", "compare"))):
             add("target_database_search", 0.95, "target structure comparison intent")
         if lookup_has_target:
             add("target_database_search", 0.12, "recognized target entity")

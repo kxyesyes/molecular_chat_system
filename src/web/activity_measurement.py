@@ -98,7 +98,7 @@ def _requested_outputs(text, source):
     return outputs
 
 
-def measurement_options(query):
+def measurement_options(query, *, allow_scalar=False):
     """Present a single explicitly labelled operand to Pi without choosing a user operation."""
     from src.agent.planning.request_parsing import positive_intent_text
     text = _endpoint_first(positive_intent_text(query).replace('−', '-'))
@@ -120,39 +120,48 @@ def measurement_options(query):
         return None
     rest = text[:label.start()] + ' ' + text[reading.end():]
     outputs = _requested_outputs(rest, unit)
-    if not outputs:
-        return None
     op = _RELATIONS[relation[1].casefold()] if relation else '='
+    if not outputs and not (allow_scalar and op in ('=', '≈')):
+        return None
     return dict(quantity=quantity, reading=f'{quantity} {op} {reading[0]}', unit=unit, outputs=outputs)
 
 
 def _coordinated_request(text):
-    from src.agent.contracts.property_ranking_request import _SEPARATOR
-    return any(match.start() and match[0].strip(' ,，;；。.!！') for match in _SEPARATOR.finditer(text))
+    """Do not treat a recovered scalar as evidence for an additional task."""
+    return bool(re.search(r'(?<=\S)\s*(?:、|然后|随后|最后|接着|同时|并|再|先|请|\b(?:please|and|then)\b)',
+                          text.strip(), re.I))
 
 
-def asks_measured_pic50_explanation(query):
-    from src.agent.activity_evidence_inspection import ACTIVITY_EXPLANATION
-    from src.agent.planning.request_parsing import _CLAUSE_END
+def inverse_log_background(query, *, quote=None):
+    """Verify one background measurement and a separate comparison of the two scales."""
+    from src.agent.planning.request_parsing import request_clauses
     from .decision_request import _RISK_SCAN
 
-    cause = ACTIVITY_EXPLANATION.search(query)
-    if not cause:
+    parts = request_clauses(query)
+    sources = [i for i, part in enumerate(parts) if _READING.search(part.replace('−', '-'))]
+    if len(sources) != 1 or sources[0] not in (0, len(parts) - 1):
         return False
-    background, question = query[:cause.start()], query[cause.end():]
-    readings = list(_READING.finditer(background.replace('−', '-')))
-    if (len(readings) != 1 or not readings[0]['unit'] or not _SOURCE_IC50.search(background)
-            or _PIC50_SCALE.search(background) or len(_PIC50_SCALE.findall(question)) != 1):
+    background = parts.pop(sources[0])
+    basis = measurement_options(query)
+    if (not basis or basis['quantity'] != 'IC50' or basis['outputs'] != ['pIC50']
+            or _PIC50_SCALE.search(background) or not _SOURCE_IC50.search(background)):
         return False
-    # Each clause of the causal question must concern one of the two quantities.
-    def concentration(text):
-        return _SOURCE_IC50.search(text) or '浓度' in text or 'concentration' in text.casefold()
-    clauses = [part.strip() for part in re.split(_CLAUSE_END, question, flags=re.I) if part.strip()]
-    if (not concentration(question) or _coordinated_request(question)
-            or any(not (_PIC50_SCALE.search(part) or concentration(part)) for part in clauses)):
+    question = ''.join(parts).strip().rstrip('，,;；。.!！?？').strip()
+    if not question or len(_PIC50_SCALE.findall(question)) != 1:
         return False
-    remainder = background[:readings[0].start()] + ' ' + background[readings[0].end():] + ' ' + question
-    remainder = _SOURCE_IC50.sub(' ', _PIC50_SCALE.sub(' ', remainder))
+    if quote is not None:
+        # The proposal must cover everything outside the source, in either order.
+        if not isinstance(quote, str) or quote.strip().rstrip('，,;；。.!！?？').strip() != question:
+            return False
+    else:
+        # A malformed numeric finish cannot supply an operation. Limit its
+        # qualitative fallback to the two explicitly identified dimensions.
+        def concentration(part):
+            return _SOURCE_IC50.search(part) or '浓度' in part or 'concentration' in part.casefold()
+        if (not concentration(question) or _coordinated_request(question)
+                or any(not (_PIC50_SCALE.search(part) or concentration(part)) for part in parts)):
+            return False
+    remainder = _SOURCE_IC50.sub(' ', _PIC50_SCALE.sub(' ', _READING.sub(' ', query.replace('−', '-'))))
     return not (_OUTPUT_UNIT.search(remainder) or any(
         token.lastgroup != 'boundary' for token in _RISK_SCAN.finditer(remainder.casefold())))
 
@@ -197,17 +206,22 @@ def recover_single_conversion(query: str, proposed_text: str) -> tuple[str, str]
 
 
 def convert_measurement(query: str, *, quantity: str, reading: str, output: str) -> tuple[str, str]:
+    text, status = review_measurement(query, quantity=quantity, reading=reading, output=output)
+    return text, 'partial' if status == 'unbound' else status
+
+
+def review_measurement(query: str, *, quantity: str, reading: str, output: str) -> tuple[str, str]:
     """Bind the entire number and unit before using the model's requested conversion."""
     if not all(isinstance(field, str) for field in (query, quantity, reading, output)):
-        return _CHECK, 'partial'
+        return _CHECK, 'unbound'
     query = _endpoint_first(query.replace('−', '-'))
     reading = _endpoint_first(reading.strip().replace('−', '-'))
     if query is None or reading is None:
-        return _CHECK, 'partial'
+        return _CHECK, 'unbound'
     proposal = _QUOTED_READING.fullmatch(reading)
     label = 'pic50' if quantity == 'pIC50' else 'ic50'
     if not proposal or proposal['label'] and proposal['label'].lower() != label:
-        return _CHECK, 'partial'
+        return _CHECK, 'unbound'
     candidates = list(_READING.finditer(query))
     if quantity == 'pIC50' and len(candidates) > 1:
         return '有多个可能的读数，请明确本次要换算的 pIC50。', 'partial'
@@ -244,7 +258,7 @@ def convert_measurement(query: str, *, quantity: str, reading: str, output: str)
             continue
         quoted.append((match, op))
     if len(quoted) != 1:
-        return _CHECK, 'partial'
+        return _CHECK, 'unbound'
 
     match, op = quoted[0]
     source = _UNITS.get(match['unit'])
@@ -266,9 +280,9 @@ def convert_measurement(query: str, *, quantity: str, reading: str, output: str)
         if source is None:
             return '请提供原始 IC50 的摩尔浓度单位，例如 nM 或 μM。', 'partial'
         if quantity in _UNITS and _UNITS[quantity] != source:
-            return _CHECK, 'partial'
+            return _CHECK, 'unbound'
     else:
-        return _CHECK, 'partial'
+        return _CHECK, 'unbound'
 
     value = float(match['number'])
     if not math.isfinite(value) or (value == 0 and re.search('[1-9]', match['number'].lower().split('e')[0])):
@@ -279,11 +293,16 @@ def convert_measurement(query: str, *, quantity: str, reading: str, output: str)
     rest = query[:match.start()] + ' ' + query[match.end():]
     unit_question = '请核对要换算到的目标单位或 pIC50。'
     targets = _requested_outputs(rest, source)
-    proposed = 'M' if output == 'IC50' else _UNITS.get(output, output)
+    # A quoted output endpoint can use its one explicit unit. A model-supplied
+    # endpoint absent from the request must not stand in for the requested unit.
+    if output == 'IC50' and source is None and _SOURCE_IC50.search(rest) and len(targets) == 1:
+        proposed = targets[0]
+    else:
+        proposed = 'M' if output == 'IC50' else _UNITS.get(output, output)
     if targets and proposed not in targets:
-        return unit_question, 'partial'
+        return unit_question, 'unbound'
     if not targets and not (source and proposed == 'pIC50' or not source and proposed == 'M'):
-        return unit_question, 'partial'
+        return unit_question, 'unbound'
     answers = []
     for target in targets or [proposed]:
         display_unit = output if target == proposed and output in _UNITS else target

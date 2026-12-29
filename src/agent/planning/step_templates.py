@@ -87,6 +87,12 @@ def comprehensive_steps(query: str) -> list[WorkflowStep]:
     ]
 
 
+def report_steps(query: str, tools) -> list[WorkflowStep]:
+    """Bind the reviewed sequence to server-owned inputs, outputs and dependencies."""
+    templates = {step.tool_name: step for step in comprehensive_steps(query)}
+    return [templates[name] for name in tools]
+
+
 def target_design_steps(
     *, target_hint: str, generation_request: dict[str, Any], docking_top_n: int,
     required_evidence: tuple[str, ...] = (),

@@ -24,6 +24,7 @@ class LeadOptimizationVerifier:
     proof that an optimization target was met.
     """
 
+    predictors = {'solubility': 'admet_predictor', 'activity': 'activity_predictor', 'potency': 'activity_predictor'}
     name = "lead_optimization_verifier"
     version = "1"
     description = (
@@ -53,16 +54,21 @@ class LeadOptimizationVerifier:
                 "Baseline and generated candidate evidence are both required",
             )
 
-        objectives, unknown_objectives = self._parse_objectives(query)
+        reviewed = metadata.get('reviewed_objectives') if isinstance(metadata, Mapping) else None
+        checks = metadata.get('reviewed_checks', ()) if isinstance(metadata, Mapping) else ()
+        background = metadata.get('reviewed_background') if isinstance(metadata, Mapping) else None
+        resume_at = metadata.get('reviewed_resume_at') if isinstance(metadata, Mapping) else None
+        objectives, unknown_objectives = self.parse_objectives(
+            query, reviewed=reviewed, checks=checks, background=background, resume_at=resume_at)
+        # Structural constraints and absolute bounds always use the complete original input.
         unverifiable_constraints = self._unverifiable_constraints(query)
         unverifiable_constraints.extend(unknown_objectives)
         bounds, unknown_bounds = requested_property_bounds(query)
-        has_goals = bool(objectives or bounds)
+        has_goals = bool(bounds or any(direction != 'measure' for _, direction in objectives))
         unverifiable_constraints.extend(unknown_bounds)
-        baseline = self._first_by_smiles(baseline_rows)
-        baseline_admet = self._first_by_smiles(self._rows(outputs.get("baseline_admet")))
-        baseline_activity = self._first_by_smiles(self._rows(outputs.get("baseline_activity")))
-        baseline_properties_row = next(iter(baseline.values()), None)
+        baseline = self._by_smiles(baseline_rows)
+        parent = next(iter(baseline), None)
+        baseline_properties_row = baseline.get(parent)
         if baseline_properties_row is not None and (
             baseline_properties_row.get("success", True) is not True
             or baseline_properties_row.get("status", "succeeded") != "succeeded"
@@ -70,8 +76,8 @@ class LeadOptimizationVerifier:
             or baseline_properties_row.get("error_code")
         ):
             baseline_properties_row = None
-        baseline_admet_row = next(iter(baseline_admet.values()), None)
-        baseline_activity_row = next(iter(baseline_activity.values()), None)
+        baseline_admet_row = self._by_smiles(self._rows(outputs.get("baseline_admet"))).get(parent)
+        baseline_activity_row = self._by_smiles(self._rows(outputs.get("baseline_activity"))).get(parent)
         candidate_properties = self._by_smiles(self._rows(outputs.get("candidate_properties")))
         candidate_admet = self._by_smiles(self._rows(outputs.get("candidate_admet")))
         candidate_activity = self._by_smiles(self._rows(outputs.get("candidate_activity")))
@@ -92,28 +98,27 @@ class LeadOptimizationVerifier:
             ):
                 property_row = None
             for metric, direction in objectives:
-                if metric in {"activity", "potency"}:
-                    baseline_evidence = self._activity_evidence(baseline_activity_row, metric=metric)
-                    candidate_evidence = self._activity_evidence(candidate_activity.get(key), metric=metric)
+                if metric in self.predictors:
+                    if metric == "solubility":
+                        baseline_evidence = self._solubility_evidence(baseline_admet_row)
+                        candidate_evidence = self._solubility_evidence(candidate_admet.get(key), candidate.get('candidate_id'))
+                    else:
+                        baseline_evidence = self._activity_evidence(baseline_activity_row, metric=metric)
+                        candidate_evidence = self._activity_evidence(
+                            candidate_activity.get(key), metric=metric, candidate_id=candidate.get('candidate_id'))
                     if (baseline_evidence is None or candidate_evidence is None
                             or baseline_evidence[1] != candidate_evidence[1]):
                         missing.append(metric)
                         continue
-                baseline_value = self._metric_value(
-                    metric,
-                    baseline_properties_row,
-                    baseline_admet_row,
-                    baseline_activity_row,
-                )
-                candidate_value = self._metric_value(
-                    metric,
-                    property_row,
-                    candidate_admet.get(key),
-                    candidate_activity.get(key),
-                )
+                    baseline_value, candidate_value = baseline_evidence[0], candidate_evidence[0]
+                else:
+                    baseline_value = self._property_value(metric, baseline_properties_row)
+                    candidate_value = self._property_value(metric, property_row)
                 if baseline_value is None or candidate_value is None:
                     missing.append(metric)
                     continue
+                if direction == 'measure':
+                    continue  # Required evidence, without a claim of improvement.
                 if direction == "lower":
                     satisfied = candidate_value < baseline_value
                 elif direction == "higher":
@@ -121,7 +126,7 @@ class LeadOptimizationVerifier:
                 else:
                     satisfied = candidate_value >= baseline_value
                 delta = candidate_value - baseline_value
-                if metric not in {"logp", "qed"}:
+                if metric in {"activity", "potency"}:
                     baseline_value, candidate_value, delta = (round(v, 8) for v in (baseline_value, candidate_value, delta))
                 comparisons.append({
                     "metric": metric,
@@ -131,7 +136,7 @@ class LeadOptimizationVerifier:
                     "delta": delta,
                     "satisfied": satisfied,
                 })
-                if metric in {"activity", "potency"}:
+                if metric in self.predictors:
                     comparisons[-1].update(endpoint=baseline_evidence[1]["endpoint"],
                                            units=baseline_evidence[1]["units"])
 
@@ -201,7 +206,7 @@ class LeadOptimizationVerifier:
                 for metric, direction in objectives
             ],
             "unverifiable_constraints": list(unverifiable_constraints),
-            "baseline_smiles": next(iter(baseline)) if baseline else None,
+            "baseline_smiles": parent,
             "candidates": results,
             "supported_candidate_count": sum(item["goal_supported"] for item in results),
         }
@@ -229,16 +234,29 @@ class LeadOptimizationVerifier:
 
     @classmethod
     def _objectives(cls, query: str) -> list[tuple[str, str]]:
-        return cls._parse_objectives(query)[0]
+        return cls.parse_objectives(query)[0]
 
-    @staticmethod
-    def _parse_objectives(query: str) -> tuple[list[tuple[str, str]], list[str]]:
-        """Bind a direction to one metric in its own clause, never globally.
+    @classmethod
+    def parse_objectives(cls, query: str, *, reviewed=None, checks=(),
+                         background=None, resume_at=None) -> tuple[list[tuple[str, str]], list[str]]:
+        """Verify goal coverage before comparing raw evidence.
 
-        Negation, shared verbs and conflicting directions require clarification;
-        omitting such a clause must not let the other goals certify success.
-        Explicit absolute bounds are evaluated by requested_property_bounds.
+        Pi supplies independently reviewed directions. Historical workflows
+        infer one direction per clause. Absolute bounds are verified separately.
         """
+        from src.agent.contracts.generation_request import without_batch_size
+        from src.agent.planning.request_parsing import request_clauses
+
+        if background is not None:
+            from src.agent.contracts.property_ranking_request import design_work, valid_design_background
+
+            if reviewed is None or not valid_design_background(request_clauses(query), background, resume_at=resume_at):
+                return [], ['invalid_objectives']
+            work = design_work(query, background)
+            if resume_at is not None and cls._unverifiable_constraints(query) != cls._unverifiable_constraints(work):
+                return [], ['unbound_constraint']
+            query = work
+
         metric_pattern = re.compile(
             r"(?<![a-z0-9_])(?:logp|qed|solubility|potency|activity|tpsa|mw|hba|hbd|sa(?:\s*score)?|molecular\s+weight)(?![a-z0-9_])|溶解(?:度)?|活性|效力|分子量",
             re.I,
@@ -250,6 +268,39 @@ class LeadOptimizationVerifier:
         }
         objectives: list[tuple[str, str]] = []
         unknown: list[str] = []
+        negation = re.compile(r"不|勿|禁止|无需|避免|\b(?:not|no|never|without|avoid|don['’]t)\b", re.I)
+        if reviewed is not None:
+            if type(reviewed) is not dict:
+                return [], ['invalid_objectives']
+            # A quote identifies a metric but cannot grant a prediction tool.
+            # Keep the entire source clause for numeric and negative constraints,
+            # even when the model quotes only a few words inside it.
+            from src.agent.utils.validators import InputValidator
+            sources = set()
+            for metric, value in reviewed.items():
+                if type(value) is str and value in (*directions, 'measure'):
+                    continue
+                if (metric not in {'logp', 'qed'} and (
+                        metric not in cls.predictors or not isinstance(checks, (list, tuple))
+                        or cls.predictors[metric] not in checks)):
+                    return [], ['invalid_objectives']
+                if (type(value) is not dict
+                        or set(value) != {'direction', 'source'}
+                        or value['direction'] not in (*directions, 'measure')
+                        or (value['direction'] == 'preserve' and metric not in {'activity', 'potency'})):
+                    return [], ['invalid_objectives']
+                source = value['source']
+                if (type(source) is not str or not any(c.isalpha() for c in source)
+                        or query.count(source) != 1 or source in sources):
+                    return [], ['unbound_objective']
+                clause = next((part for part in request_clauses(query) if source in part), '')
+                goal = without_batch_size(clause)
+                if (source not in goal or metric_pattern.search(goal) or negation.search(goal)
+                        or any(c.isdigit() for c in goal)
+                        or InputValidator().analyze_molecular_input(source).potential_smiles):
+                    return [], ['unbound_objective']
+                sources.add(source)
+                objectives.append((metric, value['direction']))
         for clause in re.split(r"[，,;；。\n、]|\b(?:and|but|while|then)\b|并且|同时|并|且|但|和", query.casefold()):
             mentions = list(metric_pattern.finditer(clause))
             metrics = [
@@ -259,28 +310,38 @@ class LeadOptimizationVerifier:
             ]
             if not metrics:
                 continue
-            found = [direction for direction, pattern in directions.items() if re.search(pattern, clause)]
+            if reviewed is None:
+                # Compatibility for historical workflows without a reviewed objective map.
+                found = [direction for direction, pattern in directions.items() if re.search(pattern, clause)]
+            else:
+                found = [reviewed[m] for m in metrics if type(reviewed.get(m)) is str]
             bounds, unknown_bounds = requested_property_bounds(clause)
             # These Chinese operators encode a positive bound; other negation
             # must be checked before the absolute-bound shortcut.
             negation_text = re.sub(r"不超过|不大于|不低于|不小于", "", clause)
-            negated = re.search(r"不|勿|禁止|无需|避免|\b(?:not|no|never|without|avoid|don['’]t)\b", negation_text)
-            if negated:
+            if negation.search(negation_text):
                 unknown.extend(metric + "_objective" for metric in metrics)
                 continue
             if (len(mentions) == 1 and (bounds or unknown_bounds)
                     and (not found or (found == ["preserve"] and bounds))):
                 continue
-            quantified = re.search(r"\d", clause) and not bounds
+            quantity_text = without_batch_size(clause) if reviewed is not None else clause
+            quantified = re.search(r"\d", quantity_text) and not bounds
             unsupported = any(metric not in {"logp", "qed", "solubility", "activity", "potency"} for metric in metrics)
-            if (len(mentions) != 1 or len(found) != 1 or quantified or unsupported
-                    or (found == ["preserve"] and metrics[0] not in {"activity", "potency"})):
+            # Shared wording is usable only with a separately verified direction
+            # for every distinct field. Historical runs have no such agreement.
+            if (len(found) != len(metrics) or len(set(metrics)) != len(metrics)
+                    or (len(metrics) > 1 and (reviewed is None or bounds or unknown_bounds))
+                    or quantified or unsupported):
                 unknown.extend(metric + "_objective" for metric in metrics)
                 continue
-            metric, direction = metrics[0], found[0]
-            if any(old_metric == metric and old_direction != direction for old_metric, old_direction in objectives):
-                unknown.append(metric + "_objective")
-            objectives.append((metric, direction))
+            for metric, direction in zip(metrics, found):
+                if ((direction == "preserve" and metric not in {"activity", "potency"})
+                        or any(m == metric and d != direction for m, d in objectives)):
+                    unknown.append(metric + "_objective")
+                objectives.append((metric, direction))
+        if reviewed is not None and set(reviewed) != {metric for metric, _ in objectives}:
+            unknown.append('unbound_objective')
         return (list(dict.fromkeys(item for item in objectives if item[0] + "_objective" not in unknown)),
                 list(dict.fromkeys(unknown)))
 
@@ -315,30 +376,55 @@ class LeadOptimizationVerifier:
         return list(dict.fromkeys(constraints))
 
     @classmethod
-    def _metric_value(
-        cls,
-        metric: str,
-        properties: Mapping[str, Any] | None,
-        admet: Mapping[str, Any] | None,
-        activity: Mapping[str, Any] | None,
-    ) -> float | None:
-        if metric in {"logp", "qed"}:
-            values = properties.get("raw_properties", properties.get("properties")) if isinstance(properties, Mapping) else None
-            return cls._number(values.get(metric) if isinstance(values, Mapping) else None)
-        if metric == "solubility":
-            values = admet.get("admet") if isinstance(admet, Mapping) else None
-            values = values.get("solubility") if isinstance(values, Mapping) else None
-            if not isinstance(values, Mapping):
-                return None
-            return cls._number(values.get("log_s_esol", values.get("solubility_esol")))
-        if metric in {"activity", "potency"}:
-            evidence = cls._activity_evidence(activity, metric=metric)
-            return evidence[0] if evidence is not None else None
-        return None
+    def _property_value(cls, metric, row):
+        values = row.get("raw_properties", row.get("properties")) if isinstance(row, Mapping) else None
+        return cls._number(values.get(metric) if isinstance(values, Mapping) else None)
 
     @classmethod
-    def _activity_evidence(cls, row: Any, *, metric: str = "activity") -> tuple[float, dict[str, Any]] | None:
+    def _solubility_evidence(cls, row, candidate_id=None):
+        """Never compare different endpoints, model versions or concentration units."""
+        if (not isinstance(row, Mapping) or row.get('status', 'succeeded') != 'succeeded'
+                or row.get('success', True) is not True or row.get('error') or row.get('error_code')
+                or (candidate_id and any(row.get(k, candidate_id) != candidate_id for k in ('candidate_id', 'molecule_id')))):
+            return None
+        admet = row.get('admet')
+        if not isinstance(admet, Mapping):
+            return None
+        method = admet.get('prediction_method')
+        if method == 'admet_ai':
+            from src.agent.admet_readback import endpoint_value
+            from src.agent.validators.domain_validators import ADMETResultValidator
+            endpoint = 'Solubility_AqSolDB'
+            evidence = admet.get('evidence')
+            identity = {key: admet.get(key) for key in ('model_version', 'weights_id', 'data_version')}
+            if (row.get('status') != 'succeeded' or not ADMETResultValidator.valid_admet_ai(admet)
+                    or admet.get('source') != 'local_admet_ai'
+                    or not isinstance(evidence, Mapping) or evidence.get('source') != 'admet_ai_model'
+                    or evidence.get('type') != 'model_output'
+                    or any(not isinstance(v, str) or not v or v != evidence.get(k) for k, v in identity.items())):
+                return None
+            detail = admet['endpoints'].get(endpoint)
+            value = endpoint_value(endpoint, detail)
+            if value is None or detail.get('source') != 'admet_ai_model' or detail.get('validity'):
+                return None
+            return value, dict(identity, endpoint=endpoint, units=detail['unit'])
+        # Legacy section-based observations remain comparable only with their
+        # own method and scale. An incomplete AI row never falls back to ESOL.
+        values = admet.get('solubility')
+        if method not in (None, 'rdkit_rules', 'adme_py') or not isinstance(values, Mapping):
+            return None
+        key = 'log_s_esol' if 'log_s_esol' in values else 'solubility_esol'
+        value = cls._number(values.get(key))
+        if value is None:
+            return None
+        return value, dict(method=method, version=admet.get('backend_version'), endpoint=key,
+                           units='log(mol/L)' if key == 'log_s_esol' else 'mg/mL')
+
+    @classmethod
+    def _activity_evidence(cls, row: Any, *, metric: str = "activity",
+                           candidate_id=None) -> tuple[float, dict[str, Any]] | None:
         if (not isinstance(row, Mapping) or row.get("success") is not True
+                or (candidate_id and row.get("candidate_id", candidate_id) != candidate_id)
                 or row.get("error") or row.get("error_code")
                 or any(row.get(field, "passed") not in {"passed", "succeeded"}
                        for field in ("status", "execution_status"))
@@ -446,10 +532,6 @@ class LeadOptimizationVerifier:
             if key:
                 result[key] = row
         return result
-
-    @classmethod
-    def _first_by_smiles(cls, rows: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
-        return cls._by_smiles(rows)
 
     @staticmethod
     def _smiles_key(value: Any) -> str:

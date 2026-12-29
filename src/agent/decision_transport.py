@@ -91,13 +91,17 @@ _DOCKING_INSTRUCTION = (
 class ProtocolProfile(Enum):
     DECISION_V1 = "decision_v1"
     ORDINARY_INTENT_V1 = "ordinary_intent_v1"
+    REVIEWABLE_INTENT_V1 = "reviewable_intent_v1"
     DOCKING_PREPARATION_V1 = "docking_preparation_v1"
+
+
+_INTENT_PROFILES = (ProtocolProfile.ORDINARY_INTENT_V1, ProtocolProfile.REVIEWABLE_INTENT_V1)
 
 
 def _function_name(profile):
     if profile is ProtocolProfile.DECISION_V1:
         return _FUNCTION
-    if profile is ProtocolProfile.ORDINARY_INTENT_V1:
+    if profile in _INTENT_PROFILES:
         return "ordinary_intent"
     if profile is ProtocolProfile.DOCKING_PREPARATION_V1:
         return "docking_preparation"
@@ -107,8 +111,8 @@ def _function_name(profile):
 def _parse_protocol(raw, profile):
     if profile is ProtocolProfile.DECISION_V1:
         return parse_decision_json(raw)
-    if profile is ProtocolProfile.ORDINARY_INTENT_V1:
-        return parse_ordinary_intent_json(raw)
+    if profile in _INTENT_PROFILES:
+        return parse_ordinary_intent_json(raw, offer_review=profile is ProtocolProfile.REVIEWABLE_INTENT_V1)
     if profile is ProtocolProfile.DOCKING_PREPARATION_V1:
         return parse_docking_preparation_json(raw)
     raise DecisionProtocolError("invalid_protocol_profile")
@@ -221,6 +225,11 @@ class IntentJournal:
         self._replace(record)
 
 
+class ReviewableIntentJournal(IntentJournal):
+    """Only the web turn owner can opt a first intent read into the extended schema."""
+    __slots__ = ()
+
+
 class DockingPreparationJournal(IntentJournal):
     """C proposal facts, not durable root accounting or consent authority."""
 
@@ -278,6 +287,13 @@ class DecisionResponse:
         return self.decision is not None and self.error is None
 
 
+MODEL_HTTP_FAILURES = {
+    401: 'model_authentication_failed',
+    402: 'model_payment_required',
+    503: 'model_service_unavailable',
+}
+
+
 def model_failure_reason(error):
     """A bounded public failure code for an unsuccessful model proposal."""
     if error is None:
@@ -290,10 +306,9 @@ def model_failure_reason(error):
     if details.get('reason') == 'decision_timeout':
         return 'task_deadline_exceeded'
     if details.get('reason') == 'decision_http_error':
-        if details.get('http_status') == 401:
-            return 'model_authentication_failed'
-        if details.get('http_status') == 503:
-            return 'model_service_unavailable'
+        status = details.get('http_status')
+        if type(status) is int:
+            return MODEL_HTTP_FAILURES.get(status, 'model_decision_unavailable')
     return 'model_decision_unavailable'
 
 
@@ -354,11 +369,11 @@ def _snapshot_messages(messages, profile=ProtocolProfile.DECISION_V1):
         if type(message) is not dict or len(message) > 3:
             raise DecisionProtocolError("invalid_decision_messages")
         role, content = message.get("role"), message.get("content")
-        if profile in (ProtocolProfile.ORDINARY_INTENT_V1, ProtocolProfile.DOCKING_PREPARATION_V1) and (
+        if (profile in _INTENT_PROFILES or profile is ProtocolProfile.DOCKING_PREPARATION_V1) and (
             set(message) != {"role", "content"} or type(role) is not str
             or role not in {"system", "user", "assistant"} or type(content) is not str
         ):
-            raise DecisionProtocolError("invalid_intent_messages" if profile is ProtocolProfile.ORDINARY_INTENT_V1
+            raise DecisionProtocolError("invalid_intent_messages" if profile in _INTENT_PROFILES
                                         else "invalid_docking_preparation_messages")
         if type(role) is not str or role not in {"system", "user", "assistant", "tool"}:
             raise DecisionProtocolError("invalid_decision_messages")
@@ -438,8 +453,8 @@ def _payload(model, messages, mode, max_tokens, profile=ProtocolProfile.DECISION
         description = ("Submit one decision envelope to the harness. Scientific tool names "
                        "belong in decision.tool_name, never in function.name.")
         json_instruction = "Return one JSON decision envelope matching this schema, without markdown: "
-    elif profile is ProtocolProfile.ORDINARY_INTENT_V1:
-        schema = ordinary_intent_json_schema()
+    elif profile in _INTENT_PROFILES:
+        schema = ordinary_intent_json_schema(offer_review=profile is ProtocolProfile.REVIEWABLE_INTENT_V1)
         instruction = _INTENT_INSTRUCTION
         description = "Submit one ordinary intent proposal, not execution authority."
         json_instruction = ("Return one JSON intent envelope classifying the whole request and supplied history; "
@@ -470,6 +485,7 @@ def _payload(model, messages, mode, max_tokens, profile=ProtocolProfile.DECISION
         field = {
             ProtocolProfile.DECISION_V1: "decision",
             ProtocolProfile.ORDINARY_INTENT_V1: "intent",
+            ProtocolProfile.REVIEWABLE_INTENT_V1: "intent",
             ProtocolProfile.DOCKING_PREPARATION_V1: "proposal",
         }[profile]
         if getattr(model, "provider", None) == "ollama":
@@ -804,8 +820,10 @@ async def request_decision(model, messages, *, mode="native", max_tokens=1500, t
 
 async def request_ordinary_intent(model, messages, *, mode="native", max_tokens=256,
                                   timeout_seconds=30.0, _journal=None, input_budget=None):
+    profile = (ProtocolProfile.REVIEWABLE_INTENT_V1 if type(_journal) is ReviewableIntentJournal
+               else ProtocolProfile.ORDINARY_INTENT_V1)
     return await _request_protocol(model, messages, mode=mode, max_tokens=max_tokens,
-        timeout_seconds=timeout_seconds, profile=ProtocolProfile.ORDINARY_INTENT_V1, journal=_journal,
+        timeout_seconds=timeout_seconds, profile=profile, journal=_journal,
         input_budget=input_budget)
 
 
@@ -826,7 +844,7 @@ async def _request_protocol(model, messages, *, mode, max_tokens, timeout_second
     }
     if profile is ProtocolProfile.DOCKING_PREPARATION_V1:
         response_type, error_message = DockingPreparationResponse, "Model docking preparation unavailable"
-    elif profile is ProtocolProfile.ORDINARY_INTENT_V1:
+    elif profile in _INTENT_PROFILES:
         response_type, error_message = IntentResponse, "Model intent unavailable"
     else:
         # Unknown profiles still fail _function_name below, never dispatch.
@@ -874,7 +892,9 @@ async def _request_protocol(model, messages, *, mode, max_tokens, timeout_second
                         or journal.snapshot()["stage"] != "created"):
                     raise DecisionProtocolError("invalid_docking_preparation_journal")
             else:
-                if type(journal) is not IntentJournal or profile is not ProtocolProfile.ORDINARY_INTENT_V1:
+                expected = (ReviewableIntentJournal if profile is ProtocolProfile.REVIEWABLE_INTENT_V1
+                            else IntentJournal)
+                if type(journal) is not expected or profile not in _INTENT_PROFILES:
                     raise DecisionProtocolError("invalid_intent_journal")
                 journal._bind(metadata)  # Preserve ordinary bind-before-validation.
             bound_journal = journal

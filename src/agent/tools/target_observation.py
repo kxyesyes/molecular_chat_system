@@ -4,6 +4,27 @@ import math
 import re
 
 
+def requested_target_fields(query, metadata):
+    """Use the same server-bound view during execution, replay and rendering."""
+    if 'target_view_fields' in metadata:
+        return metadata['target_view_fields']
+    # Older journals and direct workflow callers have no reviewed field list.
+    from src.agent.planning.request_parsing import positive_intent_text
+    positive = positive_intent_text(query)
+    fields = []
+    if 'selected_target_accessions' in metadata or re.search(r'功能|\bfunction\b', positive, re.I):
+        fields.append('function')
+    if re.search(r'实验(?:蛋白(?:质)?)?结构', positive):
+        fields.append('experimental')
+        if re.search(r'(?:说明|解释)[^。；;！？?]{0,40}(?:准备受体|受体准备|'
+                     r'(?:用于)?(?:小分子|分子)?对接前(?:需要)?准备(?:什么|哪些(?:事项|步骤)))', positive):
+            fields.append('preparation')
+    from src.agent.contracts.docking_intent import docking_readiness_requested
+    if docking_readiness_requested(positive):
+        fields.append('readiness')
+    return fields
+
+
 def target_resolution_limit(query):
     """Select records by resolution only when the user requests an ordering."""
     from src.agent.contracts.generation_request import parse_chinese_integer

@@ -230,6 +230,7 @@ class WorkflowRunSession:
         self.state: Any = None
         self.ledger: EvidenceLedger | None = None
         self.outputs: dict[str, Any] = {}
+        self._reverse_targets: ToolResult | None = None
         self.reused_steps: list[str] = []
         self.checkpoint_warnings: list[dict[str, str]] = []
         self.skipped_steps: list[dict[str, str]] = []
@@ -845,6 +846,10 @@ class WorkflowRunSession:
                 if step.output_key == "target":
                     output = preserve_target_quality(output, result.quality)
                 self.outputs[step.output_key] = output
+                if not self.dynamic and step.output_key == "targets":
+                    # Only usable results replace an output, including when
+                    # a later step publishes identical rows under the same key.
+                    self._reverse_targets = result if step.tool_name == "reverse_target_predictor" else None
             journal.output_applied = True
         if not journal.warnings_applied:
             self.state.warnings.extend(result.warnings)
@@ -967,6 +972,11 @@ class WorkflowRunSession:
                         step,
                         self.outputs,
                     )
+                    if (self._reverse_targets is not None and step.tool_name == "target_database_search"
+                            and step.input_from == "targets" and step.input_binding in (None, "$.outputs.targets")
+                            and self.outputs.get("targets") is self._reverse_targets.data):
+                        from src.agent.tools.target_database_tool import ranked_target_shortlist
+                        journal.input_data = ranked_target_shortlist(self._reverse_targets, journal.input_data)
             except BindingResolutionError as exc:
                 journal.input_data = {
                     "binding": step.input_binding,

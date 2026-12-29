@@ -174,3 +174,48 @@ def test_ordinal_possessive_cannot_hide_explicit_target(target):
     with pytest.raises(ValueError):
         parse_activity_input({"query": "对第2个候选的 " + target + " 活性进行预测；靶点: PDE",
                               "smiles": ["CCN"]}, ActivityPredictorTool())
+
+
+from tests.agent.pi_web_support import PlannedWebModel
+
+
+class ParentModel(PlannedWebModel):
+    def __init__(self, proposal=None):
+        super().__init__()
+        self.proposal = proposal
+        self.parents = []
+        self.scope_reads = []
+        self.confirmations = []
+        self.confirmed = {'logp': 'lower'}
+        self.verification = None
+
+    async def decide(self, messages, **kwargs):
+        if 'Task: review_execution_scope.' in messages[0]['content']:
+            assert messages[-1]['role'] == 'user'
+            self.scope_reads.append(json.loads(messages[-1]['content'])['original_message'])
+        if (self.proposal == {'operation': 'other'}
+                and 'The catalog lists the only available read-only tools' in messages[0]['content']):
+            from src.agent.contracts.decision import ClarifyDecision
+            from src.agent.decision_transport import DecisionResponse
+            assert 'parent_design' not in json.loads(messages[-1]['content'])
+            decision = ClarifyDecision(version='1', action='clarify', question='请确认所需操作', missing_fields=['operation'])
+            return DecisionResponse(decision, None, 'declined', {})
+        if 'Task: verify_objectives.' in messages[0]['content']:
+            from src.agent.contracts.decision import ToolDecision
+            from src.agent.decision_transport import DecisionResponse
+            self.confirmations.append(json.loads(messages[-1]['content']))
+            decision = ToolDecision(version='1', action='tool', tool_name='verify_objectives',
+                                    arguments=self.verification or dict(objectives=self.confirmed),
+                                    purpose='Read comparison goals')
+            return DecisionResponse(decision, None, 'directions', {})
+        if 'Task: review_parent_design.' in messages[0]['content']:
+            from src.agent.contracts.decision import ToolDecision
+            from src.agent.decision_transport import DecisionResponse
+            inputs = json.loads(messages[-1]['content'])
+            self.parents.append(inputs)
+            decision = ToolDecision(version='1', action='tool', tool_name='review_parent_design',
+                arguments=self.proposal or dict(operation='optimize', parent_id=inputs['parent_id'],
+                                                count=inputs['count'], checks=[], objectives={'logp': 'lower'}),
+                purpose='Review the role of the proposed parent')
+            return DecisionResponse(decision, None, 'parent', {})
+        return await super().decide(messages, **kwargs)

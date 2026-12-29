@@ -26,11 +26,12 @@ def has_explicit_molecule(query):
     from src.agent.tools.base_tool import BaseMolecularTool
     from src.agent.tools.molecular_input import _MARKER, _FIELD_END, _bare_values
     from src.agent.tools.activity_input import _molecular_context
+    from src.system.molecular_input_parser import molecular_question_text
     if _MARKER.search(query):
         return True
     parser = BaseMolecularTool('input_boundary', '')
     try:
-        text = ';'.join(_molecular_context(c, parser) for c in _FIELD_END.split(query))
+        text = ';'.join(_molecular_context(c, parser) for c in _FIELD_END.split(molecular_question_text(query)))
         return bool(_bare_values(text, parser))
     except ValueError:
         return True  # invalid explicit syntax cannot fall back to an old subject
@@ -38,7 +39,13 @@ def has_explicit_molecule(query):
 
 def effective_molecule(context):
     selected = context.resolved_molecule
-    return selected if selected is not None and not has_explicit_molecule(context.query) else None
+    if selected is None or not has_explicit_molecule(context.query):
+        return selected
+    if context.metadata.get('reviewed_card_speaker') is True and context.metadata.get('reviewed_card_tools'):
+        from .web_requirements import card_speaker_text
+        if card_speaker_text(context.query):
+            return selected
+    return None
 
 
 def require_current_reference(context, store):
@@ -137,6 +144,12 @@ def activity_input_target(session):
         targets.append(session.context.metadata['target'])
     try:
         for query in getattr(session, 'input_queries', [session.context.query]):
+            if session.context.metadata.get('repeat_evaluation') and query == session.context.query:
+                from src.agent.tools.activity_input import evaluation_activity_query
+                from src.agent.utils.validators import InputValidator
+                inputs = InputValidator().analyze_molecular_input(query)
+                subject = inputs.valid_smiles[0] if not inputs.blocks_execution and len(inputs.valid_smiles) == 1 else None
+                query = evaluation_activity_query(query, subject)
             target = activity_target(query, valid_smiles)
             if target is not None:
                 targets.append(target)

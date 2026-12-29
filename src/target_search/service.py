@@ -114,7 +114,8 @@ class TargetSearchService:
                     warnings=["invalid_pdb_constraint"], retryable=False)
             return self._search_authoritative(query, target_type=target_type,
                 source=source, has_experimental=has_experimental,
-                docking_recommended=docking_recommended, has_ligand=has_ligand, pdb_id=pdb_id)
+                docking_recommended=docking_recommended, has_ligand=has_ligand, pdb_id=pdb_id,
+                include_function=include_function)
 
         local_results = self._search_local(query)
         if local_results:

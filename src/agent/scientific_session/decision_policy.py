@@ -57,9 +57,15 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
         if policy.is_web and type(requirement_payload.get('request')) is dict:
             # History is optional model context, not a scientific obligation.
             # It is supplied once as ordinary message pairs and budgeted there.
-            # Keep the sealed requirements/checkpoint value unchanged.
-            requirement_payload = {**requirement_payload, 'request': {
-                **requirement_payload['request'], 'memory': []}}
+            # Ownership is checked against the sealed request on the server.
+            # Session identifiers carry no scientific meaning for the model.
+            request = {k: v for k, v in requirement_payload['request'].items()
+                       if k not in ('user_id', 'session_id', 'memory')}
+            # A table receipt includes untrusted source text and private data from
+            # other rows. Only the approved task and its bound input belong here.
+            if 'row_authority' in request.get('metadata', {}):
+                request['metadata'] = {k: v for k, v in request['metadata'].items() if k != 'row_authority'}
+            requirement_payload = {**requirement_payload, 'request': {**request, 'memory': []}}
         requirement_prompt = json.dumps(_redact_observation(requirement_payload),
                                         ensure_ascii=False, allow_nan=False, sort_keys=policy.is_web)
     input_instructions = (
@@ -112,13 +118,21 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
     query = request.get('query', '').casefold()
     scientific_concept_guidance = (
         'Potency depends on target and assay; in-vitro potency is not clinical efficacy. '
-        'Log transformation does not guarantee normality. Intestinal absorption differs from '
-        'bioavailability: first-pass metabolism reduces the latter, not the absorbed fraction. '
+        'Log transformation does not guarantee normality. '
+        # Dose-normalized AUC: FDA clinical pharmacology review.
+        # https://www.accessdata.fda.gov/drugsatfda_docs/nda/2014/206619Orig1s000ClinPharmR.pdf
+        'When explaining oral absorption versus bioavailability, distinguish crossing the intestinal wall '
+        'from reaching systemic circulation unchanged. Explicitly clarify that bioavailability does not '
+        'measure the fraction reaching the site of action. Gut and liver first-pass metabolism can reduce '
+        'bioavailability after absorption. For absolute bioavailability compare dose-normalized oral and IV AUC. '
+        'Passing Lipinski criteria does not guarantee absorption or efficacy. '
         'LogP or LogD alone cannot determine permeability or absorption; ionization, solubility '
         'and transport matter; ionized species may permeate, and more lipophilicity may not help. '
         'For logD versus logP, state that common monoprotic approximations assume negligible partitioning of ionized species; '
         'pKa and a calculated logP alone need not determine an experimental logD. '
         'The neutral form predominates for an acid below pKa and a base above pKa, not merely when pH is far from pKa. '
+        'A missing or unavailable predictor gives no evidence of activity or inactivity. Distinguish '
+        'a reported limitation from a verified failure and do not claim a prediction or experiment ran. '
         'For IC50 versus Ki, do not equate them without the assay conditions. '
         'The Cheng-Prusoff relation requires a suitable reversible competitive equilibrium model, '
         'substrate concentration and Km under the relevant assay conditions; '
@@ -160,33 +174,22 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
             validation_guidance += (
                 'Write three complete sentences of plain prose, with the conclusion in the first '
                 'sentence. No heading, bullets or standalone yes/no preface. ')
-        if any(term in query for term in ('骨架', '适用域', '近邻', '相近的训练', 'tanimoto', 'scaffold', 'applicability domain')):
+        metadata = request.get('metadata', {})
+        if metadata.get('draft_subjects') is not None:
+            from src.agent.contracts.molecular_draft import QUESTION_GUIDE
+            validation_guidance += QUESTION_GUIDE
+        if (metadata.get('tool_free_consultation') is True
+                or metadata.get('prior_candidate_context') or metadata.get('prior_activity_context')):
             validation_guidance += (
-                'Use the relevant premises below and answer in the user’s language. For a general '
-                'scaffold question a short conditional explanation suffices. Evidence about nearest training '
-                'analogues: DOI 10.1021/acs.jcim.5c00475. '
-                '随机分配没有规定一个系列必须出现在两侧。没有实际划分记录，重叠情况未知。'
-                '若相似系列跨越两侧，局部规律可能帮助测试集正负样本排序；高 AUC 本身不能证实其原因。'
-                '两个骨架都未见过的分子，在模型表征中一个可能有近邻，另一个可能覆盖稀疏。'
-                '需检查训练近邻、同一端点的覆盖和独立验证，才能判断迁移效果。'
-                '对于标签有阳有阴的近邻，只能观察到局部标签分歧。没有重复预测或独立评估，'
-                '排序是否翻转、是否有噪声、该候选是否预测正确均未知。Do not assign a cause without data. ')
-        if any(term in query for term in ('auc', '并列', '同分', '相同的分数', 'tied score')):
-            validation_guidance += (
-                'Scope ranking and accuracy conclusions to the evaluated sample. Identical scores '
-                'cannot discriminate its positives from negatives; each tied pair contributes one '
-                'half to ROC-AUC. That observation cannot establish what a model learned during '
-                'training or how it scores other compounds. Anchor the conclusion to the test set, e.g. '
-                '“在这 100 个样本上，分数无法区分阳性与阴性；其他样本的表现和模型学到了什么仍未知。” '
-                'Use the actual sample size only if supplied. ')
-        if any(term in query for term in ('校准', 'brier', 'calibrat', '可靠性图', 'reliability diagram')):
-            validation_guidance += (
-                'For a calibration audit, use separate categories: direct diagnostics compare predicted '
-                'probabilities with observed frequencies (reliability diagram, group sizes and uncertainty) '
-                'on independent representative labeled data. Brier score and log loss belong only under '
-                'overall probability error, not in a list of calibration errors or cutoffs. Brier loss '
-                '= reliability - resolution + outcome uncertainty. A lower total alone cannot establish '
-                'better calibration, nor can one candidate score. Respect the stated sample size of each group. ')
+                'Apply only the checks relevant to the question. Use the supplied sample sizes and '
+                'scope conclusions to the evaluated data. A scaffold split and nearest training '
+                'neighbours describe different aspects of coverage. Check actual overlap, endpoint '
+                'agreement and independent validation before inferring transfer or explaining errors. '
+                'Distinguish ranking, threshold accuracy and calibration. Ties count half for ROC-AUC. '
+                'Assess calibration against observed frequencies on independent representative data, '
+                'with group sizes and uncertainty. Brier score and log loss measure overall probability '
+                'error and cannot establish calibration alone. Brier loss includes reliability, '
+                'resolution and outcome uncertainty. ')
     target_context_guidance = (
         'The server-provided prior_target_context contains retrieval metadata from the last target lookup '
         'in this chat, not coordinate inspection, receptor preparation, docking or experimental validation. '
@@ -289,6 +292,13 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
             'molecular_weight is a calculated mass in Da; logp is a calculated dimensionless descriptor. '
             'Keep the requested precision. Use only the supplied row and metric. If another value is needed, '
             'say it is unavailable in this summary. Follow the requested format. ')
+    if (candidate_context_guidance
+            and requirement_payload['request']['metadata']['prior_candidate_context'].get('scope') == 'generated_candidate'):
+        candidate_context_guidance = (
+            'This record documents generation alone. Identify the selected SMILES and intended design target '
+            'when discussing the candidate. Generation is not an activity prediction, experimental measurement '
+            'or proof of inhibition. Explain what remains unknown. Do not infer efficacy, add a score or '
+            'transfer this record to another compound or target. ')
     activity_context_guidance = (
         'The server-provided prior_activity_context contains accepted activity model predictions, '
         'not experiments or user-supplied assay claims. These values were generated by the prediction tool; '
@@ -372,6 +382,8 @@ def decision_system_message(request_kind, required_tools, catalog, requirement_p
            'If a necessary measurement is missing, identify it. Do not treat model prose as an observation. '
            if target_context_guidance or candidate_context_guidance or activity_context_guidance else '')
         + ('This turn is a tool-free consultation. Explain concepts or interpret supplied/accepted records. '
+           'For a writing request, provide the requested text directly in chat. Never claim to have sent, '
+           'saved, uploaded, downloaded, deleted or otherwise changed anything outside the conversation. '
            'Do not invent new candidate-specific computed values, retrieved sources, execution or readiness. '
            'When illustrating a method with a real identifier, state each unverified premise conditionally '
            'before the inference (for example, “若核实该结构含有参考配体，则…”). A final caveat cannot qualify '
@@ -694,6 +706,14 @@ def model_call_metadata(response) -> dict:
         if fields:
             clean['native_response_shape'] = fields
     return clean
+
+
+INCOMPLETE_PLAN_FEEDBACK = (
+    'A required step has no verified observation yet. No action from that response was executed. '
+    'Reconsider the complete request, the approved steps and the existing observations. '
+    'Propose one authorized ready tool step if warranted, or ask for clarification. '
+    'Do not invent results, expand permissions or retry an attempted step.'
+)
 
 
 def schema_correction(response):

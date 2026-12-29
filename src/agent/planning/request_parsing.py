@@ -1,9 +1,10 @@
 """Stateless Planner parsing; existing domain contracts own scientific grammar."""
 import re
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
+from src.agent.contracts.docking_intent import IMPERATIVE_BIE
 from src.agent.contracts.generation_request import (
     has_generation_intent, parse_generation_count, validate_generation_count,
 )
@@ -170,15 +171,6 @@ def target_lookup_text(query: str) -> str:
     Leave the caller's original query/audit and global design target collection
     untouched. Preserve all remaining qualifications for tool validation.
     """
-    # In a complete short lookup, "target information" is the lookup object,
-    # not a forward target label whose identifier is the word "information".
-    # Do not normalize partial matches, unknown members or qualified requests.
-    short = re.fullmatch(
-        rf"\s*(?:please\s+)?(?:lookup|look\s+up|find|search)\s+"
-        rf"({TARGET_PATTERN.pattern})\s+target\s+information[.!?]?\s*", query, re.I,
-    )
-    if short:
-        return 'lookup ' + short[1]
     return _STRUCTURE_METHOD_OBJECT.sub("", query)
 
 
@@ -212,7 +204,8 @@ def extract_top_n(query: str, default: int) -> int:
 
 # ASCII dots inside SMILES, decimals and paths are not sentence boundaries.
 # Ambiguous unspaced ASCII prose stays in the same clause (fail closed).
-_CLAUSE_END = r"[,，;；。!！?？\n]|\.(?=\s|$|[\u3400-\u9fff\"'”’])|但是|而是|\bbut\b|\band\s+then\b"
+_PUNCTUATION = r"[,，;；。!！?？\n]|\.(?=\s|$|[\u3400-\u9fff\"'”’])"
+_CLAUSE_END = _PUNCTUATION + r"|但是|而是|\bbut\b|\band\s+then\b"
 # Only the explicit activity opt-out followed by an ADMET calculation has an
 # unambiguous restart here. Do not generalize conjunction + verb: "do not
 # calculate properties and predict activity" shares its negation. Full-clause
@@ -232,21 +225,62 @@ _PATH_TOKEN = (
     rf"`{_PATH_START}[^`\r\n]*`|"
     + _PATH_START + r"[^\s,，;；。!?！？\"'`]*(?<!\.)"
 )
+_SOURCE_PART = re.compile(_PATH_TOKEN + r"|(?P<boundary>" + _PUNCTUATION + r")", re.I)
 _CLAUSE_PART = re.compile(_PATH_TOKEN + r"|(?P<boundary>" + _CLAUSE_END + r")", re.I)
-# 别 is imperative except inside compounds such as 分别/特别/识别/类别.
-_NEGATION = r"(?:不要|无需|不需要|不用(?=做|检查|计算|运行|评估|预测|检索|查询)|不做|不运行|不预测|禁止|跳过|避免|勿|(?<![分特区识鉴辨类级差个])别|\bwithout\b|\bdo\s+not\b|\bdon't\b|\bskip\b|\bexclude\b)"
+REQUEST_PROHIBITION = rf"(?:不要|无需|不需要|不用(?=做|检查|计算|运行|评估|预测|检索|查询)|不做|不运行|不预测|禁止|避免|勿|{IMPERATIVE_BIE}|\bwithout\b|\bdo\s+not\b|\bdon't\b)"
+# Skipping a row can be a positive selection, not a prohibition on the operation.
+_NEGATION = rf"(?:{REQUEST_PROHIBITION}|跳过|\bskip\b|\bexclude\b)"
 
 
-def request_clauses(query: str) -> list[str]:
-    """Preserve every character, including controls and delimiters, for a model-proposed clause partition."""
-    clauses, start = [], 0
-    for match in _CLAUSE_PART.finditer(query):
+def request_clause_parts(query: str, *, punctuation_only=False) -> Iterator[tuple[str, str]]:
+    """Keep each permission scope separate from its original trailing delimiter."""
+    start = 0
+    pattern = _SOURCE_PART if punctuation_only else _CLAUSE_PART
+    for match in pattern.finditer(query):
         if match.group('boundary') is not None:
-            clauses.append(query[start:match.end()])
+            yield query[start:match.start()], match[0]
             start = match.end()
     if start < len(query):
-        clauses.append(query[start:])
-    return clauses
+        yield query[start:], ''
+
+
+def request_clauses(query: str, *, punctuation_only=False) -> list[str]:
+    """Preserve every character, including controls and delimiters, for a model-proposed clause partition."""
+    return [body + boundary for body, boundary in request_clause_parts(query, punctuation_only=punctuation_only)]
+
+
+def bind_report_fields(query, report, allowed):
+    """Only field names survive. No model-supplied conclusion or number reaches the report."""
+    if not isinstance(report, dict) or not report or report.keys() - allowed:
+        return None
+    return tuple(report) if bound_source_clauses(query, report.values()) else None
+
+
+def bound_source_clauses(query, quotes):
+    """Return the original, unambiguous clauses in the order cited by the model."""
+    punctuation = '，,;；。.!！?？'
+    originals = request_clauses(query)
+    parts = [part.strip().rstrip(punctuation).strip() for part in originals]
+    positive = positive_intent_text(query)
+    bound = []
+    for value in quotes:
+        if not isinstance(value, str):
+            return ()
+        clause = value.strip().rstrip(punctuation).strip()
+        if not clause or parts.count(clause) != 1 or clause not in positive:
+            return ()
+        bound.append(originals[parts.index(clause)])
+    return tuple(bound)
+
+
+def partition_clauses(clauses, ids):
+    """Bind one contiguous span without deleting or rewriting any other clause."""
+    if (not isinstance(ids, list) or not 0 < len(ids) < len(clauses)
+            or any(type(i) is not int or not 1 <= i <= len(clauses) for i in ids)
+            or ids != list(range(ids[0], ids[0] + len(ids)))):
+        raise ValueError
+    start, end = ids[0] - 1, ids[-1]
+    return ''.join(clauses[start:end]), ''.join(clauses[:start] + clauses[end:]), start == 0
 
 
 def without_past_result_actions(query: str) -> str:
@@ -271,14 +305,8 @@ def positive_intent_text(query: str) -> str:
     text = re.sub(r"不要\s*跳过|do\s+not\s+skip|don't\s+skip", "", query, flags=re.I)
     # Keep punctuation intact: it can be part of a receptor path, a decimal
     # docking-box coordinate, or the canonical generation grammar.
-    clauses, start = [], 0
-    for match in _CLAUSE_PART.finditer(text):
-        if match.group("boundary") is not None:
-            clauses.extend((text[start:match.start()], match[0]))
-            start = match.end()
-    clauses.append(text[start:])
     output = []
-    for clause in clauses:
+    for clause, boundary in request_clause_parts(text):
         if restart := _NEW_OPERATION.fullmatch(clause):
             clause = restart['positive']
         # Also cover the ordinary object-before-prohibition order.
@@ -287,6 +315,7 @@ def positive_intent_text(query: str) -> str:
             "", clause, flags=re.I,
         )
         output.append(re.split(_NEGATION, clause, maxsplit=1, flags=re.I)[0])
+        output.append(boundary)
     return "".join(output)
 
 

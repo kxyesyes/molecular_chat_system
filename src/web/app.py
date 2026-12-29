@@ -106,6 +106,10 @@ async def _probe_model_for_agent(model, *, wire_mode=None) -> tuple[bool, str]:
         if code == "provider_error" and reason == "decision_http_error":
             status = details.get("http_status") if isinstance(details, dict) else None
             if type(status) is int:
+                from src.agent.decision_transport import MODEL_HTTP_FAILURES
+                from src.agent.scientific_session.decision_clarification import DECISION_FAILURE_MESSAGES
+                if status in MODEL_HTTP_FAILURES:
+                    return False, DECISION_FAILURE_MESSAGES[MODEL_HTTP_FAILURES[status]]
                 return False, f"Agent 模型服务返回 HTTP {status}；请检查 endpoint、模型名称和凭据。"
         if code == "provider_error" and reason == "decision_timeout":
             return False, "Agent 模型服务响应超时；请检查网络、endpoint 和模型服务状态。"
@@ -1106,8 +1110,8 @@ class MolecularChatApp:
             setup_task_routes(self.app, task_runtime=task_runtime)
             setup_agent_workflow_routes(
                 self.app,
-                supervisor_factory=self._create_supervisor_agent,
                 model_request_gate=self.model_request_gate,
+                application=self,
             )
             setup_agent_run_routes(self.app, self._get_agent_state_store())
             setup_system_routes(self.app)

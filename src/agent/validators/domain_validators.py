@@ -185,7 +185,7 @@ class ActivityResultValidator:
 
 class ADMETResultValidator:
     @staticmethod
-    def _valid_admet_ai(admet: dict[str, Any]) -> bool:
+    def valid_admet_ai(admet: dict[str, Any]) -> bool:
         required = (
             "model_name", "model_version", "weights_id", "demo_mode",
             "fallback_used", "endpoints", "units", "risk_count",
@@ -254,7 +254,7 @@ class ADMETResultValidator:
                 if not isinstance(molecule_id, str) or molecule_id in molecule_ids:
                     return "ADMET result contains duplicate or invalid molecule IDs"
                 molecule_ids.add(molecule_id)
-            if admet.get("prediction_method") == "admet_ai" and not self._valid_admet_ai(admet):
+            if admet.get("prediction_method") == "admet_ai" and not self.valid_admet_ai(admet):
                 return "ADMET-AI result lacks complete real-model provenance"
         return None
 

@@ -146,15 +146,12 @@ def web_observation_reasons(result, record, step, *, request_query):
                     or any(row.get('missing_required_evidence') or
                         required & set(row.get('missing_evidence', [])) for row in data['top_candidates'])):
                 reasons.append('required_ranking_evidence_missing')
-            from src.agent.contracts.property_ranking_request import design_analysis_tools
-            if 'candidate_ranker' in design_analysis_tools(request_query) or required == {'properties', 'admet', 'activity'}:
-                # Recompute only this fixed, deterministic heuristic from the
-                # already bound inputs; type/identity checks alone do not prove
-                # that a producer's scores, weights or ordering are correct.
-                from src.agent.tools.candidate_ranker import CandidateRanker
-                expected_ranking = CandidateRanker().execute(payload)
-                if not expected_ranking.get('success') or data != expected_ranking.get('data'):
-                    reasons.append('ranking_evidence_mismatch')
+            # The bound evidence determines the score and order for every
+            # ranking, including replay and follow-up turns with different text.
+            from src.agent.tools.candidate_ranker import CandidateRanker
+            expected_ranking = CandidateRanker().execute(payload)
+            if not expected_ranking.get('success') or data != expected_ranking.get('data'):
+                reasons.append('ranking_evidence_mismatch')
         elif name == 'lead_optimization_verifier':
             data = result.data
             if (data['status'] != 'supported' or data['supported_candidate_count'] < 1
@@ -262,8 +259,12 @@ def _evaluate(resolver, required_tools, evidence_ids):
             raise DecisionBoundaryError(_ERROR)
         by_step[ref] = identity
         records[identity] = record
+        query = requirements.request['query']
+        if result.tool_name == 'activity_predictor' and requirements.request['metadata'].get('repeat_evaluation'):
+            # Recheck the compiler's parameter view, never a model-supplied query.
+            query = steps[ref].input_data['query']
         reasons_by_id[identity] = (['observation_not_usable'] if diagnostic else
-            web_observation_reasons(result, record, steps[ref], request_query=requirements.request['query']))
+            web_observation_reasons(result, record, steps[ref], request_query=query))
     scope = set(all_ids if evidence_ids is None else cited)
     constraints = _generation_constraints(requirements, steps, by_step, observations, reasons_by_id, scope)
     checks, selected = [], []
@@ -311,6 +312,17 @@ def evaluate_web_acceptance(resolver, *, required_tools=(), evidence_ids=None):
 
 def _scientific_data(result):
     from .decision_binding_acceptance import _scientific_data as b1_data, _pick
+    if result.tool_name == 'rag_search':
+        from src.system.scientific_public_data import public_scientific_data
+        rows = b1_data(result)
+        # Name is an optional source label, never a key for joining hits.
+        for hit, row in zip(result.data or (), rows or (), strict=True):
+            name = hit.get('Name')
+            if type(name) is str and 0 < len(name) <= 128 and name.strip():
+                _, private = public_scientific_data(name)
+                if not private:
+                    row['Name'] = name
+        return rows
     if result.tool_name == 'admet_predictor':
         from src.agent.tooling.analysis_contract import _ADMET_SECTIONS
         _typed(result)
@@ -426,7 +438,7 @@ def _scientific_data(result):
 def allows_interrupted_evidence(reason):
     return reason in ('decision_input_budget_exceeded', 'web_dependency_unusable', 'reverse_target_no_matches',
                       'activity_target_conflict_or_unknown', 'tool_not_authorized', 'model_authentication_failed',
-                      'model_service_unavailable', 'task_deadline_exceeded', 'model_budget_exhausted',
+                      'model_payment_required', 'model_service_unavailable', 'task_deadline_exceeded', 'model_budget_exhausted',
                       'tool_budget_exhausted', 'invalid_decision_schema', 'model_decision_unavailable',
                       'pi_terminal_missing', 'decision_request_failed')
 

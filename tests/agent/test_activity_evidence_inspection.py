@@ -1067,3 +1067,16 @@ def test_full_web_missing_evidence_never_executes_science(comparison, mode):
     assert_read_only(state)
     assert complete["status"] == "not_calculated", complete
     assert not any(value in complete["content"] for value in VALUES), complete
+
+
+def inspection(positions=(), *, brief=False, **options):
+    return dict(source='activity', operation='inspect', positions=list(positions),
+                scope='existing', remaining='', brief=brief, **options)
+
+
+def read_inspection(query, history, **options):
+    from src.web.web_business import WebTurnProjection
+    from src.web.displayed_science import read_displayed
+    projection = WebTurnProjection(query, SESSION, history)
+    view = read_displayed(projection, inspection(**options))
+    return {**projection.entry, **view}

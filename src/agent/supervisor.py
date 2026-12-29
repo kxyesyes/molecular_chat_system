@@ -388,6 +388,8 @@ class SupervisorAgent:
         trace_id: str | None = None,
         metadata: dict[str, Any] | None = None,
         mol_count: Any = _MOL_COUNT_UNSET,
+        *,
+        reviewed_plan: WorkflowPlan | None = None,
     ) -> dict[str, Any]:
         metadata = dict(metadata or {})
         try:
@@ -401,7 +403,7 @@ class SupervisorAgent:
         context = self._build_context(
             query, skill_name, trace_id, metadata, mol_count
         )
-        workflow_plan = self.planner.plan(context)
+        workflow_plan = self._plan_for(context, reviewed_plan)
 
         steps = workflow_plan.steps
         if not steps and context.active_skill in self.tools:
@@ -422,6 +424,14 @@ class SupervisorAgent:
             "steps": [self._step_to_dict(step) for step in steps],
         }
 
+    def _plan_for(self, context, reviewed_plan):
+        if reviewed_plan is None:
+            return self.planner.plan(context)
+        if (not isinstance(reviewed_plan, WorkflowPlan) or not reviewed_plan.steps
+                or reviewed_plan.workflow_name != context.active_skill):
+            raise ValueError("Reviewed workflow does not match the request")
+        return reviewed_plan
+
     def run(
         self,
         query: str,
@@ -431,6 +441,7 @@ class SupervisorAgent:
         mol_count: Any = _MOL_COUNT_UNSET,
         *,
         session_id: str | None = None,
+        reviewed_plan: WorkflowPlan | None = None,
     ) -> dict[str, Any]:
         metadata = dict(metadata or {})
         metadata.pop("session_id", None)
@@ -467,7 +478,7 @@ class SupervisorAgent:
             return self._format_run_result(
                 context.active_skill or "", {}, [], exc.to_result(context),
             )
-        workflow_plan = self.planner.plan(context)
+        workflow_plan = self._plan_for(context, reviewed_plan)
         steps = workflow_plan.steps
         request_tools = self._request_tools(context)
 

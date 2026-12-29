@@ -6,15 +6,25 @@ import pytest
 from src.agent.contracts.decision import FinishDecision
 from src.agent.decision_transport import DecisionResponse
 from src.agent.persistence.sqlite_store import SQLiteAgentStateStore
-from tests.agent.pi_web_support import make_web_handler, run_web_turn
+from tests.agent.pi_web_support import PlannedWebModel, make_web_handler, run_web_turn
 
 
 class ReadModel:
     def __init__(self, *proposals):
         self.proposals = iter(proposals)
         self.calls = []
+        self.scope_calls = []
 
     async def decide(self, messages, **kwargs):
+        if 'Task: review_execution_scope.' in messages[0]['content']:
+            # Scope review precedes the scripted display protocol. Preserve
+            # both traces, and never consume a read proposal as permission.
+            request = json.loads(messages[-1]['content'])
+            assert messages[-1]['role'] == 'user' and request['original_message']
+            self.scope_calls.append(messages)
+            decision = FinishDecision(version='1', action='finish', response_kind='chat',
+                                      text=json.dumps(dict(intent='ordinary')), evidence_ids=[])
+            return DecisionResponse(decision, None, 'scope-' + str(len(self.scope_calls)), {})
         self.calls.append(messages)
         decision = FinishDecision(version='1', action='finish', response_kind='chat',
             text=json.dumps(next(self.proposals), ensure_ascii=False), evidence_ids=[])
@@ -315,3 +325,33 @@ def test_preflight_last_item_reads_last_displayed_number():
     projection = WebTurnProjection('预检清单第3和第2项的 SMILES 是什么？', 'owner', [])
     answer = read_molecular_row(projection, preview, None, None)
     assert answer['status'] != 'completed' or all(s in answer['content'] for s in ('CCN', 'CCC'))
+
+
+def origin(operation='origin', **kwargs):
+    return {'source': 'descriptors', 'operation': operation, 'positions': [1], 'scope': 'existing',
+            'remaining': '', **kwargs}
+
+
+def work_review(head, tail, *, position=0, row_ref=''):
+    return dict(intent='work', read_ref=head, remaining=tail, position=position, row_ref=row_ref)
+
+
+class MixedModel(ReadModel):
+    def __init__(self, *proposals):
+        super().__init__(*proposals)
+        self.planner = PlannedWebModel()
+        self.field_ref = None
+
+    async def decide(self, messages, **kwargs):
+        prompt = messages[0]['content']
+        if self.field_ref and 'Task: review_execution_scope.' in prompt:
+            self.scope_calls.append(messages)
+            decision = FinishDecision(version='1', action='finish', response_kind='chat',
+                text=json.dumps(dict(intent='ordinary', display_field=self.field_ref)), evidence_ids=[])
+            return DecisionResponse(decision, None, 'scope', {})
+        if ('"published_smiles"' in messages[-1]['content'] or any(task in prompt for task in (
+                'Resolve a reference', 'review_read_request', 'review_subject_role',
+                'review_pair_margin', 'review_descriptor_column', 'review_descriptor_display',
+                'review_descriptor_group', 'review_science_scope'))):
+            return await super().decide(messages, **kwargs)
+        return await self.planner.decide(messages, **kwargs)

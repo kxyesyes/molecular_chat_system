@@ -106,11 +106,12 @@ window.HomeFormatters = (function () {
         // the resulting entity is still HTML-escaped, including < and quotes.
         const isRankedTable = displayKind === 'reverse_target_rank_v1' && header.join('|') ===
           '排名|靶点|物种|综合相似度|Morgan|MACCS|匹配分子数';
+        const hasRecordNames = scientific && header.join('|') === 'SMILES|检索分数|库记录名称';
+        function literalCell(cell) {
+          return cell.replace(/&amp;((?:amp|lt|gt|quot|#x27|#(?:124|96|42|95|91|92|93));)/g, '&$1');
+        }
         function renderCell(cell) {
-          const once = isRankedTable
-            ? cell.replace(/&amp;((?:amp|lt|gt|quot|#x27|#(?:124|96|42|95|91|92|93));)/g, '&$1')
-            : cell;
-          return renderEscapedMarkdown(once);
+          return renderEscapedMarkdown(isRankedTable ? literalCell(cell) : cell);
         }
         const heading = header.map(function (cell) { return '<th scope="col">' + renderCell(cell) + '</th>'; }).join("");
         // In SMILES, [C@@H](C) is a stereocenter and branch, not a Markdown link.
@@ -118,6 +119,8 @@ window.HomeFormatters = (function () {
         const body = rows.map(function (row) {
           return '<tr>' + row.map(function (cell, column) {
             if (structureColumns[column]) return '<td class="home-structure-cell">' + cell.replace(/^`([^`]+)`$/, '$1') + '</td>';
+            // Never interpret a source label as a link, markup or scientific notation.
+            if (hasRecordNames && column === 2) return '<td>' + literalCell(cell) + '</td>';
             return '<td>' + renderCell(cell) + '</td>';
           }).join("") + '</tr>';
         }).join("");

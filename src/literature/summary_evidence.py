@@ -11,6 +11,7 @@ import re
 
 from src.agent.contracts.decision import decode_protocol_json, DecisionProtocolError
 from src.system.redaction import contains_secret_material
+from src.system.scientific_public_data import public_scientific_data
 
 logger = logging.getLogger(__name__)
 _NUMBER = re.compile(r'[+\-−]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?')
@@ -23,7 +24,7 @@ def prepare_abstract(article):
     if (not isinstance(pmid, str) or not re.fullmatch(r'[1-9][0-9]{0,11}', pmid)
             or url != f'https://pubmed.ncbi.nlm.nih.gov/{pmid}/'
             or not isinstance(abstract, str) or not 1 <= len(abstract) <= 12000
-            or contains_secret_material(abstract)):
+            or public_scientific_data(abstract)[1]):
         return None
     return {'pmid': pmid, 'url': url, 'abstract': abstract,
             'abstract_sha256': sha256(abstract.encode('utf-8')).hexdigest()}
@@ -63,7 +64,6 @@ async def request_abstract_interpretation(model, mode, source, *, timeout_second
                                           input_budget=None):
     from src.agent.contracts.decision import FinishDecision
     from src.agent.pi_runtime.provider import ModelProviderAdapter
-    from src.system.scientific_public_data import public_scientific_data
     if not isinstance(source, dict) or prepare_abstract(source) != source:
         return None
     system = {'role': 'system', 'content': (
